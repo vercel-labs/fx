@@ -90,6 +90,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-render-replay.test.ts",
     "tui-resume.test.ts",
     "tui-resume-open.test.ts",
+    "tui-resume-history-fill.test.ts",
     "tui-program-resume.test.ts",
     "tui-rex-resume-rule.test.ts",
     "tui-rex-session-rename.test.ts",
@@ -442,7 +443,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(90, len(corpus.candidate_scenarios))
+        self.assertEqual(91, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,

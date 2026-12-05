@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -243,6 +243,7 @@ async function withHost(
     options.requests?.push(...gateway.requests);
     return gateway.requests.map((request) => request.body);
   } finally {
+    releaseOpenHolds();
     gateway.stop();
     try {
       if (session) await session.kill();
@@ -472,10 +473,24 @@ interface Gate {
   promise: Promise<void>;
   release: () => void;
 }
+// The releases of every held reply not yet released. `withHost` releases them
+// when its run ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 function held(): Gate {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // What the model does when main works in the turn that started a subagent,
@@ -950,6 +965,33 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
+    async () => {
+      const order = ["openai", "anthropic"];
+      let exit: { dead: boolean; status: number | null } = { dead: false, status: null };
+      const bodies = await withHost(answerByLetter, { settings: { provider_order: order }, remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B launched");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+        // The close frees the launched instance's worker, with its list.
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_C after the close");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_C", 30_000);
+        await quitWith(session, "/quit");
+        exit = session.paneStatus();
+      });
+      expect(exit).toEqual({ dead: true, status: 0 });
+      expect(bodies.map(letterOf)).toEqual(["B", "C"]);
+      for (const body of bodies) expect(JSON.parse(body).providerOptions?.gateway?.order).toEqual(order);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an instance /launch adds records the repository at its turn's start and end with experimental.workspace_capture",
     async () => {
       await withHost(answerByLetter, { settings: { experimental: { workspace_capture: true } } }, async ({ home, workspace, session }) => {
@@ -1133,14 +1175,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "an instance keeps working while another one is on screen",
     async () => {
-      let releaseSlow: () => void = () => {};
-      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slowGate = held();
       const order: string[] = [];
       await withHost(async (body) => {
         const letter = letterOf(body);
         order.push(`request ${letter}`);
         if (letter === "A") {
-          await slowGate;
+          await slowGate.promise;
           order.push("answer A");
         }
         return answerByLetter(body);
@@ -1153,7 +1194,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendText("HOST_B fast");
         await session.waitForText("HOST_ANSWER_B", 30_000);
         order.push("B shown");
-        releaseSlow();
+        slowGate.release();
         await switchAgent(session, "previous");
         const first = await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A"), 30_000);
         expect(shownAnswers(first)).toEqual(["HOST_ANSWER_A"]);
@@ -2231,15 +2272,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           await session.sendText("/exit");
-          await session.waitForSessionEnd(15_000);
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = log.split("\n").filter((line) => line.includes("child_finished"));
-        expect(finishes.length).toBe(1);
-        expect(finishes[0]).toContain("cancelled");
-        expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
+        const finishes = (endedLogLines(home, closedId) as any[]).filter((line) => line.kind === "child_finished");
+        expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
+        expect(JSON.stringify(finishes[0])).not.toMatch(/report\\?"\s*:\s*true/);
 
         // Reopening the closed session by hand brings back its turns and
         // runs no report turn.
@@ -2307,7 +2346,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = parseEndedJsonlLines<any>(readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8"));
+        const log = endedLogLines(home, oldId) as any[];
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');
@@ -3353,6 +3392,38 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "after the terminal shrinks, Up moves the agent list's highlight within the rows it draws",
+    async () => {
+      await withHost(answerByLetter, { instances: 6 }, async ({ session }) => {
+        await session.waitForPane((pane) => pane.includes("fx 1/6"), 30_000);
+        await session.sendKeys("C-x");
+        await waitForSelected(session, "fx 1");
+        for (let step = 2; step <= 5; step += 1) {
+          await session.sendKeys("Down");
+          await waitForSelected(session, `fx ${step}`);
+        }
+
+        // A short terminal draws only the rows up to the highlighted one.
+        await session.resizeWindow(120, 15);
+        await session.waitForPane((pane) => !instanceRow(1).test(pane) && instanceRow(5).test(pane), 10_000);
+        await waitForSelected(session, "fx 5");
+        const short = agentRows(await session.capturePaneEscapes());
+        expect(short.length).toBeGreaterThanOrEqual(2);
+        expect(short.length).toBeLessThan(6);
+        expect(short.at(-1)).toEqual({ name: "fx 5", selected: true });
+
+        // Up highlights fx 4 among the same rows: the list does not scroll.
+        // The list draws the move and its window in one frame.
+        await session.sendKeys("Up");
+        await waitForSelected(session, "fx 4");
+        const after = agentRows(await session.capturePaneEscapes());
+        expect(after.map((row) => row.name)).toEqual(short.map((row) => row.name));
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "Up on the agent list's first row closes it and keeps the agent shown, and Down on the last row stays there",
     async () => {
       await withHost(answerByLetter, { instances: 3 }, async ({ session }) => {
@@ -3690,6 +3761,102 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await Bun.sleep(300);
         expect(await session.capturePane()).not.toContain("needs you");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_SESSION_ID identifies the calling session in user and clean shells",
+    async () => {
+      let step = 0;
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          if (step < 2) {
+            const profile = step++ === 0 ? "user" : "clean";
+            return call(`session_env_${step}`, "shell", {
+              action: "run",
+              command: "printf 'SESSION_ENV_ID=%s' \"$FX_SESSION_ID\"",
+              profile,
+            });
+          }
+          return text("session_env_done", "SESSION_ENV_VERIFIED");
+        },
+        { env: { FX_PERMISSION_MODE: "full-access" } },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_CALLING_SESSION_ENV");
+          await session.waitForReplyAndTurnEnd("SESSION_ENV_VERIFIED", 30_000);
+          const id = sessionHolding(home, "CHECK_CALLING_SESSION_ENV");
+          expect(id).not.toBeNull();
+          expect(results).toHaveLength(2);
+          for (const body of results) expect(body).toContain(`SESSION_ENV_ID=${id}`);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's commands name the chat in FX_SESSION_ID and the subagent in FX_AGENT, at every depth",
+    async () => {
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
+      const report = (label: string, options: object = { profile: "clean" }) => ({
+        action: "run",
+        command: "printf '" + label + "=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+        ...options,
+      });
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          const texts = userTexts(body).join("\n");
+          // The subagent that `reviewer` starts: one plain command and one in a terminal.
+          if (texts.includes("HELPER_IDS_TASK")) {
+            if (!body.includes('"helper_ids"')) return call("helper_ids", "shell", report("HELPER_IDS"));
+            if (!body.includes('"helper_tty_ids"')) return call("helper_tty_ids", "shell", report("HELPER_TTY_IDS", { tty: true }));
+            return text("helper_ids_done", "HELPER_IDS_DONE");
+          }
+          if (texts.includes("REVIEWER_IDS_TASK")) {
+            if (!body.includes('"reviewer_ids"')) return call("reviewer_ids", "shell", report("REVIEWER_IDS"));
+            if (!body.includes('"reviewer_message"')) {
+              return call("reviewer_message", "subagent", {
+                request: { action: "message", agent: "helper", message: "HELPER_IDS_TASK" },
+              });
+            }
+            return text("reviewer_ids_done", "REVIEWER_IDS_DONE");
+          }
+          if (!body.includes('"root_ids"')) return call("root_ids", "shell", report("ROOT_IDS"));
+          if (!body.includes('"root_message"')) {
+            return call("root_message", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "REVIEWER_IDS_TASK" },
+            });
+          }
+          return text("root_ids_done", "ROOT_IDS_SENT");
+        },
+        // An outer fx's values, which no command may see.
+        { env: { FX_PERMISSION_MODE: "full-access", FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
+          await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
+          const v2Dir = join(home, ".fx", "sessions", "v2");
+          const sessionIds = readdirSync(v2Dir).filter(
+            (id) => !id.startsWith(".") && statSync(join(v2Dir, id)).isDirectory(),
+          );
+          const roleOf = (id: string) =>
+            parseCompleteJsonlLines<{ role?: string }>(readFileSync(join(v2Dir, id, "log.jsonl"), "utf8"))[0]?.role;
+          const rootIds = sessionIds.filter((id) => roleOf(id) !== "child");
+          expect(rootIds).toHaveLength(1);
+          expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
+          const chat = rootIds[0];
+          const all = results.join("\n");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper`);
+          expect(all).not.toContain("outer-");
+        },
+      );
     },
     TIMEOUT,
   );

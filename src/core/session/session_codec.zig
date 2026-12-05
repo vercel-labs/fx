@@ -594,7 +594,10 @@ pub fn decodeSessionMetadata(
     if (bytes.len == 0 or bytes.len > max_session_metadata_bytes) {
         return error.SessionMetadataTooLarge;
     }
-    var parsed = json_decode.parseFromSlice(SessionMetadata, alloc, bytes, .{
+    // Every text field must be UTF-8 (`validateSessionMetadata`), which a
+    // JSON writer saves as a string, so one saved as an array of numbers is
+    // not fx's.
+    var parsed = json_decode.text_only.parseFromSlice(SessionMetadata, alloc, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
         .max_value_len = max_session_metadata_bytes,
@@ -3196,8 +3199,14 @@ fn parseToolSteps(
     return steps;
 }
 
+/// A saved step's provider replay, or null for none. fx writes its model
+/// and its parts as JSON strings, and a typed parse also takes an array of
+/// numbers as text's bytes, so each must be a JSON string.
 fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.ProviderReplay {
     if (value == .null) return null;
+    const object = try requireObject(value);
+    _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
+    _ = try requireString(object, "parts_json");
     const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
@@ -3208,6 +3217,31 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
         replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
         !std.unicode.utf8ValidateSlice(replay.parts_json)) return error.InvalidSessionFormat;
     return try types.dupeProviderReplay(alloc, replay);
+}
+
+test "a saved provider replay reads its model and parts only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"source\":{\"provider\":\"gateway\",\"model\":\"m\"},\"parts_json\":\"[]\"}";
+    {
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, saved, .{});
+        defer tree.deinit();
+        const replay = (try parseProviderReplay(alloc, tree.value)).?;
+        defer types.freeProviderReplay(alloc, replay);
+        try std.testing.expectEqualStrings("m", replay.source.model);
+        try std.testing.expectEqualStrings("[]", replay.parts_json);
+    }
+    // The model as the escape ESC [2J, and the parts as "[]", each as an
+    // array of its bytes, which fx never writes.
+    for ([_][2][]const u8{
+        .{ "\"model\":\"m\"", "\"model\":[27,91,50,74]" },
+        .{ "\"parts_json\":\"[]\"", "\"parts_json\":[91,93]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer tree.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseProviderReplay(alloc, tree.value));
+    }
 }
 
 /// Writes `calls` as the JSON array durable history stores them in.
@@ -4971,6 +5005,28 @@ test "durable session IDs reject unsafe basenames" {
     var too_long: [256]u8 = undefined;
     @memset(&too_long, 'a');
     try std.testing.expectError(error.InvalidDurableField, validateSessionId(&too_long));
+}
+
+test "session metadata reads its text only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"title\":\"t\",\"subagent_child\":false}";
+    var parsed = try decodeSessionMetadata(alloc, saved);
+    try std.testing.expectEqualStrings("/w", parsed.value.workspace_root);
+    parsed.deinit();
+    // Each text as an array of its UTF-8 bytes, which no JSON writer saves.
+    for ([_][2][]const u8{
+        .{ "\"s1\"", "[115,49]" },
+        .{ "\"/o\"", "[47,111]" },
+        .{ "\"/w\"", "[47,119]" },
+        .{ "\"en\"", "[101,110]" },
+        .{ "\"m\"", "[109]" },
+        .{ "\"high\"", "[104,105,103,104]" },
+        .{ "\"t\"", "[116]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        try std.testing.expectError(error.InvalidSessionMetadata, decodeSessionMetadata(alloc, bytes));
+    }
 }
 
 test "durable state rejects invalid metadata fields before returning" {

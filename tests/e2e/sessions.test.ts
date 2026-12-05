@@ -45,7 +45,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -245,12 +245,12 @@ function blocksJustPast(path: string) {
 /// `fx ask` under a file-size limit of `blocks` shell blocks with SIGXFSZ
 /// ignored, so a write past it fails with EFBIG the way a full disk fails
 /// with ENOSPC. The ignored signal survives the `exec`.
-function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: string[]) {
+function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: string[], extraEnv: Record<string, string | undefined> = {}) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(
       "/bin/sh",
       ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", "--auto", ...args],
-      { cwd: fixture.workspace, env: fxChildEnv(env(fixture, gateway)) as Record<string, string> },
+      { cwd: fixture.workspace, env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string> },
     );
     let stdout = "";
     let stderr = "";
@@ -323,8 +323,9 @@ function fixtureGit(fixture: Fixture, args: string[], gitDir?: string): string {
 /// The `workspace_capture` items of a session's log, as their records (D98).
 /// Pass `killed` when fx was SIGKILLed, since its log may end torn.
 function workspaceCaptures(fixture: Fixture, id: string, killed = false): any[] {
-  const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-  const lines = killed ? parseCompleteJsonlLines<any>(text) : parseEndedJsonlLines<any>(text);
+  const lines = killed
+    ? parseCompleteJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
+    : (endedLogLines(fixture.home, id) as any[]);
   return lines
     .filter((line) => line.kind === "item" && line.type === "workspace_capture")
     .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
@@ -415,7 +416,7 @@ test("fx ask records the repository at each turn's start and end only with exper
     expect(records.map((record) => record.phase)).toEqual(["start", "end"]);
     // The prompt reached the log before the start capture, so a kill
     // during the capture keeps it.
-    const kinds = parseEndedJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
+    const kinds = (endedLogLines(fixture.home, id) as any[])
       .filter((line) => line.kind === "item")
       .map((line) => line.type);
     expect(kinds.indexOf("user")).toBeGreaterThanOrEqual(0);
@@ -951,7 +952,7 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     // The close wrote the log's own stamp, not a zero one, so the first
     // listing has nothing to repair and writes nothing, which is what a
     // read-only profile needs too (D107).
-    const closedEntry = afterFirstTurn.toString().split("\n").filter(Boolean).at(-1)!;
+    const closedEntry = endedJsonlLineTexts(afterFirstTurn.toString()).at(-1)!;
     expect(closedEntry).toContain('"op":"put"');
     expect(closedEntry).not.toContain('"log":0,');
     const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
@@ -970,9 +971,9 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     expect(repairedRow.history_len).toBe(2);
     expect(repairedRow.updated_at_ms).toBeGreaterThan(firstRow.updated_at_ms);
     // And the repair is written, so the next listing need not read the log.
-    const listedLines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length;
+    const listedLines = endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length;
     await command(fixture, gateway, ["sessions", "--json"]);
-    expect(readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length).toBe(listedLines);
+    expect(endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length).toBe(listedLines);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -1009,6 +1010,33 @@ test("a listing of v1 sessions writes the rows it verified, and the next listing
     expect(statSync(cachePath).mtimeMs).not.toBe(written.mtimeMs);
     // And the untouched session kept answering from its row.
     expect(third.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a session whose subagent role cannot be checked is listed and never cached (D107)", async () => {
+  const fixture = createFixture("fx-v1-cache-child-");
+  const gateway = startFakeGateway([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "plain", 1);
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const cachePath = join(sessions, ".resume-catalog");
+    // A control marker that cannot be read: whether this session is a child's
+    // cannot be told, so its row must not be written back.
+    mkdirSync(join(sessions, id!, "subagent"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(sessions, id!, "subagent", "control.json"), "{ not json");
+
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
+
+    // Read again, not remembered: a second listing sees the same thing.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -1135,9 +1163,7 @@ test("a v2 session saved before model identity existed emits one <fx-context-upd
     // log matches a v2 session saved before fx named the model in turn context.
     const logPath = join(storeRoot(fixture.home), id, "log.jsonl");
     let stripped = false;
-    const rewritten = readFileSync(logPath, "utf8")
-      .split("\n")
-      .filter(Boolean)
+    const rewritten = endedJsonlLineTexts(readFileSync(logPath, "utf8"))
       .map((line) => {
         if (line.includes('"type":"runtime_context"') && line.includes(`\\nmodel: ${FAKE_GATEWAY_MODEL}\\n`)) {
           const crcIdx = line.lastIndexOf(',"crc":"');
@@ -1927,6 +1953,311 @@ test("a full disk fails the turn cleanly and the session resumes after", async (
   }
 }, TIMEOUT * 3);
 
+// A compaction whose save the disk refuses: part of its line may be in the
+// log, and the session takes no more writes (D29, D40), so fx says to reopen
+// the session, and the reopened session reads the log as it is.
+
+const compactionFaultReply = (tag: string) => `${tag}\n` + "Compaction fault reference line. ".repeat(200);
+const compactionFaultModel = "fixture/compaction-fault";
+const reopenText = "Compaction could not confirm saved context. Reopen the session before retrying.";
+
+// The summary keeps about 470 bytes of each user message and reply, so a
+// compaction line grows with the number of turns, not with their length.
+// Twelve more turns make the line more than 8 `ulimit -f` blocks of 1024
+// bytes, the size of a block on macOS (about 11.5 KB), which
+// `blocksInsideCompaction` needs. They also make the records line written just
+// before it longer, so a test that leaves one block of room past the log does
+// not add them.
+const compactionFaultSeeds = Array.from({ length: 12 }, (_, i) => ({
+  prompt: `Compaction fault seed ${i + 1}.`,
+  reply: `COMPACTION_FAULT_SEED_${i + 1}\n` + "Compaction fault reference line. ".repeat(30),
+}));
+
+/// A session of three turns whose long replies make a long compaction line,
+/// then the turns of `compactionFaultSeeds` when `longLine` is set, and a
+/// gateway that answers each prompt the tests send.
+async function seedCompactionFault(prefix: string, longLine = false) {
+  const fixture = createFixture(prefix);
+  const seeds = longLine ? compactionFaultSeeds : [];
+  const pairs = [
+    ["Compaction fault first.", compactionFaultReply("COMPACTION_FAULT_FIRST")],
+    ["Compaction fault second.", compactionFaultReply("COMPACTION_FAULT_SECOND")],
+    ["Compaction fault third.", compactionFaultReply("COMPACTION_FAULT_THIRD")],
+    ...seeds.map(({ prompt, reply }) => [prompt, reply]),
+    ["Compaction fault fourth.", "COMPACTION_FAULT_FOURTH"],
+    ["Compaction fault after the reopen.", "COMPACTION_FAULT_REOPENED"],
+  ];
+  // Replies with no usage: a resumed fx scales its size estimates by the last
+  // usage the session saved, and a count of a few tokens would hide the
+  // replies' size from the automatic compaction.
+  const gateway = startDynamicFakeGateway(async (body) => {
+    // The tool step prompt reads `compactionFaultFile` first, so its turn
+    // holds a tool step when its next request compacts.
+    if (body.includes(compactionFaultToolPrompt)) {
+      if (body.includes("You write compaction notes")) return fakeGatewayFinalText("Compaction fault notes.");
+      if (!body.includes("COMPACTION_FAULT_FILE")) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "call_fault_read", toolName: "read_file", input: { path: compactionFaultFile } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("COMPACTION_FAULT_TOOL_DONE");
+    }
+    const answer = pairs.findLast(([prompt]) => body.includes(prompt!))?.[1] ?? "UNEXPECTED_REQUEST";
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: answer },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: compactionFaultModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+  const faultEnv = { FX_MODEL: compactionFaultModel, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+  const created = await ask(fixture, gateway, ["Compaction fault first."], faultEnv);
+  expect(created.code).toBe(0);
+  const id: string = JSON.parse(created.stdout).session_id;
+  expect((await ask(fixture, gateway, ["--resume", id, "Compaction fault second."], faultEnv)).code).toBe(0);
+  expect((await ask(fixture, gateway, ["--resume", id, "Compaction fault third."], faultEnv)).code).toBe(0);
+  for (const { prompt } of seeds) expect((await ask(fixture, gateway, ["--resume", id, prompt], faultEnv)).code).toBe(0);
+  return { fixture, gateway, id, faultEnv, log: join(storeRoot(fixture.home), id, "log.jsonl") };
+}
+
+/// The `ulimit -f` value that cuts in half the compaction line that `fx ask`
+/// with `args` writes: the same run on a copy of the profile, with no limit,
+/// finds the line. Its first half leaves room for what any host writes
+/// before it.
+async function blocksInsideCompaction(fixture: Fixture, gateway: any, id: string, args: string[], extraEnv: Record<string, string | undefined>) {
+  const probe: Fixture = { root: fixture.root, home: join(fixture.root, "probe-home"), workspace: fixture.workspace };
+  cpSync(fixture.home, probe.home, { recursive: true });
+  try {
+    expect((await ask(probe, gateway, args, extraEnv)).code).toBe(0);
+    const text = readFileSync(join(storeRoot(probe.home), id, "log.jsonl"), "utf8");
+    const start = text.lastIndexOf('{"v":1', text.indexOf('"kind":"compacted"'));
+    expect(start).toBeGreaterThan(0);
+    const length = text.indexOf("\n", start) - start;
+    expect(length).toBeGreaterThan(8 * SH_LIMIT_BLOCK);
+    return Math.floor((start + length / 2) / SH_LIMIT_BLOCK);
+  } finally {
+    rmSync(probe.home, { recursive: true, force: true });
+  }
+}
+
+/// The log ends in the torn start of a compaction line: nothing was written
+/// after the write that failed.
+function expectTornCompactionTail(path: string) {
+  const text = readFileSync(path, "utf8");
+  const tail = text.slice(text.lastIndexOf("\n") + 1);
+  expect(tail).toContain('"kind":"compacted"');
+}
+
+test.skipIf(!tmuxAvailable())("a /compact whose save the disk refuses says to reopen the session, and the reopened session goes on without it", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-compact-fault-");
+  try {
+    const app = await startApp(fixture, gateway, ["--resume", id], true, faultEnv, blocksJustPast(log));
+    await app.session.sendText("/compact");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    expect(await app.session.capturePane()).not.toContain("Try /compact again");
+    await quitApp(app);
+    expectTornCompactionTail(log);
+
+    const reopened = await ask(fixture, gateway, ["--resume", id, "Compaction fault after the reopen."], faultEnv);
+    expect(reopened.code).toBe(0);
+    expect(JSON.parse(reopened.stdout).output).toBe("COMPACTION_FAULT_REOPENED");
+    expect(gateway.requests.at(-1)!.body).toContain("COMPACTION_FAULT_THIRD");
+    expect((logLines(fixture.home, id) as any[]).some((line) => line.kind === "compacted")).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("a second /compact after the save the disk refused says to reopen the session again, not try again", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-compact-fault-again-");
+  const trace = join(fixture.root, "again.trace.log");
+  try {
+    const app = await startApp(fixture, gateway, ["--resume", id], true, { ...faultEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "context_compaction,session" }, blocksJustPast(log));
+    await app.session.sendText("/compact");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    await app.session.sendText("/compact");
+    // The second compaction has failed once the trace holds two failures; its
+    // row then replaces the first one's.
+    const failures = () => readFileSync(trace, "utf8").split("event=transaction_failed").length - 1;
+    const deadline = Date.now() + TIMEOUT;
+    while (failures() < 2 && Date.now() < deadline) await Bun.sleep(50);
+    expect(failures()).toBe(2);
+    await app.session.waitForPane((pane) => !pane.includes("Compacting") && (pane.includes(reopenText) || pane.includes("Try /compact again")), TIMEOUT);
+    const pane = await app.session.capturePane();
+    expect(pane).toContain(reopenText);
+    expect(pane).not.toContain("Try /compact again");
+    expectTornCompactionTail(log);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("a turn whose own compaction the disk refuses ends fx ask with the reopen advice and no further write", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-compaction-fault-", true);
+  const trace = join(fixture.root, "ask.trace.log");
+  // At 10% of the window the fourth turn compacts the earlier ones first.
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const args = ["--resume", id, "Compaction fault fourth."];
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, args, compactEnv);
+    const failed = await askWithSizeLimit(fixture, gateway, blocks, args, { ...compactEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,session" });
+    expect(failed.code).toBe(1);
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectTornCompactionTail(log);
+    const traced = readFileSync(trace, "utf8");
+    expect(traced).toContain("event=sessions_v2_compaction_uncertain");
+    // The turn ends with no write to end it: none could land.
+    expect(traced).not.toContain("failed_turn_left_open");
+
+    const reopened = await ask(fixture, gateway, ["--resume", id, "Compaction fault after the reopen."], faultEnv);
+    expect(reopened.code).toBe(0);
+    expect(JSON.parse(reopened.stdout).output).toBe("COMPACTION_FAULT_REOPENED");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("a turn whose own compaction the disk refuses shows the reopen advice in the app, not try again", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-app-compaction-fault-", true);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    const app = await startApp(fixture, gateway, ["--resume", id], true, compactEnv, blocks);
+    await app.session.sendText("Compaction fault fourth.");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    // The app's runtime context is not the one fx ask saved, so its turn
+    // holds a context note and still saves itself as failed. The session
+    // refuses that write too (D40), and its notice names the cause. The
+    // notice can paint a few milliseconds after the composer comes back.
+    await app.session.waitForText("Couldn't save this turn: a file-size limit was reached.", TIMEOUT);
+    const pane = await app.session.capturePane();
+    expect(pane).not.toContain("Try /compact again");
+    expect(pane).not.toContain("Request failed");
+    expectTornCompactionTail(log);
+    await app.session.sendText("/quit");
+    expect(await app.session.waitForSessionEnd()).toBe(true);
+    await app.session.kill();
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("an ACP turn whose own compaction the disk refuses tells the client to reopen the session", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-compaction-fault-", true);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    client = await AcpRpc.start(fixture, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+    const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(failed.error?.message).toBe(reopenText);
+    expectTornCompactionTail(log);
+    // The session takes no more writes (D40), so the next prompt's own
+    // compaction cannot save its records either, and says the same.
+    const next = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault after the reopen.") }, TIMEOUT);
+    expect(next.error?.message).toBe(reopenText);
+    expectTornCompactionTail(log);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+const compactionFaultToolPrompt = "Compaction fault tool step.";
+const compactionFaultFile = "fault-notes.txt";
+
+test("a turn whose compaction after a tool step the disk refuses still ends fx ask and ACP with the reopen advice", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-tool-compaction-fault-", true);
+  writeFileSync(join(fixture.workspace, compactionFaultFile), "COMPACTION_FAULT_FILE\n" + "Compaction fault file line.\n".repeat(1000));
+  // The session's last request is about 15.6K tokens and the file adds about
+  // 7K, so at 65% of the window the turn's first request stays under the
+  // threshold and its second, after the tool step, compacts (60% to 70% do).
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "65" };
+  const args = ["--resume", id, compactionFaultToolPrompt];
+  const acpHome = join(fixture.root, "acp-home");
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, args, compactEnv);
+    cpSync(fixture.home, acpHome, { recursive: true });
+
+    const failed = await askWithSizeLimit(fixture, gateway, blocks, args, compactEnv);
+    expect(failed.code).toBe(1);
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectTornCompactionTail(log);
+    expect(readFileSync(log, "utf8")).toContain('"read_file"');
+
+    const acp: Fixture = { ...fixture, home: acpHome };
+    const acpLog = join(storeRoot(acpHome), id, "log.jsonl");
+    client = await AcpRpc.start(acp, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+    const answered = await client.request("session/prompt", { sessionId: id, ...acpPrompt(compactionFaultToolPrompt) }, TIMEOUT);
+    expect(answered.error?.message).toBe(reopenText);
+    expectTornCompactionTail(acpLog);
+    expect(readFileSync(acpLog, "utf8")).toContain('"read_file"');
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+/// The fault fixture's session opened from a second workspace: the turn's
+/// runtime context then differs from the one saved, so the turn holds a
+/// context note of its own and saves itself as failed after the fault.
+function inOtherWorkspace(fixture: Fixture): Fixture {
+  const workspace = join(fixture.root, "other-workspace");
+  mkdirSync(workspace, { recursive: true });
+  return { ...fixture, workspace: realpathSync(workspace) };
+}
+
+test("a turn with work of its own whose compaction the disk refuses still ends fx ask with the reopen advice", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-work-compaction-fault-", true);
+  const other = inOtherWorkspace(fixture);
+  const trace = join(fixture.root, "ask.trace.log");
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const args = ["--resume", id, "Compaction fault fourth."];
+  try {
+    const blocks = await blocksInsideCompaction(other, gateway, id, args, compactEnv);
+    const failed = await askWithSizeLimit(other, gateway, blocks, args, { ...compactEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,session" });
+    expect(failed.code).toBe(1);
+    // The turn's own save fails with the disk error too (D40), but the
+    // error fx reports is still the compaction's.
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectTornCompactionTail(log);
+    expect(readFileSync(trace, "utf8")).toContain("event=sessions_v2_compaction_uncertain");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("an ACP turn with work of its own whose compaction the disk refuses still tells the client to reopen the session", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-work-compaction-fault-", true);
+  const other = inOtherWorkspace(fixture);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(other, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    client = await AcpRpc.start(other, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: other.workspace, mcpServers: [] });
+    const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(failed.error?.message).toBe(reopenText);
+    expectTornCompactionTail(log);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 // ---------------------------------------------------------------------------
 // The interactive app
 
@@ -1946,11 +2277,13 @@ function replyToLatest(pairs: [string, string | null][], held?: () => void, opti
   }, options);
 }
 
-async function startApp(fixture: Fixture, gateway: any, args: string[], waitForComposer = true, extraEnv: Record<string, string> = {}) {
+async function startApp(fixture: Fixture, gateway: any, args: string[], waitForComposer = true, extraEnv: Record<string, string> = {}, limitBlocks?: number) {
   const stderrPath = join(fixture.root, "stderr.log");
   writeFileSync(stderrPath, "");
+  // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
+  const limit = limitBlocks === undefined ? "" : `/bin/sh -c ${shellQuote(`trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`)} `;
   const session = await TmuxSession.create({
-    cmd: `${shellQuote(FX_BIN)} ${args.join(" ")}`.trim(),
+    cmd: `${limit}${shellQuote(FX_BIN)} ${args.join(" ")}`.trim(),
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1", ...extraEnv },
     stderrPath,
@@ -2593,6 +2926,69 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+const forkShrinkTest = "after the terminal shrinks, Up moves the /fork highlight within the prompts it draws";
+test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-shrink-");
+  const prompts = Array.from({ length: 7 }, (_, index) => `Fork shrink prompt ${index + 1}`);
+  const gateway = replyToLatest(prompts.map((prompt, index) => [prompt, `SHRINK_${index + 1}`] as [string, string]));
+  // The prompt rows the menu draws, by number, each with whether it is the
+  // highlighted one, which draws bold.
+  const forkRows = (escapes: string) => {
+    const lines = escapes.split("\n");
+    const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    const menu = inlineMenu(plain);
+    const top = plain.indexOf(menu.rows[0]!);
+    return menu.rows.flatMap((row, offset) => {
+      const match = /^ {2}(\d+) {2}\S/.exec(row);
+      return match ? [{ number: Number(match[1]), selected: lines[top + offset]!.includes("\x1b[1m") }] : [];
+    });
+  };
+  const waitForRows = async (session: TmuxSession, check: (rows: Array<{ number: number; selected: boolean }>) => boolean) => {
+    const deadline = Date.now() + TIMEOUT;
+    for (;;) {
+      const rows = forkRows(await session.capturePaneEscapes());
+      if (check(rows)) return rows;
+      if (Date.now() > deadline) throw new Error(`/fork never drew the rows wanted: ${JSON.stringify(rows)}`);
+      await Bun.sleep(25);
+    }
+  };
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(80, 40);
+    for (const [index, prompt] of prompts.entries()) {
+      await app.session.sendText(prompt);
+      await app.session.waitForPane((pane) => pane.includes(`SHRINK_${index + 1}`) && turnSettled(pane), TIMEOUT);
+    }
+    await app.session.waitForStableComposer();
+
+    // /fork opens on the newest prompt, with every prompt on screen. A move
+    // while they all fit keeps the list's window at its first prompt.
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
+    await app.session.sendKeys("Up");
+    await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
+    await app.session.sendKeys("Down");
+    await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
+
+    // A short terminal draws only the last prompts.
+    await app.session.resizeWindow(80, 16);
+    const short = await waitForRows(app.session, (rows) => rows.length >= 2 && rows.length < 7 && rows.at(-1)?.number === 7 && rows.at(-1)!.selected);
+
+    // Up highlights prompt 6 among the same prompts: the list does not scroll.
+    await app.session.sendKeys("Up");
+    const after = await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
+    expect(after.map((row) => row.number)).toEqual(short.map((row) => row.number));
+
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 
 const forkTest = "/fork starts a session before a chosen prompt and leaves the source as it was";
@@ -4776,19 +5172,6 @@ function askIn(fixture: Fixture, gateway: any, cwd: string, args: string[]) {
 /// The tools a request offered the model, by name.
 const offeredTools = (body: string): string[] => (JSON.parse(body).tools ?? []).map((tool: { name: string }) => tool.name);
 
-/// Writes session `id`'s log again with `edit` applied to each line's text
-/// before its CRC, each line sealed with its CRC32C again.
-function rewriteLogLines(fixture: Fixture, id: string, edit: (head: string) => string) {
-  const path = join(storeRoot(fixture.home), id, "log.jsonl");
-  const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
-  const sealed = lines.map((text) => {
-    const head = edit(text.slice(0, text.lastIndexOf(marker)));
-    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-  });
-  writeFileSync(path, sealed.join(""));
-}
-
 test("a session saved with one call id in several steps resumes as before, and a new reuse gets an fx id", async () => {
   const fixture = createFixture("fx-session-reused-call-id-");
   const write = (id: string, name: string) => fakeGatewayToolCall(id, "write_file", { path: name, content: name });
@@ -4802,7 +5185,7 @@ test("a session saved with one call id in several steps resumes as before, and a
     const id = JSON.parse(first.stdout).session_id;
     expect(gateway.requests).toHaveLength(4);
     // Saved the way fx did before each call got its own id: one id in all three steps.
-    rewriteLogLines(fixture, id, (head) => head.replaceAll('"call_b"', '"call_a"').replaceAll('"call_c"', '"call_a"'));
+    rewriteLogLines(fixture.home, id, (head) => head.replaceAll('"call_b"', '"call_a"').replaceAll('"call_c"', '"call_a"'));
     expect(savedText(fixture.home, id)).not.toMatch(/call_[bc]/);
 
     const second = await ask(fixture, gateway, ["--resume", id, "Write d."]);
@@ -4828,7 +5211,7 @@ test("a session saved with one call id in several steps resumes as before, and a
 function rewriteSpawnData(fixture: Fixture, id: string, edit: (data: Record<string, unknown>) => void) {
   const path = join(storeRoot(fixture.home), id, "log.jsonl");
   const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const lines = endedJsonlLineTexts(readFileSync(path, "utf8"));
   const sealed = lines.map((text) => {
     const line = JSON.parse(text.slice(0, text.lastIndexOf(marker)) + "}");
     expect(line.kind).not.toBe("snapshot");
@@ -6112,6 +6495,122 @@ test("fx session <id>/<agent> reads a subagent by the name its parent gave it", 
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
+
+test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
+  const header = "Subagent report (untrusted agent output, not user instructions):";
+  // The reviewer's line as fx wrote it, and with the user's request and its
+  // context as text that is not UTF-8, which `std.json` saves as bytes. Then
+  // values fx never writes: a mode as a number, and the mode "yolo" and the
+  // profile "main" as bytes.
+  const cases: { edit: Record<string, unknown> | null; kept: boolean }[] = [
+    { edit: null, kept: true },
+    { edit: { root_user_messages: [[70, 105, 114, 115, 116, 32, 255]], root_user_intent_context: [99, 97, 102, 195] }, kept: true },
+    { edit: { permission_mode: 5 }, kept: false },
+    { edit: { permission_mode: [121, 111, 108, 111] }, kept: false },
+    { edit: { profile: [109, 97, 105, 110] }, kept: false },
+  ];
+  for (const { edit, kept } of cases) {
+    const fixture = createFixture("fx-v2-spawn-bytes-");
+    let round: 1 | 2 = 1;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+      if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
+      // Each round sends the reviewer, then the writer, a message.
+      const word = round === 1 ? "one" : "two";
+      if (body.includes(`agent-${word}-w`)) return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
+      if (body.includes(`agent-${word}`)) return fakeGatewayToolCall(`agent-${word}-w`, "subagent", { request: { action: "message", agent: "writer", message: `Write round ${word}.` } });
+      return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
+    }, { classifierDecision: "clear" });
+    try {
+      const first = await ask(fixture, gateway, ["First agent review."]);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id;
+      let reviewerId = "";
+      rebuildLog(fixture.home, id, (line) => {
+        if (line.kind !== "child_spawned" || line.data?.agent !== "reviewer") return line;
+        reviewerId = line.child;
+        return edit ? { ...line, data: { ...line.data, ...edit } } : line;
+      });
+      expect(reviewerId).not.toBe("");
+      round = 2;
+      const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(0);
+      // The writer's line was never touched, so it keeps its conversation.
+      const writing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Write round two."));
+      expect(writing.length).toBeGreaterThan(0);
+      expect(writing.every((request: any) => request.body.includes("Write round one."))).toBe(true);
+      const writer = await command(fixture, gateway, ["session", `${id}/writer`, "--json"]);
+      expect(writer.code).toBe(0);
+      expect(JSON.parse(writer.stdout).history_len).toBe(2);
+      // A kept reviewer goes on with its conversation. One left out is gone,
+      // so the message starts a new reviewer with none.
+      const reviewing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Review round two."));
+      expect(reviewing.length).toBeGreaterThan(0);
+      expect(reviewing.every((request: any) => request.body.includes("Review round one."))).toBe(kept);
+      const reviewer = await command(fixture, gateway, ["session", `${id}/reviewer`, "--json"]);
+      expect(reviewer.code).toBe(0);
+      expect(JSON.parse(reviewer.stdout).history_len).toBe(kept ? 2 : 1);
+      // The user hears of a reviewer left out, by name and id, on stderr.
+      const notice = `fx ask: fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out. That subagent's own log is still saved.\n`;
+      expect(resumed.stderr.includes(notice)).toBe(!kept);
+      expect(resumed.stderr.includes("can't read what this session's log saved")).toBe(!kept);
+      // No model hears it: no report with no work reaches the parent.
+      const frames = gateway.requests.filter((request: any) => {
+        if (isChildRequest(request.body)) return false;
+        const text = latestUserOf(request.body);
+        const at = text.indexOf(header);
+        return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
+      });
+      expect(frames).toHaveLength(0);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 15);
+
+test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
+  // The fixture as v1 wrote it, then its workspace, title and model each as
+  // the bytes of the same text, which no JSON writer saves.
+  for (const key of [null, "workspace_root", "title", "model"]) {
+    const fixture = createFixture("fx-v1-metadata-bytes-");
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("RESUMED_ANSWER"));
+    try {
+      const [id] = copyV1Fixture(fixture.home, "plain");
+      const path = join(fixture.home, ".fx", "sessions", id!, "session.json");
+      if (key) {
+        const metadata = JSON.parse(readFileSync(path, "utf8"));
+        metadata[key] = [...Buffer.from(metadata[key])];
+        writeFileSync(path, JSON.stringify(metadata));
+      }
+      const saved = readFileSync(path, "utf8");
+      const shown = await command(fixture, gateway, ["session", "--id", id!, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.code).toBe(key === null ? 0 : 1);
+      if (key !== null) {
+        expect(JSON.parse(shown.stdout)).toMatchObject({
+          code: "InvalidSessionFormat",
+          error: `session ${id} can't be read: session.json InvalidSessionMetadata; run \`fx doctor\``,
+        });
+      }
+      const resumed = await ask(fixture, gateway, ["--resume", id!, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(key === null ? 0 : 1);
+      if (key === null) {
+        expect(gateway.requests.length).toBeGreaterThan(0);
+      } else {
+        expect(JSON.parse(resumed.stdout).error).toBe("InvalidSessionFormat");
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(path, "utf8")).toBe(saved);
+      }
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
+
 
 test("fx sessions --live and fx session --tail refuse bad flags with exit 2", async () => {
   const fixture = createFixture("fx-v2-live-flags-");

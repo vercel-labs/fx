@@ -311,8 +311,7 @@ const Folder = enum { missing, folder, not_folder };
 
 /// Looks at the path itself: a symlink to a folder is `.not_folder`.
 fn folderState(path: []const u8) Folder {
-    const io = io_mod.getIo();
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| {
         return switch (err) {
             error.FileNotFound => .missing,
             else => .not_folder,
@@ -1723,4 +1722,41 @@ test "rex apply: a rollback keeps an fx.lua the person wrote over fx's replaceme
     try testing.expectEqual(Outcome.rolled_back, run(a, rex_state.rex(), p, test_pid, true));
     try expectFile(a, fx_lua, foreign_fx_lua_text);
     try expectFile(a, init, plan.require_line ++ "\n");
+}
+
+test "rex apply folderState returns not_folder when parent or ancestor is a regular file" {
+    const a = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+    defer a.free(root);
+
+    // Missing -> .missing.
+    const missing_path = try std.Io.Dir.path.join(a, &.{ root, "missing", "rex" });
+    defer a.free(missing_path);
+    try testing.expectEqual(Folder.missing, folderState(missing_path));
+
+    // Present directory -> .folder; present regular file -> .not_folder.
+    try tmp.dir.createDirPath(io, "present/rex");
+    const present_dir = try std.Io.Dir.path.join(a, &.{ root, "present", "rex" });
+    defer a.free(present_dir);
+    try testing.expectEqual(Folder.folder, folderState(present_dir));
+
+    var plain = try tmp.dir.createFile(io, "present/plain", .{});
+    plain.close(io);
+    const present_file = try std.Io.Dir.path.join(a, &.{ root, "present", "plain" });
+    defer a.free(present_file);
+    try testing.expectEqual(Folder.not_folder, folderState(present_file));
+
+    // Regular file in place of parent or higher ancestor -> .not_folder.
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    const parent_blocked = try std.Io.Dir.path.join(a, &.{ root, "blocker", "rex" });
+    defer a.free(parent_blocked);
+    try testing.expectEqual(Folder.not_folder, folderState(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(a, &.{ root, "blocker", "sub", "rex" });
+    defer a.free(ancestor_blocked);
+    try testing.expectEqual(Folder.not_folder, folderState(ancestor_blocked));
 }

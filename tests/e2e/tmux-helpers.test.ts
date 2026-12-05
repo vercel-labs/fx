@@ -23,13 +23,16 @@ import {
   needsProcessSnapshot,
   REPO_ROOT,
   runFx,
+  runTeardownSync,
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
-import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
+import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   buildObservedCommand,
+  buildTmuxLaunchCommand,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -37,6 +40,7 @@ import {
   isVolatileTokenStatusRow,
   lastComposerLine,
   localCreditsEnv,
+  MIRRORED_ENV_KEYS,
   paneExitMatches,
   paneStatusFromTmux,
   parseSingleChildPid,
@@ -61,6 +65,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
   "FX_TEST_TERM",
+  "FX_TEST_VAULT_TOKEN",
 ]);
 const tmuxFxTest = test.skipIf(!tmuxAvailable() || !existsSync(FX_BIN));
 const HELD_ENV_REPLY = "NO_HOLD_REACHED_FX";
@@ -545,6 +550,22 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   }
 });
 
+test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
+  const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
+  const settings = new Set<string>();
+  for (const match of text.matchAll(/"(FX_[A-Z0-9_]+)"/g)) {
+    if (!match[1]!.startsWith("FX_TEST_")) settings.add(match[1]!);
+  }
+  expect(settings).toContain("FX_PROVIDER_ORDER");
+  expect(settings).toContain("FX_SOUND");
+  // Every launcher sets FX_SOUND=0 itself, so a test never plays sound.
+  settings.delete("FX_SOUND");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
+  // A pane would take an unset name back from this process.
+  expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
+});
+
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
   const switches = new Set<string>();
@@ -925,6 +946,8 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   });
   expect(DEFAULT_UNSET_ENV_KEYS).toContain("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
+  // A developer's routing and reviewer model stay out of a test's fx.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
@@ -1016,19 +1039,23 @@ test.skipIf(!existsSync(FX_BIN))(
   "runFx passes FX_HOME to fx only when the test sets it",
   async () => {
     const previous = process.env.FX_HOME;
-    const home = createIsolatedTestHome();
-    const fxHome = createIsolatedTestHome();
-    writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
-    process.env.FX_HOME = fxHome;
-    const env = {
-      HOME: home,
-      AI_GATEWAY_API_KEY: undefined,
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: "0",
-    };
+    let home: string | undefined;
+    let fxHome: string | undefined;
+    let bodyFailed = false;
 
     try {
+      home = createIsolatedTestHome();
+      fxHome = createIsolatedTestHome();
+      writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
+      process.env.FX_HOME = fxHome;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+      };
+
       const inherited = await runFx(["status", "--json"], { env });
       expect(inherited.code).toBe(0);
       expect(JSON.parse(inherited.stdout).update_channel).toBe("stable");
@@ -1036,11 +1063,24 @@ test.skipIf(!existsSync(FX_BIN))(
       const passed = await runFx(["status", "--json"], { env: { ...env, FX_HOME: fxHome } });
       expect(passed.code).toBe(0);
       expect(JSON.parse(passed.stdout).update_channel).toBe("dev");
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      if (previous === undefined) delete process.env.FX_HOME;
-      else process.env.FX_HOME = previous;
-      cleanupIsolatedTestHome(fxHome);
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          [
+            "restore FX_HOME",
+            () => {
+              if (previous === undefined) delete process.env.FX_HOME;
+              else process.env.FX_HOME = previous;
+            },
+          ],
+          ["cleanup fxHome", () => { if (fxHome) cleanupIsolatedTestHome(fxHome); }],
+          ["cleanup home", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ],
+        bodyFailed,
+      );
     }
   },
 );
@@ -1090,8 +1130,17 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
+  // A word that ends right at the width keeps its line, without the spaces after it.
+  if (text[maxWidth] === " ") {
+    const kept = prefix.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : prefix;
+  }
   const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
-  if (lastSpace > 0) return text.slice(0, lastSpace);
+  if (lastSpace > 0) {
+    const cut = text.slice(0, lastSpace);
+    const kept = cut.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : cut;
+  }
   return prefix;
 }
 
@@ -1232,16 +1281,6 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       label: "⚠ Still too long after compacting · press Esc and shorten your message",
       shortLabel: "⚠ Still too long · Esc, then shorten it",
     },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
-    },
   ];
 
   const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];
@@ -1341,7 +1380,42 @@ test("parseEndedJsonlLines throws on a blank line inside the log", () => {
   expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
   expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
   expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  // The first and the last line before the final newline are checked too.
+  expect(() => parseEndedJsonlLines('\n{"seq":1}\n')).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines("\n")).toThrow(/^blank line in a log fx ended: line 1$/);
   expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+});
+
+test("endedJsonlLineTexts gives each line of an ended log as text without its newline, and throws as parseEndedJsonlLines does", () => {
+  expect(endedJsonlLineTexts('{"seq":1}\n{"seq":2}\n')).toEqual(['{"seq":1}', '{"seq":2}']);
+  expect(endedJsonlLineTexts("")).toEqual([]);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+});
+
+test("endedLogLines reads a session's ended log strictly, and refuses a superseded turn as logLines does", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-ended-log-lines-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-ended": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"set","key":"title"}\n',
+      "s-torn": '{"seq":1,"kind":"session_created"}\n{"seq":2,"ki',
+      "s-blank": '{"seq":1,"kind":"session_created"}\n\n{"seq":2,"kind":"set"}\n',
+      "s-superseded": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"item","type":"superseded"}\n',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(sessionDir(home, id), { recursive: true });
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), text);
+    }
+    expect(endedLogLines(home, "s-ended").map((line) => line.seq)).toEqual([1, 2]);
+    expect(() => endedLogLines(home, "s-torn")).toThrow(/^torn last line in a log fx ended: /);
+    expect(logLines(home, "s-torn").map((line) => line.seq)).toEqual([1]);
+    expect(() => endedLogLines(home, "s-blank")).toThrow(/^blank line in a log fx ended: line 2$/);
+    expect(() => endedLogLines(home, "s-superseded")).toThrow();
+    expect(() => logLines(home, "s-superseded")).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
@@ -1606,9 +1680,11 @@ test.skipIf(!tmuxAvailable())(
   "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
   async () => {
     const cases = [
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s · attempt \d+/ },
-      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a\s*$/m },
-      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a\s*$/m },
+      // Each width breaks the cause row inside its words. A word that ends
+      // right at the width stays on its row.
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s ·\s+attempt \d+/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];
     const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
     for (const c of cases) {
@@ -1691,11 +1767,280 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
     const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
     sessions.push(explicit);
     expect(startCommand(defaulted)).toBe(startCommand(explicit));
+    expect(readFileSync(join(tmpdir(), `${defaulted.name}.launch.sh`), "utf8")).toBe(
+      readFileSync(join(tmpdir(), `${explicit.name}.launch.sh`), "utf8"),
+    );
   } finally {
     for (const session of sessions) await session.kill();
     try {
       execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
     } catch {}
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large workflow_dispatch environment without writing credentials to disk", () => {
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+
+  const secret = "explicit-credential-sentinel";
+  const built = buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-refused-taYC9i/workspace",
+    env: fxChildEnv(
+      {
+        HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
+        AI_GATEWAY_API_KEY: secret,
+        GEMINI_API_KEY: "AIza-fake-gemini-key",
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
+      },
+      { inherited: bigEnv },
+    ),
+    stderrPath: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/plain-stderr.log",
+    exitStatusPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.exit-status",
+    launchScriptPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.launch.sh",
+  });
+
+  // tmux's imsg command buffer is 16,384 bytes (MAX_IMSGSIZE); keeping the
+  // non-credential env in launchScript keeps tmuxCommand well below 2 KiB.
+  expect(Buffer.byteLength(built.tmuxCommand, "utf8")).toBeLessThan(2048);
+  expect(built.tmuxCommand).not.toContain(secret);
+  expect(built.launchScript).not.toContain(secret);
+  expect(built.sessionEnvArgs).toEqual(["-e", `AI_GATEWAY_API_KEY=${secret}`]);
+  expect(built.launchScript).toContain("RUNNER_VAR_119=");
+  expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
+});
+
+tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-tmux-large-env-"));
+  const probePath = join(root, "probe.mjs");
+  const resultPath = join(root, "result.json");
+  const stderrPath = join(root, "stderr.log");
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+  bigEnv.FX_TEST_GREP_RELEASE = "stale-hold-value";
+
+  const secret = "large-env-credential-sentinel";
+  writeFileSync(
+    probePath,
+    `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
+      `  HOME: process.env.HOME ?? null,\n` +
+      `  AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY ?? null,\n` +
+      `  RUNNER_VAR_119: process.env.RUNNER_VAR_119 ?? null,\n` +
+      `  GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME ?? null,\n` +
+      `  FX_TEST_GREP_RELEASE: process.env.FX_TEST_GREP_RELEASE ?? null,\n` +
+      `}));\nawait Bun.sleep(5_000);\n`,
+  );
+
+  let session: TmuxSession | undefined;
+  let launchScriptPath = "";
+  let exitStatusPath = "";
+  try {
+    session = await TmuxSession.create({
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
+      cwd: root,
+      stderrPath,
+      isolated: true,
+      startupWaitMs: 100,
+      env: fxChildEnv(
+        {
+          HOME: root,
+          AI_GATEWAY_API_KEY: secret,
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        },
+        { inherited: bigEnv },
+      ),
+    });
+    launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
+    exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);
+    expect(existsSync(launchScriptPath)).toBe(true);
+    expect(readFileSync(launchScriptPath, "utf8")).not.toContain(secret);
+
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(resultPath) && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    expect(existsSync(resultPath)).toBe(true);
+    expect(JSON.parse(readFileSync(resultPath, "utf8"))).toEqual({
+      HOME: root,
+      AI_GATEWAY_API_KEY: secret,
+      RUNNER_VAR_119: bigEnv.RUNNER_VAR_119,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      FX_TEST_GREP_RELEASE: null,
+    });
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await session?.kill();
+    if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+    if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("TmuxSession.create without stderrPath runs trailing statements in compound semicolon commands", async () => {
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: `printf 'FIRST_PART\\n'; echo "SECOND_PART $?"; sleep 5`,
+      isolated: true,
+      startupWaitMs: 100,
+    });
+    await session.waitForText("SECOND_PART 0", 5_000);
+    const pane = await session.capturePane();
+    expect(pane).toContain("FIRST_PART");
+    expect(pane).toContain("SECOND_PART 0");
+  } finally {
+    await session?.kill();
+  }
+});
+
+// A reply the test controls with its `resolve` and `reject`.
+function controlledReply() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: Error) => void;
+  const reply = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { reply, resolve, reject };
+}
+
+test("untilStopped gives the reply when it settles first, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  expect(pending.size).toBe(1);
+  held.resolve(new Response("the answer", { status: 200 }));
+  const response = await raced;
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("the answer");
+  expect(pending.size).toBe(0);
+});
+
+test("untilStopped passes on a reply that rejects before a stop, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  held.reject(new Error("handler failed"));
+  await expect(raced).rejects.toThrow("handler failed");
+  expect(pending.size).toBe(0);
+});
+
+test("endPending ends each held reply with its own 503 that carries the reason", async () => {
+  const pending = new Set<() => void>();
+  const raced = [1, 2, 3, 4].map(() => untilStopped(pending, new Promise<Response>(() => {}), "fake gateway stopped"));
+  expect(pending.size).toBe(4);
+  endPending(pending);
+  expect(pending.size).toBe(0);
+  const responses = await Promise.all(raced);
+  expect(new Set(responses).size).toBe(4);
+  for (const response of responses) {
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe("fake gateway stopped");
+  }
+});
+
+test("endPending leaves a settled reply alone, is safe to call twice, and a late settle changes nothing", async () => {
+  const pending = new Set<() => void>();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const done = controlledReply();
+    const answered = untilStopped(pending, done.reply, "stopped");
+    done.resolve(new Response("early", { status: 200 }));
+    expect((await answered).status).toBe(200);
+
+    const late = controlledReply();
+    const stopped = untilStopped(pending, late.reply, "stopped");
+    const lateReject = controlledReply();
+    const stoppedToo = untilStopped(pending, lateReject.reply, "stopped");
+    expect(pending.size).toBe(2);
+    endPending(pending);
+    endPending(pending);
+    expect(pending.size).toBe(0);
+    expect((await stopped).status).toBe(503);
+    expect((await stoppedToo).status).toBe(503);
+
+    late.resolve(new Response("too late", { status: 200 }));
+    lateReject.reject(new Error("too late"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(pending.size).toBe(0);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("the fake gateway's stop ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const gateway = startDynamicFakeGateway(() => {
+    arrived.resolve();
+    return new Promise<Response>(() => {});
+  });
+  let stopped = false;
+  try {
+    const call = fetch(gateway.chatUrl, { method: "POST", body: "{}" }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(gateway.requestCount()).toBe(1);
+    expect(gateway.heldReplyCount()).toBe(1);
+    gateway.stop();
+    gateway.stop();
+    stopped = true;
+    expect(gateway.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(gateway.chatUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!stopped) gateway.stop();
+  }
+});
+
+test("the custom provider fixture's close ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const f = createConfiguredProviderFixture(() => {
+    arrived.resolve();
+    return neverAnswers();
+  });
+  let closed = false;
+  try {
+    const url = `${f.settings.providers.local.base_url}/chat/completions`;
+    const call = fetch(url, { method: "POST", body: JSON.stringify({ model: "local-model" }) }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(f.requests.length).toBe(1);
+    expect(f.heldReplyCount()).toBe(1);
+    f.close();
+    f.close();
+    closed = true;
+    expect(f.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(url, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!closed) f.close();
   }
 });

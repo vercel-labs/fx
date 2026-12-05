@@ -1,6 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome } from "../../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, runTeardownSync } from "../../evals/eval-helpers";
+import { endPending, untilStopped } from "./held-replies";
 
 /// `cachedTokens` adds the detail a server that caches prompts reports, as
 /// `fixtures/custom-endpoint-captures/chat-text.sse` shows it.
@@ -47,38 +48,73 @@ type Reply = Response | Promise<Response>;
 /// make fails loudly.
 export function createConfiguredProviderFixture(respond?: (body: any) => Reply, routes: Record<string, (body: any) => Reply> = {}) {
   const home = realpathSync(createIsolatedTestHome());
-  const workspace = join(home, "workspace");
-  mkdirSync(workspace);
-  mkdirSync(join(home, ".fx"), { mode: 0o700 });
-  const requests: Array<{ path: string; method: string; authorization: string | null; headers: Record<string, string>; at: number; body: any }> = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
-    async fetch(request) {
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    mkdirSync(join(home, ".fx"), { mode: 0o700 });
+    const requests: Array<{ path: string; method: string; authorization: string | null; headers: Record<string, string>; at: number; body: any }> = [];
+    // The replies still out; `close()` ends them, so a held reply ends with the server.
+    const pending = new Set<() => void>();
+    const handle = async (request: Request): Promise<Response> => {
       const path = new URL(request.url).pathname;
       const body = request.method === "POST" ? await request.json() : null;
       requests.push({ path, method: request.method, authorization: request.headers.get("authorization"), headers: Object.fromEntries(request.headers), at: performance.now(), body });
       if (routes[path]) return routes[path](body);
       if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
       return respond ? respond(body) : completion((body as any).model);
-    },
-  });
-  const settingsPath = join(home, ".fx", "settings.json");
-  const settings = {
-    provider: "local", auto_upgrade: false, permission_mode: "ask",
-    providers: {
-      local: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${server.port}/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
-      remote: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${server.port}/v1`, auth: { type: "bearer", env: "FX_TEST_PROVIDER_TOKEN" }, model_metadata: { "remote-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
-    },
-    models: { local: "local-model", remote: "remote-model" },
-  };
-  const save = () => writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600 });
-  save();
-  const env = {
-    HOME: home, FX_PROVIDER: undefined, FX_MODEL: undefined, FX_AUTH_MODE: undefined,
-    AI_GATEWAY_API_KEY: "unrelated-gateway-token", VERCEL_OIDC_TOKEN: undefined,
-    FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${server.port}/unexpected-gateway`,
-    FX_GATEWAY_BASE_URL: `http://127.0.0.1:${server.port}/unexpected-gateway`,
-    FX_TEST_PROVIDER_TOKEN: "own-provider-token", FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1",
-  };
-  return { home, workspace, requests, env, settings, settingsPath, save, close() { server.stop(true); cleanupIsolatedTestHome(home); } };
+    };
+    const activeServer = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (request) => untilStopped(pending, handle(request), "fixture closed"),
+    });
+    server = activeServer;
+    const settingsPath = join(home, ".fx", "settings.json");
+    const settings = {
+      provider: "local", auto_upgrade: false, permission_mode: "ask",
+      providers: {
+        local: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${activeServer.port}/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
+        remote: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${activeServer.port}/v1`, auth: { type: "bearer", env: "FX_TEST_PROVIDER_TOKEN" }, model_metadata: { "remote-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
+      },
+      models: { local: "local-model", remote: "remote-model" },
+    };
+    const save = () => writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600 });
+    save();
+    const env = {
+      HOME: home, FX_PROVIDER: undefined, FX_MODEL: undefined, FX_AUTH_MODE: undefined,
+      AI_GATEWAY_API_KEY: "unrelated-gateway-token", VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${activeServer.port}/unexpected-gateway`,
+      FX_GATEWAY_BASE_URL: `http://127.0.0.1:${activeServer.port}/unexpected-gateway`,
+      FX_TEST_PROVIDER_TOKEN: "own-provider-token", FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1",
+    };
+    return {
+      home,
+      workspace,
+      requests,
+      env,
+      settings,
+      settingsPath,
+      save,
+      // How many replies are still out: held by a test, or not sent yet.
+      heldReplyCount() {
+        return pending.size;
+      },
+      close() {
+        runTeardownSync([
+          ["server.stop", () => activeServer.stop(true)],
+          ["end held replies", () => endPending(pending)],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ]);
+      },
+    };
+  } catch (err) {
+    runTeardownSync(
+      [
+        ["server.stop", () => server?.stop(true)],
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+      ],
+      true,
+    );
+    throw err;
+  }
 }

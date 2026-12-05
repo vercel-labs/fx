@@ -4,6 +4,7 @@
 //! saved or replayed frame is never taken for the user's words.
 
 const std = @import("std");
+const json_decode = @import("json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -34,11 +35,12 @@ pub fn isFrame(text: []const u8) bool {
 pub const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" };
 
 /// The sender of the report framed in `text`, or null when `text` is not a
-/// report or names no child and work. Free with `deinit`.
+/// report or names no child and work. fx writes both as JSON strings, so
+/// one saved as an array of numbers names none. Free with `deinit`.
 pub fn reportSender(alloc: Allocator, text: []const u8) error{OutOfMemory}!?std.json.Parsed(Sender) {
     if (!std.mem.startsWith(u8, text, report_header)) return null;
     const json_line = std.mem.trimEnd(u8, text[report_header.len..], "\n");
-    const parsed = std.json.parseFromSlice(Sender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = json_decode.text_only.parseFromSlice(Sender, alloc, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };

@@ -314,7 +314,7 @@ const InterruptedReadServer = struct {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
         // A listener closed by `deinit` accepts nothing; the test has its
-        // result, and its own wait reports a connection that never came.
+        // result by then.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         self.slot.publish(conn.socket.handle);
@@ -1575,6 +1575,8 @@ const HandshakeHangup = struct {
     fn run(self: *HandshakeHangup) void {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
+        // A listener closed by `deinit` accepts nothing; the test has its
+        // result, and its own wait reports a connection that never came.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         var buf: [1]u8 = undefined;

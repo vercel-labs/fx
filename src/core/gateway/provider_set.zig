@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -7,6 +8,7 @@ const gateway_provider = @import("gateway_provider.zig");
 const web_search_provider = @import("../tooling/web_search_provider.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const model_catalog = @import("model_catalog.zig");
+const http_pool = @import("../shared/http_pool.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -30,9 +32,6 @@ pub const Bundle = struct {
         /// Only then is a subagent model override checked against the catalog
         /// before the child starts; otherwise the override passes through.
         authoritative_model_catalog: bool = false,
-        /// Whether the provider's catalog declares each model's effort levels
-        /// so unsupported `--effort` should emit a session notice when known.
-        declares_effort_levels: bool = false,
     };
 
     capabilities: Capabilities = .{},
@@ -78,7 +77,9 @@ pub const Set = struct {
             .gateway => named(self.gateway, provider.label()),
             .codex => named(self.codex, provider.label()),
             .grok => named(self.grok, provider.label()),
-            .google => named(self.google, provider.label()),
+            // While `experimental.google` is off, a resumed Google session gets
+            // no stream, catalog, or reviewer, so nothing reaches Google.
+            .google => named(if (experiments.on(.google)) self.google else .{}, provider.label()),
             .configured => blk: {
                 const factory = self.configured_fn orelse break :blk .{};
                 const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
@@ -88,6 +89,14 @@ pub const Set = struct {
                 break :blk named(factory(self.configured_context, definition), definition.id);
             },
         };
+    }
+
+    /// Sends the gateway's chat stream through `pool`, a process-long pool of
+    /// keep-alive connections, which the stream reads back from its context
+    /// (`src/builtins/gateway.zig` streamAgentCompletion). The pool must
+    /// outlive every request made with this set.
+    pub fn useGatewayHttpPool(self: *Set, pool: *http_pool.HttpPool) void {
+        if (self.gateway.agent_stream) |*stream| stream.context = pool;
     }
 };
 
@@ -214,6 +223,22 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(only.select(.google).agent_stream_or_unavailable().stream_fn == stream_provider.unavailable_provider.stream_fn);
 }
 
+test "the gateway HTTP pool goes only to the gateway chat stream" {
+    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    var codex_tag: u8 = 0;
+    var providers = gateway_only(.{ .agent_stream = stream_provider.unavailable_provider });
+    providers.codex = .{ .agent_stream = .{ .context = &codex_tag, .stream_fn = stream_provider.unavailable_provider.stream_fn } };
+
+    providers.useGatewayHttpPool(&pool);
+    try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&pool)));
+    try std.testing.expect(providers.select(.codex).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
+
+    var streamless = gateway_only(.{});
+    streamless.useGatewayHttpPool(&pool);
+    try std.testing.expect(streamless.gateway.agent_stream == null);
+}
+
 test "a custom connection's stream carries its id for the trace" {
     const configured_provider = @import("../config/configured_provider.zig");
     const Fake = struct {
@@ -235,4 +260,20 @@ test "a custom connection's stream carries its id for the trace" {
     try std.testing.expectEqualStrings("local-llama", selected.agent_stream.?.trace_name);
     // The name borrows the definition, not the caller's provider value.
     try std.testing.expect(selected.agent_stream.?.trace_name.ptr == definitions[0].id.ptr);
+}
+
+test "with experimental.google off, the Google bundle is empty so nothing can reach Google" {
+    var providers = gateway_only(.{});
+    providers.google = .{ .title_model = "gemini-title", .presentation = provider_catalog.find(.google) };
+    try std.testing.expectEqualStrings("gemini-title", providers.select(.google).title_model.?);
+
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    const dark = providers.select(.google);
+    try std.testing.expect(dark.agent_stream == null);
+    try std.testing.expect(dark.model_catalog == null);
+    try std.testing.expect(dark.cli_model_catalog == null);
+    try std.testing.expect(dark.permission_reviewer == null);
+    try std.testing.expect(dark.title_model == null);
+    try std.testing.expect(dark.presentation == null);
 }

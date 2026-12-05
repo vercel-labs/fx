@@ -3605,6 +3605,34 @@ test "a tool result piece refuses the fields a v2 session saves as items of thei
     try std.testing.expect(std.mem.find(u8, out.written(), "\"display_output\":") == null);
 }
 
+test "every piece type that reads itself takes its text only from a JSON string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each type's own `jsonParse` refuses an array of numbers where it reads
+    // text, whichever parse reaches it: the drop-in here.
+    const result = "\"tool_name\":\"read_tool_result\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
+    _ = try json_decode.parseFromSliceLeaky(ConversationTurnEffort, arena, "{\"effort\":\"high\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationTurnEffort, arena, "{\"effort\":[104,105,103,104]}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationUser, arena, "{\"text\":\"look\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationUser, arena, "{\"text\":[108,111,111,107]}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationSteering, arena, "{\"text\":\"and this\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationSteering, arena, "{\"text\":[97]}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{\"call_id\":\"c\"," ++ result ++ "}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{\"call_id\":[99]," ++ result ++ "}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationInterruption, arena, "{\"reason\":\"cancelled\",\"partial_text\":\"partial\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationInterruption, arena, "{\"reason\":\"cancelled\",\"partial_text\":[27,91,50,74]}", .{}));
+    // A whole v1 frame.
+    const frame = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":";
+    _ = try decodeConversationFrameLeaky(arena, frame ++ "\"look\"}}}\n", .alloc_always);
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, frame ++ "[108,111,111,107]}}}\n", .alloc_always));
+    // An answer has no `jsonParse` of its own, so only the frame's own parse
+    // reads its text.
+    const answer = "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":";
+    _ = try decodeConversationFrameLeaky(arena, answer ++ "\"ANS\"}}}\n", .alloc_always);
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, answer ++ "[65,78,83]}}}\n", .alloc_always));
+}
+
 test "journal cancellation provenance survives reduction and durable checkpoint reload" {
     const projection = @import("session_projection.zig");
     const alloc = std.testing.allocator;
@@ -3683,6 +3711,11 @@ test "conversation frame decoder stays bounded under fuzzed bytes" {
             "{}\n",
             "{\"schema_version\":1}\n",
             "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":\"ok\"}}}\n",
+            // Text as an array of numbers, which fx never writes: "ok" in an
+            // answer, which the frame's own parse reads, and in a user's
+            // message, which reads itself.
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":[111,107]}}}\n",
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"user\":{\"text\":[111,107]}}}\n",
             // An edit's result with full-diff rows, so mutations reach their parsing.
             "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_result\":{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\"," ++
                 "\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\"," ++

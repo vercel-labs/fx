@@ -17,6 +17,7 @@ const types = @import("../shared/types.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
+const child_env = @import("../child_env/child_env.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -51,7 +52,10 @@ pub const Config = struct {
     /// launch gets the stop a `stop` gets (`graceful`): SIGTERM, then SIGKILL
     /// after the grace, so the runner can clean up its remote command (spec L3, R2.3).
     timeout_stop: TimeoutStop = .force,
-    /// Variables added to the command's environment after `AI_AGENT`,
+    /// Where the agent that runs the command runs, for the variables
+    /// `child_env` gives the command. Borrowed for the run.
+    identity: child_env.Identity = .{},
+    /// Variables added to the command's environment after `child_env`'s,
     /// such as the `fx mcp call` bridge's address. Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
     /// Optional lifecycle hooks for the spawned command process (`pid` is valid
@@ -66,15 +70,8 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-const ai_agent_env = "AI_AGENT";
-const ai_agent_name = "fx";
-
-pub fn applyAgentEnvironment(environment: *std.process.Environ.Map) !void {
-    try environment.put(ai_agent_env, ai_agent_name);
-}
-
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try applyAgentEnvironment(environment);
+    try child_env.apply(environment, cfg.identity);
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
@@ -4412,6 +4409,49 @@ test "agent environment preserves the supplied environment without mutating it" 
     try std.testing.expectEqualStrings("fx:retained", result.stdout);
     try std.testing.expectEqualStrings("", result.stderr);
     try std.testing.expectEqualStrings("other-agent", environment.get("AI_AGENT").?);
+}
+
+test "command environment clears inherited FX_SESSION_ID unless session_id is non-empty" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_SESSION_ID", "outer-session");
+
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const cleared = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096 },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset", cleared.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+
+    const cleared_empty = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{ .session_id = "" } },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset", cleared_empty.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
+
+    const overridden = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{ .session_id = "inner-subagent" } },
+        &.{ "/bin/sh", "-c", "printf '%s' \"${FX_SESSION_ID-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("inner-subagent", overridden.stdout);
+    try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
 }
 
 test "authorized command executes exactly once" {

@@ -1,7 +1,8 @@
 # shellcheck shell=sh
 # Shared TLC helpers for the check.sh scripts under tests/tla/. Source it:
 #
-#   . "$(dirname "$0")/../lib/tlc.sh"
+#   CDPATH='' cd -- "$(dirname -- "$0")/."
+#   . ../lib/tlc.sh
 #
 # tlc_find sets $tlc_java and $tlc_jar, or exits 2 with a message. It uses
 # TLA2TOOLS_JAR, or ~/.local/share/tla/tla2tools.jar, and the first working
@@ -50,7 +51,7 @@ tlc_find() {
 
 tlc_verdicts() {
     tlc_find
-    tlc_work="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-$(basename "$(pwd)").XXXXXX")" || {
+    tlc_work="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-$(basename -- "$(pwd)").XXXXXX")" || {
         echo "cannot create a private folder under ${TMPDIR:-/tmp}" >&2
         exit 2
     }

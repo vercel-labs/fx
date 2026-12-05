@@ -27,6 +27,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -420,14 +421,14 @@ tmuxTest(
 
     await active.sendText("/model");
     await active.waitForPane(
-      (pane) => pane.includes("Models") && pane.includes("esc close"),
+      (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && pane.includes("esc close"),
       TIMEOUT,
     );
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
     await waitForTraceOrExit(active, MENU_BORROW_TRACE);
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
-    expect(pane).toContain("Models");
+    expect(catalogMenuItemCount(pane.split("\n"), "models")).not.toBeNull();
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
     expectCleanRuntime(active);
   },

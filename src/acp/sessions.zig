@@ -618,7 +618,7 @@ fn writeNewSessionResponse(
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
     try sendAvailableCommandsForState(state, alloc, session_id);
-    prompt_handler.sendGatewayBaseUrlWarning(state, session_id);
+    prompt_handler.sendStartupNotes(state, session_id);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -1284,7 +1284,7 @@ fn writeLoadSessionResponse(
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
-    prompt_handler.sendGatewayBaseUrlWarning(state, state.active_session.?.session_id);
+    prompt_handler.sendStartupNotes(state, state.active_session.?.session_id);
 }
 
 fn freshAcpState(
@@ -2370,7 +2370,7 @@ pub fn writeProviderConfigOption(
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[");
     var first = true;
-    for (provider_picker_catalog.visible_providers) |id| {
+    for (provider_picker_catalog.offeredProviders()) |id| {
         try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
     }
     if (comptime !host_target.is_wasm) {
@@ -2516,25 +2516,18 @@ pub fn writeEffortConfigOption(
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
 ) !void {
+    // The select shows the level the model runs at: a saved effort the model
+    // does not list shows the level it fits to, so the value is always one of
+    // the model's own options (`model_capabilities.effectiveEffortIn`).
+    const runs_at = model_capabilities.effectiveEffortIn(efforts.slice(), current);
     try w.writeAll("{\"id\":\"effort\",\"name\":\"Reasoning Effort\",\"description\":\"Controls how much the model thinks before responding\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
+    try writeJsonStr(runs_at.label(), w);
     try w.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"default\"}");
-    var current_listed = current == .auto;
     for (efforts.slice()) |effort| {
-        if (effort.eql(current)) current_listed = true;
         try w.writeAll(",{\"value\":");
         try writeJsonStr(effort.label(), w);
         try w.writeAll(",\"name\":");
         try writeJsonStr(effort.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    // A persisted effort the active model does not advertise still renders, so
-    // the select never shows a value outside its own option list.
-    if (!current_listed) {
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(current.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current.displayLabel(), w);
         try w.writeAll("}");
     }
     try w.writeAll("]}");
@@ -2571,19 +2564,21 @@ test "effortSupportedBy accepts auto and advertised names only" {
     try std.testing.expect(!effortSupportedBy(efforts, .literal("max")));
 }
 
-test "writeEffortConfigOption appends an unadvertised current effort" {
+test "writeEffortConfigOption shows the level an unadvertised current effort fits to, among the model's own options" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
         types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("xhigh"),
     });
     try writeEffortConfigOption(&out.writer, efforts, .literal("max"));
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
+    try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("currentValue").?.string);
     const options = parsed.value.object.get("options").?.array;
     try std.testing.expectEqual(@as(usize, 3), options.items.len);
-    try std.testing.expectEqualStrings("max", options.items[2].object.get("value").?.string);
+    for (options.items) |option| try std.testing.expect(!std.mem.eql(u8, "max", option.object.get("value").?.string));
 }
 
 test "formatIso8601 produces valid format" {
@@ -2641,6 +2636,23 @@ test "provider option lists the catalog providers in order, then configured conn
     for (expected, options) |want, option| {
         try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
         try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
+    }
+}
+
+test "with experimental.google off, the ACP provider option lists no google" {
+    const experiments = @import("../core/config/experiments.zig");
+    const alloc = std.testing.allocator;
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeProviderConfigOption(&out.writer, .gateway, &.{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const options = parsed.value.object.get("options").?.array.items;
+    try std.testing.expect(options.len > 0);
+    for (options) |option| {
+        try std.testing.expect(!std.mem.eql(u8, option.object.get("value").?.string, "google"));
     }
 }
 

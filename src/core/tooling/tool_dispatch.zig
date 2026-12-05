@@ -9,6 +9,7 @@ const core_permissions = @import("../permissions/permissions.zig");
 const core_types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_environment = @import("../execution/command_environment.zig");
+const child_env = @import("../child_env/child_env.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
@@ -311,6 +312,9 @@ pub const DispatchContext = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     terminal_owner_session_id: ?[]const u8 = null,
+    /// What the programs that a call starts get (`child_env`). Borrowed
+    /// for the call.
+    program_identity: child_env.Identity = .{},
     terminal_transport_role: terminal_contracts.TransportRole = .interactive,
     lifecycle_allocator: Allocator = std.heap.c_allocator,
     /// Thread-safe allocator whose frees return memory, for work that must not
@@ -1266,7 +1270,7 @@ pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCal
     if (!debug_trace.isScopeEnabled("permission")) return;
     if (!core_permissions.isWebSearchToolName(call.name)) return;
 
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var arena_state = std.heap.ArenaAllocator.init(presentation_scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1736,6 +1740,39 @@ test "dispatchToolCall traces denied web_search query without secrets or executi
     try std.testing.expect(std.mem.find(u8, trace, "query=latest AI_GATEWAY_API_KEY=[redacted] news") != null);
     try std.testing.expect(std.mem.find(u8, trace, "secret-value") == null);
     try std.testing.expect(std.mem.find(u8, trace, "result body") == null);
+}
+
+test "the denied web_search trace parses the query on the leak-checked scratch allocator" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"zig news\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    const saved = testing_allocator.refuse();
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    testing_allocator.restore(saved);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    var lines = std.mem.tokenizeScalar(u8, trace, '\n');
+    const parsed_line = lines.next() orelse return error.TestExpectedTraceLine;
+    const parsed_query = std.mem.find(u8, parsed_line, "query=") orelse return error.TestExpectedQuery;
+    try std.testing.expectStringStartsWith(parsed_line[parsed_query..], "query=zig news ");
+    const refused_line = lines.next() orelse return error.TestExpectedTraceLine;
+    const refused_query = std.mem.find(u8, refused_line, "query=") orelse return error.TestExpectedQuery;
+    try std.testing.expectStringStartsWith(refused_line[refused_query..], "query=<invalid-json> ");
 }
 
 fn expectPermissionDeniedBody(body: []const u8, tool_name: []const u8, reason: core_types.ToolPermissionDenialReason) !void {

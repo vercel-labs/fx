@@ -1,8 +1,9 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -588,7 +589,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, profile_paths.displayText("check that you own the folders in ~/.fx/session-files and ~/.fx/terminal, then run fx doctor --fix again"));
     }
     if (report.keeps_left_out > 0) {
-        const detail = try alloc.print("{d} earlier session folder(s) under ~/.fx/sessions keep files their conversion left out", .{report.keeps_left_out});
+        const detail = try keptFoldersDetail(alloc, report.keeps_left_out);
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     const convertible = report.unconverted - report.stuck.items.len;
@@ -597,6 +598,10 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
+}
+
+fn keptFoldersDetail(alloc: Allocator, kept: usize) ![]u8 {
+    return alloc.print("{d} earlier session folder(s) under {s}/sessions keep files their conversion left out", .{ kept, profile_paths.displayRoot() });
 }
 
 fn appendDamagedSessionCheck(checks: *std.ArrayList(Check), alloc: Allocator, id: []const u8) !void {
@@ -824,6 +829,8 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
 /// Profile and theme names defined by two or more enabled mods.
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8) !void {
     if (comptime build_options.libfx) return;
+    // While mods are off, only the user's own theme files are checked.
+    const mods_on = experiments.on(.mods);
     const fx_dir = home_fx_dir orelse return;
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
@@ -832,24 +839,34 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     const user_themes = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "themes" });
     defer alloc.free(user_themes);
 
-    const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
-    defer {
-        for (profile_clashes) |*c| c.deinit(alloc);
-        alloc.free(profile_clashes);
-    }
-    for (profile_clashes) |clash| {
-        try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+    if (mods_on) {
+        const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
+        defer {
+            for (profile_clashes) |*c| c.deinit(alloc);
+            alloc.free(profile_clashes);
+        }
+        for (profile_clashes) |clash| {
+            try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+        }
     }
 
-    const theme_clashes = try shared_theme.findModClashesIn(alloc, user_themes, mods_dir);
-    defer {
-        for (theme_clashes) |*c| c.deinit(alloc);
-        alloc.free(theme_clashes);
-    }
-    for (theme_clashes) |clash| {
+    // The list /theme reads, so doctor names the same broken files.
+    var theme_list = try themes.scanIn(alloc, .{ .user = user_themes, .mods = if (mods_on) mods_dir else null });
+    defer theme_list.deinit();
+    for (theme_list.clashes) |clash| {
         try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
     }
+    for (theme_list.entries) |*entry| {
+        var broken = themes.brokenOf(entry) orelse continue;
+        if (broken.problem == .in_two_mods) continue;
+        var detail: std.Io.Writer.Allocating = .init(alloc);
+        errdefer detail.deinit();
+        try themes.writeBroken(&detail.writer, &broken);
+        try detail.writer.writeAll(", so /theme can't use it");
+        try appendCheckOwnedStaticFix(checks, alloc, "themes", .warn, try detail.toOwnedSlice(), "fix the file, or remove it");
+    }
 
+    if (!mods_on) return;
     var profile_mcp: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
     defer project_config.deinitConfigs(alloc, &profile_mcp);
     const mcp_path = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mcp.json" });
@@ -875,13 +892,13 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
 }
 
 /// One warning for a name that two or more mods define. `kind` starts its sentence and `fix` is not allocated.
-fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []u8, fix: []const u8) !void {
+fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []const u8, fix: []const u8) !void {
     const mod_list = try joinNames(alloc, mods);
     defer alloc.free(mod_list);
     try appendCheckOwnedStaticFix(checks, alloc, name, .warn, try alloc.print(kind ++ " '{s}' is defined by multiple mods ({s}), so neither loads", .{ subject, mod_list }), fix);
 }
 
-fn joinNames(alloc: Allocator, items: []const []u8) ![]u8 {
+fn joinNames(alloc: Allocator, items: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     for (items, 0..) |item, idx| {
@@ -1133,6 +1150,20 @@ fn permissionModeLabel(mode: types.PermissionMode) []const u8 {
         .auto => "auto",
         .yolo => "full access",
     };
+}
+
+test "the earlier session folders hint names the folder FX_HOME moves" {
+    const alloc = std.testing.allocator;
+    profile_paths.resetFxHomeForTest();
+    const plain = try keptFoldersDetail(alloc, 2);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("2 earlier session folder(s) under ~/.fx/sessions keep files their conversion left out", plain);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try keptFoldersDetail(alloc, 2);
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("2 earlier session folder(s) under $FX_HOME/sessions keep files their conversion left out", moved);
 }
 
 test "format config presence names existing layers" {

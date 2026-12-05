@@ -36,7 +36,7 @@ pub const default_snapshot_every_bytes: u64 = 64 << 10;
 /// How long `openResume` sleeps between tries of a held flock.
 const session_lock_retry_ms: u64 = 10;
 
-pub const Options = struct {
+const Options = struct {
     /// How long `openResume` retries a held flock before Busy.
     lock_wait_ms: u64 = 2000,
     /// A snapshot follows once this many bytes were appended since the last
@@ -103,17 +103,17 @@ pub const CatalogObserver = struct {
     notify: *const fn (context: *anyopaque, id: []const u8, what: CatalogStep) void,
 };
 
-pub const Cause = enum { header, host, snapshot, close, interrupt_repair, child_repair, workspace_repair };
+const Cause = enum { header, host, snapshot, close, interrupt_repair, child_repair, workspace_repair };
 
 pub const Observer = struct {
     context: *anyopaque,
     notify: *const fn (context: *anyopaque, session: *Session, what: Observed) void,
 };
 
-pub const AppendError = error{ InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
-pub const OpenError = error{ NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, OutOfMemory } || storage.IoFault;
+const AppendError = error{ InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
+const OpenError = error{ NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, OutOfMemory } || storage.IoFault;
 
-pub const Identity = struct {
+const Identity = struct {
     id: []u8,
     workspace: []u8,
     role: schema.Role,
@@ -121,7 +121,7 @@ pub const Identity = struct {
     parent: ?[]u8 = null,
     forked_from: ?Origin = null,
 
-    pub const Origin = struct { id: []u8, seq: u64 };
+    const Origin = struct { id: []u8, seq: u64 };
 
     fn fromCreated(gpa: std.mem.Allocator, c: schema.Body.Created) error{OutOfMemory}!Identity {
         var identity: Identity = .{
@@ -288,7 +288,7 @@ pub const Session = struct {
     /// describes, taken together under one lock. Reading them apart lets an
     /// append land between two of the reads and pair a stale summary with a
     /// newer stamp, which the cache would then trust for good (D107).
-    pub const IndexSnapshot = struct {
+    const IndexSnapshot = struct {
         state: fold.State,
         worked: bool,
         log: LogStamp,
@@ -392,11 +392,11 @@ pub const Session = struct {
     /// written with one call; it is checked as a whole, so a refused batch
     /// writes nothing. Returns after the fsync if the batch holds a
     /// durable-class event.
-    pub fn append(session: *Session, events: []const fold.Event) AppendError!u64 {
+    fn append(session: *Session, events: []const fold.Event) AppendError!u64 {
         return (try session.appendReport(events, null)).last_seq;
     }
 
-    pub const Appended = struct {
+    const Appended = struct {
         last_seq: u64,
         /// This call published the session (its first turn).
         published: bool,
@@ -952,6 +952,21 @@ pub const Session = struct {
         session.synced_seq = synced;
     }
 
+    /// The fault every later write reports, once a write or sync failed the
+    /// session (D40); null while it can still be written.
+    pub fn failedCause(session: *Session) ?storage.IoFault {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        return switch (session.phase) {
+            .failed => session.fault orelse error.Io,
+            // A closed session reports `SessionClosed`, even when its close's
+            // own sync failed, so no fault is left to name.
+            .closed => null,
+            .held, .live => faultFromCode(session.sync_fault.load(.acquire)),
+        };
+    }
+
     /// Fails a live session with `cause`; the first cause is the one kept.
     fn markFailed(session: *Session, cause: storage.IoFault) void {
         switch (session.phase) {
@@ -979,7 +994,7 @@ pub const Session = struct {
     /// Ends the session: an open turn is interrupted, `closed` is appended
     /// and synced, and the flock is released. Later calls get SessionClosed.
     /// Calling it again does nothing. The handle stays valid until `destroy`.
-    pub fn close(session: *Session) AppendError!void {
+    fn close(session: *Session) AppendError!void {
         _ = try session.closeReport();
     }
 
@@ -1254,7 +1269,7 @@ fn needsSync(bodies: []const schema.Body) bool {
 // ---------------------------------------------------------------------------
 // Opening
 
-pub const NewOptions = struct {
+const NewOptions = struct {
     workspace: []const u8,
     role: schema.Role = .root,
     host: schema.Host,
@@ -1291,7 +1306,7 @@ pub fn openNew(env: *const Env, options: NewOptions) error{OutOfMemory}!*Session
     return session;
 }
 
-pub const ResumeOptions = struct {
+const ResumeOptions = struct {
     id: []const u8,
     workspace: []const u8,
     host: schema.Host,
@@ -1690,7 +1705,7 @@ pub const Page = struct {
     }
 };
 
-pub const ReadError = error{ NotFound, OutOfMemory } || storage.IoFault;
+const ReadError = error{ NotFound, OutOfMemory } || storage.IoFault;
 
 /// Reads up to `limit` lines of any session without taking its lock. Only
 /// complete, valid lines are returned; written lines never change, so a
@@ -1831,7 +1846,7 @@ fn copyEntry(arena: std.mem.Allocator, line: log_mod.Line) error{OutOfMemory}!En
 // ---------------------------------------------------------------------------
 // Blobs, fork and delete
 
-pub const BlobError = error{ NotFound, Corrupt, OutOfMemory } || storage.IoFault;
+const BlobError = error{ NotFound, Corrupt, OutOfMemory } || storage.IoFault;
 
 /// Reads a blob of any session without a lock. The bytes are checked
 /// against their name, so a damaged blob is reported, never returned.
@@ -1901,7 +1916,7 @@ pub const ForkPoint = union(enum) {
     last_good,
 };
 
-pub const ForkOptions = struct {
+const ForkOptions = struct {
     source: []const u8,
     at: ForkPoint,
     workspace: []const u8,
@@ -1920,20 +1935,20 @@ pub const ChildCopy = struct {
     finish_data: ?[]const u8 = null,
 };
 
-pub const Forked = struct {
+const Forked = struct {
     session: *Session,
     /// The children's copies, each published and open for writing, in the
     /// order asked. The caller indexes, closes and frees each.
     copies: []*Session,
 };
 
-pub const ForkError = OpenError || error{InvalidForkPoint};
+const ForkError = OpenError || error{InvalidForkPoint};
 
 /// A new root session whose lines 2..S are the source's, unchanged, where
 /// S ends a turn (D5). The source is read without its lock and never
 /// changed; a damaged source forks up to its last good turn. Every source
 /// blob is hard-linked (D6), so the fork stays whole if the source goes.
-pub fn openFork(env: *const Env, options: ForkOptions) ForkError!*Session {
+fn openFork(env: *const Env, options: ForkOptions) ForkError!*Session {
     const forked = try openForkWithChildren(env, options, &.{});
     env.gpa.free(forked.copies);
     return forked.session;
@@ -2420,7 +2435,7 @@ fn copyFolded(
     std.debug.assert(session.state.children.items.len == 0);
 }
 
-pub const DeleteError = error{ NotFound, Busy, OutOfMemory } || storage.IoFault;
+const DeleteError = error{ NotFound, Busy, OutOfMemory } || storage.IoFault;
 
 /// The child ids a session owns, from its `child_spawned` lines. The
 /// caller frees each id and the list.
@@ -2826,7 +2841,7 @@ const session_tests = struct {
     const Fault = storage.Fault;
     const testing_allocator = @import("testing_allocator.zig");
 
-    pub const TestEnv = struct {
+    const TestEnv = struct {
         tmp: testing.TmpDir,
         fault: if (hooks) Fault else void,
         recorder: diag.Recorder,
@@ -2835,7 +2850,7 @@ const session_tests = struct {
         crashed: bool = false,
 
         /// In place: `env` points into `t`, so `t` must not move afterwards.
-        pub fn init(t: *TestEnv, options: session_mod.Options) void {
+        fn init(t: *TestEnv, options: session_mod.Options) void {
             t.crashed = false;
             t.tmp = testing.tmpDir(.{ .iterate = true });
             t.recorder = .{ .gpa = gpa, .io = io };
@@ -2849,7 +2864,7 @@ const session_tests = struct {
             };
         }
 
-        pub fn deinit(t: *TestEnv) void {
+        fn deinit(t: *TestEnv) void {
             if (hooks) {
                 // Every written file was closed only after a sync.
                 if (!t.crashed) testing.expectEqual(@as(usize, 0), t.fault.closed_unsynced) catch @panic("a written file was closed unsynced");
@@ -2859,7 +2874,7 @@ const session_tests = struct {
             t.tmp.cleanup();
         }
 
-        pub fn kinds(t: *TestEnv, id: []const u8) ![]schema.Kind {
+        fn kinds(t: *TestEnv, id: []const u8) ![]schema.Kind {
             var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
             defer page.deinit();
             const out = try gpa.alloc(schema.Kind, page.entries.len);
@@ -2898,7 +2913,7 @@ const session_tests = struct {
 
     /// Delete as L3 composes it, minus the index: children first, then trash
     /// and purge.
-    pub fn deleteWithoutIndex(env: *const session_mod.Env, id: []const u8) session_mod.DeleteError!void {
+    fn deleteWithoutIndex(env: *const session_mod.Env, id: []const u8) session_mod.DeleteError!void {
         const children = try session_mod.childrenOf(env, id);
         defer {
             for (children) |c| env.gpa.free(c);
@@ -3405,6 +3420,37 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
+    }
+
+    test "failedCause names the fault of a failed session, and nothing once the session is closed (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, error.NoSpaceLeft), s.failedCause());
+        try closeAndDestroy(s);
+
+        // A live session whose close fails its sync is closed, not failed:
+        // later calls report `SessionClosed`, so no fault is left to name.
+        const c = try newRoot(&t);
+        defer {
+            c.destroy();
+            // The close's own sync failed, so its file closed unsynced.
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try c.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, c.close());
+        try testing.expectError(error.SessionClosed, c.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, null), c.failedCause());
     }
 
     // ---------------------------------------------------------------------------
@@ -4585,12 +4631,15 @@ const session_tests = struct {
         try testing.fuzz({}, fuzzChildCopy, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_copy.*) });
     }
 
-    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds" {
-        try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_child_copy);
+    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds, within its buffer" {
+        try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_child_copy, child_copy_buffer_bytes);
     }
 
+    /// The most bytes of a saved child line `fuzzChildCopy` reads. A longer one reads as empty.
+    const child_copy_buffer_bytes = 512;
+
     fn fuzzChildCopy(_: void, smith: *testing.Smith) anyerror!void {
-        var buffer: [512]u8 = undefined;
+        var buffer: [child_copy_buffer_bytes]u8 = undefined;
         const len = smith.slice(&buffer);
         const tail = buffer[0..len];
         var t: TestEnv = undefined;

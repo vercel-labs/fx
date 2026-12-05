@@ -15,7 +15,6 @@ const testing_listener = @import("../shared/testing_listener.zig");
 const hooks_view = @import("../hooks/hooks.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const hook_engine = @import("../../hooks/hooks.zig");
 
 /// A permission mode change: from `old` to `target`. A reset (`/permissions reset`) goes to ask and
 /// clears the session grants. `typed` is whether a person typed `/permissions`: that command prints a
@@ -305,19 +304,11 @@ fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRu
     };
 }
 
-/// Trusts the one hook in `text`, as `fx hook trust` does, so the check can run it.
-fn trustHook(alloc: std.mem.Allocator, home: []const u8, text: []const u8) !void {
-    var parsed = try hook_engine.config.parse(alloc, text, .{ .layer = .profile, .workspace_root = home });
-    defer parsed.deinit(alloc);
-    var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[0].command, home, home);
-    defer named.deinit(alloc);
-    const value = try hooks_host.trust.digest(alloc, &parsed.hooks[0], home, named.files);
-    var store = hooks_host.trust.Store{};
-    defer store.deinit(alloc);
-    try store.add(alloc, value, "gate test hook");
-    const trust_file = try hooks_host.trust.path(alloc, home);
-    defer alloc.free(trust_file);
-    try hooks_host.trust.save(alloc, trust_file, &store);
+/// Approves the hook files under `home`, as `fx hook trust` does, so the check can run their hooks.
+fn trustHooks(alloc: std.mem.Allocator, home: []const u8) !void {
+    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
+    defer listed.deinit();
+    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
 }
 
 fn autoChange() Change {
@@ -352,7 +343,7 @@ const TestHooks = struct {
         defer alloc.free(file_path);
         try io_mod.writeFileAtomic(alloc, file_path, text);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        try trustHook(alloc, home, text);
+        try trustHooks(alloc, home);
         return hooks;
     }
 

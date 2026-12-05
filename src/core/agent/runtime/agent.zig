@@ -107,8 +107,9 @@ pub const Agent = struct {
     /// requests to the same model in this conversation. Plain value state.
     request_byte_limit: ?RequestByteLimitState = null,
     /// `/compact` asked for a compaction the provider writes: the next
-    /// request compacts first, as if it were due. Plain value state.
-    compaction_requested: bool = false,
+    /// request compacts first, as if it were due. Set and read it through
+    /// `requestCompaction` and `compactionRequestedFor`. Plain value state.
+    requested_compaction: ?RequestedCompaction = null,
     /// The toolbox menu this conversation sent first. Later requests send the
     /// same bytes until the conversation is cleared, compactions included,
     /// whatever the skills and MCP servers do meanwhile
@@ -185,11 +186,29 @@ pub const Agent = struct {
         self.fresh = false;
     }
 
+    /// A `/compact` on `model` now waits for the next message, in place of
+    /// any that waited before.
+    pub fn requestCompaction(self: *Agent, model: []const u8) void {
+        var requested: RequestedCompaction = .{};
+        if (model.len <= max_request_calibration_model_bytes) {
+            @memcpy(requested.model[0..model.len], model);
+            requested.model_len = model.len;
+        }
+        self.requested_compaction = requested;
+    }
+
+    /// Whether a `/compact` on `model` waits for the next message. A model id
+    /// too long to keep never matches, so its `/compact` is never a repeat.
+    pub fn compactionRequestedFor(self: *const Agent, model: []const u8) bool {
+        const requested = self.requested_compaction orelse return false;
+        return requested.model_len > 0 and std.mem.eql(u8, requested.modelSlice(), model);
+    }
+
     /// Drops the `/compact` that waits for the next message. True when one waited.
     pub fn cancelRequestedCompaction(self: *Agent) bool {
-        if (!self.compaction_requested) return false;
+        if (self.requested_compaction == null) return false;
         debug_trace.logf("agent", "dropping the requested compaction: the person cancelled it", .{});
-        self.compaction_requested = false;
+        self.requested_compaction = null;
         return true;
     }
 
@@ -197,8 +216,8 @@ pub const Agent = struct {
         self.dropHistory(alloc);
         // A new conversation lists what the toolbox holds now.
         self.toolbox_menu.clear(alloc);
-        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the conversation was cleared", .{});
-        self.compaction_requested = false;
+        if (self.requested_compaction != null) debug_trace.logf("agent", "dropping the requested compaction: the conversation was cleared", .{});
+        self.requested_compaction = null;
         // The new conversation's instructions and tools can differ, so its
         // first request measures its own fixed part.
         self.request_fixed_tokens = null;
@@ -435,13 +454,24 @@ pub const Agent = struct {
         // request of `history` measures its own.
         self.request_fixed_tokens = null;
         // A `/compact` asked for the replaced conversation, not this one.
-        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
-        self.compaction_requested = false;
+        if (self.requested_compaction != null) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
+        self.requested_compaction = null;
         // The menu belonged to the history replaced here; the next request
         // restores the one `history` saved, or renders one
         // (`tests/tla/toolbox/Toolbox.tla` Resume).
         self.toolbox_menu.clear(alloc);
         self.fresh = false;
+    }
+};
+
+/// A `/compact` that waits for the next message, and the model it was typed on.
+pub const RequestedCompaction = struct {
+    model: [max_request_calibration_model_bytes]u8 = undefined,
+    /// 0 when the model id was too long to keep.
+    model_len: usize = 0,
+
+    pub fn modelSlice(self: *const RequestedCompaction) []const u8 {
+        return self.model[0..self.model_len];
     }
 };
 
@@ -765,13 +795,36 @@ test "an Agent that kept one history's menu sends the menu of the history restor
     try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
 }
 
+test "a waiting /compact remembers the model it waits for, and a /compact on another model waits for that one" {
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    const claude = "anthropic/claude-fable-5.2";
+    const gpt = "openai/gpt-6.1-sol";
+    try std.testing.expect(!agent.compactionRequestedFor(claude));
+    agent.requestCompaction(claude);
+    try std.testing.expect(agent.requested_compaction != null);
+    try std.testing.expect(agent.compactionRequestedFor(claude));
+    try std.testing.expect(!agent.compactionRequestedFor(gpt));
+    agent.requestCompaction(gpt);
+    try std.testing.expect(agent.compactionRequestedFor(gpt));
+    try std.testing.expect(!agent.compactionRequestedFor(claude));
+    try std.testing.expect(agent.cancelRequestedCompaction());
+    try std.testing.expect(!agent.compactionRequestedFor(gpt));
+    // A model id longer than any saved one still waits, but names no model,
+    // so a /compact on it is never taken for a repeat.
+    const long_model = text_utils.repeat("m", durable_model.max_bytes + 1);
+    agent.requestCompaction(long_model);
+    try std.testing.expect(agent.requested_compaction != null);
+    try std.testing.expect(!agent.compactionRequestedFor(long_model));
+}
+
 test "a /compact that waits for the next message can be cancelled, once" {
     var agent: Agent = .{};
     defer agent.deinit(std.testing.allocator);
     try std.testing.expect(!agent.cancelRequestedCompaction());
-    agent.compaction_requested = true;
+    agent.requestCompaction("anthropic/claude-fable-5.2");
     try std.testing.expect(agent.cancelRequestedCompaction());
-    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expect(agent.requested_compaction == null);
     try std.testing.expect(!agent.cancelRequestedCompaction());
 }
 
@@ -790,17 +843,17 @@ test "a restored history compacts only when it is due and measures its own fixed
     var agent: Agent = .{};
     defer agent.deinit(alloc);
 
-    agent.compaction_requested = true;
+    agent.requestCompaction("fixture/model");
     agent.request_fixed_tokens = 1200;
     const saved = [_]types.HistoryTurn{menuTurn(.{})};
     try agent.restoreHistory(alloc, &saved);
-    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expect(agent.requested_compaction == null);
     try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 
     // An empty history drops the request too, and says so.
-    agent.compaction_requested = true;
+    agent.requestCompaction("fixture/model");
     try agent.restoreHistory(alloc, &.{});
-    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expect(agent.requested_compaction == null);
 
     // With no request pending, nothing is dropped and nothing is traced.
     agent.request_fixed_tokens = 1200;
@@ -1014,7 +1067,7 @@ test "Agent history restore is transactional" {
         .user = .{ .text = @constCast("new") },
         .assistant = @constCast("response"),
     } }};
-    agent.compaction_requested = true;
+    agent.requestCompaction("fixture/model");
     agent.request_fixed_tokens = 1200;
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
@@ -1025,12 +1078,12 @@ test "Agent history restore is transactional" {
     try std.testing.expectEqualStrings("old", agent.history.items[0].assistant.user.text);
     // The old conversation goes on, so its pending `/compact` and its
     // measured fixed part stay.
-    try std.testing.expect(agent.compaction_requested);
+    try std.testing.expect(agent.requested_compaction != null);
     try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
 
     try agent.restoreHistory(alloc, &replacement);
     try std.testing.expectEqualStrings("new", agent.history.items[0].assistant.user.text);
-    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expect(agent.requested_compaction == null);
     try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
 

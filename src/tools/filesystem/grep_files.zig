@@ -306,7 +306,7 @@ fn searchFailure(
 }
 
 fn statRoot(absolute_root: []const u8) anyerror!std.Io.File.Stat {
-    return std.Io.Dir.cwd().statFile(io_mod.getIo(), absolute_root, .{});
+    return io_mod.statFile(std.Io.Dir.cwd(), absolute_root, .{});
 }
 
 fn formatMatches(
@@ -1873,4 +1873,33 @@ test "grep_files classifiers are read-only and reversible" {
 
     try std.testing.expect(readsOnly(erased));
     try std.testing.expect(!isIrreversible(erased));
+}
+
+test "statRoot returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/plain.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "plain.txt" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, statRoot(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain.txt" });
+    defer alloc.free(present);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statRoot(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "plain.txt" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "plain.txt" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(ancestor_blocked));
 }

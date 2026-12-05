@@ -16,10 +16,10 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTextStream } from "./eval-helpers";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, runTeardown, tapTextStream } from "./eval-helpers";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -1294,114 +1294,152 @@ const LATE_CALL_INDEX = 10;
 let nextPort = 18700 + Math.floor(Math.random() * 500);
 
 export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false): Promise<RunResult> {
-  const root = mkdtempSync(join(tmpdir(), `fx-schema-ab-${task.id}-`));
-  const { repo, home, trackerLog } = writeFixture(root);
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-schema-ab-${task.id}-`)));
   const port = nextPort++;
-  task.setup?.(repo);
-  const proxy = startProxy(arm.variant, testKey, arm.transform);
-  const prompt = task.prompt({ port });
-  const timeoutSec = task.timeoutSec ?? 300;
-  const started = Date.now();
-  const env: Record<string, string | undefined> = fxChildEnv({
-    HOME: home,
-    NO_COLOR: "1",
-    FX_SOUND: "0",
-    FX_DISABLE_KEYCHAIN: "1",
-    FX_TEST_SKIP_ONBOARDING: "1",
-    FX_AUTO_UPGRADE: "0",
-    FX_MODEL: model,
-    FX_MAX_AGENT_STEPS: "30",
-    FX_GATEWAY_BASE_URL: proxy.url,
-    FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
-  }, { keepCredentials: true });
-  const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
-  const child = spawn(arm.bin, askArgs, {
-    cwd: repo,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
-  child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill("SIGKILL");
-  }, (timeoutSec + 60) * 1000);
-  const exit: number | null = await new Promise((done) => child.on("close", (code) => done(code)));
-  clearTimeout(timer);
-  await proxy.stop();
-
-  let output = "";
-  let fxToolCalls: Array<{ name: string; status: string }> = [];
-  try {
-    const doc = JSON.parse(stdout.slice(stdout.indexOf("{")));
-    output = String(doc.final_output ?? doc.output ?? "");
-    fxToolCalls = (doc.tool_calls ?? []).map((c: { name?: string; status?: string }) => ({ name: String(c.name), status: String(c.status) }));
-  } catch {}
-  const root_request = rootRequest(proxy.requests, prompt);
-  const calls = extractToolCalls(root_request?.prompt ?? []);
-  let check = { pass: false, reason: "oracle threw" };
-  try {
-    const webSearched = proxy.requests.some((r) => r.providerSearch);
-    check = task.check({ output, calls, fxToolCalls, stderr, webSearched, repo, home, trackerLog, port });
-  } catch (error) {
-    check = { pass: false, reason: `oracle threw: ${error}` };
-  }
-  if (proxy.transformErrors.length) check = { pass: false, reason: `transform failed: ${proxy.transformErrors[0]}` };
-  task.cleanup?.({ port });
-  const agent = proxy.requests.filter((r) => r.agent);
-  const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
-  const offSchema = new Set<string>();
-  for (const call of calls) {
-    if (!call.input || call.providerExecuted || !props[call.name]) continue;
-    for (const key of Object.keys(call.input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
-  }
-  const targetCalls =
-    task.tool === "web_search"
-      ? proxy.requests.some((r) => r.providerSearch)
-        ? [{ error: false }]
-        : []
-      : // A long turn exercises every tool it calls.
-        calls.filter((c) => (task.tool === "multi" ? !c.providerExecuted : c.name === task.tool));
-  const result: RunResult = {
-    arm: arm.name,
-    model,
-    task: task.id,
-    tool: task.tool,
-    trial,
-    exit,
-    timedOut,
-    pass: check.pass,
-    reason: check.reason,
-    output: output.slice(0, 1500),
-    calls,
-    fxToolCalls,
-    webSearched: proxy.requests.some((r) => r.providerSearch),
-    targetCalls: targetCalls.length,
-    targetErrors: targetCalls.filter((c) => c.error).length,
-    allErrors: calls.filter((c) => c.error).length,
-    lateCalls: calls.slice(LATE_CALL_INDEX).filter((c) => !c.providerExecuted).length,
-    lateErrors: calls.slice(LATE_CALL_INDEX).filter((c) => c.error).length,
-    rejectedCalls: calls.filter((c) => callFailure(c) === "rejected").length,
-    exitedCalls: calls.filter((c) => callFailure(c) === "exited").length,
-    offSchemaFields: [...offSchema],
-    agentRequests: agent.length,
-    inputTokens: agent.reduce((sum, r) => sum + (r.usage?.input ?? 0), 0),
-    cacheReadTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-    cacheWriteTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheWrite ?? 0), 0),
-    outputTokens: agent.reduce((sum, r) => sum + (r.usage?.output ?? 0), 0),
-    toolsBytes: agent[0]?.toolsBytes ?? 0,
-    toolsHash: agent[0]?.toolsHash ?? null,
-    usageMissing: agent.filter((r) => r.usage === null).length,
-    durationMs: Date.now() - started,
-    stderrTail: stderr.slice(-600),
-    transformErrors: proxy.transformErrors,
-    armKey: arm.key,
+  let setupRan = false;
+  let cleanedUp = false;
+  let proxy: ReturnType<typeof startProxy> | undefined;
+  let proxyStopped = false;
+  let child: ReturnType<typeof spawn> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
+  const stopProxyOnce = async () => {
+    if (!proxy || proxyStopped) return;
+    proxyStopped = true;
+    await proxy.stop();
   };
-  rmSync(root, { recursive: true, force: true });
-  return result;
+  const runTaskCleanupOnce = () => {
+    if (!setupRan || cleanedUp) return;
+    cleanedUp = true;
+    task.cleanup?.({ port });
+  };
+  try {
+    const { repo, home, trackerLog } = writeFixture(root);
+    task.setup?.(repo);
+    setupRan = true;
+    proxy = startProxy(arm.variant, testKey, arm.transform);
+    const prompt = task.prompt({ port });
+    const timeoutSec = task.timeoutSec ?? 300;
+    const started = Date.now();
+    const env: Record<string, string | undefined> = fxChildEnv({
+      HOME: home,
+      NO_COLOR: "1",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_MODEL: model,
+      FX_MAX_AGENT_STEPS: "30",
+      FX_GATEWAY_BASE_URL: proxy.url,
+      FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
+    }, { keepCredentials: true });
+    const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
+    child = spawn(arm.bin, askArgs, {
+      cwd: repo,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
+    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    let timedOut = false;
+    const activeChild = child;
+    timer = setTimeout(() => {
+      timedOut = true;
+      activeChild.kill("SIGKILL");
+    }, (timeoutSec + 60) * 1000);
+    const exit: number | null = await new Promise((done, reject) => {
+      activeChild.once("error", reject);
+      activeChild.once("close", (code) => done(code));
+    });
+    clearTimeout(timer);
+    timer = undefined;
+    await stopProxyOnce();
+
+    let output = "";
+    let fxToolCalls: Array<{ name: string; status: string }> = [];
+    try {
+      const doc = JSON.parse(stdout.slice(stdout.indexOf("{")));
+      output = String(doc.final_output ?? doc.output ?? "");
+      fxToolCalls = (doc.tool_calls ?? []).map((c: { name?: string; status?: string }) => ({ name: String(c.name), status: String(c.status) }));
+    } catch {}
+    const root_request = rootRequest(proxy.requests, prompt);
+    const calls = extractToolCalls(root_request?.prompt ?? []);
+    let check = { pass: false, reason: "oracle threw" };
+    try {
+      const webSearched = proxy.requests.some((r) => r.providerSearch);
+      check = task.check({ output, calls, fxToolCalls, stderr, webSearched, repo, home, trackerLog, port });
+    } catch (error) {
+      check = { pass: false, reason: `oracle threw: ${error}` };
+    }
+    if (proxy.transformErrors.length) check = { pass: false, reason: `transform failed: ${proxy.transformErrors[0]}` };
+    runTaskCleanupOnce();
+    const agent = proxy.requests.filter((r) => r.agent);
+    const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
+    const offSchema = new Set<string>();
+    for (const call of calls) {
+      if (!call.input || call.providerExecuted || !props[call.name]) continue;
+      for (const key of Object.keys(call.input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
+    }
+    const targetCalls =
+      task.tool === "web_search"
+        ? proxy.requests.some((r) => r.providerSearch)
+          ? [{ error: false }]
+          : []
+        : // A long turn exercises every tool it calls.
+          calls.filter((c) => (task.tool === "multi" ? !c.providerExecuted : c.name === task.tool));
+    return {
+      arm: arm.name,
+      model,
+      task: task.id,
+      tool: task.tool,
+      trial,
+      exit,
+      timedOut,
+      pass: check.pass,
+      reason: check.reason,
+      output: output.slice(0, 1500),
+      calls,
+      fxToolCalls,
+      webSearched: proxy.requests.some((r) => r.providerSearch),
+      targetCalls: targetCalls.length,
+      targetErrors: targetCalls.filter((c) => c.error).length,
+      allErrors: calls.filter((c) => c.error).length,
+      lateCalls: calls.slice(LATE_CALL_INDEX).filter((c) => !c.providerExecuted).length,
+      lateErrors: calls.slice(LATE_CALL_INDEX).filter((c) => c.error).length,
+      rejectedCalls: calls.filter((c) => callFailure(c) === "rejected").length,
+      exitedCalls: calls.filter((c) => callFailure(c) === "exited").length,
+      offSchemaFields: [...offSchema],
+      agentRequests: agent.length,
+      inputTokens: agent.reduce((sum, r) => sum + (r.usage?.input ?? 0), 0),
+      cacheReadTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
+      cacheWriteTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheWrite ?? 0), 0),
+      outputTokens: agent.reduce((sum, r) => sum + (r.usage?.output ?? 0), 0),
+      toolsBytes: agent[0]?.toolsBytes ?? 0,
+      toolsHash: agent[0]?.toolsHash ?? null,
+      usageMissing: agent.filter((r) => r.usage === null).length,
+      durationMs: Date.now() - started,
+      stderrTail: stderr.slice(-600),
+      transformErrors: proxy.transformErrors,
+      armKey: arm.key,
+    };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
+  } finally {
+    await runTeardown(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["kill child", () => { if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }],
+        ["proxy.stop", stopProxyOnce],
+        ["task.cleanup", runTaskCleanupOnce],
+        ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
+  }
 }
 
 export async function pool<T>(items: Array<() => Promise<T>>, size: number): Promise<T[]> {

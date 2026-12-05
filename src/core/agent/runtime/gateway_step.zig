@@ -50,6 +50,12 @@ const InvocationAdmission = struct {
     }
 };
 
+/// Every model request of the agent runtime passes here: the turn's
+/// requests, the same request sent again after a refreshed sign-in,
+/// compaction, and the requests beside a turn, such as titles and cache
+/// warming. Safety reviews send from tool admission, outside this path. Once
+/// a close saved the turns, each of them holds where its connection opens
+/// (`net_proxy.open`), with every other request fx sends.
 pub fn streamModelCompletion(
     provider: agent_stream_provider.Provider,
     alloc: Allocator,

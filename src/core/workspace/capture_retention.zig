@@ -1419,6 +1419,13 @@ test "capture retention: a cancel that lands in a helper still reaches maintenan
     for ([_]CancelInHelper.Helper{ .refresh, .count_loose, .measure, .read_usage }) |helper| {
         var task: CancelInHelper = .{ .profile = &profile, .store = store };
         var future = try io.concurrent(CancelInHelper.run, .{ &task, helper });
+        // The task borrows `task`: a test that fails before its cancel leaves
+        // nothing running against it. It waits for `go`, so releasing that
+        // first is what lets the cancel finish.
+        errdefer {
+            task.go.store(true, .release);
+            future.cancel(io);
+        }
         const releaser = try std.Thread.spawn(.{}, CancelInHelper.release, .{&task});
         const began = io_mod.milliTimestamp();
         // As `turn_capture.finishMaintenance` cancels one past its grace.

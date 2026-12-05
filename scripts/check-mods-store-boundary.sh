@@ -8,29 +8,17 @@
 # module path". So these files import only std, builtin, and each other.
 # manifest.zig's fuzz test also imports the fuzz_seed and fuzz_corpus build
 # modules, which only the fuzz build analyzes.
+# scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
-# shellcheck source=scripts/zig-imports.sh
-source scripts/zig-imports.sh
+# The repository root is the folder above this script's, found from the
+# script's own path with no command substitution, so a line break at the
+# end of a folder's name stays in it.
+case "${BASH_SOURCE[0]}" in
+  */*) scripts_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) scripts_dir=. ;;
+esac
+CDPATH='' cd -- "$scripts_dir/.."
 
-folder="src/core/mods"
-files=("$folder/store.zig" "$folder/pins.zig" "$folder/manifest.zig")
-
-allowed='^(std|builtin|store\.zig|pins\.zig|manifest\.zig|fuzz_seed|fuzz_corpus)$'
-reaching_out=""
-imports="$(zig_imports_in "${files[@]}")"
-while IFS= read -r line; do
-  [[ -z "$line" ]] && continue
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  if [[ ! "$target" =~ $allowed ]]; then
-    reaching_out+="$line"$'\n'
-  fi
-done <<< "$imports"
-if [[ -n "$reaching_out" ]]; then
-  printf 'The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:\n%s' "$reaching_out" | report
-  exit 1
-fi
+exec python3 -B -m scripts.check_boundaries mods-store

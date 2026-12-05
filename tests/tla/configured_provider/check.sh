@@ -4,9 +4,11 @@
 # verdict.
 #
 # ConfiguredRequest.tla: which effort level and request fields reach the wire,
-# the notice for an effort the model does not offer, and the note after a
-# reply that ran out of output tokens. configured-request.cfg and
-# configured-request-deep.cfg are the design and must pass.
+# the level an effort the model does not offer runs at, with no notice on any
+# request, and the note after a
+# reply that ran out of output tokens. configured-request.cfg,
+# configured-request-deep.cfg, and configured-request-off-ladder.cfg, whose
+# level name fx cannot place, are the design and must pass.
 # configured-request-today.cfg is fx before the change, where a level a custom
 # model declares was never sent (ConfiguredEffortSent). Each
 # configured-request-mutation-*.cfg plants one defect, and the rule it names
@@ -15,9 +17,8 @@
 #   owned-key            a fragment replaces a field fx owns          OwnedKeysKeepFxValue
 #   undeclared-effort    a level the model does not declare is sent   EffortOnlyWhenDeclared
 #   request-beats-level  the model's own field wins over the level's  LevelBeatsRequest
-#   silent-drop          an ignored effort is dropped without a word  IgnoredEffortNoticed
-#   notice-repeats       the notice shows on every turn               NoticeOncePerSession
-#   notice-always        the notice shows for an effort that is sent  NoticeOnlyWhenIgnored
+#   drop-undeclared      an undeclared effort is sent as no level     EffortFitsTheWish
+#   notice-per-send      every request prints an effort notice        NoEffortNotice
 #   wrong-limit-field    the limit always travels as max_tokens       LimitInConfiguredField
 #   no-cap               a third cut reply in a row gets a note       AtMostTwoNotesInARow
 #   resend-again         a request already at low is lowered again    NeverLowTwiceInARow
@@ -101,19 +102,19 @@
 #   ./check.sh configured-request configured-catalog-mutation-stale-reply
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 ConfiguredRequest configured-request -
 ConfiguredRequest configured-request-deep -
+ConfiguredRequest configured-request-off-ladder -
 ConfiguredRequest configured-request-today ConfiguredEffortSent
 ConfiguredRequest configured-request-mutation-owned-key OwnedKeysKeepFxValue
 ConfiguredRequest configured-request-mutation-undeclared-effort EffortOnlyWhenDeclared
 ConfiguredRequest configured-request-mutation-request-beats-level LevelBeatsRequest
-ConfiguredRequest configured-request-mutation-silent-drop IgnoredEffortNoticed
-ConfiguredRequest configured-request-mutation-notice-repeats NoticeOncePerSession
-ConfiguredRequest configured-request-mutation-notice-always NoticeOnlyWhenIgnored
+ConfiguredRequest configured-request-mutation-drop-undeclared EffortFitsTheWish
+ConfiguredRequest configured-request-mutation-notice-per-send NoEffortNotice
 ConfiguredRequest configured-request-mutation-wrong-limit-field LimitInConfiguredField
 ConfiguredRequest configured-request-mutation-no-cap AtMostTwoNotesInARow
 ConfiguredRequest configured-request-mutation-resend-again NeverLowTwiceInARow

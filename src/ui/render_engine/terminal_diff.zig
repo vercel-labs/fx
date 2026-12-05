@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const frame_cell_match = @import("frame_cell_match.zig");
 const frame_scroll_plan = @import("frame_scroll_plan.zig");
@@ -510,11 +511,14 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const previous_for_diff = movement.post_movement;
     const changed_cells = countChangedCells(previous_for_diff, target, repaint_window);
     const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or terminal_scroll_rows > 0 or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
+    // A frame whose only change is the theme's default text color still
+    // goes out, so the terminal gets OSC 10 or OSC 110.
     if (terminal_scroll_bytes.len == 0 and
         terminal_scroll_rows == 0 and
         !full_repaint and
         changed_cells == 0 and
-        cursorMatches(previous_for_diff, target))
+        cursorMatches(previous_for_diff, target) and
+        themeForeground() == input.previous.default_foreground)
     {
         debug_trace.logf(
             "frame_commit",
@@ -736,10 +740,150 @@ fn composeWireFrame(
         }
     }
 
+    const terminal_foreground = if (movement.reset.isRis()) null else input.previous.default_foreground;
+    try writeThemeForeground(&wire_frame.writer, themeForeground(), terminal_foreground);
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
     return prefix_len;
+}
+
+/// The default text color the active theme gives the terminal. A terminal
+/// without colors, as under NO_COLOR, keeps its own.
+fn themeForeground() ?u24 {
+    if (!vt_emulator.colors_enabled) return null;
+    const rgb = shared_theme.current().foreground orelse return null;
+    return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// Gives the terminal the theme's default text color when it differs from
+/// `terminal_has`, the color the committed shadow says the terminal has. The
+/// shadow takes the color from these bytes only when the whole frame is
+/// written, so a cut write sends it again. A theme without one writes
+/// nothing, so its frames stay byte for byte what they were.
+fn writeThemeForeground(writer: *std.Io.Writer, wanted: ?u24, terminal_has: ?u24) std.Io.Writer.Error!void {
+    if (wanted == terminal_has) return;
+    const color = wanted orelse return writer.writeAll(ui_terminal.foreground_reset_sequence);
+    try ui_terminal.writeForeground(writer, .{ .r = @truncate(color >> 16), .g = @truncate(color >> 8), .b = @truncate(color) });
+}
+
+test "frames give the terminal a theme's foreground only when it has another" {
+    const moon: u24 = 0xc8d3f5;
+    var buf: [64]u8 = undefined;
+
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeThemeForeground(&writer, null, null);
+    try writeThemeForeground(&writer, moon, moon);
+    try std.testing.expectEqualStrings("", writer.buffered());
+
+    try writeThemeForeground(&writer, moon, null);
+    try std.testing.expectEqualStrings("\x1b]10;#c8d3f5\x1b\\", writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeThemeForeground(&writer, null, moon);
+    try std.testing.expectEqualStrings(ui_terminal.foreground_reset_sequence, writer.buffered());
+}
+
+test "a theme's foreground is sent until a whole frame commits it, never without colors, and again after RIS" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var themed = saved;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    shared_theme.activate(themed);
+    const osc10 = "\x1b]10;#c80df5\x1b\\";
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    const texts = [_][]const u8{ "one", "two", "three", "four", "five" };
+    var targets: [texts.len]vt_emulator.Grid = undefined;
+    for (&targets, texts) |*target, text| {
+        target.* = try vt_emulator.Grid.init(alloc, 8, 4);
+        try target.feed(text);
+    }
+    defer for (&targets) |*target| target.deinit();
+
+    // A write cut before its color leaves the shadow without it, so the
+    // next frame sends it again.
+    var cut_sink = TestSink{ .fail_after_prefix = 4 };
+    defer cut_sink.deinit(alloc);
+    const cut = try flush_test_frame(&shadow, &cut_sink, .{ .surface_shadow = targets[0] });
+    try std.testing.expect(!cut.is_committed());
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_foreground);
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = targets[1] })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc10) != null);
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = targets[2] })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;") == null);
+
+    // RIS gives the terminal its own color back, with or without paste events.
+    var reset_plan = testPlan();
+    reset_plan.reset_terminal = true;
+    for ([_]bool{ true, false }) |paste_events| {
+        sink.bytes.clearRetainingCapacity();
+        try std.testing.expect((try flush_test_frame(&shadow, &sink, .{
+            .plan = reset_plan,
+            .surface_shadow = targets[3],
+            .history_reset_uses_ris = true,
+            .paste_events_enabled = paste_events,
+        })).is_committed());
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc10) != null);
+        try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+    }
+
+    // Without colors the terminal keeps its own text color.
+    defer vt_emulator.colors_enabled = true;
+    vt_emulator.colors_enabled = false;
+    var plain = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer plain.deinit();
+    var plain_sink = TestSink{};
+    defer plain_sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&plain, &plain_sink, .{ .surface_shadow = targets[4] })).is_committed());
+    try std.testing.expect(std.mem.find(u8, plain_sink.bytes.items, "\x1b]10;") == null);
+}
+
+test "a frame whose only change is the theme's text color still sends it" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var plain = saved;
+    plain.foreground = null;
+    shared_theme.activate(plain);
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("same");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+
+    // The same cells in a theme with a text color: the color goes out.
+    var themed = plain;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    shared_theme.activate(themed);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;#c80df5\x1b\\") != null);
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+
+    // Back to a theme without one: the terminal gets its own color back.
+    shared_theme.activate(plain);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_foreground);
+
+    // With nothing changed, the frame is still skipped.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
 }
 
 fn recoverPartialFrame(
@@ -1828,6 +1972,7 @@ const TestFrameCommitOptions = struct {
     prepared_movement: ?*const PreparedTerminalMovement = null,
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
+    paste_events_enabled: bool = true,
 };
 
 fn flush_test_frame(
@@ -1850,6 +1995,7 @@ fn flush_test_frame(
         ),
         .synchronized_update = options.synchronized_update orelse true,
         .history_reset_uses_ris = options.history_reset_uses_ris,
+        .paste_events_enabled = options.paste_events_enabled,
         .scroll_plan = frame_scroll_plan.merge(
             plan.layout.rows,
             1,

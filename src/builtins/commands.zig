@@ -2,6 +2,7 @@ const std = @import("std");
 const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
+const experiments = @import("../core/config/experiments.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -176,12 +177,6 @@ pub const replay_options = [_]command_specs.OptionDoc{
 /// `fx hook` options for list, show, enable, and disable: `--json` only.
 pub const hook_options = [_]command_specs.OptionDoc{json_option};
 
-/// `--all` for `fx hook trust`: every hook that waits for trust.
-const hook_all_option = command_specs.OptionDoc{ .flag = "--all", .description = "Trust every hook that waits for trust" };
-
-/// `fx hook trust` options.
-const hook_trust_options = [_]command_specs.OptionDoc{ json_option, hook_all_option };
-
 /// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
 const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
 
@@ -198,13 +193,14 @@ const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .descr
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
 
 /// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
-pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_all_option, hook_match_option, hook_input_option, hook_limit_option };
+pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_match_option, hook_input_option, hook_limit_option };
 
 /// `fx hook` subcommands. `ls` names the list action and is not listed.
 const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
     .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
-    .{ .usage = "trust ID", .description = "Trust a hook so it runs; --all trusts every hook waiting for trust", .options = &hook_trust_options },
+    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_options },
+    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_options },
     .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_options },
     .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_options },
     .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
@@ -243,7 +239,7 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
 /// `--global` names ~/.fx/mcp.json, the default, and `--project` the
 /// project's .mcp.json.
 pub const mcp_scope_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--global", .description = "Use ~/.fx/mcp.json, the default" },
+    .{ .flag = "--global", .description = "Use mcp.json in the fx profile (~/.fx, or $FX_HOME), the default" },
     .{ .flag = "--profile", .description = "", .replacement = "use --global" },
     .{ .flag = "--project", .description = "Use the project's .mcp.json" },
 };
@@ -443,6 +439,11 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "hook <command> ...",
         .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
         .subcommands = &hook_subcommands,
+        .details = &.{
+            "A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.",
+            "A change to a hook file stops its hooks until you trust them again.",
+            "A folder's trust covers the scripts its hooks run: a changed script runs without asking again.",
+        },
     },
     .{
         .kind = .mod,
@@ -809,6 +810,46 @@ pub const top_level_registry = TopLevelRegistry{
     .resources = top_level_resources[0..],
 };
 
+/// The commands this process offers. While `experimental.mods` is off, `fx mod`
+/// leaves the registry, so dispatch, typo suggestions, help, and completion all
+/// treat it as an unknown word.
+pub fn topLevelRegistry() TopLevelRegistry {
+    return if (experiments.on(.mods)) top_level_registry else top_level_registry_without_mods;
+}
+
+const top_level_registry_without_mods = blk: {
+    var registry = top_level_registry;
+    registry.specs = &top_level_specs_without_mods;
+    registry.help_groups = &top_level_help_groups_without_mods;
+    break :blk registry;
+};
+
+const top_level_specs_without_mods = blk: {
+    var specs: [top_level_specs.len - 1]TopLevelSpec = undefined;
+    var index: usize = 0;
+    for (top_level_specs) |spec| {
+        if (spec.kind == .mod) continue;
+        specs[index] = spec;
+        index += 1;
+    }
+    const kept = specs;
+    break :blk kept;
+};
+
+const top_level_help_groups_without_mods = blk: {
+    var groups: [top_level_help_groups.len]TopLevelHelpGroup = undefined;
+    for (top_level_help_groups, &groups) |group, *kept_group| {
+        var entries: []const command_specs.TopLevelHelpEntry = &.{};
+        for (group.entries) |entry| {
+            if (entry.kind) |kind| if (kind == .mod) continue;
+            entries = entries ++ [_]command_specs.TopLevelHelpEntry{entry};
+        }
+        kept_group.* = .{ .entries = entries };
+    }
+    const kept = groups;
+    break :blk kept;
+};
+
 pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {
     return command_specs.matchesTopLevel(top_level_registry, token, kind);
 }
@@ -859,13 +900,13 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
     .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
-    .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = "summarize context into a fresh window", .presentation_category = .session },
+    .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = command_specs.compact_description, .presentation_category = .session },
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "browse and update settings", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .credits, .command = "/credits", .aliases = &.{"/balance"}, .help_entry = "/credits (/balance)", .completion_description = "show gateway credits balance", .presentation_category = .account, .requires_prompt_credential = true },
     .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard when supported", .presentation_category = .media },
@@ -873,15 +914,37 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .ultrafast, .command = "/ultrafast", .help_entry = "/ultrafast [on|off|status]", .completion_description = "request Ultrafast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|workspace]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
-    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust", .completion_description = "trust this folder's .mcp.json servers, including ones added later", .presentation_category = .extensions },
+    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
+
+/// The slash commands this process offers. While `experimental.mods` is off,
+/// `/mods` leaves the registry, so the menu, `/help`, and routing treat it as
+/// an unknown command.
+pub fn slashRegistry() SlashRegistry {
+    return if (experiments.on(.mods)) slash_registry else slash_registry_without_mods;
+}
+
+const slash_registry_without_mods = SlashRegistry{ .commands = &slash_specs_without_mods };
+
+const slash_specs_without_mods = blk: {
+    var specs: [slash_specs.len - 1]SlashSpec = undefined;
+    var index: usize = 0;
+    for (slash_specs) |spec| {
+        if (spec.kind == .mods) continue;
+        specs[index] = spec;
+        index += 1;
+    }
+    const kept = specs;
+    break :blk kept;
+};
 
 /// Whether a personal shortcut may bind this fx command line: the same command-kind
 /// rule the key press applies. A refused command is refused when the profile loads,
@@ -997,6 +1060,7 @@ test "built-in slash commands register exact active order" {
         "/ultrafast",
         "/statusline",
         "/sound",
+        "/theme",
         "/workspace",
         "/shell",
         "/sandbox",
@@ -1036,6 +1100,21 @@ test "built-in slash registry resolves primary commands and aliases" {
     try std.testing.expect(slash_registry.lookup("/models") == null);
 
     try std.testing.expect(command_specs.matchedSlashPrefix(slash_registry, "/model\nmodel-id", .model) == null);
+}
+
+test "with experimental.mods off, /mods is an unknown slash command and leaves /help" {
+    try std.testing.expect(std.meta.activeTag(command_router.parse(slashRegistry(), "/mods list")) == .mods);
+    const all = command_specs.helpCatalogCount(slashRegistry(), "");
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    const dark = slashRegistry();
+    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods"));
+    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods list"));
+    try std.testing.expectEqual(all - 1, command_specs.helpCatalogCount(dark, ""));
+    try std.testing.expectEqual(@as(usize, 0), command_specs.helpCatalogCount(dark, "mods"));
+    for (dark.commands) |spec| try std.testing.expect(spec.kind != .mods);
+    try std.testing.expect(command_router.parse(dark, "/mcp list") == .mcp);
 }
 
 test "retired appearance slash commands are not registered" {

@@ -24,6 +24,7 @@ const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
+const close_latch = @import("../../../shared/close_latch.zig");
 const pathing = @import("../../../workspace/pathing.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../../../tooling/tool_runtime.zig");
@@ -340,6 +341,10 @@ pub const FakeGateway = struct {
         alloc: Allocator,
         request: agent_stream_provider.ModelRequest,
     ) !agent_stream_provider.Result {
+        // The fake stands for the provider and its transport, so it holds
+        // once a close saved, as every real request holds where it opens
+        // (`net_proxy.open`).
+        close_latch.holdWhileClosing("request");
         if (self.observe_request) |observe| try observe(request);
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
@@ -695,9 +700,9 @@ pub const FakeAgentRuntimeDeps = struct {
     observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
     /// the person sends while it retries does: `runFakePrompt` points
-    /// `pending_compaction` at the running agent's `compaction_requested`.
+    /// `pending_compaction` at the running agent.
     compact_on_retrying: bool = false,
-    pending_compaction: ?*bool = null,
+    pending_compaction: ?*runtime_agent.Agent = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -820,7 +825,7 @@ pub const FakeAgentRuntimeDeps = struct {
     /// How many times a turn held for a restart.
     restart_holds: usize = 0,
     /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
-    /// restart does (`WorkerRuntime.cancelYield`). A prompt sent while the
+    /// restart does (`RestartPhase.takeBack`). A prompt sent while the
     /// restart waits cancels it and then the turn, so a turn can see either.
     restart_yield_flag: ?*std.atomic.Value(bool) = null,
     /// `recovery_record_writes` when the turn held, so a test can see the
@@ -2228,7 +2233,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         try self.route_recovery_statuses.append(self.alloc, status);
         if (status.kind == .retrying and self.compact_on_retrying) {
-            if (self.pending_compaction) |pending| pending.* = true;
+            if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
         }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2483,7 +2488,7 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
-    hooks.pending_compaction = &agent.compaction_requested;
+    hooks.pending_compaction = &agent;
     defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,

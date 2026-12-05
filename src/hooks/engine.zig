@@ -88,15 +88,25 @@ pub const Engine = struct {
                     break;
                 }
             }
-            // Checked here, not once per run, so a file that an earlier hook of this run changed counts.
-            if (self.host.hook_changed) |changedSince| {
-                if (try changedSince(self.host.ctx, arena, hook)) {
-                    try results.append(arena, .{ .hook_id = hook.id, .result = .changed });
-                    self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: it changed since it was trusted", .{
-                        hook.id,
-                        ev.name.fileName(),
-                    }));
-                    continue;
+            // Checked here, not once per run, so a hook file that an earlier hook of this run changed counts.
+            if (self.host.hook_gate) |gateNow| {
+                switch (try gateNow(self.host.ctx, arena, hook)) {
+                    .run => {},
+                    .waits => {
+                        self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: it waits for trust", .{
+                            hook.id,
+                            ev.name.fileName(),
+                        }));
+                        continue;
+                    },
+                    .changed => {
+                        try results.append(arena, .{ .hook_id = hook.id, .result = .changed });
+                        self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: its hook file changed since the person trusted it", .{
+                            hook.id,
+                            ev.name.fileName(),
+                        }));
+                        continue;
+                    },
                 }
             }
             if (stdin == null) {

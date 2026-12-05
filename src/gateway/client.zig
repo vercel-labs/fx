@@ -26,6 +26,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
@@ -385,7 +386,7 @@ pub fn fetchUsageGetThroughHost(
     cancel_flag: *std.atomic.Value(bool),
     cooperative_pulse: ?agent_stream_provider.CooperativePulse,
 ) !GetResult {
-    const authorization = try alloc.print("Bearer {s}", .{bearer});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{bearer});
     defer secret.zeroAndFree(alloc, authorization);
     var headers_buf: [5]std.http.Header = undefined;
     headers_buf[0] = .{ .name = "authorization", .value = authorization };
@@ -465,7 +466,7 @@ const UsageGetOperation = struct {
 
     fn run(self: *@This()) !GetResult {
         const uri = try std.Uri.parse(self.url);
-        const auth_header = try self.alloc.print("Bearer {s}", .{self.bearer});
+        const auth_header = try secret.allocPrint(self.alloc, "Bearer {s}", .{self.bearer});
         defer secret.zeroAndFree(self.alloc, auth_header);
         var extra_headers_buf: [4]std.http.Header = undefined;
         var opened = try openRequestOnJob(.GET, uri, .{
@@ -502,7 +503,9 @@ const UsageGetOperation = struct {
 };
 
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
-    var client = net_proxy.newClient(alloc);
+    // The client's connection holds the Authorization head, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
     return fetchGatewayGet(alloc, api_key, path, &client);
 }
@@ -520,7 +523,7 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
     var headers: std.http.Client.Request.Headers = .{};
     headers.user_agent = .{ .override = user_agent };
     if (api_key) |key| {
-        auth_header = try alloc.print("Bearer {s}", .{key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{key});
         headers.authorization = .{ .override = auth_header.? };
     }
 
@@ -654,7 +657,7 @@ fn fetchGatewayJsonAtUrlCore(
     var headers: std.http.Client.Request.Headers = .{};
     headers.user_agent = .{ .override = user_agent };
     if (api_key) |key| {
-        auth_header = try alloc.print("Bearer {s}", .{key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{key});
         headers.authorization = .{ .override = auth_header.? };
     }
     var extra_headers_buf: [1]std.http.Header = undefined;
@@ -918,7 +921,7 @@ pub fn gatewayBaseUrl() []const u8 {
         .accepted => |url| url,
         .unset => default_gateway_base_url,
         .refused => |refusal| {
-            debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: {s}", .{@tagName(refusal)});
+            debug_trace.logf("stream", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
             return default_gateway_base_url;
         },
     };
@@ -945,10 +948,12 @@ pub fn postGatewayCompletion(
     var attempt: usize = 0;
     while (attempt < retry_count) : (attempt += 1) {
         debug_trace.logf("stream", "open attempt={d}/{d} url={s} payload_bytes={d}", .{ attempt + 1, retry_count, request_url, payload.len });
-        var client = net_proxy.newClient(alloc);
+        // The client's connection holds the Authorization head, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var client = net_proxy.newClient(wiping.allocator());
         defer client.deinit();
 
-        const auth_header = try alloc.print("Bearer {s}", .{api_key});
+        const auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{api_key});
         defer secret.zeroAndFree(alloc, auth_header);
 
         const extra_headers = [_]std.http.Header{
@@ -1955,6 +1960,7 @@ pub const StreamRequest = struct {
     team: ?[]const u8 = null,
     /// Borrowed until `streamGatewayCompletion` returns.
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     trace_ctx: debug_trace.TraceContext = .{},
     content_capture_limit: ?usize = null,
     delivery: ?*DeliveryCertainty = null,
@@ -2238,16 +2244,17 @@ fn streamGatewayCompletionCoreWithOptions(
         .user_agent = .{ .override = user_agent },
     };
     if (request.api_key) |api_key| {
-        auth_header = try alloc.print("Bearer {s}", .{api_key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{api_key});
         request_headers.authorization = .{ .override = auth_header.? };
     }
 
-    var extra_headers_buf: [10]std.http.Header = undefined;
+    var extra_headers_buf: [gateway_extra_headers_max]std.http.Header = undefined;
     const extra_headers = gatewayExtraHeaders(
         &extra_headers_buf,
         model,
         request.team,
         request.session_id,
+        request.agent_trace,
     );
 
     if (request.admission) |admission| try admission.admit();
@@ -2593,13 +2600,28 @@ fn streamGatewayCompletionCoreWithOptions(
     return error.HttpConnectionClosing;
 }
 
+const gateway_extra_headers_max = 13;
+const gateway_trace_id_max_bytes = 128;
+
+/// AI Gateway keeps a trace id only when it is 1 to 128 bytes of `[A-Za-z0-9._:-]`.
+fn isGatewayTraceId(id: []const u8) bool {
+    if (id.len == 0 or id.len > gateway_trace_id_max_bytes) return false;
+    for (id) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '.' and byte != '_' and byte != ':' and byte != '-') return false;
+    }
+    return true;
+}
+
+/// The session id names the agent that sends the request: the main agent and
+/// each subagent have their own session, so it doubles as AI Gateway's trace id.
 fn gatewayExtraHeaders(
     buf: []std.http.Header,
     model: []const u8,
     team: ?[]const u8,
     session_id: ?[]const u8,
+    agent_trace: ?agent_stream_provider.AgentTrace,
 ) []const std.http.Header {
-    std.debug.assert(buf.len >= 10);
+    std.debug.assert(buf.len >= gateway_extra_headers_max);
     var len: usize = 0;
     buf[len] = .{ .name = "HTTP-Referer", .value = "https://github.com/vercel-labs/fx" };
     len += 1;
@@ -2629,6 +2651,36 @@ fn gatewayExtraHeaders(
             len += 1;
         }
     }
+    len += agentTraceHeaders(buf[len..][0..agent_trace_headers_max], session_id, agent_trace).len;
+    return buf[0..len];
+}
+
+pub const agent_trace_headers_max = 3;
+
+/// AI Gateway's agent trace headers for one request, written into `buf`. The
+/// native client and the libfx host transport both send these.
+pub fn agentTraceHeaders(
+    buf: *[agent_trace_headers_max]std.http.Header,
+    session_id: ?[]const u8,
+    agent_trace: ?agent_stream_provider.AgentTrace,
+) []const std.http.Header {
+    var len: usize = 0;
+    if (session_id) |id| {
+        if (isGatewayTraceId(id)) {
+            buf[len] = .{ .name = "x-ai-trace-id", .value = id };
+            len += 1;
+        }
+    }
+    if (agent_trace) |trace| {
+        buf[len] = .{ .name = "x-ai-trace-kind", .value = @tagName(trace.kind) };
+        len += 1;
+        if (trace.parent_session_id) |parent_id| {
+            if (trace.kind == .subagent and isGatewayTraceId(parent_id)) {
+                buf[len] = .{ .name = "x-ai-parent-trace-id", .value = parent_id };
+                len += 1;
+            }
+        }
+    }
     return buf[0..len];
 }
 
@@ -2645,8 +2697,8 @@ fn gatewayModelCatalogExtraHeaders(buf: []std.http.Header, team: ?[]const u8) []
 }
 
 test "gateway extra headers request extended execution time" {
-    var buf: [10]std.http.Header = undefined;
-    const headers = gatewayExtraHeaders(&buf, "test/model", null, null);
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", null, null, null);
     try std.testing.expectEqualStrings(
         vercel_gateway_extended_time_value,
         headerValue(headers, vercel_gateway_extended_time_header).?,
@@ -2654,17 +2706,17 @@ test "gateway extra headers request extended execution time" {
 }
 
 test "gateway extra headers include selected team" {
-    var buf: [10]std.http.Header = undefined;
-    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", null);
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", null, null);
     try std.testing.expectEqualStrings("team_123", headerValue(headers, vercel_ai_gateway_team_header).?);
     try std.testing.expectEqualStrings("test/model", headerValue(headers, "ai-language-model-id").?);
 
-    const headers_without_team = gatewayExtraHeaders(&buf, "test/model", "", null);
+    const headers_without_team = gatewayExtraHeaders(&buf, "test/model", "", null, null);
     try std.testing.expect(headerValue(headers_without_team, vercel_ai_gateway_team_header) == null);
 }
 
 test "gateway extra headers derive session identity and affinity together" {
-    var buf: [10]std.http.Header = undefined;
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
     const cases = [_]struct {
         session_id: ?[]const u8,
         expected: ?[]const u8,
@@ -2680,6 +2732,7 @@ test "gateway extra headers derive session identity and affinity together" {
             "test/model",
             "team_123",
             case.session_id,
+            null,
         );
         try std.testing.expectEqualStrings(
             "team_123",
@@ -2693,6 +2746,69 @@ test "gateway extra headers derive session identity and affinity together" {
             try std.testing.expect(headerValue(headers, "x-session-affinity") == null);
         }
     }
+}
+
+test "gateway extra headers name the main agent's trace" {
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", "main_123", .{ .kind = .main });
+    try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-session-id").?);
+    try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-trace-id").?);
+    try std.testing.expectEqualStrings("main", headerValue(headers, "x-ai-trace-kind").?);
+    try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
+}
+
+test "gateway extra headers link a subagent's trace to its parent" {
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", "child_456", .{
+        .kind = .subagent,
+        .parent_session_id = "main_123",
+    });
+    try std.testing.expectEqual(gateway_extra_headers_max, headers.len);
+    try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-session-id").?);
+    try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-session-affinity").?);
+    try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-ai-trace-id").?);
+    try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-parent-trace-id").?);
+    try std.testing.expectEqualStrings("subagent", headerValue(headers, "x-ai-trace-kind").?);
+}
+
+test "agent trace headers keep a 128-byte id of AI Gateway's punctuation and refuse one byte more" {
+    var buf: [agent_trace_headers_max]std.http.Header = undefined;
+    const longest: [gateway_trace_id_max_bytes]u8 = @splat('a');
+    var punctuated = longest;
+    @memcpy(punctuated[0..4], "._:-");
+    const kept = agentTraceHeaders(&buf, &punctuated, .{ .kind = .subagent, .parent_session_id = &longest });
+    try std.testing.expectEqualStrings(&punctuated, headerValue(kept, "x-ai-trace-id").?);
+    try std.testing.expectEqualStrings(&longest, headerValue(kept, "x-ai-parent-trace-id").?);
+
+    const too_long: [gateway_trace_id_max_bytes + 1]u8 = @splat('a');
+    const refused = agentTraceHeaders(&buf, &too_long, .{ .kind = .subagent, .parent_session_id = &too_long });
+    try std.testing.expect(headerValue(refused, "x-ai-trace-id") == null);
+    try std.testing.expect(headerValue(refused, "x-ai-parent-trace-id") == null);
+    try std.testing.expectEqualStrings("subagent", headerValue(refused, "x-ai-trace-kind").?);
+}
+
+test "gateway extra headers leave out trace ids AI Gateway would refuse" {
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const too_long: [gateway_trace_id_max_bytes + 1]u8 = @splat('a');
+    const cases = [_]struct {
+        session_id: ?[]const u8,
+        agent_trace: ?agent_stream_provider.AgentTrace,
+    }{
+        .{ .session_id = null, .agent_trace = .{ .kind = .subagent, .parent_session_id = "" } },
+        .{ .session_id = &too_long, .agent_trace = .{ .kind = .subagent, .parent_session_id = &too_long } },
+        .{ .session_id = "has space", .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" } },
+    };
+    for (cases) |case| {
+        const headers = gatewayExtraHeaders(&buf, "test/model", null, case.session_id, case.agent_trace);
+        try std.testing.expect(headerValue(headers, "x-ai-trace-id") == null);
+        try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
+        try std.testing.expectEqualStrings("subagent", headerValue(headers, "x-ai-trace-kind").?);
+    }
+
+    const without_trace = gatewayExtraHeaders(&buf, "test/model", null, "main_123", null);
+    try std.testing.expectEqualStrings("main_123", headerValue(without_trace, "x-ai-trace-id").?);
+    try std.testing.expect(headerValue(without_trace, "x-ai-trace-kind") == null);
+    try std.testing.expect(headerValue(without_trace, "x-ai-parent-trace-id") == null);
 }
 
 fn headerValue(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
@@ -5652,7 +5768,7 @@ fn consumeSseStreamTraced(
 
         if (std.mem.eql(u8, event_type, "response-metadata")) {
             if (root.object.get("modelId")) |model_val| {
-                if (model_val == .string and model_val.string.len > 0 and model_val.string.len <= 128) {
+                if (model_val == .string and model_val.string.len > 0 and model_val.string.len <= durable_model.max_bytes) {
                     if (resolved_model) |existing| {
                         if (!std.mem.eql(u8, existing, model_val.string)) {
                             generation_metadata_invalid = true;
@@ -6226,6 +6342,30 @@ test "consumeSseStream captures generation identity metadata" {
         completion.generation_id.?,
     );
     try std.testing.expect(!completion.generation_metadata_invalid);
+}
+
+test "consumeSseStream accepts response-metadata model IDs up to durable_model.max_bytes" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const lengths = [_]usize{ 300, durable_model.max_bytes, durable_model.max_bytes + 1 };
+    for (lengths) |model_len| {
+        const model_id = try alloc.alloc(u8, model_len);
+        defer alloc.free(model_id);
+        @memset(model_id, 'm');
+        const payload = try alloc.print(
+            "data: {{\"type\":\"response-metadata\",\"modelId\":\"{s}\"}}\n\n" ++
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}}}}\n\n",
+            .{model_id},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(model_len > durable_model.max_bytes, completion.generation_metadata_invalid);
+    }
 }
 
 test "consumeSseStream captures the resolved routing provider" {
@@ -11994,6 +12134,30 @@ test "API key validator GET keeps status 200 for a 200 body cut inside its Conte
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 }
 
+test "API key validator GET wipes its client's blocks, the Authorization head included" {
+    const cases = [_]struct { answer: []const u8, status: std.http.Status }{
+        .{ .answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}", .status = .ok },
+        .{ .answer = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .internal_server_error },
+    };
+    for (cases) |case| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        var server = try raw_answer_testing.AnswerServer.startCapturing(std.testing.allocator, case.answer, &head);
+        const url = try server.url(std.testing.allocator, "/v1/models");
+        defer std.testing.allocator.free(url);
+        const env = try raw_answer_testing.Env.install(std.testing.allocator, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+        defer env.deinit();
+        const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", "/v1/models");
+        try server.finish();
+        var result = try fetched;
+        const status = result.status;
+        result.deinit(scan.allocator());
+        try std.testing.expectEqual(case.status, status);
+        try std.testing.expect(std.mem.find(u8, head.bytes(), "authorization: Bearer SECRET_MARK") != null);
+        try scan.expectWiped();
+    }
+}
+
 fn readLoopbackGatewayRequest(zio: std.Io, stream: std.Io.net.Stream, fixture: *LoopbackGatewayFixture) !void {
     var socket_buffer: [4096]u8 = undefined;
     var reader = stream.reader(zio, &socket_buffer);
@@ -12885,7 +13049,29 @@ test "non-streaming gateway request sends extended time header" {
     );
 }
 
-test "gateway chat request sends extended time and attribution headers" {
+test "gateway completion POST wipes its client's blocks, the Authorization head included" {
+    const cases = [_]struct { answer: []const u8, status: std.http.Status }{
+        .{ .answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .ok },
+        .{ .answer = "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .bad_request },
+    };
+    for (cases) |case| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        var server = try raw_answer_testing.AnswerServer.startCapturing(std.testing.allocator, case.answer, &head);
+        const url = try server.url(std.testing.allocator, "/chat");
+        defer std.testing.allocator.free(url);
+        const posted = postGatewayCompletion(scan.allocator(), "SECRET_MARK", "test/model", 1, url, "");
+        try server.finish();
+        var result = try posted;
+        const status = result.status;
+        result.deinit(scan.allocator());
+        try std.testing.expectEqual(case.status, status);
+        try std.testing.expect(std.mem.find(u8, head.bytes(), "authorization: Bearer SECRET_MARK") != null);
+        try scan.expectWiped();
+    }
+}
+
+test "gateway chat request sends extended time, attribution, and agent trace headers" {
     var fixture = try LoopbackGatewayFixture.init(.success_capture, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -12908,6 +13094,7 @@ test "gateway chat request sends extended time and attribution headers" {
             .chat_url = url,
             .payload = "{}",
             .session_id = "session_wire_123",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "session_parent_123" },
         },
         @ptrCast(&callback_ctx),
         Noop.onChunk,
@@ -12929,6 +13116,9 @@ test "gateway chat request sends extended time and attribution headers" {
     );
     try std.testing.expectEqualStrings("session_wire_123", fixture.capturedHeaderValue("x-session-id").?);
     try std.testing.expectEqualStrings("session_wire_123", fixture.capturedHeaderValue("x-session-affinity").?);
+    try std.testing.expectEqualStrings("session_wire_123", fixture.capturedHeaderValue("x-ai-trace-id").?);
+    try std.testing.expectEqualStrings("session_parent_123", fixture.capturedHeaderValue("x-ai-parent-trace-id").?);
+    try std.testing.expectEqualStrings("subagent", fixture.capturedHeaderValue("x-ai-trace-kind").?);
     try std.testing.expect(std.mem.find(u8, fixture.capturedHeaderValue("user-agent").?, "zig") == null);
 }
 

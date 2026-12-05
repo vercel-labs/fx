@@ -30,7 +30,7 @@ import {
   unauthorized,
   writeFxLogin as writeSharedFxLogin,
 } from "./fx-login-fakes";
-import { logLines, savedSessionIds } from "./saved-sessions";
+import { endedLogLines, savedSessionIds } from "./saved-sessions";
 import {
   authPath,
   barrier,
@@ -466,7 +466,7 @@ for (const provider of ["codex", "grok"] as const) {
         expect(titleAuthorizations[1]).toContain(fresh);
         expect(tokenRequests).toBe(0);
         const titles = savedSessionIds(home).flatMap((id) =>
-          (logLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").map((line) => line.value)
+          (endedLogLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").map((line) => line.value)
         );
         expect(titles.at(-1)).toBe("Renderer Loop Refactor");
       } finally {
@@ -1738,6 +1738,8 @@ function writeExpiredPlanLogin(home: string, provider: "codex" | "grok" | "googl
   }
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+  writeFileSync(join(fxDir, "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
   // fx's DPoP key is the 32-byte P-256 scalar in base64url, which is the JWK `d` member.
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const dpopPrivateKey = privateKey.export({ format: "jwk" }).d;

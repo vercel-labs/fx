@@ -24,13 +24,13 @@
  * between runs. It makes billed calls and is not a pull request check.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
 import { TmuxSession } from "../e2e/tmux-helpers";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { fxChildEnv } from "./eval-helpers";
+import { fxChildEnv, runTeardown } from "./eval-helpers";
 import { DEFAULT_UPSTREAM, startRecordingProxy, type RecordedRequest } from "./prompt-cache-ab";
 
 const MCP_FIXTURE = resolve(import.meta.dirname, "../e2e/fixtures/mcp-modern-stdio.mjs");
@@ -241,24 +241,28 @@ export async function runTask(
   task: Task,
   opts: { binary: string; side: string; model: string; timeoutMs: number; manyUrl: string; upstream?: string },
 ): Promise<{ summary: ConversationSummary; requests: RecordedRequest[]; answer: string }> {
-  const root = mkdtempSync(join(tmpdir(), `fx-toolbox-ab-${task.name}-`));
-  const { home, workspace } = writeTaskFixture(root, { mcp: task.name !== "added", manyUrl: task.name === "many" ? opts.manyUrl : undefined });
-  const proxy = startRecordingProxy(opts.upstream ?? DEFAULT_UPSTREAM);
-  const env: Record<string, string | undefined> = fxChildEnv({
-    HOME: home,
-    NO_COLOR: "1",
-    FX_SOUND: "0",
-    FX_AUTO_UPGRADE: "0",
-    FX_DISABLE_KEYCHAIN: "1",
-    FX_MODEL: opts.model,
-    FX_GATEWAY_BASE_URL: proxy.url,
-    FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
-  }, { keepCredentials: true });
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-toolbox-ab-${task.name}-`)));
+  let proxy: ReturnType<typeof startRecordingProxy> | undefined;
   let answer = "";
   let exitedCleanly = true;
+  let bodyFailed = false;
   try {
+    const { home, workspace } = writeTaskFixture(root, { mcp: task.name !== "added", manyUrl: task.name === "many" ? opts.manyUrl : undefined });
+    proxy = startRecordingProxy(opts.upstream ?? DEFAULT_UPSTREAM);
+    const env: Record<string, string | undefined> = fxChildEnv({
+      HOME: home,
+      NO_COLOR: "1",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_MODEL: opts.model,
+      FX_GATEWAY_BASE_URL: proxy.url,
+      FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
+    }, { keepCredentials: true });
     if (task.name === "added") {
       const session = await TmuxSession.create({ cmd: opts.binary, cwd: workspace, env: { ...env, FX_PERMISSION_MODE: "auto" }, width: 150, height: 50, isolated: true });
+      let sessionFailed = false;
       try {
         await session.waitForComposer(60_000);
         await session.sendText(task.prompts[0]);
@@ -270,8 +274,11 @@ export async function runTask(
         await session.waitForText(MARKERS.mcp, opts.timeoutMs).catch(() => (exitedCleanly = false));
         await Bun.sleep(5000);
         answer = await session.captureFullScrollback();
+      } catch (err) {
+        sessionFailed = true;
+        throw err;
       } finally {
-        await session.kill();
+        await runTeardown([["session.kill", () => session.kill()]], sessionFailed);
       }
     } else {
       const result = await runAsk(opts.binary, ["ask", "--json", "--auto", "--no-save", "--", task.prompts[0]], { cwd: workspace, env, timeoutMs: opts.timeoutMs });
@@ -279,12 +286,20 @@ export async function runTask(
       answer = finalOutput(result.stdout);
     }
     await proxy.flush();
+    const requests = proxy.requests;
+    return { summary: summarizeConversation(requests, { task: task.name, side: opts.side, model: opts.model, answer, exitedCleanly }), requests, answer };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    proxy.stop();
-    rmSync(root, { recursive: true, force: true });
+    await runTeardown(
+      [
+        ["proxy.stop", () => proxy?.stop()],
+        ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
-  const requests = proxy.requests;
-  return { summary: summarizeConversation(requests, { task: task.name, side: opts.side, model: opts.model, answer, exitedCleanly }), requests, answer };
 }
 
 export interface ToolboxAbConfig {

@@ -93,14 +93,19 @@ function lineCount(path: string): number {
 
 const statusRow = (id: string, status: string) => new RegExp(`^${id}\\s+PreToolUse\\s+shell\\s+${status}\\s`, "m");
 
+// The trust file as JSON, or null while it does not exist.
+function readTrust(root: Root): any {
+  return existsSync(root.trustFile) ? JSON.parse(readFileSync(root.trustFile, "utf8")) : null;
+}
+
 describe("fx hook", () => {
   test("list shows the waiting hook and the trust hint, in text and in JSON", async () => {
     const root = createRoot();
 
     const text = await hook(root, ["hook", "list"]);
     expect(text.code).toBe(0);
-    expect(text.stdout).toMatch(statusRow("guard", "waiting"));
-    expect(text.stdout).toContain("1 hook: 0 trusted, 1 waiting for trust. Run fx hook trust guard to trust one.");
+    expect(text.stdout).toMatch(statusRow("guard", "waits for trust"));
+    expect(text.stdout).toContain("1 hook: 0 running, 1 waiting for trust. Run fx hook trust to trust them.");
 
     const listed = await hook(root, ["hook", "list", "--json"]);
     expect(listed.code).toBe(0);
@@ -144,47 +149,261 @@ describe("fx hook", () => {
     expect(missingText.stdout + missingText.stderr).toContain('No hook with id "nope" for this workspace.');
   });
 
-  test("trust makes the hook trusted, and the trust file is private", async () => {
+  test("trust trusts the folder and prints each hook it turned on, and the trust file is private", async () => {
     const root = createRoot();
 
-    const trusted = await hook(root, ["hook", "trust", "guard"]);
+    const trusted = await hook(root, ["hook", "trust"]);
     expect(trusted.code).toBe(0);
-    expect(trusted.stdout).toContain("Trusted hook guard. Saved to ");
+    expect(trusted.stdout).toContain(`Trusted this folder: ${root.workspace}`);
+    expect(trusted.stdout).toContain(".fx/hooks.json");
+    expect(trusted.stdout).toContain("guard  PreToolUse shell: echo 'no rm' >&2; exit 2");
 
     const listed = await hook(root, ["hook", "list"]);
-    expect(listed.stdout).toMatch(statusRow("guard", "trusted"));
+    expect(listed.stdout).toMatch(statusRow("guard", "runs"));
+    expect(listed.stdout).toContain("1 hook: 1 running, 0 waiting for trust.");
     expect(statSync(root.trustFile).mode & 0o777).toBe(0o600);
+    const saved = readTrust(root);
+    expect(saved.version).toBe(1);
+    expect(saved.folders).toEqual([root.workspace]);
+    expect(saved.approved).toEqual([
+      { path: join(root.workspace, ".fx", "hooks.json"), hooks_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    ]);
+
+    const again = await hook(root, ["hook", "trust", "--json"]);
+    expect(again.code).toBe(0);
+    expect(JSON.parse(again.stdout)).toMatchObject({ kind: "hook_trust", trusted: [], folder: root.workspace, files: [] });
   });
 
-  test("a hook whose file changed after trust is listed as changed, in text and in JSON, until it is trusted again", async () => {
+  test("trust takes no hook id and no --all: one step trusts the folder", async () => {
+    const root = createRoot();
+
+    const byId = await hook(root, ["hook", "trust", "guard"]);
+    expect(byId.code).toBe(2);
+    expect(byId.stderr).toContain("trust takes no hook ID: it trusts every hook in this folder");
+
+    const all = await hook(root, ["hook", "trust", "--all"]);
+    expect(all.code).toBe(2);
+    expect(existsSync(root.trustFile)).toBe(false);
+  });
+
+  test("an edit to the hook file stops its hooks until trust again, and a changed script does not", async () => {
     const root = createRoot({
       hooks: {
         PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "sh guard.sh" }] }],
       },
     });
     writeFileSync(join(root.workspace, "guard.sh"), "exit 0\n");
-    expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
-    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "trusted"));
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
 
+    // The folder's trust covers the scripts its hooks run, so a changed script runs without asking again.
     writeFileSync(join(root.workspace, "guard.sh"), "exit 2\n");
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
+
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "sh other.sh" }] }] },
+      }),
+    );
     const text = await hook(root, ["hook", "list"]);
     expect(text.code).toBe(0);
     expect(text.stdout).toMatch(statusRow("guard", "changed"));
-    expect(text.stdout).toContain(
-      "1 hook: 0 trusted, 0 waiting for trust, 1 changed since trusted. Run fx hook trust guard to trust it again.",
-    );
+    expect(text.stdout).toContain("1 hook: 0 running, 0 waiting for trust, 1 changed. Run fx hook trust to trust them.");
 
     const listed = await hook(root, ["hook", "list", "--json"]);
     expect(listed.code).toBe(0);
     expect(JSON.parse(listed.stdout).hooks).toEqual([expect.objectContaining({ id: "guard", status: "changed" })]);
 
-    expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
-    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "trusted"));
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
+  });
+
+  test("an edit elsewhere in a settings file that holds hooks does not stop them", async () => {
+    const root = createRoot({ $schema: "a", ...GUARD_HOOKS });
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({ $schema: "b", ...GUARD_HOOKS }, null, 2));
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
+  });
+
+  test("untrust removes the folder's trust, so its hooks wait again", async () => {
+    const root = createRoot();
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+
+    const untrusted = await hook(root, ["hook", "untrust"]);
+    expect(untrusted.code).toBe(0);
+    expect(untrusted.stdout).toContain(`Removed the trust of this folder: ${root.workspace}.`);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
+    const saved = readTrust(root);
+    expect(saved.folders).toEqual([]);
+    expect(saved.approved).toEqual([]);
+
+    const again = await hook(root, ["hook", "untrust", "--json"]);
+    expect(again.code).toBe(0);
+    expect(JSON.parse(again.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: false });
+  });
+
+  test("untrust after a plain trust takes back the .mcp.json servers, and the settings file stays valid", async () => {
+    const root = createRoot();
+    const settingsFile = join(root.env.FX_HOME!, "settings.json");
+    const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+
+    // No per-server choice first: after trust the folder's entry is the flag alone.
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+
+    const untrusted = await hook(root, ["hook", "untrust"]);
+    expect(untrusted.stderr).toBe("");
+    expect(untrusted.code).toBe(0);
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(settings().workspaces?.[root.workspace]).toBeUndefined();
+
+    // The file still reads as settings: the hook list and the MCP list work, and docs waits for approval again.
+    const list = await hook(root, ["hook", "list"]);
+    expect(list.code).toBe(0);
+    expect(list.stdout).toMatch(statusRow("guard", "waits for trust"));
+    const mcp = await hook(root, ["mcp", "list"]);
+    expect(mcp.code).toBe(0);
+    expect(mcp.stdout).toMatch(/docs.*waiting for approval/);
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+  });
+
+  test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
+    const root = createRoot();
+    const settingsFile = join(root.env.FX_HOME!, "settings.json");
+    const folderSettings = () => JSON.parse(readFileSync(settingsFile, "utf8")).workspaces?.[root.workspace] ?? {};
+    writeFileSync(
+      join(root.workspace, ".mcp.json"),
+      JSON.stringify({ mcpServers: { docs: { command: "true" }, other: { command: "true" } } }),
+    );
+    // The person turned one server off by itself before; that choice is theirs and stays.
+    writeFileSync(settingsFile, JSON.stringify({ workspaces: { [root.workspace]: { disabledMcpjsonServers: ["other"] } } }));
+
+    const trusted = await hook(root, ["hook", "trust"]);
+    expect(trusted.code).toBe(0);
+    expect(trusted.stdout).toContain("Trusted the servers in .mcp.json.");
+    expect(folderSettings().enableAllProjectMcpServers).toBe(true);
+
+    const untrusted = await hook(root, ["hook", "untrust"]);
+    expect(untrusted.code).toBe(0);
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
+    expect(folderSettings().disabledMcpjsonServers).toEqual(["other"]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
+
+    // Trusted again and taken back as JSON: the result says the servers were taken back too.
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    const json = await hook(root, ["hook", "untrust", "--json"]);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: true, mcp: true });
+    expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
+  });
+
+  test("a hook file of the person's own stops when it changes, and its approval holds in every folder", async () => {
+    const root = createRoot({ hooks: {} });
+    const profileHooks = join(root.env.FX_HOME!, "hooks.json");
+    writeFileSync(profileHooks, JSON.stringify(GUARD_HOOKS));
+    chmodSync(profileHooks, 0o600);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
+
+    // Another folder that no one trusted still runs the person's own approved hooks.
+    const other = join(root.workspace, "..", "other");
+    mkdirSync(other, { recursive: true });
+    const elsewhere = await runFx(["hook", "list"], { cwd: other, env: root.env, timeoutMs: 20_000 });
+    expect(elsewhere.stdout).toMatch(statusRow("guard", "runs"));
+
+    writeFileSync(profileHooks, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "true", id: "guard" }] }] } }));
+    const listed = JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout);
+    expect(listed.hooks).toEqual([expect.objectContaining({ id: "guard", status: "changed" })]);
+  });
+
+  test("an old trust file with per-hook entries loads, keeps its disabled hooks, and keeps the old entries on save", async () => {
+    const root = createRoot();
+    const oldEntry = { digest: "ab".repeat(32), label: "PreToolUse hook guard", identity: "" };
+    writeFileSync(
+      root.trustFile,
+      JSON.stringify({ version: 1, trusted: [oldEntry], disabled: [{ workspace: root.workspace, id: "guard" }] }),
+    );
+    chmodSync(root.trustFile, 0o600);
+
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    const saved = readTrust(root);
+    expect(saved.trusted).toEqual([oldEntry]);
+    expect(saved.disabled).toEqual([{ workspace: root.workspace, id: "guard" }]);
+    expect(saved.folders).toEqual([root.workspace]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
+  });
+
+  test("renaming or removing a disabled hook's id makes its file changed, so the hook does not come back by the rename", async () => {
+    const root = createRoot();
+    const hooksFile = join(root.workspace, ".fx", "hooks.json");
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "disable", "guard"])).code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
+
+    // Only the id changes: the disabled entry no longer names the hook, so the file's approval must not hold.
+    const renamed = structuredClone(GUARD_HOOKS);
+    renamed.hooks.PreToolUse[0].hooks[0].id = "guard2";
+    writeFileSync(hooksFile, JSON.stringify(renamed));
+    const list = await hook(root, ["hook", "list", "--json"]);
+    expect(list.code).toBe(0);
+    expect(JSON.parse(list.stdout).hooks).toEqual([expect.objectContaining({ id: "guard2", status: "changed" })]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard2", "changed"));
+
+    // With no id at all, the hook takes its default id, and the file still reads as changed.
+    const unnamed = structuredClone(GUARD_HOOKS) as { hooks: { PreToolUse: Array<{ hooks: Array<Record<string, unknown>> }> } };
+    delete unnamed.hooks.PreToolUse[0].hooks[0].id;
+    writeFileSync(hooksFile, JSON.stringify(unnamed));
+    expect(JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout).hooks).toEqual([
+      expect.objectContaining({ status: "changed" }),
+    ]);
+
+    // The person trusts the folder again, and the listing names the hook by its new id.
+    writeFileSync(hooksFile, JSON.stringify(renamed));
+    const trusted = await hook(root, ["hook", "trust", "--json"]);
+    expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(["guard2"]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard2", "runs"));
+  });
+
+  test("trust names each hook by its id, so a renamed hook shows its new id", async () => {
+    const root = createRoot();
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    const renamed = structuredClone(GUARD_HOOKS);
+    renamed.hooks.PreToolUse[0].hooks[0].id = "guard2";
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify(renamed));
+
+    const trusted = await hook(root, ["hook", "trust"]);
+    expect(trusted.code).toBe(0);
+    expect(trusted.stdout).toContain("    guard2  PreToolUse shell: echo 'no rm' >&2; exit 2\n");
+    expect(trusted.stdout).not.toMatch(/^ {4}guard {2}/m);
+  });
+
+  test("fx's own agent cannot enable a hook the person disabled, and the person still can", async () => {
+    const root = createRoot();
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "disable", "guard"])).code).toBe(0);
+    const before = readFileSync(root.trustFile, "utf8");
+
+    const refused = await hook(root, ["hook", "enable", "guard"], { AI_AGENT: "fx" });
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("fx hook enable needs a person, so it does not run inside fx's own agent.");
+    expect(readFileSync(root.trustFile, "utf8")).toBe(before);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
+
+    const enabled = await hook(root, ["hook", "enable", "guard"]);
+    expect(enabled.code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
   });
 
   test("disable stops the hook, and enable lets it run again", async () => {
     const root = createRoot();
-    expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
 
     const disabled = await hook(root, ["hook", "disable", "guard", "--json"]);
     expect(disabled.code).toBe(0);
@@ -194,46 +413,29 @@ describe("fx hook", () => {
     const enabled = await hook(root, ["hook", "enable", "guard", "--json"]);
     expect(enabled.code).toBe(0);
     expect(JSON.parse(enabled.stdout)).toMatchObject({ kind: "hook_state", id: "guard", disabled: false });
-    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "trusted"));
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
   });
 
-  test("fx's own agent may trust a hook, and the list says so; it still cannot disable one", async () => {
+  test("fx's own agent cannot trust, untrust, or disable, and the trust file stays untouched", async () => {
     const root = createRoot();
     const agent = { AI_AGENT: "fx" };
 
-    const disabled = await hook(root, ["hook", "disable", "guard", "--json"], agent);
-    expect(disabled.code).toBe(1);
-    expect(JSON.parse(disabled.stdout)).toMatchObject({ code: "TrustNeedsPerson" });
-    expect(existsSync(root.trustFile)).toBe(false);
+    for (const words of [["hook", "trust"], ["hook", "untrust"], ["hook", "disable", "guard"]]) {
+      const refused = await hook(root, [...words, "--json"], agent);
+      expect(refused.code).toBe(1);
+      expect(JSON.parse(refused.stdout)).toMatchObject({ code: "TrustNeedsPerson" });
+      expect(existsSync(root.trustFile)).toBe(false);
+    }
+    const text = await hook(root, ["hook", "trust"], agent);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain("fx hook trust needs a person, so it does not run inside fx's own agent.");
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
 
-    const trusted = await hook(root, ["hook", "trust", "guard", "--json"], agent);
-    expect(trusted.code).toBe(0);
-    expect(JSON.parse(trusted.stdout)).toMatchObject({ kind: "hook_trust", trusted: ["guard"], trusted_by: "agent" });
-    expect(readFileSync(root.trustFile, "utf8")).toContain('"by":"agent"');
-
-    expect((await hook(root, ["hook", "list"])).stdout).toContain("trusted (by agent)");
-    expect((await hook(root, ["hook", "show", "guard"])).stdout).toContain("trusted (by agent)");
-    const listed = JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout);
-    expect(listed.hooks).toContainEqual(expect.objectContaining({ id: "guard", status: "trusted", trusted_by: "agent" }));
-
-    const enabled = await hook(root, ["hook", "enable", "guard"], agent);
-    expect(enabled.code).toBe(0);
-    expect(enabled.stdout).toContain("Enabled hook guard for this workspace.");
-  });
-
-  test("a person's trust replaces fx's own agent's mark, and the person's entry is saved without one", async () => {
-    const root = createRoot();
-    expect((await hook(root, ["hook", "trust", "guard"], { AI_AGENT: "fx" })).code).toBe(0);
-    expect((await hook(root, ["hook", "list"])).stdout).toContain("trusted (by agent)");
-
-    const person = await hook(root, ["hook", "trust", "guard"]);
-    expect(person.code).toBe(0);
-    expect(person.stdout).toContain("Trusted hook guard.");
+    // A folder the person trusted stays trusted when the agent asks to untrust it.
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "untrust"], agent)).code).toBe(1);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
     expect(readFileSync(root.trustFile, "utf8")).not.toContain('"by"');
-    expect((await hook(root, ["hook", "list"])).stdout).not.toContain("by agent");
-    const listed = JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout);
-    expect(listed.hooks).toContainEqual(expect.objectContaining({ id: "guard", status: "trusted" }));
-    expect(listed.hooks).not.toContainEqual(expect.objectContaining({ trusted_by: "agent" }));
   });
 
   test("fx's own agent runs only trusted hooks in fx hook test, and counts the waiting ones it skips", async () => {
@@ -252,8 +454,8 @@ describe("fx hook", () => {
     expect(person.code).toBe(0);
     expect(JSON.parse(person.stdout)).toMatchObject({ ran: 1, decision: "deny", skipped_waiting: 0 });
 
-    // Once a person trusts the hook, fx's own agent runs it too.
-    const trusted = await hook(root, ["hook", "trust", "guard"]);
+    // Once a person trusts the folder, fx's own agent runs its hook too.
+    const trusted = await hook(root, ["hook", "trust"]);
     expect(trusted.code).toBe(0);
     const agentTrusted = await hook(root, testArgs("--json"), { AI_AGENT: "fx" });
     expect(agentTrusted.code).toBe(0);
@@ -325,24 +527,26 @@ describe("fx hook", () => {
     expect(limited.entries).toHaveLength(1);
   });
 
-  test("fx hook test runs a hook that changed after trust", async () => {
+  test("fx hook test runs a hook whose file changed after trust, and fx's own agent does not", async () => {
     const root = createRoot({
-      hooks: {
-        PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "./guard.sh" }] }],
-      },
+      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "exit 0" }] }] },
     });
-    const script = join(root.workspace, "guard.sh");
-    writeFileSync(script, "exit 0\n");
-    chmodSync(script, 0o755);
-    expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
 
-    // The script changes after the person trusted the hook. A person's test needs no trust, so the hook runs.
-    writeFileSync(script, "echo changed >&2\nexit 0\n");
+    // The hook file changes after the person trusted the folder. A person's test needs no trust, so the hook runs.
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "echo changed >&2; exit 0" }] }] },
+      }),
+    );
     const tested = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--json"]);
     expect(tested.code).toBe(0);
-    const doc = JSON.parse(tested.stdout);
-    expect(doc).toMatchObject({ kind: "hook_test", ran: 1, decision: "proceed" });
-    expect(String(doc.reason ?? "")).not.toContain("changed since you trusted it");
+    expect(JSON.parse(tested.stdout)).toMatchObject({ kind: "hook_test", ran: 1, decision: "proceed" });
+
+    const agent = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--json"], { AI_AGENT: "fx" });
+    expect(agent.code).toBe(0);
+    expect(JSON.parse(agent.stdout)).toMatchObject({ kind: "hook_test", ran: 0 });
   });
 
   test("a Stop hook that asks for another reply shows decision continue, in fx hook test and in the log", async () => {
@@ -351,7 +555,7 @@ describe("fx hook", () => {
         Stop: [{ hooks: [{ type: "command", command: "echo 'run the tests' >&2; exit 2", id: "tests" }] }],
       },
     });
-    expect((await hook(root, ["hook", "trust", "tests"])).code).toBe(0);
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
     const stopInput = JSON.stringify({ last_assistant_message: "Done." });
 
     const text = await hook(root, ["hook", "test", "Stop", "--input", stopInput]);
@@ -369,7 +573,7 @@ describe("fx hook", () => {
 
   test("a trust file that others can write stops every hook", async () => {
     const root = createRoot();
-    expect((await hook(root, ["hook", "trust", "guard"])).code).toBe(0);
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
     chmodSync(root.trustFile, 0o664);
 
     const listed = await hook(root, ["hook", "list", "--json"]);
@@ -381,7 +585,7 @@ describe("fx hook", () => {
     const ran = JSON.parse((await hook(root, testArgs("--json"))).stdout);
     expect(ran).toMatchObject({ ran: 0, trust_refused: true });
 
-    const trust = await hook(root, ["hook", "trust", "guard", "--json"]);
+    const trust = await hook(root, ["hook", "trust", "--json"]);
     expect(trust.code).toBe(1);
     expect(JSON.parse(trust.stdout)).toMatchObject({ code: "TrustFileRefused" });
   });
@@ -410,7 +614,8 @@ describe("fx hook", () => {
     const subcommands: Array<[string, string]> = [
       ["list", "List the hooks for this workspace and whether each runs"],
       ["show ID", "Show one hook: its event, matcher, command, file, and trust"],
-      ["trust ID", "Trust a hook so it runs; --all trusts every hook waiting for trust"],
+      ["trust", "Trust this folder's hooks and your own new or changed hook files, after a list of each hook"],
+      ["untrust", "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again"],
       ["enable ID", "Let a disabled hook run again in this workspace"],
       ["disable ID", "Stop a hook from running in this workspace"],
       ["test EVENT", "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run"],
@@ -419,6 +624,7 @@ describe("fx hook", () => {
     for (const [usage, description] of subcommands) {
       expect(lines.some((line) => line.includes(usage) && line.includes(description))).toBe(true);
     }
+    expect(help.stdout).toContain("A folder's trust covers the scripts its hooks run: a changed script runs without asking again.");
 
     const alias = await hook(root, ["hooks", "--help"]);
     expect(alias.code).toBe(0);
@@ -484,28 +690,6 @@ describe("fx hook", () => {
     expect(doc.reason).toBe("blocker failed and is set to block on failure: exited with code 1: boom");
   });
 
-  test("show lists the files a command names, and a change to one makes the hook changed", async () => {
-    const root = createRoot({
-      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "check", command: "sh ./scripts/check.sh" }] }] },
-    });
-    const script = join(root.workspace, "scripts", "check.sh");
-    mkdirSync(join(root.workspace, "scripts"), { recursive: true });
-    writeFileSync(script, "echo ok\n");
-
-    const shown = await hook(root, ["hook", "show", "check", "--json"]);
-    expect(shown.code).toBe(0);
-    const doc = JSON.parse(shown.stdout);
-    expect(doc.hook.named_files).toEqual([script]);
-    expect(doc.hook.named_files_dropped).toBe(0);
-
-    expect((await hook(root, ["hook", "trust", "check"])).code).toBe(0);
-    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("check", "trusted"));
-
-    // The trust covers the script's content: a change to it makes the trusted hook changed, so it does not run until trusted again.
-    writeFileSync(script, "echo changed\n");
-    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("check", "changed"));
-  });
-
   test(
     "SIGINT to fx hook test ends fx and the hook's process group",
     async () => {
@@ -526,7 +710,7 @@ describe("fx hook", () => {
           },
         }),
       );
-      expect((await hook(root, ["hook", "trust", "sleepy"])).code).toBe(0);
+      expect((await hook(root, ["hook", "trust"])).code).toBe(0);
 
       // The hook writes its pid before it sleeps, and it holds the FIFO open until its last process exits.
       const hookGone = untilWritersGone(fifo);

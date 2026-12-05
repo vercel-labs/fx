@@ -1,14 +1,16 @@
 //! The Vercel calls that setup makes (U5, U6, U8, R5): the account, the teams,
 //! the projects and the sandbox project. Each call returns an `Outcome`, and
 //! the caller maps it to E6, E8 or E9. Every path segment and query value that
-//! comes from user or API text is escaped here, and every value the API returns
-//! is bounded before a caller sees it. The arena a call is given owns everything
-//! it returns.
+//! comes from user or API text is escaped here, every path segment in this folder
+//! passes `pathSegment`, and every value the API returns is bounded before a caller
+//! sees it. The arena a call is given owns everything it returns.
 
 const std = @import("std");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
+const setup_retry = @import("setup_retry.zig");
+const io_mod = @import("../../shared/io.zig");
 const json_decode = @import("../../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -38,6 +40,8 @@ pub const Link = struct {
     token: credentials.Token,
     cancel_flag: *std.atomic.Value(bool),
     trace: credentials.Trace,
+    /// The deadline of one send. Tests shorten it.
+    request_deadline_ms: i64 = transport.request_deadline_ms,
 };
 
 pub const User = struct {
@@ -144,14 +148,46 @@ pub fn getTeam(arena: Allocator, link: Link, slug_or_id: []const u8) Allocator.E
     return getTeamBySlug(arena, link, slug_or_id);
 }
 
+/// The one rule for text that fx puts in a URL path as one segment. Escaping keeps a `/` from
+/// adding a segment, but an empty, `.` or `..` segment still changes the path: the server or a
+/// proxy drops it or goes up one level, so the request reaches another resource.
 fn isSafePathSegment(segment: []const u8) bool {
     return segment.len > 0 and !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..");
 }
 
+pub const PathError = Allocator.Error || error{UnsafePathSegment};
+
+/// What a run says when a path could not be built because a segment broke `isSafePathSegment`.
+pub const unsafe_segment_detail = "a name or id in the request path is empty, . or ..";
+
+/// The detail a run prints for a path it could not build.
+pub fn pathErrorText(err: PathError) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.UnsafePathSegment => unsafe_segment_detail,
+    };
+}
+
+/// `text` as one escaped path segment. Every path builder in this folder puts its segments in
+/// through here, so no request goes out with a segment that `isSafePathSegment` refuses. A query
+/// value uses `escapeComponent`.
+pub fn pathSegment(arena: Allocator, text: []const u8) PathError![]u8 {
+    if (!isSafePathSegment(text)) return error.UnsafePathSegment;
+    return escapeComponent(arena, text);
+}
+
+/// A required id field of a reply that fx later puts in a path: `reply.textField`, and then
+/// `isSafePathSegment`, so the reply is refused by the field's name before the id is used.
+pub fn idField(arena: Allocator, value: ?std.json.Value, field: []const u8, max: usize, problem: *reply.Problem) reply.ParseError![]const u8 {
+    const text = try reply.textField(arena, value, field, max, problem);
+    if (!isSafePathSegment(text)) return problem.fail(field, .dot_segment);
+    return text;
+}
+
 /// One team by its slug. A slug is path text, so it is escaped.
 pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
-    if (!isSafePathSegment(slug)) return failedAs(Team, "team", .bad_reply);
-    const path = try arena.print("/v2/teams/{s}", .{try escapeComponent(arena, slug)});
+    const segment = pathSegment(arena, slug) catch |err| return segmentRefused(Team, "team", err);
+    const path = try arena.print("/v2/teams/{s}", .{segment});
     const fetched = try fetch(arena, link, "team", .GET, path, null);
     return settle(Team, arena, "team", fetched, parseTeamReply);
 }
@@ -166,8 +202,9 @@ pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator
 
 /// One project of a team by its name. A name is path text, so it is escaped.
 pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name: []const u8) Allocator.Error!Outcome(Project) {
-    if (!isSafePathSegment(team_id) or !isSafePathSegment(name)) return failedAs(Project, "project", .bad_reply);
-    const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ try escapeComponent(arena, name), try escapeComponent(arena, team_id) });
+    if (!isSafePathSegment(team_id)) return failedAs(Project, "project", .bad_reply);
+    const segment = pathSegment(arena, name) catch |err| return segmentRefused(Project, "project", err);
+    const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ segment, try escapeComponent(arena, team_id) });
     const fetched = try fetch(arena, link, "project", .GET, path, null);
     return settle(Project, arena, "project", fetched, parseProjectReply);
 }
@@ -237,6 +274,15 @@ fn failedAs(comptime T: type, step: []const u8, reason: Failure.Reason) Outcome(
     return .{ .failed = .{ .step = step, .reason = reason } };
 }
 
+/// A segment `pathSegment` refused is a bad reply of that step, and no request goes out.
+fn segmentRefused(comptime T: type, step: []const u8, err: PathError) Allocator.Error!Outcome(T) {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnsafePathSegment => failedAs(T, step, .bad_reply),
+    };
+}
+
+/// Sends one setup request. `setup_retry.plan` decides whether a failed send goes out again.
 fn fetch(
     arena: Allocator,
     link: Link,
@@ -245,13 +291,54 @@ fn fetch(
     path: []const u8,
     body: ?[]const u8,
 ) Allocator.Error!Fetched {
-    const response = transport.request(arena, link.cancel_flag, link.base, link.token, link.trace, .{
-        .step = step,
-        .method = method,
-        .path = path,
-        .body = body,
-        .max_bytes = setup_reply_bytes,
-    }) catch |err| return requestFailure(step, err);
+    const call: transport.Call = .{ .step = step, .method = method, .path = path, .body = body, .max_bytes = setup_reply_bytes };
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var deadline_ms = link.request_deadline_ms;
+    var sends: u8 = 1;
+    while (true) : (sends += 1) {
+        const sent = transport.requestWithin(arena, link.cancel_flag, link.base, link.token, link.trace, call, deadline_ms);
+        const next = setup_retry.plan(.{
+            .method = method,
+            .result = sendResult(sent),
+            .sends = sends,
+            .elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms,
+            .request_deadline_ms = link.request_deadline_ms,
+        });
+        switch (next) {
+            .done => return fetchedOf(step, sent),
+            .send_again => |again| {
+                traceSendAgain(link.trace, step, sends + 1);
+                if (!waitUnlessCanceled(link.cancel_flag, again.wait_ms)) return .canceled;
+                deadline_ms = again.deadline_ms;
+            },
+        }
+    }
+}
+
+/// The slice a wait sleeps before it checks the cancel flag again.
+const wait_slice_ms: i64 = 20;
+
+/// Waits `wait_ms`. Returns false as soon as the call is canceled (R2.4).
+fn waitUnlessCanceled(cancel_flag: *std.atomic.Value(bool), wait_ms: i64) bool {
+    const end_ms = io_mod.awakeMilliTimestamp() + wait_ms;
+    while (!cancel_flag.load(.seq_cst)) {
+        const left_ms = end_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return true;
+        io_mod.sleep(@intCast(@min(left_ms, wait_slice_ms) * std.time.ns_per_ms));
+    }
+    return false;
+}
+
+/// One trace line per extra send: the step and the send's number only (R4.8).
+fn traceSendAgain(trace: credentials.Trace, step: []const u8, send_number: u8) void {
+    var buffer: [256]u8 = undefined;
+    const text = std.mem.print(&buffer, "vercel request: step {s}, send {d}", .{ step, send_number }) catch return;
+    trace.write(text);
+}
+
+/// The outcome of a send fx keeps. The arena owns the reply body.
+fn fetchedOf(step: []const u8, sent: transport.RequestError!transport.Response) Allocator.Error!Fetched {
+    const response = sent catch |err| return requestFailure(step, err);
     if (response.status >= 200 and response.status <= 299) return .{ .body = response.body };
     return switch (response.status) {
         401, 403 => .rejected,
@@ -259,6 +346,15 @@ fn fetch(
         409 => .conflict,
         else => failed(step, .{ .status = response.status }),
     };
+}
+
+/// What one send ended with, as `setup_retry` reads it.
+fn sendResult(sent: transport.RequestError!transport.Response) setup_retry.Result {
+    const response = sent catch |err| return switch (err) {
+        error.Timeout, error.TransportFailed => .no_answer,
+        error.OutOfMemory, error.Cancelled, error.BodyTooLarge, error.InvalidPath => .stopped,
+    };
+    return .{ .status = response.status };
 }
 
 fn requestFailure(step: []const u8, err: transport.RequestError) Allocator.Error!Fetched {
@@ -810,6 +906,160 @@ test "a 500 is a failed step with its status, and describe names the step" {
     try std.testing.expectEqualStrings("user: HTTP 500", describe(&text_buffer, outcome.failed));
 }
 
+/// A send deadline short enough that a held reply times out quickly in a test.
+const test_deadline_ms: i64 = 300;
+const user_reply: test_server.Reply = .{ .body = "{\"user\":{\"id\":\"user_fake_1\"}}" };
+const status_503: test_server.Reply = .{ .status = "503 Service Unavailable", .body = "{}" };
+
+fn shortDeadlineLink(origin_buffer: []u8, server: *test_server.Server, cancel: *std.atomic.Value(bool), capture: *credentials.CaptureTrace) !Link {
+    try server.listen();
+    try server.start();
+    var link = linkTo(try originFor(origin_buffer, server.port()), cancel, capture.trace());
+    link.request_deadline_ms = test_deadline_ms;
+    return link;
+}
+
+test "a user check that times out once is sent again, and its second answer is the result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ .{ .mode = .hold }, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    const user = try expectOk(User, try getUser(arena_state.allocator(), link));
+    server.close();
+    try std.testing.expectEqualStrings("user_fake_1", user.id);
+    try std.testing.expectEqual(@as(usize, 2), server.servedCount());
+    try std.testing.expectEqualStrings("GET /v2/user HTTP/1.1", server.line(1));
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, failed Timeout") != null);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, send 2") != null);
+}
+
+test "a team or project lookup answered 503 once is sent again" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{
+        status_503,
+        .{ .body = "{\"id\":\"team_1\",\"slug\":\"acme\",\"name\":\"Acme\"}" },
+        status_503,
+        .{ .body = "{\"id\":\"prj_1\",\"name\":\"fx-sandbox\"}" },
+    } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    const team = try expectOk(Team, try getTeamBySlug(arena_state.allocator(), link, "acme"));
+    const project = try expectOk(Project, try getProjectByName(arena_state.allocator(), link, team.id, sandbox_project_name));
+    server.close();
+    try std.testing.expectEqualStrings("team_1", team.id);
+    try std.testing.expectEqualStrings("prj_1", project.id);
+    try std.testing.expectEqual(@as(usize, 4), server.servedCount());
+}
+
+test "a GET that fails for a temporary reason twice is sent twice, not more, and keeps the last failure" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{status_503} };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try expectFailed(User, try getUser(arena_state.allocator(), link), "user", .{ .status = 503 });
+    server.close();
+    try std.testing.expectEqual(@as(usize, 2), server.servedCount());
+}
+
+test "a POST that fails for a temporary reason is never sent again (R3.3)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ status_503, .{ .body = "{\"id\":\"prj_new\",\"name\":\"fx-sandbox\"}" } } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try expectFailed(Project, try createProject(arena_state.allocator(), link, "team_1"), "create project", .{ .status = 503 });
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "a POST that times out is never sent again (R3.3)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ .{ .mode = .hold }, .{ .body = "{\"id\":\"prj_new\",\"name\":\"fx-sandbox\"}" } } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try expectFailed(Project, try createProject(arena_state.allocator(), link, "team_1"), "create project", .timeout);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "a sign-in failure is never sent again, even when the next answer would pass" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ .{ .status = "401 Unauthorized", .body = "{}" }, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try std.testing.expect((try getUser(arena_state.allocator(), link)) == .rejected);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+/// Sets the cancel flag when the first 503 is traced, so the cancel comes after the failed send
+/// and before the wait for the next one.
+const CancelOn503 = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn line(context: ?*anyopaque, text: []const u8) void {
+        const self: *CancelOn503 = @ptrCast(@alignCast(context.?));
+        if (std.mem.endsWith(u8, text, "status 503")) self.cancel.store(true, .seq_cst);
+    }
+
+    fn trace(self: *CancelOn503) credentials.Trace {
+        return .{ .context = self, .line = line };
+    }
+};
+
+test "a cancel after a temporary failure ends the call canceled, and nothing more is sent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ status_503, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel };
+    link.trace = cancel_on_503.trace();
+    const started_ms = io_mod.awakeMilliTimestamp();
+    try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
+    // The cancel ends the wait at once, not after the whole pause (R2.4).
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < setup_retry.retry_wait_ms);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "only a lost connection or a timeout counts as no answer" {
+    try std.testing.expectEqual(setup_retry.Result.no_answer, sendResult(error.Timeout));
+    try std.testing.expectEqual(setup_retry.Result.no_answer, sendResult(error.TransportFailed));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.Cancelled));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.BodyTooLarge));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.InvalidPath));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.OutOfMemory));
+    const answered: transport.Response = .{ .status = 503, .body = &.{} };
+    try std.testing.expectEqual(setup_retry.Result{ .status = 503 }, sendResult(answered));
+}
+
 test "getUser with a cancel already set sends nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -857,6 +1107,34 @@ test "escapeComponent escapes every byte outside the unreserved set" {
     try std.testing.expectEqualStrings("a%2Fb%3Fc%23d%25e", try escapeComponent(arena, "a/b?c#d%e"));
     try std.testing.expectEqualStrings("AZaz09-._~", try escapeComponent(arena, "AZaz09-._~"));
     try std.testing.expectEqualStrings("%C3%A9%20x%26y%3Dz", try escapeComponent(arena, "é x&y=z"));
+}
+
+test "a path segment that is empty, . or .. is refused, and any other text is escaped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "", ".", ".." }) |segment| {
+        try std.testing.expectError(error.UnsafePathSegment, pathSegment(arena, segment));
+    }
+    try std.testing.expectEqualStrings("...", try pathSegment(arena, "..."));
+    try std.testing.expectEqualStrings(".a", try pathSegment(arena, ".a"));
+    try std.testing.expectEqualStrings("a%2F..", try pathSegment(arena, "a/.."));
+}
+
+test "an id a reply gives for a path is refused when it is empty, . or .., and the problem names the field" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ ".", ".." }) |text| {
+        var problem: reply.Problem = .{};
+        try std.testing.expectError(error.BadReply, idField(arena, .{ .string = text }, "session.id", max_id_bytes, &problem));
+        try std.testing.expectEqualStrings("session.id is . or ..", try problem.describe(arena));
+    }
+    var empty: reply.Problem = .{};
+    try std.testing.expectError(error.BadReply, idField(arena, .{ .string = "" }, "session.id", max_id_bytes, &empty));
+    try std.testing.expectEqualStrings("session.id is empty", try empty.describe(arena));
+    var fine: reply.Problem = .{};
+    try std.testing.expectEqualStrings("sess_1", try idField(arena, .{ .string = "sess_1" }, "session.id", max_id_bytes, &fine));
 }
 
 test "describe names the step and the reason" {

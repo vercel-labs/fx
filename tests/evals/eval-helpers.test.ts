@@ -1,18 +1,32 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
+import { endPending, untilStopped } from "../e2e/fixtures/held-replies";
+import { runPaths } from "../e2e/mcp-rules-paths";
+import { startRemoteSetupFixture } from "../e2e/remote-setup-fixture";
+import { Profile } from "../e2e/shell-sessions";
 import {
   buildEvalArgs,
   buildEvalProcessEnv,
+  cleanupEvalHome,
+  cleanupIsolatedTestHome,
+  createEvalHome,
+  createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
   runEval,
+  runTeardown,
+  runTeardownSync,
   shouldLoadDotEnv,
 } from "./eval-helpers";
 
+const MAX_MACOS_OWNER_SOCKET_PATH = 103;
+
 function evalHomes(): Set<string> {
   return new Set(
-    readdirSync(tmpdir()).filter((name) => name.startsWith("fx-eval-home-")),
+    readdirSync("/tmp").filter((name) => name.startsWith("fx-eval-home-")),
   );
 }
 
@@ -90,6 +104,9 @@ describe("eval helpers", () => {
     "stops fx when the eval budget runs out and removes its home",
     async () => {
       let modelRequests = 0;
+      // Model requests are never answered; the stop below also ends the
+      // replies the gateway still holds.
+      const pending = new Set<() => void>();
       const gateway = Bun.serve({
         port: 0,
         idleTimeout: 0,
@@ -105,7 +122,7 @@ describe("eval helpers", () => {
           }
           if (req.method === "POST") {
             modelRequests += 1;
-            return new Promise<Response>(() => {});
+            return untilStopped(pending, new Promise<Response>(() => {}), "test ended");
           }
           return new Response("not found", { status: 404 });
         },
@@ -151,6 +168,7 @@ describe("eval helpers", () => {
           }
         }
         gateway.stop(true);
+        endPending(pending);
       }
     },
     15_000,
@@ -159,5 +177,147 @@ describe("eval helpers", () => {
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);
     expect(shouldLoadDotEnv({})).toBe(true);
+  });
+
+  test("createIsolatedTestHome and createEvalHome stay under /tmp within macOS's 103-byte owner socket limit", () => {
+    const previousTmpdir = process.env.TMPDIR;
+    const longTmp = mkdtempSync("/tmp/fx-eval-helpers-long-tmpdir-0123456789abcdef-");
+    process.env.TMPDIR = longTmp;
+    let isolatedHome: string | undefined;
+    let evalHome: string | undefined;
+    try {
+      const homesBefore = evalHomes();
+      isolatedHome = createIsolatedTestHome();
+      evalHome = createEvalHome();
+
+      expect(isolatedHome.startsWith("/tmp/fx-test-home-")).toBe(true);
+      expect(evalHome.startsWith("/tmp/fx-eval-home-")).toBe(true);
+      expect(evalHomes().has(basename(evalHome))).toBe(true);
+      expect(homesBefore.has(basename(evalHome))).toBe(false);
+
+      for (const home of [isolatedHome, evalHome]) {
+        const macSocketPath = join("/private/tmp", basename(home), ".fx", "run", "mcp-owner-v2.sock");
+        expect(macSocketPath.length).toBeLessThanOrEqual(MAX_MACOS_OWNER_SOCKET_PATH);
+      }
+    } finally {
+      if (isolatedHome) cleanupIsolatedTestHome(isolatedHome);
+      if (evalHome) cleanupEvalHome(evalHome);
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+      rmSync(longTmp, { recursive: true, force: true });
+    }
+  });
+
+  test("runPaths removes its /tmp root and stops started servers on a setup throw", async () => {
+    const prefix = "fx-mcp-rules-setup-throw-check-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const origServe = Bun.serve;
+    const ports: number[] = [];
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      if (typeof server.port === "number") ports.push(server.port);
+      return server;
+    }) as typeof Bun.serve;
+
+    try {
+      await expect(
+        runPaths({
+          mode: "full-access",
+          rules: {},
+          label: "setup-throw-check",
+          extraServers: ["locked"],
+          parentFirst: ["bogus:step"],
+        }),
+      ).rejects.toThrow("no built-in step bogus:step");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(ports.length).toBeGreaterThanOrEqual(2);
+    for (const port of ports) {
+      let open = false;
+      try {
+        const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        open = true;
+        socket.end();
+      } catch {}
+      expect(open).toBe(false);
+    }
+    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
+    expect(leaked).toEqual([]);
+  });
+
+  test("runTeardown and runTeardownSync run every step and never hide an earlier error", async () => {
+    const order: string[] = [];
+    await expect(
+      runTeardown([
+        ["first", () => { order.push("first"); throw new Error("teardown-1"); }],
+        ["second", () => { order.push("second"); throw new Error("teardown-2"); }],
+        ["third", () => { order.push("third"); }],
+      ]),
+    ).rejects.toThrow("teardown-1");
+    expect(order).toEqual(["first", "second", "third"]);
+
+    const syncOrder: string[] = [];
+    runTeardownSync(
+      [
+        ["first", () => { syncOrder.push("first"); throw new Error("suppressed-sync-err"); }],
+        ["second", () => { syncOrder.push("second"); }],
+      ],
+      true,
+    );
+    expect(syncOrder).toEqual(["first", "second"]);
+  });
+
+  test("fixture helpers remove temp roots and stop servers on a setup throw", async () => {
+    const origServe = Bun.serve;
+
+    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/fx-test-home-*
+    {
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = (() => {
+        throw new Error("forced-chat-completions-serve-fail");
+      }) as unknown as typeof Bun.serve;
+      try {
+        expect(() => createConfiguredProviderFixture()).toThrow("forced-chat-completions-serve-fail");
+      } finally {
+        (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+      }
+      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+    }
+
+    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/fx-test-home-*
+    {
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      expect(() => new Profile("bad/nested/label")).toThrow("ENOENT");
+      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+    }
+
+    // 3. startRemoteSetupFixture: throw after startFakeVercelApi closes server port and removes dir
+    {
+      const before = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("fx-remote-setup-")));
+      const ports: number[] = [];
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+        const server = origServe(...args);
+        if (typeof server.port === "number") ports.push(server.port);
+        return server;
+      }) as typeof Bun.serve;
+      try {
+        expect(() => startRemoteSetupFixture({ teams: [] })).toThrow();
+      } finally {
+        (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+      }
+      expect(ports.length).toBeGreaterThanOrEqual(1);
+      for (const port of ports) {
+        let open = false;
+        try {
+          const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+          open = true;
+          socket.end();
+        } catch {}
+        expect(open).toBe(false);
+      }
+      expect(readdirSync(tmpdir()).filter((n) => n.startsWith("fx-remote-setup-") && !before.has(n))).toEqual([]);
+    }
   });
 });

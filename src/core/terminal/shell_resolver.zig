@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -526,11 +527,26 @@ pub fn buildBootstrap(
     control_path: []const u8,
     nonce: []const u8,
     command_path: ?[]const u8,
+    identity: child_env.Identity,
 ) Allocator.Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(alloc);
 
-    try output.appendSlice(alloc, "set +x; export AI_AGENT=fx; ");
+    try output.appendSlice(alloc, "set +x; ");
+    // The shell's startup files run before this text, so each value here
+    // wins over one they set, and a value fx has none for is unset.
+    for (child_env.variables(identity)) |variable| {
+        if (variable.value) |value| {
+            try output.appendSlice(alloc, "export ");
+            try output.appendSlice(alloc, variable.name);
+            try output.append(alloc, '=');
+            try appendShellWord(&output, alloc, value);
+        } else {
+            try output.appendSlice(alloc, "unset ");
+            try output.appendSlice(alloc, variable.name);
+        }
+        try output.appendSlice(alloc, "; ");
+    }
     if (command_path) |path| {
         try output.appendSlice(alloc, "fx_terminal_command=$(< ");
         try appendShellWord(&output, alloc, path);
@@ -1035,12 +1051,45 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
+        .{},
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT=fx; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
+    );
+
+    const empty_session = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "" },
+    );
+    defer std.testing.allocator.free(empty_session);
+    try std.testing.expectEqualStrings(
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        empty_session,
+    );
+
+    const with_session = try buildBootstrap(
+        std.testing.allocator,
+        .zsh,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat'1", .agent = "reviewer/helper" },
+    );
+    defer std.testing.allocator.free(with_session);
+    try std.testing.expectEqualStrings(
+        "set +x; export AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        with_session,
     );
 
     const command = try buildBootstrap(
@@ -1050,6 +1099,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{},
     );
     defer std.testing.allocator.free(command);
     try std.testing.expect(
@@ -1069,6 +1119,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{},
     );
     defer std.testing.allocator.free(bash_command);
     try std.testing.expect(
@@ -1095,6 +1146,7 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{ .session_id = "child-session-1" },
     );
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");

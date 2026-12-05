@@ -123,6 +123,7 @@ class ArtifactSpec:
     optimize: str = "ReleaseSafe"
     update_channel: str = "stable"
     selector: str = "fx"
+    test_filters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Platform modules import this one, so load the registry here.
@@ -140,6 +141,11 @@ class ArtifactSpec:
             )
         if self.selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {self.selector}")
+        if self.test_filters:
+            if self.selector != "unit_tests":
+                raise PgsoError("test filters apply only to unit_tests")
+            if any(not item.strip() for item in self.test_filters):
+                raise PgsoError("test filters must not be empty")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -366,6 +372,7 @@ def zig_build_argv(
             f"-Dtarget={spec.target}",
             f"-Doptimize={spec.optimize}",
             f"-Dupdate-channel={spec.update_channel}",
+            *(f"-Dtest-filter={item}" for item in spec.test_filters),
             "--prefix",
             str(prefix),
             "--cache-dir",
@@ -667,8 +674,8 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
     mostly empty writable globals to zero-fill, read error names through one
-    function over a compact table, and for `fx` lower cold constant-length
-    memory intrinsics to `nobuiltin` libc calls."""
+    function over a compact table, and for `fx` and `unit_tests` lower cold
+    constant-length memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -738,7 +745,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     zero_filled.unlink()
     cleanup_input = compacted
-    if paths.selector == "fx":
+    if paths.selector in ("fx", "unit_tests"):
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )

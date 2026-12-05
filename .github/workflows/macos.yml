@@ -101,7 +101,7 @@ jobs:
           version: "0.17.1"
           use-cache: false
 
-      # Both E2E shards run this binary on other runners, so build for the
+      # The E2E shards run this binary on other runners, so build for the
       # baseline CPU rather than the build runner's.
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
@@ -123,14 +123,21 @@ jobs:
     if: needs.detect.outputs.needed == 'true'
     runs-on: macos-15
     timeout-minutes: 60
+    # Each shard must fit its time limit even when one of its files, or one
+    # part of a split file, fails and runs a second time;
+    # tests/e2e/ci-shards.test.ts checks this from the weights in
+    # tests/e2e/macos-shard-weights.json.
     strategy:
       fail-fast: false
       matrix:
         shard:
           - index: 0
-            label: "1/2"
+            label: "1/3"
           - index: 1
-            label: "2/2"
+            label: "2/3"
+          - index: 2
+            label: "3/3"
+            native_sdk: true
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -174,20 +181,21 @@ jobs:
         working-directory: tests/e2e
 
       # The fake Vercel API runs the sandbox scripts with GNU find, GNU coreutils and bash 4.4, as the Linux sandbox has them.
-      # The shard weights decide which shard runs runner.test.ts and sandbox-provider.test.ts, so both shards install them.
+      # The shard weights decide which shard runs runner.test.ts and sandbox-provider.test.ts, so every shard installs them.
       - name: Install the GNU tools the runner E2E files need
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install --quiet bash coreutils findutils
 
       # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
+      # The shard count is the matrix's size, so it cannot disagree with the shards that run.
       - name: Run this shard of the macOS platform E2E files
         working-directory: tests/e2e
         shell: bash
         env:
           FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
         run: |
-          bun ci-shards.ts --shard-count 2 --shard-index "$SHARD_INDEX" \
+          bun ci-shards.ts --shard-count "${{ strategy.job-total }}" --shard-index "$SHARD_INDEX" \
             --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
           files=()
           while IFS= read -r test_file; do
@@ -210,16 +218,18 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      # The addon takes about 5 minutes, so it runs on the shard whose matrix
+      # entry sets native_sdk, which ci-shards.test.ts counts in its budget.
       - name: Setup Node
-        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.index == 0
+        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.native_sdk
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
       - name: Build and load the native SDK addon
-        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.index == 0
+        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.native_sdk
         run: |
-          zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe
+          zig build libfx-napi -Dnapi-surface=core
           npm run --prefix sdk test:node-napi
 
   # Real fx processes take the MCP credential store's lock on the macOS

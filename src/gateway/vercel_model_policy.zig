@@ -221,20 +221,21 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
 
 test "every OpenAI and Anthropic model is theirs, at any version and in any form a route names it" {
     for ([_][]const u8{
-        "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5",  "anthropic/claude-sonnet-4.5", "anthropic/claude-3-haiku",
-        "openai/gpt-6.2-sol",         "openai/gpt-6.1-astra",       "openai/gpt-5.4-mini",         "openai/gpt-oss-120b",
-        "openai/o3",                  "openai/text-embedding-3",    "claude-opus-4-6",             "claude-3-7-sonnet-20250219",
-        "Claude-Opus-4-6",            "gpt-6.1-sol",                "gpt-5.3-codex",               "chatgpt-4o-latest",
-        "codex-mini-latest",          "o1",                         "o3-mini",                     "o4-mini",
-        "anthropic.claude-opus-4-6",  "us.anthropic.claude-sonnet", "bedrock/anthropic.claude-3",  "vertex/claude-opus-4@20260115",
-        "openrouter/openai/gpt-6",    "azure/gpt-6.1-sol",
+        "anthropic/claude-fable-5.2",   "anthropic/claude-opus-5.5",     "anthropic/claude-sonnet-4.5", "anthropic/claude-3-haiku",
+        "openai/gpt-6.2-sol",           "openai/gpt-6.2-astra",          "openai/gpt-5.4-mini",         "openai/gpt-oss-120b",
+        "openai/o3",                    "openai/text-embedding-3-small", "claude-opus-4-6",             "claude-3-7-sonnet-20250219",
+        "Claude-Opus-4-6",              "gpt-6.1-sol",                   "gpt-5.3-codex",               "chatgpt-4o-latest",
+        "codex-mini-latest",            "o1",                            "o3-mini",                     "o4-mini",
+        "anthropic.claude-opus-4-6",    "us.anthropic.claude-sonnet",    "bedrock/anthropic.claude-3",  "vertex/claude-opus-4@20260115",
+        "openrouter/openai/gpt-6-luna", "azure/gpt-6.1-sol",
     }) |model| {
         try std.testing.expect(fromOpenAIOrAnthropic(model));
     }
+    // xai/test-model and meta/test-model are test names, not models.
     for ([_][]const u8{
-        "google/gemini-3-pro", "gemini-4-hydrogen", "xai/grok-5",        "grok-4.20",    "deepseek/deepseek-r1", "moonshotai/kimi-k2",
-        "zai/glm-5.3",         "local-model",       "mistral/codestral", "oxygen-1",     "o",                    "",
-        "claud",               "gpt",               "fixture/model",     "meta/llama-5",
+        "google/gemini-3-flash", "gemini-4-hydrogen", "xai/test-model",    "grok-4.20",       "deepseek/deepseek-r1", "moonshotai/kimi-k2",
+        "zai/glm-5.3",           "local-model",       "mistral/codestral", "oxygen-1",        "o",                    "",
+        "claud",                 "gpt",               "fixture/model",     "meta/test-model",
     }) |model| {
         try std.testing.expect(!fromOpenAIOrAnthropic(model));
     }
@@ -505,25 +506,14 @@ pub fn contextWindowSize(model: []const u8) ?u32 {
     }
     if (std.mem.startsWith(u8, model, "openai/")) {
         if (ascii_case.hasMajorVersionAtLeast(model, "gpt-", 5)) return 256_000;
-        if (containsIgnoreCase(model, "o3") or
-            containsIgnoreCase(model, "o4") or
-            containsIgnoreCase(model, "o1")) return 200_000;
+        if (ascii_case.hasWordIgnoreCase(model, "o3") or
+            ascii_case.hasWordIgnoreCase(model, "o4") or
+            ascii_case.hasWordIgnoreCase(model, "o1")) return 200_000;
         return 128_000;
     }
     if (std.mem.startsWith(u8, model, "xai/")) return 131_072;
     if (std.mem.startsWith(u8, model, "google/")) return 1_000_000;
     return null;
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    const last_start = haystack.len - needle.len;
-    var index: usize = 0;
-    while (index <= last_start) : (index += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[index .. index + needle.len], needle)) return true;
-    }
-    return false;
 }
 
 test "Vercel fallback policy owns vendor model heuristics" {
@@ -533,6 +523,13 @@ test "Vercel fallback policy owns vendor model heuristics" {
     try std.testing.expect(!capabilitiesForModel("moonshotai/kimi-k3-fast").supports_fast_mode);
     try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-opus-4.8"));
     try std.testing.expectEqual(@as(?bool, true), capabilitiesForModel("xai/grok-4").parallel_tool_calls);
+}
+
+test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word of the id" {
+    try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize("openai/o3"));
+    try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize("openai/o4-mini"));
+    // A test name with o3 inside a word.
+    try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/test-photo3d"));
 }
 
 test "fallback context window covers every GPT major from 5" {

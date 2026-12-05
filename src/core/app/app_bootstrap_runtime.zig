@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
 const startup_state = @import("../config/startup_state.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const app_instances_runtime = @import("app_instances_runtime.zig");
@@ -37,6 +38,9 @@ const ui_render = @import("../../ui/render.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
+const app_theme_runtime = @import("app_theme_runtime.zig");
+const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -597,22 +601,16 @@ pub fn Runtime(comptime App: type) type {
                     app.personal_shortcuts.map.clear();
                 }
             }
-            agent.worker.agent_turn_settings.max_tool_result_bytes = startup.max_tool_result_bytes;
-            agent.worker.agent_turn_settings.auto_compact_percent = startup.auto_compact_percent;
             if (comptime @hasField(App, "context_limits")) app.context_limits = startup.context_limits;
             if (comptime @hasField(App, "tool_placement")) {
                 app.tool_placement = startup.tool_placement;
                 app.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, &.{});
             }
-            agent.worker.agent_turn_settings.first_call_tool_choice = startup.first_call_tool_choice;
-            agent.worker.agent_turn_settings.fast_mode = startup.fast_mode;
-            agent.worker.agent_turn_settings.ultrafast_mode = startup.ultrafast_mode;
-            agent.worker.agent_turn_settings.effort = startup.effort;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.workspace_capture = startup.workspace_capture;
             }
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            try agent.worker.setProviderRouting(std.heap.c_allocator, startup.provider_order, startup.provider_strict);
+            agent.worker.adoptTurnSettings(std.heap.c_allocator, try worker_runtime.AgentTurnSettings.fromStartup(&startup).clone(std.heap.c_allocator));
             app.context_enabled = startup.context_enabled;
             if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
@@ -631,8 +629,12 @@ pub fn Runtime(comptime App: type) type {
                 try app.instances.seed.captureAgent(app.alloc, agent, permission_mode);
                 if (launch_overrides.effort_from_profile) app.instances.seed.agent_effort = persisted_effort;
             }
-            if (comptime @hasField(App, "review_model")) app.review_model = startup.takeReviewModel();
-            if (comptime @hasField(App, "theme_source")) app.theme_source = startup.takeThemeSource();
+            if (comptime @hasField(App, "theme_source")) {
+                app.theme_source = startup.takeThemeSource();
+                // The file watch starts from the files startup read, so an
+                // edit made before its first check still applies.
+                if (comptime @hasField(App, "theme_sync")) app.theme_sync.noteShownFiles(&app.theme_source);
+            }
             app.shell.setCommandOutputRenderPolicy(
                 app_render_runtime.Runtime(App).shellStyles(),
             );
@@ -731,6 +733,9 @@ pub fn Runtime(comptime App: type) type {
                     .body = recording_body,
                     .visibility = if (recording.active.show_inline_notice) .compact_and_full else .full_only,
                 }, true);
+            }
+            if (startup.theme_notice) |body| {
+                try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
             }
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);
@@ -841,6 +846,7 @@ const TestCapture = struct {
     emit_skill_diagnostic: bool = false,
     emit_config_diagnostics: bool = false,
     startup_with_credential: bool = true,
+    startup_theme: ?[]const u8 = null,
     initial_model_source: config_runtime.ModelSource = .process_override,
     onboarding_skipped: bool = true,
     early_notice_palette_initialized: bool = false,
@@ -917,6 +923,8 @@ const TestApp = struct {
     transcript_recorded: bool = false,
     begin_fresh_called: bool = false,
     deinit_calls: usize = 0,
+    theme_source: themes.Source = .{},
+    theme_sync: app_theme_runtime.State = .{},
 
     fn init(alloc: Allocator) TestApp {
         return .{ .alloc = alloc };
@@ -942,6 +950,7 @@ const TestApp = struct {
         self.terminal_input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
+        self.theme_source.deinit(self.alloc);
     }
 
     fn writeTranscript(self: *TestApp, text: []const u8, record: bool) !void {
@@ -1039,6 +1048,8 @@ fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
     state.first_call_tool_choice = .none;
     state.workspace_root = try alloc.dupe(u8, "/workspace");
     errdefer alloc.free(state.workspace_root);
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    errdefer alloc.free(state.review_model);
     if (active_capture.?.startup_with_credential) {
         const credential_token = try alloc.dupe(u8, "api-key");
         errdefer alloc.free(credential_token);
@@ -1074,6 +1085,13 @@ fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
         diagnostics[0] = .{ .layer = .user, .cause = .malformed_settings };
         diagnostics[1] = .{ .layer = .project, .cause = .settings_too_large };
         state.config_diagnostics = diagnostics;
+    }
+    // Startup showing a theme from its file.
+    if (active_capture.?.startup_theme) |name| {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        _ = try state.theme_source.resolve(alloc, scratch.allocator(), name, false, .{});
+        shared_theme.setSource(name, .none);
     }
     return state;
 }
@@ -1380,6 +1398,9 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expect(app.agent().worker.agent_turn_settings.fast_mode);
     try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().worker.agent_turn_settings.effort);
+    // The worker keeps its own copy of startup's review model, which the
+    // reviewer of each of its turns reads.
+    try std.testing.expectEqualStrings("openai/test-review-model", app.agent().worker.agent_turn_settings.review_model);
     try std.testing.expect(!app.context_enabled);
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(!app.auto_upgrade_enabled);
@@ -1391,6 +1412,36 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expect(app.transcript_recorded);
     try std.testing.expect(app.shell.render_requests.hasReason(.first_frame));
     try std.testing.expect(app.begin_fresh_called);
+}
+
+test "app_bootstrap_runtime watches the startup theme's files from what startup read" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/mytheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00FF00\"}}" });
+    const home = try shared_io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    shared_io.setEnvironMap(&env);
+    defer shared_io.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    var capture = TestCapture.init(alloc);
+    capture.startup_theme = "mytheme";
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+    try runBootstrapForTest(&app, &capture);
+
+    // The watch holds the stamp startup read, so an edit to mytheme.json
+    // before the loop's first check differs from it and applies.
+    const stamp = app.theme_source.filesStamp("mytheme");
+    try std.testing.expect(stamp != null);
+    try std.testing.expectEqualStrings("mytheme", app.theme_sync.files_for_buf[0..app.theme_sync.files_for_len]);
+    try std.testing.expectEqual(stamp, app.theme_sync.files_stamp);
 }
 
 test "app_bootstrap_runtime opens onboarding before first frame without a credential" {
