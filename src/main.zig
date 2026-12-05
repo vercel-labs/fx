@@ -4989,11 +4989,13 @@ test "fx hook test uses early threaded io, and the other hook verbs do not" {
 
 test "every alias of an early threaded io command uses early threaded io" {
     const alloc = std.testing.allocator;
-    for (builtin_commands.top_level_specs) |spec| {
-        const token = try alloc.dupeSentinel(u8, spec.token, 0);
+    const registry = builtin_commands.top_level_registry;
+    for (registry.specs) |spec| {
+        const token = try alloc.dupeSentinel(u8, spec.token.slice(registry.blob), 0);
         defer alloc.free(token);
         if (!needsEarlyThreadedIo(&.{token})) continue;
-        for (spec.aliases) |alias| {
+        var aliases: command_specs.PackedWordIter = .{ .bytes = spec.aliases.slice(registry.blob) };
+        while (aliases.next()) |alias| {
             const alias_arg = try alloc.dupeSentinel(u8, alias, 0);
             defer alloc.free(alias_arg);
             try std.testing.expect(needsEarlyThreadedIo(&.{alias_arg}));

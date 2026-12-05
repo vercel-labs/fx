@@ -251,18 +251,18 @@ const add_options = builtin_commands.mcp_add_options;
 const login_options = builtin_commands.mcp_login_options;
 const approve_options = builtin_commands.mcp_approve_options;
 
-const VerbFlags = struct { docs: []const OptionDoc, ids: []const Flag };
+const VerbFlags = struct { docs: command_specs.PackedOptionList, ids: []const Flag };
 
-fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
+fn verbFlagsFor(comptime docs: command_specs.PackedOptionList) VerbFlags {
     const ids = comptime ids: {
-        var ids: [docs.len]Flag = undefined;
-        for (docs, &ids) |doc, *id| {
+        var ids: [docs.items.len]Flag = undefined;
+        for (0..docs.items.len) |i| {
             // `--no-browser` is `.no_browser`.
-            const name = cli_flags.flagName(doc)[2..];
+            const name = cli_flags.flagName(docs.flag(i))[2..];
             var field: [name.len]u8 = undefined;
             for (name, &field) |c, *f| f.* = if (c == '-') '_' else c;
             const final = field;
-            id.* = @field(Flag, &final);
+            ids[i] = @field(Flag, &final);
         }
         break :ids ids;
     };
@@ -272,13 +272,13 @@ fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
 /// The flags `verb` takes on `surface`: `--json` only on the CLI.
 fn verbFlags(verb: Verb, surface: Surface) VerbFlags {
     return switch (verb) {
-        .list => if (surface == .cli) verbFlagsFor(&list_cli_options) else verbFlagsFor(&list_shell_options),
-        .show => if (surface == .cli) verbFlagsFor(&show_cli_options) else verbFlagsFor(&.{}),
-        .add => verbFlagsFor(&add_options),
-        .remove => verbFlagsFor(&scope_options),
-        .login => verbFlagsFor(&login_options),
-        .approve => verbFlagsFor(&approve_options),
-        .logout, .reject, .call => verbFlagsFor(&.{}),
+        .list => if (surface == .cli) verbFlagsFor(list_cli_options) else verbFlagsFor(list_shell_options),
+        .show => if (surface == .cli) verbFlagsFor(show_cli_options) else verbFlagsFor(.empty),
+        .add => verbFlagsFor(add_options),
+        .remove => verbFlagsFor(scope_options),
+        .login => verbFlagsFor(login_options),
+        .approve => verbFlagsFor(approve_options),
+        .logout, .reject, .call => verbFlagsFor(.empty),
     };
 }
 

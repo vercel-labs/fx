@@ -6,7 +6,7 @@
 const std = @import("std");
 const cli_flags = @import("../../cli/cli_flags.zig");
 const flags = @import("../flags.zig");
-const OptionDoc = @import("../../slash_commands/command_specs.zig").OptionDoc;
+const command_specs = @import("../../slash_commands/command_specs.zig");
 const io_mod = @import("../../shared/io.zig");
 const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
@@ -46,21 +46,21 @@ pub const Parsed = union(enum) {
 };
 
 /// The options of a profile's network arguments (I2), read through `cli_flags`.
-const network_options = [_]OptionDoc{
+const network_options = command_specs.packOptions(&.{
     .{ .flag = "--network <mode>", .description = "deny-all, the default, or allow-all" },
     .{ .flag = "--allow-domain <domain>", .description = "a domain the sandbox may reach; repeat for each" },
-};
+});
 
 const NetworkFlag = enum { network, allow_domain };
 
-const network_ids = cli_flags.idTable(NetworkFlag, &network_options);
+const network_ids = cli_flags.idTable(NetworkFlag, network_options);
 
 /// I2: the network arguments of a profile. Nothing given means deny-all. `--allow-domain` may repeat,
 /// and it does not mix with `--network`. A word that is not one of these is the unknown argument
 /// (N27), reported as the user wrote it.
 pub fn parseNetwork(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
     const words = try flags.sentinelWords(arena, args);
-    var parser = cli_flags.Parser.init(&network_options, words);
+    var parser = cli_flags.Parser.init(network_options, words);
     var mode: ?Network = null;
     var domains: std.ArrayList([]const u8) = .empty;
     while (true) {
@@ -74,7 +74,7 @@ pub fn parseNetwork(arena: Allocator, args: []const []const u8) Allocator.Error!
             },
             .option => |match| {
                 const flag = network_ids[match.index].?;
-                const name = cli_flags.flagName(network_options[match.index]);
+                const name = cli_flags.flagName(network_options.flag(match.index));
                 // `--flag=value` is not the form the profile takes, so the whole word is unknown.
                 if (parser.index - before == 1) return .{ .unknown_argument = args[before] };
                 const text = match.value.?;
