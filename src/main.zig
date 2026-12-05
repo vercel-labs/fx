@@ -39,6 +39,7 @@ const js_host_clipboard = @import("core/hosts/js_host_clipboard.zig");
 const credentials = @import("core/auth/credentials.zig");
 const secret = @import("core/auth/secret.zig");
 const model_cache_runtime = @import("core/app/model_cache_runtime.zig");
+const launch_effort_runtime = @import("core/app/launch_effort_runtime.zig");
 const personal_shortcut_runtime = @import("core/app/personal_shortcut_runtime.zig");
 const usage = @import("usage/usage.zig");
 const usage_host = @import("core/app/usage_host.zig");
@@ -2897,6 +2898,15 @@ const App = struct {
 
     pub fn isModelCacheFailed(self: *App) bool {
         return self.model_cache.isFailed();
+    }
+
+    pub fn isModelCacheReady(self: *App) bool {
+        return self.model_cache.isReady();
+    }
+
+    /// Checks the launch `--effort` before `agent`'s first prompt goes out.
+    pub fn checkLaunchEffort(self: *App, agent: *agents.Agent) !launch_effort_runtime.Outcome {
+        return launch_effort_runtime.Runtime(App).beforePrompt(self, agent, provider_runtime.modelOf(self, agent));
     }
 
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
