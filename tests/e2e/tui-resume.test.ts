@@ -17770,3 +17770,75 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 4,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "steering typed while a resumed turn resolves its model goes out at once, in place of the request that waited for credits",
+  async () => {
+    const fixture = resumeFixture("fx-resume-steer-before-first-request-");
+    const model = "test/cap-model";
+    const steering = "STEER_WHILE_RESOLVING_4471";
+    let holdModels = false;
+    let modelsHeld = false;
+    let releaseModels: () => void = () => {};
+    let payments = 0;
+    const steeredBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(steering)) {
+        steeredBodies.push(body);
+        return fakeGatewayFinalText("STEERED_REPLY_4471");
+      }
+      if (body.includes("Pay me.")) {
+        payments += 1;
+        return outOfCredits();
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) {
+          modelsHeld = true;
+          await new Promise<void>((resolve) => (releaseModels = resolve));
+        }
+        return [{ id: model, type: "language", tags: ["tool-use", "reasoning"] }];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      await active.sendText("Pay me.");
+      await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
+      await endFx(active, "SIGKILL");
+
+      // The resumed request would ask again before it resends. Its turn
+      // resolves the model's capabilities first, and the catalog is held, so
+      // the steering comes before that request.
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "-c --effort high", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,worker",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(() => modelsHeld && trace().includes("event=prompt_start"), "the resumed turn waiting for the catalog");
+      await active.sendText(steering);
+      await waitForCondition(() => trace().includes("event=prompt_steering_consumed"), "the steering taken before the first request");
+      holdModels = false;
+      releaseModels();
+
+      // The steering took the earlier request's place, so fx neither asks
+      // about credits again nor sends that request: one new request carries
+      // the steering.
+      await active.waitForText("STEERED_REPLY_4471", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      expect(payments).toBe(1);
+      expect(steeredBodies).toHaveLength(1);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
