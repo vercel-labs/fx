@@ -1957,6 +1957,31 @@ test "a call's start and a streamed row keep their unmasked target for the leade
     try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
 }
 
+// A subagent call's streamed row keeps the name it already shows when the
+// arguments so far do not hold it. That name is the tracked call's own, and
+// recording the row replaces it, so the row's facts must not read it after.
+test "a streamed subagent row that keeps its name names it after the call's record changes" {
+    const alloc = std.testing.allocator;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const metadata = ProvisionalToolStatuses.preflight(hooks.tool_registry, "subagent").?.eligible;
+    try statuses.publish(&hooks, alloc, 5, "agent", "subagent", metadata.activity_kind, metadata.action_label, null, "{\"action\":\"message\",\"agent\":\"reviewer\",");
+    try statuses.publish(&hooks, alloc, 5, "agent", "subagent", metadata.activity_kind, metadata.action_label, null, "{\"action\":\"message\",\"message\":\"go\"}");
+    var named: usize = 0;
+    for (capture.events.items) |event| switch (event) {
+        .provisional => |provisional| {
+            try std.testing.expectEqualStrings("reviewer", provisional.target orelse "");
+            try std.testing.expectEqualStrings("reviewer", provisional.local_target orelse "");
+            named += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), named);
+}
+
 // A streamed row can name the provider's label, which is argument text, so
 // every client gets it masked and the leader gets it as the call has it. A
 // toolbox run that the row shows as the tool it runs names the tool the model
