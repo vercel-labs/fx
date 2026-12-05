@@ -8452,12 +8452,14 @@ describe("acp: model-independent", () => {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await startNoticeSession(client, root.workspace, {});
 
+        // Each notice is its own paragraph, one blank line from the reply
+        // around it, for a client that joins every message into one text.
         const nudged = await noticeTurn(client, "Answer after an empty reply.");
         expect(nudged.notices).toEqual([]);
         expect(nudged.messages.map((message) => message.text)).toEqual([
           "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
           "\n",
-          "ACP plain reply",
+          "\nACP plain reply",
         ]);
 
         const cut = await noticeTurn(client, "Answer past the output limit.");
@@ -8465,9 +8467,9 @@ describe("acp: model-independent", () => {
         expect(cut.messages.map((message) => message.text)).toEqual([
           "ACP plain length reply",
           "\n",
-          "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
+          "\nThe reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
           "\n",
-          "ACP plain continued reply",
+          "\nACP plain continued reply",
         ]);
 
         expect(gateway.requests).toHaveLength(4);

@@ -321,14 +321,15 @@ try {
     }, events);
   }
 
-  // Unconfirmed serving appends a warning to the streamed text.
+  // Unconfirmed serving appends a warning to the streamed text, as a
+  // paragraph of its own.
   {
     const gateway = mockGateway(null);
     await withAgent(gateway, { model: supportedModel, ultrafast: true }, async (agent) => {
       await runPrompt(
         agent,
         "say ok",
-        "okUltrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n",
+        "ok\n\nUltrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n",
       );
       assert.equal(gateway.state.chatBodies.length, 1);
       assertUltrafastRoute(gateway.state.chatBodies[0]);
