@@ -7279,16 +7279,13 @@ fn writeInitializeAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Req
     // Only a socket connection has leader info, and a socket exists only where `follow_supported` holds.
     if (comptime follow_supported) {
         if (state.leader_info) |info| {
-            const ids = info.sessions.copy_ids(info.sessions.context, arena.allocator()) catch {
+            capabilities.leader = (try leader_start.leaderMeta(arena.allocator(), info)) orelse {
                 debug_trace.logf("acp", "event=leader_sessions_unlisted", .{});
                 return state.writer.writeError(alloc, id, .{
                     .code = ErrorCode.internal_error,
                     .message = "Could not list the sessions this process leads",
                 });
             };
-            const view = try arena.allocator().alloc([]const u8, ids.len);
-            for (ids, view) |listed, *slot| slot.* = listed;
-            capabilities.leader = .{ .pid = info.pid, .sessions = view };
         }
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
