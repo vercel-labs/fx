@@ -1949,6 +1949,7 @@ fn memberTakes(member: *const Member, need: Need) bool {
         .prompt_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(member, chunk.sender),
         .steer_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and
             member.sendsSteerInput() == chunk.steer_input,
+        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
         .except_sender => |sender| !connection.sameConnection(member.connection_id, sender),
     };
 }
@@ -4075,7 +4076,7 @@ fn publishLegacyUrlCompletion(member: *Member, id: []u8) void {
     var params: std.Io.Writer.Allocating = .init(member.alloc);
     defer params.deinit();
     params.writer.writeAll("{\"elicitationId\":") catch return;
-    std.json.Stringify.value(id, .{}, &params.writer) catch return;
+    jsonrpc.writeJsonStr(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
     member.legacy_url_mutex.lockUncancelable(io_mod.getIo());
     defer member.legacy_url_mutex.unlock(io_mod.getIo());
@@ -6130,7 +6131,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             permission_mode,
             &active.usage,
             input_id,
-        ) catch |err| .{
+        ) catch |err| if (err == error.Cancelled) .{ .stop_reason = .cancelled } else .{
             .rpc_error = .{
                 .code = ErrorCode.internal_error,
                 // A storage fault is named (D29); the wasm host keeps the error name.
@@ -7750,7 +7751,7 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// tools. Every build sends hooks, tool call identities, permission modes,
 /// model recovery, and turn events to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {

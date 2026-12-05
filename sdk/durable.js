@@ -1576,13 +1576,19 @@ function createWorldBackend(world, durability) {
 // out at once when no write is in flight; lines pushed during one go
 // together in the next. Each carries the worker's lease epoch, so a reader
 // can tell a replaced worker's late lines from its successor's.
-function uiWriter(log, onError, epoch) {
+// `onEnded` hears the message id of each `turn_end` line once its write
+// returns, and never for a write that failed. Every such line is pushed after
+// the turn's end is in the log, so it never says more than the log does.
+function uiWriter(log, onError, epoch, onEnded = null) {
   let queued = [];
+  let ended = [];
   let writing = null;
   const send = () => {
     const lines = queued;
+    const ends = ended;
     queued = [];
-    writing = log.ui.write(lines).catch(onError).then(() => {
+    ended = [];
+    writing = log.ui.write(lines).then(() => { for (const messageId of ends) onEnded?.(messageId); }, onError).then(() => {
       writing = null;
       if (queued.length > 0) send();
     });
@@ -1590,6 +1596,7 @@ function uiWriter(log, onError, epoch) {
   return {
     push(event) {
       queued.push(JSON.stringify(epoch === undefined ? event : { ...event, epoch }));
+      if (event.type === "turn_end") ended.push(event.messageId);
       if (!writing) send();
     },
     // Waits until every line pushed so far is written.
@@ -1779,6 +1786,10 @@ const durableInternals = Symbol.for("libfx.durableInternals");
 
 // The longest bound a hand-off takes: setTimeout runs a longer delay at once.
 const maxHandOffMs = 2 ** 31 - 1;
+// The bound a hand-off gets by default: half the 500 ms a Vercel function gets
+// after SIGTERM, so the cut-off's writes fit in the rest. A close waits this long
+// for its turns to end or for another process to take them, then cuts them off.
+export const defaultHandOffMs = 250;
 
 // Returns `within`, a hand-off's bound, or throws a TypeError that names it
 // as `name`. Undefined means no bound.
@@ -2126,7 +2137,7 @@ class SessionWorker {
       if (state.lastLease?.holder !== this.holder) return "fenced";
       cut = state.cut;
     }
-    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch);
+    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch, (messageId) => agent.noteTurnEnded(this.sessionId, messageId));
     // When the lease runs out, as this worker last renewed it.
     let leaseExpiresAt = lease.expiresAt;
     // An image read that threw while the engine opened.
@@ -2636,6 +2647,12 @@ async function uiRankerAt(log, count) {
   return shows;
 }
 
+// Whether the log shows the turn of `messageId` still to end: waiting to run, or running.
+function turnOpenIn(state, messageId) {
+  const waiting = state.inputKeys.has(`prompt:${messageId}`) && !state.consumed.has(messageId);
+  return (state.openTurn?.id === messageId && !state.failed.has(messageId)) || waiting;
+}
+
 // What a retried `messageId` finds in its session: its turn still waiting or
 // running (`follow`), no trace of it (`fresh`), a turn it already ran,
 // settled from that turn's end on the stream before `from` or from the
@@ -2643,8 +2660,7 @@ async function uiRankerAt(log, count) {
 // neither shows how. Once this call has `sent` the message, a recorded
 // failure may be this send's own run, so it is not called a repeat.
 async function retryOutcome(log, state, messageId, from, { sent }) {
-  const waiting = state.inputKeys.has(`prompt:${messageId}`) && !state.consumed.has(messageId);
-  if ((state.openTurn?.id === messageId && !state.failed.has(messageId)) || waiting) return { follow: true };
+  if (turnOpenIn(state, messageId)) return { follow: true };
   if (!state.consumed.has(messageId)) return { fresh: true };
   const ended = await turnEndIn(log, messageId, from);
   if (ended) return { settled: { ...ended, repeated: true } };
@@ -2693,7 +2709,16 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
-function turnView({ messageId, resumeRequest = null, start }) {
+// Its `viewSettled` method gives the outcome without following the stream.
+// For close: `viewNoteEnded` marks a turn this process ended, `viewMayBeOpen`
+// says whether the view may still wait for its turn without reading anything,
+// and `viewOpenInLog` says it from the log, never the stream.
+const viewSettled = Symbol("libfx.viewSettled");
+const viewNoteEnded = Symbol("libfx.viewNoteEnded");
+const viewMayBeOpen = Symbol("libfx.viewMayBeOpen");
+const viewOpenInLog = Symbol("libfx.viewOpenInLog");
+
+function turnView({ messageId, resumeRequest = null, start, sessionOf = () => null }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
   const events = [];
@@ -2715,7 +2740,12 @@ function turnView({ messageId, resumeRequest = null, start }) {
     wake();
   };
   const started = start();
-  void started.catch(() => {});
+  // What the start gave, once it has: the log and where the view reads from, or the turn's end.
+  // A start that failed stored no turn, and its view's readers get the error.
+  let opened = null;
+  void started.then((value) => { opened = value; }, () => { opened = { failed: true }; });
+  // This process wrote the turn's end, after the log held it.
+  let endedHere = false;
   let following = false;
   const follow = () => {
     if (following) return;
@@ -2806,6 +2836,22 @@ function turnView({ messageId, resumeRequest = null, start }) {
   }
   return {
     get messageId() { return id; },
+    // Settles the view as cancelled here: the turn stays in the log for a later open.
+    cutOff() { finish({ messageId, stopReason: "cancelled", usage: {} }); },
+    [viewSettled]() { return result; },
+    [viewNoteEnded](sessionId, endedId) {
+      if (id !== null && id === endedId && sessionOf() === sessionId) endedHere = true;
+    },
+    [viewMayBeOpen]() { return !done && !endedHere; },
+    // A view whose start has not ended counts as open: its prompt may still be on its way into the log.
+    async [viewOpenInLog]() {
+      if (done || endedHere) return false;
+      if (!opened) return true;
+      if (opened.settled || opened.failed) return false;
+      const state = foldSessionLog(await opened.log.read());
+      // A resume names its turn only on the stream: it is the session's open turn.
+      return id === null ? state.openTurn !== null : turnOpenIn(state, id);
+    },
     get result() {
       follow();
       return result;
@@ -2900,6 +2946,36 @@ function turnView({ messageId, resumeRequest = null, start }) {
  * does, so that agents created without a durability share a store. `name` is
  * the factory's name in errors, and `label` the agent's.
  */
+// The views in `list` whose turn the log still shows to end, from one read of the log for each view
+// that may still wait for its turn. A log that cannot be read counts as open.
+async function openInLog(list) {
+  const open = await Promise.all(list.map((view) => view[viewOpenInLog]().catch(() => true)));
+  return list.filter((_view, index) => open[index]);
+}
+
+// Waits until the given work has ended and no view waits for its turn, here or in another process
+// (DurableClose.tla Drained: the turn ended in the log), or until `ms` have passed, and returns the
+// views that may still wait. It reads the log once, at the start, and never the session stream, so a view
+// nobody reads holds no read open. A turn this process ends later leaves the list without a read; the
+// list is looked at again each time the work ends or a view someone reads settles.
+async function waitForActive(active, views, ms) {
+  let expired = false;
+  let timer;
+  const budget = new Promise((done) => { timer = setTimeout(() => { expired = true; done(); }, ms); });
+  try {
+    let open = await openInLog([...views].filter((view) => view[viewMayBeOpen]()));
+    for (;;) {
+      open = open.filter((view) => view[viewMayBeOpen]());
+      if (active.size === 0 && open.length === 0) return [];
+      if (expired) return open;
+      const work = active.size > 0 ? Promise.allSettled([...active]) : budget;
+      await Promise.race([work, ...open.map((view) => view[viewSettled]().catch(() => {})), budget]);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createDurableAgentFactory({ harness, defaultDurability, defaultShared = false, name = "createAgent", label = "agent" }) {
   return function createDurableAgent(options = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options)) {
@@ -2927,6 +3003,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         active.add(work);
         void work.finally(() => active.delete(work));
       },
+      // A turn of `sessionId` that this agent's worker ended, its end in the log and on the stream.
+      noteTurnEnded(sessionId, messageId) {
+        for (const view of openViews) view[viewNoteEnded](sessionId, messageId);
+      },
       openHarness: (sessionId, store, run, ready) => plugged.open({
         sessionId,
         store,
@@ -2945,6 +3025,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     let handOffRequest = null;
     const workers = new Map();
     const active = new Set();
+    // The turn views this agent has not settled. Close settles the ones whose turn it cut off.
+    const openViews = new Set();
     // Session ids this process minted whose first prompt has not yet tried
     // to create their run, newest kept. Only a hint that the run may not
     // exist: whether it did is what that prompt's own write shows.
@@ -3160,14 +3242,18 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         let accept;
         const accepted = new Promise((resolve, reject) => { accept = { resolve, reject }; });
         void accepted.catch(() => {});
+        // The session the view's turn is in, once it is known.
+        let viewSession = null;
         const view = turnView({
           messageId,
           resumeRequest: type === "resume" ? messageId : null,
+          sessionOf: () => viewSession,
           start: async () => {
             try {
               const read = input === undefined || ready === null || aborted() ? input : await ready();
               const message = { type, messageId, ...(input === undefined ? {} : { input: read }) };
               const { created, id: sessionId } = await resolved;
+              viewSession = sessionId;
               const log = await created.session(sessionId);
               // The first prompt to a session id this process minted creates
               // its run before anything reads it. When that write made the
@@ -3233,6 +3319,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             }
           },
         });
+        openViews.add(view);
+        const forget = () => openViews.delete(view);
+        void view[viewSettled]().then(forget, forget);
         return Object.assign(view, { accepted });
       };
       const session = {
@@ -3581,12 +3670,25 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         for (const worker of workers.values()) worker.handOff?.(handOffRequest.cutAt);
         while (active.size > 0) await Promise.allSettled([...active]);
       },
-      /** Waits for the work this process is running, then lets go. */
+      /**
+       * Lets go of the sessions. The turns this process has open get
+       * `defaultHandOffMs` to end, here or in another process; then the ones
+       * the session log still shows waiting or running are cut off as
+       * handOff() cuts them, and a later open resumes them. Close reads the
+       * log for this, never the session stream: a turn the log shows ended
+       * keeps its end, which a later read of its view finds on the stream.
+       */
       async close() {
         if (closed) return;
         closed = true;
         leaveGroup(agentsByName, agentName, registered, member);
+        const waiting = await waitForActive(active, openViews, defaultHandOffMs);
+        if (active.size > 0) await durableAgent.handOff({ within: 0 });
         while (active.size > 0) await Promise.allSettled([...active]);
+        // Only what a fresh read of the log shows waiting or running is cut. A view whose turn ended
+        // keeps that end: a later read follows the stream to it.
+        const toCut = waiting.filter((view) => view[viewMayBeOpen]());
+        if (toCut.length > 0) for (const view of await openInLog(toCut)) view.cutOff();
         if (backendPromise) {
           const created = await backendPromise.catch(() => null);
           unlisten?.();

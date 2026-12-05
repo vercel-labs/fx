@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// A steer on a plain turn that the cancel leaves untaken runs in the next turn,
+// as src/protocol/spec/sh-fx.md "Steers" says. Today the native core drops it
+// at the turn's end, and the wasm SDK clears it at the cancel, so the next turn
+// never gets it. A turn that ends on its own with the steer untaken is not
+// reachable from the plain SDK (no yield without a journal, and a steer during
+// a reply is taken), so the core tests cover that case.
+// In withdraw-after-cancel mode the host takes the untaken steer back before
+// the next turn: withdraw_steer answers withdrawn, and no turn runs it
+// (sh-fx.md "Host steering").
+// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now,withdraw-after-cancel]
+import { strict as assert } from "node:assert";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createFxEngine, supportsJspi } from "../node.js";
+
+const backend = process.argv[2] || "native";
+if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-plain-steer-next-turn.mjs [native|wasm]");
+if (backend === "wasm" && !supportsJspi()) {
+  console.error("Node JSPI is disabled. Run with --experimental-wasm-jspi");
+  process.exit(2);
+}
+
+const STEER = "keep this for next";
+const scriptDir = fileURLToPath(new URL(".", import.meta.url));
+const addon = resolve(scriptDir, "../../zig-out/lib/libfx.node");
+const wasm = backend === "wasm" ? await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) : undefined;
+
+const watchdog = setTimeout(() => {
+  console.error(`${backend}: no end within 60 s`);
+  process.exit(4);
+}, 60000);
+
+function finish(response, text) {
+  response.end([
+    `data: ${JSON.stringify({ type: "text-delta", delta: text })}`,
+    'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}',
+    "data: [DONE]",
+    "",
+  ].join("\n\n"));
+}
+
+async function scenario(mode) {
+  const bodies = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      if (request.method === "GET") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ object: "list", data: [{ id: "steering/model", type: "language" }] }));
+        return;
+      }
+      bodies.push(body);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (body.includes("next please")) return finish(response, "next-done");
+      if (body.includes("start work")) {
+        response.write('data: {"type":"text-delta","delta":"before"}\n\n');
+        // The client stops the turn long before this timer fires.
+        setTimeout(() => finish(response, "after"), 1500);
+        return;
+      }
+      finish(response, "unexpected");
+    });
+  });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const { port } = server.address();
+  const agent = await createFxEngine({
+    backend,
+    nativeAddon: addon,
+    ...(wasm ? { wasm } : {}),
+    fetch: globalThis.fetch,
+    apiKey: "steer-key",
+    gatewayChatUrl: `http://127.0.0.1:${port}/chat`,
+    model: "steering/model",
+  });
+
+  const turn = agent.prompt("start work");
+  let steer = null;
+  let steerId = null;
+  for await (const event of turn) {
+    if (!steer && event.type === "text_delta" && event.delta === "before") {
+      const sent = turn.steer(STEER);
+      steerId = sent.id;
+      steer = sent.then(
+        (value) => ({ outcome: "resolved", value }),
+        (error) => ({ outcome: "rejected", message: error.message }),
+      );
+      turn.cancel();
+    }
+  }
+  const first = await turn.result;
+  const steerOutcome = await steer;
+  assert.ok(steer, `${mode}: the steer was never sent`);
+  const withdrawResult = mode === "withdraw-after-cancel" ? await turn.withdraw(steerId) : null;
+
+  const next = agent.prompt("next please");
+  let nextText = "";
+  for await (const event of next) if (event.type === "text_delta") nextText += event.delta;
+  assert.equal((await next.result).stopReason, "end_turn", `${mode}: the next turn ends`);
+  assert.equal(nextText, "next-done", `${mode}: the next turn replies`);
+
+  const steerRequests = bodies.filter((body) => body.includes(STEER)).length;
+  const lastBody = bodies.at(-1) ?? "";
+  const report = {
+    backend,
+    mode,
+    firstStopReason: first.stopReason,
+    steerOutcome: steerOutcome.outcome,
+    withdrawResult,
+    steerRequests,
+    nextRequestHasSteer: lastBody.includes(STEER),
+    requests: bodies.length,
+  };
+  console.log(JSON.stringify(report));
+  assert.equal(steerOutcome.outcome, "resolved", `${mode}: the steer settles as accepted`);
+  if (mode === "withdraw-after-cancel") {
+    assert.equal(withdrawResult, "withdrawn", `${mode}: no turn took the steer, so the withdraw takes it back`);
+    assert.equal(steerRequests, 0, `${mode}: a model request carried the withdrawn steer`);
+  } else {
+    assert.ok(steerRequests > 0, `${mode}: no model request carried the steer, so the steer was lost`);
+    assert.ok(report.nextRequestHasSteer, `${mode}: the next turn's request does not carry the steer`);
+  }
+
+  await agent.close();
+  server.close();
+}
+
+const known = new Set(["cancel-now", "withdraw-after-cancel"]);
+const modes = (process.argv[3] ?? [...known].join(",")).split(",");
+for (const mode of modes) if (!known.has(mode)) throw new Error(`unknown mode: ${mode}`);
+for (const mode of modes) await scenario(mode);
+clearTimeout(watchdog);
+console.log(`${backend}: test-plain-steer-next-turn passed`);
