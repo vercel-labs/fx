@@ -740,6 +740,9 @@ const AcpContext = struct {
         };
         const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
         defer if (lead.len > 0) self.alloc.free(chunk);
+        // An empty chunk shows nothing, and a part that sends none has no
+        // text, so it leaves the text's end as it was.
+        if (chunk.len == 0) return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try acp_types.writeAgentMessageChunk(&out.writer, message_id, chunk);
@@ -5463,6 +5466,14 @@ fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // libfx never shows what fx put in the model's context, so its kernel
+    // sends none: its text stays the model's text and the notices it shows,
+    // with no line break for a notice it would hide
+    // (`tests/tla/acp/AcpNotices.tla` LibfxShowsNoContext).
+    if (ctx.state.cfg.minimalKernel()) {
+        debug_trace.logf("acp", "kept context notice off libfx: bytes={d}", .{text.len});
+        return;
+    }
     const session = if (ctx.state.active_session) |*active| active else return;
     if (!try session.session_rt.claimContextNotice(ctx.alloc, text)) return;
     // ACP v1 Session Notices where the client shows them;
@@ -7165,10 +7176,12 @@ test "a hook's tone is the ACP notice severity" {
 }
 
 /// Joins the agent text an ACP client gets, as a client that ignores message
-/// ids does, and counts the notices, for the notice paragraph test.
+/// ids does, and counts the notices and the empty chunks, for the notice
+/// paragraph test.
 const AgentTextCapture = struct {
     text: std.ArrayList(u8) = .empty,
     notices: usize = 0,
+    empty_chunks: usize = 0,
 
     fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
         const self: *AgentTextCapture = @ptrCast(@alignCast(raw.?));
@@ -7178,7 +7191,9 @@ const AgentTextCapture = struct {
         const kind = update.get("sessionUpdate").?.string;
         if (std.mem.eql(u8, kind, "notice")) self.notices += 1;
         if (!std.mem.eql(u8, kind, "agent_message_chunk")) return;
-        try self.text.appendSlice(std.testing.allocator, update.get("content").?.object.get("text").?.string);
+        const text = update.get("content").?.object.get("text").?.string;
+        if (text.len == 0) self.empty_chunks += 1;
+        try self.text.appendSlice(std.testing.allocator, text);
     }
 };
 
@@ -7245,6 +7260,9 @@ test "fx's notice that a client without notices reads as text is its own paragra
         try std.testing.expectEqualStrings(run.joined, capture.text.items);
     }
     try std.testing.expectEqual(@as(usize, 0), capture.notices);
+    // A part that adds nothing, such as the "\n" before any text or an
+    // escape sequence alone, sends no chunk at all.
+    try std.testing.expectEqual(@as(usize, 0), capture.empty_chunks);
 
     // A client that shows notices gets the notice apart and the text as sent.
     state.client_notices = true;
@@ -7255,6 +7273,54 @@ test "fx's notice that a client without notices reads as text is its own paragra
     try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
     try std.testing.expectEqualStrings("the answer goes on", capture.text.items);
     try std.testing.expectEqual(@as(usize, 1), capture.notices);
+}
+
+test "a text part that fails to send leaves how the text ends as it was" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    const Closed = struct {
+        fn write(_: ?*anyopaque, _: []const u8) anyerror!void {
+            return error.BrokenPipe;
+        }
+    };
+    state.client_notices = false;
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "a line" });
+    state.writer = jsonrpc.Writer.initCallback(null, Closed.write);
+    try std.testing.expectError(error.BrokenPipe, ctx.sendNoticeAsText(ctx.operationalMessageId(), "a notice"));
+    try std.testing.expectEqual(AgentTextEnd.open_line, ctx.text_end);
+    try std.testing.expect(!ctx.after_notice);
+    // The next part reads the text as the client has it.
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    try ctx.sendNoticeAsText(ctx.operationalMessageId(), "a notice");
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "the reply" });
+    try std.testing.expectEqualStrings("a line\n\na notice\n\nthe reply", capture.text.items);
+}
+
+test "libfx gets no context notice, and its text has no line break for one" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    state.client_notices = false;
+    const notice = "[context] MCP description for \"x\" was shortened";
+    for ([_]bool{ true, false }) |libfx| {
+        state.cfg.minimal_kernel = libfx;
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = "a line" });
+        try pushContextNotice(@ptrCast(&ctx), notice);
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
+        // An ACP client without notices still reads the notice as text.
+        try std.testing.expectEqualStrings(if (libfx) "a line goes on" else "a line\n\n" ++ notice ++ "\n\n goes on", capture.text.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.notices);
 }
 
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
