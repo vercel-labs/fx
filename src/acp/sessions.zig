@@ -2268,6 +2268,23 @@ const fx_replay_ops: history_replay.ReplayView.Ops = .{
     .load_image = FxReplayHost.loadImage,
 };
 
+/// fx acp's replay of the saved log `v2` to `client`, from the log alone: no MCP host and no
+/// recorded identities. The TUI leader's drift golden (`src/core/app/tui_leader_connection.zig`)
+/// replays the same log with the TUI's facts and compares the bytes.
+pub fn replaySavedLog(
+    alloc: Allocator,
+    v2: *session_adapter.Session,
+    session_id: []const u8,
+    workspace_root: []const u8,
+    registry: tool_dispatch.Registry,
+    client: history_replay.ReplayClient,
+) !void {
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    var replay_host: FxReplayHost = .{ .alloc = alloc, .workspace_root = workspace_root, .sources = &sources, .saved = v2 };
+    return history_replay.sendSavedHistory(replay_host.viewFor(registry, client, session_id), alloc);
+}
+
 fn sendActiveHistoryUpdates(
     state: *server.Member,
     active: *server.ActiveSessionState,

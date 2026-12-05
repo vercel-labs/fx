@@ -6,8 +6,8 @@
 // AnswerLast (the answer comes after the replay). The run is also checked by TLC through
 // tests/tla/acp/AcpTuiLeaderTrace.tla, against the rules config MCAcpTuiLeader.
 //
-// Today's TUI answers both requests with -32601, so these checks are red on today's code
-// until the TUI's socket serves them (S14a-3). The model and the trace are checked by TLC.
+// The TUI's socket serves both since S14a-3; before it, both got -32601 and these checks were
+// red. The model and the trace are checked by TLC.
 //
 //   bun tests/tla/drivers/acp/tui_leader/join.ts
 import { createConnection } from "node:net";

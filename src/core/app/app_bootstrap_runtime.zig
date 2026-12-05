@@ -238,7 +238,7 @@ pub fn Runtime(comptime App: type) type {
             );
             // The leader starts once the store is open, before the first session takes its lock.
             if (comptime @hasField(App, "session_leader")) {
-                if (app.main_agent.session_persistence.v2_store) |store| app.session_leader.start(store);
+                if (app.main_agent.session_persistence.v2_store) |store| app.session_leader.start(store, app.model_cache);
             }
         }
 

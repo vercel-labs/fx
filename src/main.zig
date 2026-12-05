@@ -3726,7 +3726,7 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         // After the catalog's refresh: what the model offers can change with it.
-        app_session_leader_runtime.SettingsSync(App).publish(self, builtin_modes.registry);
+        app_session_leader_runtime.SettingsSync(App).publish(self);
         if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -6150,6 +6150,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_session_leader_runtime.zig");
     _ = @import("core/app/tui_served_session.zig");
+    _ = @import("core/app/tui_leader_connection.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");

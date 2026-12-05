@@ -17,6 +17,7 @@
 const std = @import("std");
 const libfx = @import("../../libfx/lib.zig");
 const session_join = @import("../../acp/session_join.zig");
+const sh_fx = @import("../../protocol/fx/sh_fx.zig");
 const session_adapter = libfx.session_adapter;
 const model_provider = libfx.model_provider;
 const types = libfx.types;
@@ -37,9 +38,11 @@ pub const Settings = struct {
     effort: ?session_join.EffortConfigState = null,
     fast: ?bool = null,
     ultrafast: ?bool = null,
+    /// What a joiner that lists `sh.fx/sessionState` is told the session is doing.
+    state: sh_fx.SessionState = .idle,
 
     pub fn eql(a: Settings, b: Settings) bool {
-        if (!a.provider.eql(b.provider) or a.fast != b.fast or a.ultrafast != b.ultrafast) return false;
+        if (!a.provider.eql(b.provider) or a.fast != b.fast or a.ultrafast != b.ultrafast or a.state != b.state) return false;
         if (!std.mem.eql(u8, a.model, b.model) or !std.mem.eql(u8, a.mode_id, b.mode_id)) return false;
         const a_effort = a.effort orelse return b.effort == null;
         const b_effort = b.effort orelse return false;
@@ -188,6 +191,13 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             copy.model = try arena.dupe(u8, self.settings.model);
             copy.mode_id = try arena.dupe(u8, self.settings.mode_id);
             return copy;
+        }
+
+        /// The session's state as the UI thread last published it.
+        pub fn copyState(self: *Self) sh_fx.SessionState {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            return self.settings.state;
         }
 
         /// What a join asks for by session id.

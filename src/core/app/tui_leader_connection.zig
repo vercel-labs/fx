@@ -1,0 +1,708 @@
+//! One connection to the TUI's leader socket. It serves `initialize` and `session/load` of the
+//! session the TUI leads, and answers every other request with `-32601`: until S14b a joiner of a
+//! TUI session only reads it (`src/protocol/spec/sh-fx.md`, the TUI leader's known limit).
+//!
+//! The connection reads only what `Served` points at: the served session, which the UI thread
+//! publishes into, and the model cache, through the cache's own lock. Neither lives in the app,
+//! which moves by value. A load builds its answer before the join takes the audience lock, so no
+//! lock is held across a catalog read and a replay at once.
+const std = @import("std");
+const jsonrpc = @import("../../protocol/jsonrpc.zig");
+const acp_types = @import("../../protocol/acp/types.zig");
+const sh_fx = @import("../../protocol/fx/sh_fx.zig");
+const connection = @import("../../protocol/libfx/connection.zig");
+const frame_writer = @import("../../protocol/libfx/writer.zig");
+const history_replay = @import("../../protocol/libfx/history_replay.zig");
+const session_info = @import("../../protocol/libfx/session_info.zig");
+const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
+const frame_loop = @import("../../acp/frame_loop.zig");
+const leader_mod = @import("../../acp/leader.zig");
+const leader_start = @import("../../acp/leader_start.zig");
+const session_join = @import("../../acp/session_join.zig");
+const transport = @import("../../acp/transport.zig");
+const libfx = @import("../../libfx/lib.zig");
+const image_attachments = @import("../images/image_attachments.zig");
+const builtin_tools = @import("../../builtins/tools.zig");
+const builtin_modes = @import("../../builtins/modes.zig");
+const build_options = @import("build_options");
+const model_cache_runtime = @import("model_cache_runtime.zig");
+const tui_served_session = @import("tui_served_session.zig");
+
+const Allocator = std.mem.Allocator;
+const ErrorCode = jsonrpc.ErrorCode;
+const io_mod = libfx.io_mod;
+const debug_trace = libfx.debug_trace;
+const types = libfx.types;
+const tool_dispatch = libfx.tool_dispatch;
+const catalog_state = libfx.catalog_state;
+const agent_tool_presentation = libfx.agent_tool_presentation;
+const session_adapter = libfx.session_adapter;
+const ServedSession = tui_served_session.ServedSession;
+
+/// The extensions a TUI leader serves now (R-S14a3-init). Each capability it leaves out comes
+/// with a later slice: `sessionCapabilities.list` and `.status` and `sh.fx/listChanges` with
+/// S14e, `sh.fx/hooks` and `keepTurnOnDisconnect` with S14b; `session/new` and MCP servers are
+/// not served on a leader socket.
+pub const served_extensions: sh_fx.Set = .initMany(&.{ .session_clients, .session_state });
+
+/// What every connection of the socket reads. Made by the leader runtime before the socket
+/// starts, freed after it stops.
+pub const Served = struct {
+    session: *ServedSession,
+    model_cache: *model_cache_runtime.Runtime,
+    leader_info: leader_start.LeaderInfo,
+
+    pub fn runner(self: *Served) leader_mod.ConnectionRunner {
+        return .{ .context = self, .run = runConnection };
+    }
+};
+
+fn runConnection(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
+    const served: *Served = @ptrCast(@alignCast(context.?));
+    var state = Connection{ .served = served, .writer = writer, .connection_id = connection.newConnectionId() };
+    frame_loop.run(Handlers, &state, std.heap.c_allocator, reader);
+}
+
+const Connection = struct {
+    served: *Served,
+    writer: frame_writer.Writer,
+    connection_id: connection.ConnectionId,
+    initialized: bool = false,
+    extensions: sh_fx.Set = .empty,
+    client_notices: bool = false,
+    client_compaction: bool = false,
+    terminate_connection: bool = false,
+};
+
+// The frame answers match fx acp's frame loop (`src/acp/server.zig` answerTooDeepFrame).
+const Handlers = struct {
+    pub fn reap(_: *Connection) void {}
+
+    pub fn tooDeep(state: *Connection, alloc: Allocator, too_deep: jsonrpc.TooDeep, _: usize) !void {
+        switch (too_deep) {
+            .notification => {},
+            .answer => |id| try state.writer.writeError(alloc, id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Frame nests too deeply",
+            }),
+        }
+    }
+
+    pub fn response(_: *Connection, _: Allocator, _: *jsonrpc.Message) void {}
+
+    pub fn notification(_: *Connection, _: Allocator, _: *jsonrpc.Message) !void {}
+
+    pub fn request(state: *Connection, alloc: Allocator, msg: *jsonrpc.Message) !void {
+        if (std.mem.eql(u8, msg.method, "initialize")) return handleInitialize(state, alloc, msg);
+        if (!isServed(msg.method)) return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.method_not_found,
+            .message = "Method not found",
+        });
+        if (!state.initialized) return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Not initialized. Call initialize first.",
+        });
+        return handleLoad(state, alloc, msg);
+    }
+
+    pub fn requestFailed(err: anyerror) jsonrpc.RpcError {
+        return .{ .code = ErrorCode.internal_error, .message = @errorName(err) };
+    }
+};
+
+/// The methods besides `initialize` that this socket serves.
+fn isServed(method: []const u8) bool {
+    return std.mem.eql(u8, method, "session/load");
+}
+
+fn handleInitialize(state: *Connection, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    if (state.initialized) return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "Already initialized",
+    });
+    const client = parseClient(alloc, msg.params_raw) catch return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = "Invalid initialize params",
+    });
+    state.extensions = client.extensions;
+    state.client_notices = client.notices;
+    state.client_compaction = client.compaction;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const leader = (try leader_start.leaderMeta(arena_state.allocator(), state.served.leader_info)) orelse {
+        debug_trace.logf("acp", "event=leader_sessions_unlisted", .{});
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.internal_error,
+            .message = "Could not list the sessions this process leads",
+        });
+    };
+    try writeInitializeAnswer(alloc, &state.writer, msg.id, leader, answerClientId(state.extensions, state.connection_id));
+    state.initialized = true;
+}
+
+/// The TUI's `initialize` answer: only what it serves (`served_extensions`), the leader entry,
+/// and the client id for a client that lists `sh.fx/sessionClients`.
+fn writeInitializeAnswer(alloc: Allocator, writer: *frame_writer.Writer, id: ?jsonrpc.RequestId, leader: acp_types.LeaderMeta, client_id: ?u64) !void {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try acp_types.writeInitializeResponse(&out.writer, build_options.app_version, acp_types.answerCapabilities(.{
+        .extensions = served_extensions,
+    }, leader, client_id));
+    try writer.writeResponse(alloc, id, out.writer.buffered());
+}
+
+/// As fx acp gives it (`src/acp/server.zig` answerClientId).
+fn answerClientId(extensions: sh_fx.Set, id: connection.ConnectionId) ?u64 {
+    if (!extensions.contains(.session_clients)) return null;
+    return connection.clientNumber(id);
+}
+
+const Client = struct {
+    extensions: sh_fx.Set = .empty,
+    notices: bool = false,
+    compaction: bool = false,
+};
+
+/// What a joiner's replay reads of its `initialize` params, by fx acp's rules
+/// (`src/acp/server.zig` parseInitializeRequest).
+fn parseClient(alloc: Allocator, params: ?[]const u8) !Client {
+    const raw = params orelse return error.InvalidInitializeParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return error.InvalidInitializeParams;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidInitializeParams;
+    const version = parsed.value.object.get("protocolVersion") orelse return error.InvalidInitializeParams;
+    if (version != .integer or version.integer < 0 or version.integer > std.math.maxInt(u16)) return error.InvalidInitializeParams;
+    var client: Client = .{};
+    const capabilities = parsed.value.object.get("clientCapabilities") orelse return client;
+    if (capabilities != .object) return client;
+    if (capabilities.object.get("session")) |session| if (session == .object) {
+        if (session.object.get("notices")) |notices| client.notices = notices == .object;
+        if (session.object.get("compaction")) |compaction| client.compaction = compaction == .object;
+    };
+    client.extensions = sh_fx.clientList(capabilities.object);
+    return client;
+}
+
+fn handleLoad(state: *Connection, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = "Missing params",
+    });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    defer parsed.deinit();
+    const session_id = id: {
+        if (parsed.value == .object) if (parsed.value.object.get("sessionId")) |value| if (value == .string) break :id value.string;
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
+    };
+    const served = state.served.session;
+    const entry = switch (served.pin(session_id)) {
+        .pinned => |entry| entry,
+        .closing => return state.writer.writeError(alloc, msg.id, session_join.closingSessionRefused(session_id)),
+        .not_served => return state.writer.writeError(alloc, msg.id, jsonrpc.sessionNotFound("Session not found", session_id)),
+    };
+    defer served.unpin(entry);
+    // The joiner reads the session, never its cwd or MCP servers, as a follower in fx acp does.
+    const answer = try buildAnswer(state, alloc, entry);
+    defer alloc.free(answer);
+    var join: Join = .{ .entry = entry, .connection = state };
+    try session_join.joinSession(join.view(), alloc, msg.id, .load, answer);
+}
+
+/// The `session/load` answer from the settings the UI thread published and the catalog, read
+/// through the cache's own lock. The caller frees the bytes.
+fn buildAnswer(state: *Connection, alloc: Allocator, entry: *ServedSession.Entry) ![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const settings = try state.served.session.copySettings(arena_state.allocator());
+    const catalog = state.served.model_cache.lockCatalog();
+    defer state.served.model_cache.unlockCatalog();
+    return session_join.writeAnswer(alloc, .{
+        .mode_id = settings.mode_id,
+        .provider = settings.provider,
+        // The TUI's custom providers are not served to a joiner yet.
+        .provider_definitions = null,
+        .model = settings.model,
+        .model_catalog = catalog.entries,
+        .mode_registry = builtin_modes.registry,
+        .permission_mode = state.extensions.contains(.permission_mode),
+        .effort = settings.effort,
+        .fast = settings.fast,
+        .ultrafast = settings.ultrafast,
+    }, entry.folder);
+}
+
+/// One join of the pinned entry by one connection: the ops of `session_join.View`.
+const Join = struct {
+    entry: *ServedSession.Entry,
+    connection: *Connection,
+
+    fn view(self: *Join) session_join.View {
+        return .{
+            .context = self,
+            .ops = &join_ops,
+            .session_id = self.entry.id,
+            .running_copy = &self.entry.running_copy,
+            .writer = &self.connection.writer,
+            .member_alloc = std.heap.c_allocator,
+        };
+    }
+
+    fn of(ctx: *anyopaque) *Join {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    // The TUI's commit releases the copy in one hold of the audience lock, which the join holds
+    // for its whole replay, so the join takes no write lock of its own.
+    fn lockWrite(_: *anyopaque) void {}
+
+    fn unlockWrite(_: *anyopaque) void {}
+
+    fn lockAudience(ctx: *anyopaque) void {
+        of(ctx).entry.audience.lockUncancelable(io_mod.getIo());
+    }
+
+    fn unlockAudience(ctx: *anyopaque) void {
+        of(ctx).entry.audience.unlock(io_mod.getIo());
+    }
+
+    fn closeDecided(ctx: *anyopaque) bool {
+        return of(ctx).entry.closing.load(.acquire);
+    }
+
+    // A joiner gets nothing after its answer until S14a-4, so the join keeps no record of it.
+    fn reserveMember(_: *anyopaque) Allocator.Error!void {}
+
+    fn makeJoiner(ctx: *anyopaque, _: Allocator) anyerror!session_join.Joiner {
+        const state = of(ctx).connection;
+        return .{
+            .connection_id = state.connection_id,
+            .writer = &state.writer,
+            .extensions = state.extensions,
+            .client_notices = state.client_notices,
+            .client_compaction = state.client_compaction,
+        };
+    }
+
+    fn destroyJoiner(_: *anyopaque, _: session_join.Joiner) void {}
+
+    fn listJoiner(_: *anyopaque, _: session_join.Joiner) bool {
+        return true;
+    }
+
+    fn unlistJoiner(_: *anyopaque, _: connection.ConnectionId) void {}
+
+    fn addMembership(_: *anyopaque, _: session_join.Joiner) void {}
+
+    // A joiner answers no permission question of the TUI's (S12).
+    fn dropOpenPermission(_: *anyopaque, _: connection.ConnectionId) void {}
+
+    fn offerOpenPermission(_: *anyopaque, _: session_join.Joiner, _: Allocator) anyerror!void {}
+
+    fn writeState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
+        if (!extensions.contains(.session_state)) return;
+        const self = of(ctx);
+        const state = self.connection.served.session.copyState();
+        var params: std.Io.Writer.Allocating = .init(alloc);
+        defer params.deinit();
+        try sh_fx.writeStateUpdateParams(&params.writer, self.entry.id, state, null);
+        try writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
+    }
+
+    fn flushClientsList(_: *anyopaque) void {}
+
+    fn sendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+        const self = of(ctx);
+        var sources: agent_tool_presentation.ReplayedSavedOutputSources = .{};
+        defer sources.deinit(alloc);
+        var host: ReplayHost = .{ .alloc = alloc, .saved = self.entry.handle, .workspace_root = self.entry.folder, .sources = &sources };
+        return history_replay.sendSavedHistory(host.view(self.entry.id, joiner), alloc);
+    }
+
+    /// The saved title and time, as fx acp sends them to a follower; nothing when the session has
+    /// no saved title yet.
+    fn sendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+        const self = of(ctx);
+        const info = try self.entry.handle.info(alloc);
+        defer if (info.title) |title| alloc.free(title);
+        const title = info.title orelse return;
+        const updated_at_ms = if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp();
+        const updated_at = (try fx_messages.formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, libfx.local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
+        defer alloc.free(updated_at);
+        const params = try session_info.sessionInfoParams(alloc, self.entry.id, title, updated_at);
+        defer alloc.free(params);
+        try joiner.writer.writeNotification(alloc, "session/update", params);
+    }
+};
+
+const join_ops: session_join.View.Ops = .{
+    .lock_write = Join.lockWrite,
+    .unlock_write = Join.unlockWrite,
+    .lock_audience = Join.lockAudience,
+    .unlock_audience = Join.unlockAudience,
+    .close_decided = Join.closeDecided,
+    .reserve_member = Join.reserveMember,
+    .make_joiner = Join.makeJoiner,
+    .destroy_joiner = Join.destroyJoiner,
+    .list_joiner = Join.listJoiner,
+    .unlist_joiner = Join.unlistJoiner,
+    .add_membership = Join.addMembership,
+    .drop_open_permission = Join.dropOpenPermission,
+    .offer_open_permission = Join.offerOpenPermission,
+    .write_state = Join.writeState,
+    .flush_clients_list = Join.flushClientsList,
+    .send_saved_history = Join.sendSavedHistory,
+    .send_session_info = Join.sendSessionInfo,
+};
+
+/// The TUI's facts for the shared history walk (`history_replay.ReplayView`), as fx acp's
+/// `FxReplayHost` (`src/acp/sessions.zig`) gives them, from the saved log alone. The TUI's MCP host
+/// and the identities it recorded move with the app, so a joiner's replay of an MCP call carries
+/// no identity: the drift golden names that difference.
+const ReplayHost = struct {
+    /// Owns the entries `sources` records.
+    alloc: Allocator,
+    saved: *session_adapter.Session,
+    workspace_root: []const u8,
+    sources: *agent_tool_presentation.ReplayedSavedOutputSources,
+
+    fn view(self: *ReplayHost, session_id: []const u8, joiner: session_join.Joiner) history_replay.ReplayView {
+        return .{
+            .context = self,
+            .ops = &replay_ops,
+            .session_id = session_id,
+            // A TUI joiner gives no host tools, so it gets the default set.
+            .registry = builtin_tools.advertisement_set.registry,
+            .client = .{
+                .writer = joiner.writer,
+                .extensions = joiner.extensions,
+                .client_compaction = joiner.client_compaction,
+                .steer_input = joiner.sendsSteerInput(),
+            },
+        };
+    }
+
+    fn of(ctx: *anyopaque) *ReplayHost {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn visitHistory(ctx: *anyopaque, alloc: Allocator, walk: *history_replay.HistoryWalk) anyerror!void {
+        return of(ctx).saved.visitHistory(alloc, walk);
+    }
+
+    fn displayTarget(ctx: *anyopaque, arena: Allocator, registry: tool_dispatch.Registry, call: types.ToolCall) anyerror!?[]const u8 {
+        return agent_tool_presentation.readToolResultDisplayTarget(arena, registry, call, of(ctx).sources);
+    }
+
+    fn recordSource(ctx: *anyopaque, registry: tool_dispatch.Registry, call: types.ToolCall, result: types.PersistedToolResult) Allocator.Error!void {
+        const self = of(ctx);
+        return self.sources.record(self.alloc, registry, self.workspace_root, call, result);
+    }
+
+    fn mcpIdentity(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        return null;
+    }
+
+    fn loadImage(_: *anyopaque, alloc: Allocator, attachment: types.ImageAttachment) anyerror!history_replay.ReplayImage {
+        const snapshot = try image_attachments.loadVerifiedSnapshot(alloc, attachment, .{});
+        return .{ .media_type = snapshot.media_type, .bytes = snapshot.bytes };
+    }
+};
+
+const replay_ops: history_replay.ReplayView.Ops = .{
+    .visit_history = ReplayHost.visitHistory,
+    .display_target = ReplayHost.displayTarget,
+    .record_source = ReplayHost.recordSource,
+    .mcp_identity = ReplayHost.mcpIdentity,
+    .load_image = ReplayHost.loadImage,
+};
+
+const TestFeed = struct {
+    bytes: []const u8,
+    sent: bool = false,
+
+    fn read(raw: ?*anyopaque, buf: []u8) usize {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (self.sent) return 0;
+        self.sent = true;
+        @memcpy(buf[0..self.bytes.len], self.bytes);
+        return self.bytes.len;
+    }
+};
+
+const TestCapture = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, frame);
+    }
+
+    fn writer(self: *TestCapture) frame_writer.Writer {
+        return frame_writer.Writer.initCallback(self, write);
+    }
+
+    fn deinit(self: *TestCapture) void {
+        self.bytes.deinit(std.testing.allocator);
+    }
+};
+
+/// A served TUI session in a temporary store, as the leader runtime serves one.
+const TestServed = struct {
+    tmp: std.testing.TmpDir,
+    /// The store's and the session's memory, as fx acp's replay tests give them: a saved turn's
+    /// prepared previews belong to the session's allocator.
+    session_arena: std.heap.ArenaAllocator,
+    root: []u8,
+    store: session_adapter.Store,
+    v2: *session_adapter.Session,
+    session: *ServedSession,
+    model_cache: *model_cache_runtime.Runtime,
+    served: Served,
+
+    fn init(self: *TestServed) !void {
+        const alloc = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.root = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.root);
+        self.session_arena = .init(alloc);
+        errdefer self.session_arena.deinit();
+        const session_alloc = self.session_arena.allocator();
+        self.store = try session_adapter.Store.open(session_alloc, self.root);
+        errdefer self.store.deinit(session_alloc);
+        self.v2 = try session_adapter.Session.create(session_alloc, &self.store, self.root, .app, .{
+            .preferences = .{ .provider = .gateway, .model = @constCast("m"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        errdefer self.v2.close();
+        self.session = try ServedSession.create(alloc);
+        errdefer self.session.destroy();
+        self.model_cache = try model_cache_runtime.Runtime.create(alloc, "/v1/models");
+        errdefer self.model_cache.destroy();
+        try self.session.publishSession(self.v2, self.v2.id(), self.root);
+        _ = try self.session.publishSettings(.{ .model = "m", .mode_id = builtin_modes.registry.startingModeId(.ask), .state = .running });
+        self.served = .{ .session = self.session, .model_cache = self.model_cache, .leader_info = .{
+            .pid = 4242,
+            .sessions = .{ .context = self, .copy_ids = copyIds },
+        } };
+    }
+
+    fn copyIds(context: ?*anyopaque, alloc: Allocator) error{OutOfMemory}![][]u8 {
+        const self: *TestServed = @ptrCast(@alignCast(context.?));
+        const ids = try alloc.alloc([]u8, 1);
+        errdefer alloc.free(ids);
+        ids[0] = try alloc.dupe(u8, self.v2.id());
+        return ids;
+    }
+
+    fn deinit(self: *TestServed) void {
+        const alloc = std.testing.allocator;
+        _ = self.session.retireSession(self.v2);
+        self.session.destroy();
+        self.model_cache.destroy();
+        self.v2.close();
+        self.store.deinit(self.session_arena.allocator());
+        self.session_arena.deinit();
+        alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    /// Runs one connection that sends `lines` and returns what it was answered. The caller frees it.
+    fn talk(self: *TestServed, lines: []const u8) ![]u8 {
+        var feed: TestFeed = .{ .bytes = lines };
+        var capture: TestCapture = .{};
+        errdefer capture.deinit();
+        runConnection(&self.served, transport.Reader.initCallback(&feed, TestFeed.read), capture.writer());
+        return capture.bytes.toOwnedSlice(std.testing.allocator);
+    }
+};
+
+fn initializeLine(comptime extensions: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{" ++ extensions ++ "}}}}\n";
+}
+
+fn loadLine(alloc: Allocator, session_id: []const u8) ![]u8 {
+    return alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{s}\",\"cwd\":\"/\",\"mcpServers\":[]}}}}\n", .{session_id});
+}
+
+test "TUI leader: initialize answers fixed bytes: what the TUI serves, and the leader" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.deinit();
+    var writer = capture.writer();
+    const ids = [_][]const u8{"s1"};
+    try writeInitializeAnswer(alloc, &writer, .{ .integer = 1 }, .{ .pid = 4242, .sessions = &ids }, null);
+    const golden =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"sh.fx/sessionClients":{},"sh.fx/sessionState":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
+        \\
+    ;
+    const expected = try std.mem.replaceOwned(u8, alloc, golden, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, capture.bytes.items);
+}
+
+test "TUI leader: each capability its initialize answer lists is served" {
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    const load = try loadLine(alloc, served.v2.id());
+    defer alloc.free(load);
+    const lines = try std.mem.concat(alloc, u8, &.{ initializeLine("\"sh.fx/sessionClients\":{},\"sh.fx/sessionState\":{}"), load });
+    defer alloc.free(lines);
+    const out = try served.talk(lines);
+    defer alloc.free(out);
+
+    // `loadSession`: the load is answered with a result, not -32601.
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":2,\"result\":{\"configOptions\":") != null);
+    try std.testing.expect(std.mem.find(u8, out, "-32601") == null);
+    // Each listed extension has a check here; one that is listed and not served fails.
+    var listed = served_extensions.iterator();
+    while (listed.next()) |extension| switch (extension) {
+        // The client that lists it gets its id.
+        .session_clients => try std.testing.expect(std.mem.find(u8, out, "\"sh.fx/clientId\":") != null),
+        // The joiner is told the session's state before its answer.
+        .session_state => {
+            const state_at = std.mem.find(u8, out, "\"state\":\"running\"") orelse return error.StateNotSent;
+            const answer_at = std.mem.find(u8, out, "\"id\":2,\"result\"").?;
+            try std.testing.expect(state_at < answer_at);
+        },
+        else => {
+            std.debug.print("the TUI leader lists {t} but no check shows it is served\n", .{extension});
+            return error.UnservedCapabilityListed;
+        },
+    };
+}
+
+test "TUI leader: a request it does not serve gets -32601, a load before initialize is refused, and an unknown id is not found" {
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    const before = try served.talk("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/load\",\"params\":{\"sessionId\":\"x\"}}\n");
+    defer alloc.free(before);
+    try std.testing.expect(std.mem.find(u8, before, "Not initialized") != null);
+
+    const lines = comptime initializeLine("") ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/\",\"mcpServers\":[]}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"x\",\"prompt\":[]}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/load\",\"params\":{\"sessionId\":\"not-served\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n";
+    const out = try served.talk(lines);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":3,\"error\":{\"code\":-32601") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":4,\"error\":{\"code\":-32601") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":5,\"error\":{\"code\":-32002,\"message\":\"Session not found\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":6,\"error\":{\"code\":-32600,\"message\":\"Already initialized\"") != null);
+    // A client that does not list `sh.fx/sessionClients` gets no id.
+    try std.testing.expect(std.mem.find(u8, out, "sh.fx/clientId") == null);
+}
+
+test "TUI leader: a load of a session being retired gets the closing answer" {
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    const held = served.session.pin(served.v2.id()).pinned;
+    try std.testing.expectEqual(ServedSession.Retire.kept, served.session.retireSession(served.v2));
+    const load = try loadLine(alloc, served.v2.id());
+    defer alloc.free(load);
+    const lines = try std.mem.concat(alloc, u8, &.{ initializeLine(""), load });
+    defer alloc.free(lines);
+    const out = try served.talk(lines);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "Session is closing; load it again") != null);
+    // The test's own close of the handle comes after this hold ends; the entry keeps it till then.
+    held.owns_handle = false;
+    served.session.unpin(held);
+}
+
+/// Commits a saved log with each kind of item a TUI session saves: text, a shell call and its
+/// output, steering, an MCP call, a compaction, and a second turn.
+fn commitDriftLog(arena: Allocator, v2: *session_adapter.Session) !void {
+    var calls_one = [_]types.ToolCall{.{ .id = "call_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}" }};
+    var results_one = [_]types.PersistedToolResult{.{
+        .tool_call_id = try arena.dupe(u8, "call_run"),
+        .tool_name = try arena.dupe(u8, "shell"),
+        .status = .success,
+        .output = try arena.dupe(u8, "exit_code=0\n<stdout>\nok\n</stdout>\n"),
+        .output_bytes = 31,
+        .stored_output_bytes = 31,
+    }};
+    var calls_two = [_]types.ToolCall{.{ .id = "call_docs", .name = "mcp_docs_search", .arguments_json = "{\"query\":\"replay\"}" }};
+    var results_two = [_]types.PersistedToolResult{.{
+        .tool_call_id = try arena.dupe(u8, "call_docs"),
+        .tool_name = try arena.dupe(u8, "mcp_docs_search"),
+        .status = .success,
+        .output = try arena.dupe(u8, "Found 3 pages."),
+        .output_bytes = 14,
+        .stored_output_bytes = 14,
+    }};
+    var steps = [_]types.ToolExecutionStep{
+        .{ .assistant = try arena.dupe(u8, "Running the build."), .tool_calls = &calls_one, .tool_results = &results_one },
+        .{ .tool_calls = &calls_two, .tool_results = &results_two },
+    };
+    var steering = [_]types.PersistedSteering{.{
+        .text = try arena.dupe(u8, "Also check the docs."),
+        .assistant_prefix = try arena.dupe(u8, "The build passed."),
+        .after_tool_step_count = 1,
+    }};
+    var first_turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = try arena.dupe(u8, "Build it.") },
+        .assistant = try arena.dupe(u8, "Done."),
+        .execution = .{ .tool_steps = &steps, .steering = &steering },
+    } };
+    try v2.prepareTurn(&first_turn);
+    try v2.commitTurn(first_turn, types.ConversationLanguage.default());
+    try v2.commitCompaction(.{ .summary = try arena.dupe(u8, "The build passed."), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = try arena.dupe(u8, "Anything else?") },
+        .assistant = try arena.dupe(u8, "No."),
+    } }, types.ConversationLanguage.default());
+}
+
+test "TUI leader: a saved log replays to a joiner with the same bytes as fx acp's replay of it" {
+    const alloc = std.testing.allocator;
+    const fx_acp_sessions = @import("../../acp/sessions.zig");
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try commitDriftLog(arena_state.allocator(), served.v2);
+
+    const clients = [_]struct { extensions: sh_fx.Set, compaction: bool }{
+        .{ .extensions = .initMany(&.{ .tool_call, .prompt_delivery }), .compaction = true },
+        .{ .extensions = .empty, .compaction = false },
+    };
+    for (clients) |client| {
+        var tui_capture: TestCapture = .{};
+        defer tui_capture.deinit();
+        var tui_writer = tui_capture.writer();
+        const joiner: session_join.Joiner = .{
+            .connection_id = connection.newConnectionId(),
+            .writer = &tui_writer,
+            .extensions = client.extensions,
+            .client_notices = false,
+            .client_compaction = client.compaction,
+        };
+        var sources: agent_tool_presentation.ReplayedSavedOutputSources = .{};
+        defer sources.deinit(alloc);
+        var host: ReplayHost = .{ .alloc = alloc, .saved = served.v2, .workspace_root = served.root, .sources = &sources };
+        try history_replay.sendSavedHistory(host.view(served.v2.id(), joiner), alloc);
+
+        var acp_capture: TestCapture = .{};
+        defer acp_capture.deinit();
+        var acp_writer = acp_capture.writer();
+        try fx_acp_sessions.replaySavedLog(alloc, served.v2, served.v2.id(), served.root, builtin_tools.advertisement_set.registry, .{
+            .writer = &acp_writer,
+            .extensions = client.extensions,
+            .client_compaction = client.compaction,
+            .steer_input = session_join.sendsSteerInputFor(client.extensions),
+        });
+        try std.testing.expect(acp_capture.bytes.items.len > 0);
+        try std.testing.expectEqualStrings(acp_capture.bytes.items, tui_capture.bytes.items);
+    }
+}
