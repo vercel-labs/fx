@@ -20,7 +20,7 @@ export type Observation = {
   hints: number;
 };
 
-export type Bounds = { rules: boolean; sessions: string[]; maxTurns: number };
+export type Bounds = { rules: boolean; hints: boolean; sessions: string[]; maxTurns: number };
 
 const tla = (value: string) => JSON.stringify(value);
 const bool = (value: boolean) => (value ? "TRUE" : "FALSE");
@@ -35,6 +35,7 @@ export function obsModule(observations: Observation[], bounds: Bounds): string {
     "(* Generated from one observed fx acp run. *)",
     "EXTENDS Integers",
     `TRules == ${bool(bounds.rules)}`,
+    `THints == ${bool(bounds.hints)}`,
     `TSessions == {${bounds.sessions.map(tla).join(", ")}}`,
     `TFolderOf == [s \\in TSessions |-> "A"]`,
     `TMaxTurns == ${bounds.maxTurns}`,
@@ -49,6 +50,7 @@ export function obsModule(observations: Observation[], bounds: Bounds): string {
 const TRACE_CFG = [
   "CONSTANTS",
   "    Rules <- TRules",
+  "    Hints <- THints",
   "    Conns = {\"c1\"}",
   "    Sessions <- TSessions",
   "    FolderOf <- TFolderOf",

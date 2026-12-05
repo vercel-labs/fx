@@ -17,7 +17,7 @@
 # approval and once it is committed. AcpFollow: following a session on several
 # connections and catching up by log position, which hasn't landed in
 # src/acp/ yet. AcpSessionState: session state, session/status, and list
-# change hints, likewise not landed. AcpSharedSession: what the clients of
+# change hints, which fx acp follows. AcpSharedSession: what the clients of
 # one session see of each other's prompts, approvals, cancels, presence, and the
 # list of connected clients,
 # likewise not landed. AcpSubagents: child sessions in the shape of ACP's
@@ -178,7 +178,7 @@
 #   bun ../drivers/acp/join/check-spec.ts
 #   bun ../drivers/acp/join/driver.ts   # the real fx acp with followers, against AcpJoinTrace
 #   bun ../drivers/acp/session_state/check-spec.ts
-#   bun ../drivers/acp/session_state/driver.ts   # today's fx acp; --model rules fails until the rules land
+#   bun ../drivers/acp/session_state/driver.ts   # the rules; --model state leaves out the list hints
 #   bun ../drivers/acp/shared_session/check-spec.ts
 #   bun ../drivers/acp/subagents/check-spec.ts
 #   bun ../drivers/acp/fork_rewind/check-spec.ts

@@ -353,9 +353,10 @@ These rules apply on each connection that has the session open:
 - `running` comes before the first update of a turn. `idle` comes after the turn's last update and before the `session/prompt` response, and its `stopReason` is the turn's.
 - A turn that goes on with steers, as "Steering and queued prompts" says, stays `running`. When a queued prompt or a steer runs as the next turn, fx sends `idle` for the turn that ended, then `running`.
 - A permission request that the turn waits for makes it `requires_action`, and fx sends `running` when the turn goes on.
+- A turn whose `session/prompt` is answered with an error ends `idle` with `stopReason` `"error"` and the JSON-RPC error as `error`, as ACP's unstable schema says. An `idle` that no turn ended, such as after `session/new` or a load, has no `stopReason`, which ACP reads as not reported.
 - When the client opens the session with `session/load` or `session/resume`, fx sends the current state after any replay and before its response, as ACP v2's resume does, so the client never holds an old one. The client doesn't reset the state when the response arrives. After `session/new`, fx sends `idle` after its response, which gives the client the session's id.
 
-A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says.
+A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says. libfx's WebAssembly core doesn't list `sh.fx/sessionState` and sends no state.
 
 When a turn ends, fx sends:
 
@@ -372,7 +373,7 @@ When a turn ends, fx sends:
 
 #### Session status
 
-fx supports ACP's unstable `session/status`, and lists `sessionCapabilities.status` in its `initialize` response. `status` is `"open"` when this fx process holds the session in memory, for any connection, and `"saved"` when the session exists only on disk. A session that fx doesn't know gets `-32002` with `data.sessionId`.
+fx supports ACP's unstable `session/status`, and lists `sessionCapabilities.status` in its `initialize` response. `status` is `"open"` when this fx process holds the session in memory, for any connection, and `"saved"` when the session exists only on disk, including a session an older fx saved, which `session/list` shows and a load converts; the status read converts nothing. A session that fx doesn't know gets `-32002` with `data.sessionId`, and a request without a `sessionId` gets `-32602`. As the schema says, `session/status` has no side effects: fx doesn't load, resume, create, close, or change the session, and doesn't attach the connection to it. libfx's WebAssembly core holds one session and keeps no store, so it doesn't list `sessionCapabilities.status` and answers `session/status` with `-32601`.
 
 For a client that lists `sh.fx/sessionState`, the response to an open session gives its state as `sh.fx/state` in `_meta`. A response is a snapshot: the state can change right after it, and the state notification tells a client that has the session open when it does.
 
@@ -399,6 +400,8 @@ A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, 
 - A list changes when a session in the folder is saved for the first time, saves a turn, gets a new title, or is deleted. fx saves a session for the first time when its first prompt starts, as fx does today. A change of state isn't a list change, because the state notification reports it.
 - fx sends the hint after it saves the change, so a `session/list` that the client sends after the hint returns the change.
 - One hint can stand for several changes. The client reads the first page again and drops the pages after it, as the draft says.
+- A hint reports the changes this fx process saves, for its own connections. A change that another fx process saves, such as a turn in the terminal, sends no hint here.
+- libfx's WebAssembly core doesn't list `sh.fx/listChanges` and sends no hint.
 
 ```json
 {
@@ -408,7 +411,7 @@ A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, 
 }
 ```
 
-`tests/tla/acp/AcpSessionState.tla` models these rules, and TLC checks that a connection's view of a session's state is current whenever no state update is on its way, and that a list a connection holds is out of date only while a hint is on its way or after one arrived. Its `Today` configs show where fx breaks them now, and `tests/tla/drivers/acp/session_state/driver.ts` runs `fx acp` along the model.
+`tests/tla/acp/AcpSessionState.tla` models these rules, and TLC checks that a connection's view of a session's state is current whenever no state update is on its way, and that a list a connection holds is out of date only while a hint is on its way or after one arrived. Its `Today` configs show fx before these rules, and `tests/tla/drivers/acp/session_state/driver.ts` runs `fx acp` along the model.
 
 The model leaves out these parts of this section: steers and queued prompts that move a session from idle to running; capability gating; `sessionCapabilities.status`; the order of a `session/new` response against a load's; the `sessionId` in `-32002`'s data; the client's rule for an unknown state; and the row state, which only the trace checks.
 
