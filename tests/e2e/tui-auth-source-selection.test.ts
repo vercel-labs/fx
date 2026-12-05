@@ -3141,6 +3141,13 @@ tmuxTest(
     expect(notice).toContain("The current credential is unchanged.");
     expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
     expect(existsSync(authPath)).toBe(false);
+    // Vercel granted the login before its team list failed: fx revokes it quietly.
+    await waitForRevocations(oauth, 2);
+    expect(completedRevocations(oauth)).toEqual([
+      { tokenTypeHint: "refresh_token", validForm: true },
+      { tokenTypeHint: "access_token", validForm: true },
+    ]);
+    await waitForRemoval(join(home, ".fx", "auth-revocations.json"));
     expect(await session.captureFullScrollback()).not.toContain("Signed in to Vercel.");
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
