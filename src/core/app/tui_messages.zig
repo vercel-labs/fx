@@ -40,6 +40,7 @@ const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
 const tui_reply_reader = @import("tui_reply_reader.zig");
+const tui_tool_reader = @import("tui_tool_reader.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;

@@ -6095,6 +6095,7 @@ test {
     _ = @import("libfx/lib.zig").effort_anchor;
     _ = @import("libfx/lib.zig").user_hooks;
     _ = @import("core/app/app_agent_runtime.zig");
+    _ = @import("core/app/tui_tool_reader.zig");
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;
     _ = @import("core/auth/auth_transition.zig");
