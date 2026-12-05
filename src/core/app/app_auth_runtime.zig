@@ -823,8 +823,9 @@ pub fn Runtime(comptime App: type) type {
         /// issuer can take seconds, so it runs off the input loop, and a
         /// failure is reported when `collectRemoteRevocationFacts` sees it.
         /// Takes `pending`, leaving null so the caller's release skips it.
-        /// `kept` says whether its tokens are kept to revoke later.
-        fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: bool) !void {
+        /// `kept` is this fx's lease on its tokens, kept to revoke later, or
+        /// null when they are not kept.
+        fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: ?pending_revocation.Lease) !void {
             var revocation = pending.* orelse return;
             pending.* = null;
             if (comptime !@hasDecl(@TypeOf(app.auth), "beginRemoteRevocation")) {
@@ -833,7 +834,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const source = revocation.source();
             if (!app.auth.beginRemoteRevocation(revocation, kept)) {
-                try writeRemoteRevocationWarning(app, source, kept);
+                try writeRemoteRevocationWarning(app, source, kept != null);
             }
         }
 
@@ -4099,7 +4100,7 @@ const TestAuth = struct {
         return self.logout_changed;
     }
 
-    pub fn beginRemoteRevocation(self: *TestAuth, target: auth_runtime.RemoteRevocation, _: bool) bool {
+    pub fn beginRemoteRevocation(self: *TestAuth, target: auth_runtime.RemoteRevocation, _: ?pending_revocation.Lease) bool {
         var owned = target;
         owned.deinit();
         self.remote_revocation_count += 1;

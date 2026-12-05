@@ -498,6 +498,7 @@ test {
     _ = @import("core/shared/entity_spans.zig");
     _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
+    _ = @import("core/shared/packed_words.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/gateway_error_format.zig");
     _ = @import("core/shared/history_range.zig");
