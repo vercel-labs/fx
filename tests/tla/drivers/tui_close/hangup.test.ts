@@ -154,3 +154,107 @@ test.skipIf(!canRun())("a closed window resumes an instance's turn that ran whil
     rmSync(root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+// The turn's end after the close's save (`tests/tla/recovery/HeadlessClose.tla`
+// NoStepAfterClose, CloseResumes): SIGTERM closes fx while main's request is
+// on the wire, and the closer holds after its save. Esc then cancels the turn,
+// but its cancelled end holds where the session saves it, so the turn stays
+// open and clean for the next launch.
+test.skipIf(!canRun())("Esc after a SIGTERM close's save leaves main's turn open and clean", async () => {
+  const helpers = await targetHelpers();
+  const saved = await targetModule("saved-sessions.ts");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-late-esc-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+  const prompt = "Main task held when Esc comes after the close.";
+  let heldNow = () => {};
+  const held = new Promise<void>((resolve) => (heldNow = resolve));
+  const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
+    if (body.includes(prompt)) {
+      heldNow();
+      return new Promise<Response>(() => {});
+    }
+    return helpers.fakeGatewayFinalText("UNRELATED");
+  });
+  const closerHeld = join(root, "closer-held");
+  const closerRelease = join(root, "closer-release");
+  const trace = join(root, "trace.log");
+  const env = {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-tui-late-esc-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    NO_COLOR: "1",
+    FX_TRACE_LOG: trace,
+    FX_TEST_CLOSER_FINISH_HELD: closerHeld,
+    FX_TEST_CLOSER_FINISH_RELEASE: closerRelease,
+  };
+  const text = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+  const until = (ready: () => boolean, label: string) =>
+    within(
+      new Promise<void>((resolve) => {
+        const tick = setInterval(() => {
+          if (!ready()) return;
+          clearInterval(tick);
+          resolve();
+        }, 20);
+      }),
+      label,
+    );
+  // The reason of the turn's `turn_interrupted` line, "completed", or null
+  // for a turn left open.
+  const turnEnd = (log: string) => {
+    let end: string | null = null;
+    for (const line of log.split("\n")) {
+      if (!line.trim()) continue;
+      const entry = JSON.parse(line);
+      if (entry.kind === "turn_started") end = null;
+      if (entry.kind === "turn_interrupted") end = entry.reason;
+      if (entry.kind === "turn_completed") end = "completed";
+    }
+    return end;
+  };
+  let session: any = null;
+  try {
+    session = await helpers.TmuxSession.create({ cmd: shellQuote(binary), cwd: workspace, env, stderrPath: join(root, "stderr.log"), width: 100, height: 32 });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(prompt);
+    await within(held, "main's held request");
+    const pid = session.processPid();
+    process.kill(pid, "SIGTERM");
+    await until(() => existsSync(closerHeld), "the closer to hold after its save");
+    const id = sessionWithPrompt(saved, home, prompt);
+    expect(id).not.toBeNull();
+    const logPath = join(saved.sessionDir(home, id!), "log.jsonl");
+    await session.sendKeys("Escape");
+    await session.sendKeys("Escape");
+    // Waits until the cancelled end holds, or the cancel ended the turn.
+    const holds = () => text(trace).includes("event=close_hold step=turn_end");
+    await until(() => holds() || turnEnd(text(logPath)) !== null, "the cancelled end to hold, or the turn to end");
+    const endAtHold = turnEnd(text(logPath));
+    writeFileSync(closerRelease, "");
+    await until(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, "fx to end once the closer goes on");
+    const log = text(logPath);
+    expect({ rule: "CloseResumes", endAtHold, end: turnEnd(log) }).toEqual({ rule: "CloseResumes", endAtHold: null, end: null });
+    expect(holds()).toBe(true);
+    expect(text(join(root, "stderr.log"))).not.toContain("panic");
+  } finally {
+    if (session) await session.kill();
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);

@@ -29,7 +29,9 @@ pub const Store = struct {
     context: *anyopaque,
     vtable: *const VTable,
 
-    pub const Error = error{ FileNotFound, StoreFailed, OutOfMemory };
+    /// `SessionPersistenceUncertain`: the store's session takes no more
+    /// writes after an earlier one may have landed; only a reopen helps.
+    pub const Error = error{ FileNotFound, StoreFailed, SessionPersistenceUncertain, OutOfMemory };
 
     pub const VTable = struct {
         /// Saves `content` as `name`, replacing any file of that name.
