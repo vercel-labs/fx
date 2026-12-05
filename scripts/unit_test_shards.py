@@ -15,7 +15,9 @@ the copy in git; the full `zig build test` reaches every file without it.
 `check` fails when the copy names a file that is gone, which breaks every
 test build, or a file without named tests, or imports anything outside its
 list, since the module boundary checks skip this file. Files whose tests run
-in another build are listed in OUTSIDE_FX_TESTS.
+in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
+in src/ that Python takes as a line break and Zig does not, such as U+2028,
+since this script reads tests line by line.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -105,27 +107,89 @@ OUTSIDE_FX_TESTS = {
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`. A description that
-# is not closed on its line names no test, and the indent before `test` stays
-# on its line: one that crossed lines would rescan every blank line after each
-# line start, which is quadratic.
-_NAMED_TEST = re.compile(rf'^[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+# A named test: `test "description"` or `test identifier`, at a line's start
+# after spaces or tabs. A description that is not closed on its line names no
+# test, and the indent before `test` stays on its line: one that crossed lines
+# would rescan every blank line after each line start, which is quadratic. The
+# pattern starts with the line feed before the line, so the regex engine jumps
+# from line feed to line feed; with `^` in its place it tries every byte, which
+# is three times slower. A test on the first line has no line feed before it.
+_NAMED_TEST_BODY = rf'[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))'
+_NAMED_TEST = re.compile("\n" + _NAMED_TEST_BODY)
+_FIRST_LINE_TEST = re.compile(_NAMED_TEST_BODY)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return [described or identifier for described, identifier in _NAMED_TEST.findall(text)]
+    return _named_tests_in(path.read_bytes().decode("utf-8", "replace"))
 
 
-def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
+def _named_tests_in(text: str) -> list[str]:
+    first = _FIRST_LINE_TEST.match(text)
+    pairs = ([first.groups()] if first else []) + _NAMED_TEST.findall(text, first.end() if first else 0)
+    return [described or identifier for described, identifier in pairs]
+
+
+# The characters that Python's str.splitlines() takes as a line break and Zig
+# accepts in a comment or a string, by their UTF-8 bytes. This script,
+# check_cli_shape, and the fuzz registry test read src/ line by line, so their
+# lines are Zig's only while no file holds one. Zig itself rejects the others
+# that str.splitlines() breaks at, a vertical tab, a form feed, and \x1c to
+# \x1e, anywhere, and a carriage return in a comment or a string; `zig fmt
+# --check` refuses one between tokens.
+_NOT_ZIG_LINE_BREAKS = {
+    "\u0085".encode(): "a next line character (U+0085)",
+    "\u2028".encode(): "a line separator (U+2028)",
+    "\u2029".encode(): "a paragraph separator (U+2029)",
+}
+_LINE_FEED = b"\n"
+
+
+def _line_breaks(shown: str, data: bytes) -> list[str]:
+    """Names each place in the file `shown`, whose bytes are `data`, that
+    holds a character Python takes as a line break and Zig does not, by its
+    line as Zig counts lines."""
+    # Each is beyond ASCII, so most files need no search at all.
+    if data.isascii():
+        return []
+    places = sorted((at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in data for at in _offsets(data, needle))
+    return [
+        f"{shown}:{data.count(_LINE_FEED, 0, at) + 1}: holds {name}, which Python takes as a line break and Zig does not, "
+        "so the checks that read src/ line by line would misnumber the lines after it; remove it"
+        for at, name in places
+    ]
+
+
+def _offsets(data: bytes, needle: bytes) -> list[int]:
+    """Each place `needle` starts in `data`."""
+    places = []
+    at = data.find(needle)
+    while at != -1:
+        places.append(at)
+        at = data.find(needle, at + 1)
+    return places
+
+
+def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) -> dict[str, list[str]]:
     """Maps each file with named tests in fx's own test binary, as its path
-    from src/ without `.zig`, to its test descriptions."""
+    from src/ without `.zig`, to its test descriptions. With `line_breaks`, it
+    also adds to that list each place in any .zig file of src/ that holds a
+    character Python takes as a line break and Zig does not, in the same one
+    read of each file."""
     names = {}
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
-        if namespace in OUTSIDE_FX_TESTS:
+        outside = namespace in OUTSIDE_FX_TESTS
+        if outside and line_breaks is None:
             continue
-        found = _named_tests(path)
+        data = path.read_bytes()
+        if line_breaks is not None:
+            line_breaks += _line_breaks(f"src/{path.relative_to(src).as_posix()}", data)
+        if outside:
+            continue
+        text = data.decode("utf-8", "replace")
+        # Only the text is held while it is searched, as read_text() held it.
+        del data
+        found = _named_tests_in(text)
         if found:
             names[namespace] = found
     return names
@@ -434,14 +498,15 @@ def run(argv: list[str]) -> int:
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
-        names = test_names()
+        line_breaks: list[str] = []
+        names = test_names(SRC, line_breaks)
         files = {namespace: len(found) for namespace, found in names.items()}
         try:
             outside = outside_problems()
         except zig_facts.FactsError as error:
             print(f"error: {display(str(error))}", file=sys.stderr)
             return 2
-        found = imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
+        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

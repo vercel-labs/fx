@@ -243,6 +243,18 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(problems, "env", "FX_FAST_DIFF is not in")
         self.assertEqual(("src/env.zig", 3), (problems[0].path, problems[0].number))
 
+    def test_a_problem_is_on_its_line_as_zig_counts_lines(self) -> None:
+        # The deep review of #4221: str.splitlines() also broke at U+2028 and
+        # the others below, and read_text() made a lone carriage return a line
+        # feed, so every problem after one was reported a line too late.
+        env = self.files["src/env.zig"] + 'const extra = io_mod.getenv("FX_FAST_DIFF");\n'
+        for odd in ("\u2028", "\u2029", "\u0085", "\x1c", "\x1d", "\x1e", "\x0b", "\x0c", "\r"):
+            with self.subTest(odd=repr(odd)):
+                self.files["src/env.zig"] = f"// a note{odd}that Zig reads as one line\n" + env
+                problems = self.run_check()
+                self.assertOnly(problems, "env", "FX_FAST_DIFF is not in")
+                self.assertEqual(("src/env.zig", 4), (problems[0].path, problems[0].number))
+
     def test_env_name_read_through_a_constant_still_counts(self) -> None:
         self.files["src/env.zig"] += 'const name = "FX_HIDDEN";\nconst value = io_mod.getenv(name);\n'
         self.assertOnly(self.run_check(), "env", "FX_HIDDEN is not in")
