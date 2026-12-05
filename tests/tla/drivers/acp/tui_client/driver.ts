@@ -38,7 +38,8 @@
 // says), a read of a file that a shell call in the same step makes in a folder whose
 // instructions fx has not read yet, which fx does not run (its outcome says why), and a
 // file edit with its committed diff and deferred
-// completion), command
+// completion, a new empty file, whose change says it is new, and an edit of a file
+// outside the project through a folder link whose real name is not UTF-8), command
 // output, MCP progress, web fetch progress, a compaction and the turn's end.
 // The story runs in ask mode, with rules that allow each call but the
 // refused one, so no call asks a person. Not covered: web search progress,
@@ -52,7 +53,7 @@
 // Messages that fx acp's session code sends around a turn (state, commands,
 // title, context use) are no turn hook point's: the driver lists them and
 // leaves them out of the comparison.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binary, shellQuote, targetHelpers, testEnvironment } from "../../lib/context";
@@ -79,6 +80,9 @@ const CAPABILITIES = { session: { compaction: {}, notices: {} }, _meta: Object.f
 
 const SHELL_ID = "tui_client_shell_1";
 const EDIT_ID = "tui_client_edit_1";
+const NEW_FILE_ID = "tui_client_new_file_1";
+const NEW_FILE = "empty.txt";
+const OUTSIDE_ID = "tui_client_outside_1";
 const MCP_OPEN_ID = "tui_client_mcp_open_1";
 const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
@@ -167,6 +171,11 @@ async function replies(landerWorking: Promise<void>) {
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]),
     helpers.fakeGatewayToolCall(EDIT_ID, "edit_file", { path: "main.ts", old_string: "41", new_string: "42" }),
+    // A new empty file: its change says the file is new, which fx's terminal words as "empty file".
+    helpers.fakeGatewayToolCall(NEW_FILE_ID, "write_file", { path: NEW_FILE, content: "" }),
+    // A file outside the project through a folder link whose real name holds 0xFF: the
+    // resolved paths are sent as text, with their bytes in base64 (X180).
+    helpers.fakeGatewayToolCall(OUTSIDE_ID, "edit_file", { path: folder.outsideFile, old_string: "old", new_string: "new" }),
     text(`Fixed the answer. ${FINAL}`, true),
   ];
 }
@@ -175,6 +184,10 @@ class Folder {
   readonly root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-acp-tui-client-")));
   readonly home = join(this.root, "home");
   readonly workspace = join(this.root, "workspace");
+  /// A folder outside the project whose real name holds the byte 0xFF, and the path to a file
+  /// in it through a link named `away`, which is valid UTF-8.
+  readonly outsideReal = Buffer.concat([Buffer.from(join(this.root, "outside", "d")), Buffer.from([0xff]), Buffer.from("r")]);
+  readonly outsideFile = join(this.root, "outside", "away", "x.txt");
 
   /// The same home and workspace for each run: settings, a note, and the file the edit changes.
   reset() {
@@ -182,6 +195,10 @@ class Folder {
     rmSync(this.workspace, { recursive: true, force: true });
     mkdirSync(join(this.home, ".fx"), { recursive: true });
     mkdirSync(this.workspace, { recursive: true });
+    rmSync(join(this.root, "outside"), { recursive: true, force: true });
+    mkdirSync(this.outsideReal, { recursive: true });
+    writeFileSync(Buffer.concat([this.outsideReal, Buffer.from("/x.txt")]), "old\n");
+    symlinkSync(this.outsideReal, join(this.root, "outside", "away"));
     // Ask mode with rules: every call is allowed but a glob, which a rule denies, so no call asks a person.
     const permission = { "*": "allow", web_fetch: { "domain:tui-client.invalid": "allow" }, glob: "deny" };
     writeFileSync(join(this.home, ".fx", "settings.json"), `${JSON.stringify({ session_titles: false, permission_mode: "ask", permission, sandbox: "none" })}\n`, { mode: 0o600 });
@@ -490,6 +507,25 @@ try {
       failed = true;
       console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}, not one malformedJson`);
     } else console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}`);
+    // The file changes: only the new empty file's says it was created, on both sides.
+    const changes = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.diff).filter((value) => value !== undefined);
+    const created = changes.filter((change) => change.created === true).map((change) => change.displayPath);
+    if (changes.length !== 3 || JSON.stringify(created) !== JSON.stringify([NEW_FILE])) {
+      failed = true;
+      console.log(`${side}: of ${changes.length} file changes, ${JSON.stringify(created)} say they made a new file, not only ${NEW_FILE}`);
+    } else console.log(`${side}: of ${changes.length} file changes, ${JSON.stringify(created)} says it made a new file`);
+    // The edit outside the project: its file change and outcome carry the real path's bytes in
+    // base64, and no text holds U+FFFD, the mark of bytes that were not UTF-8 (X180).
+    const realFile = Buffer.concat([folder.outsideReal, Buffer.from("/x.txt")]).toString("base64");
+    const copies = list.flatMap((message) => {
+      const meta = message.params?.update?._meta?.["sh.fx/toolCall"];
+      return [meta?.diff?.pathBase64, meta?.diff?.displayPathBase64, meta?.pathBase64].filter((value) => value !== undefined);
+    });
+    const lossy = list.filter((message) => JSON.stringify(message).includes("\uFFFD"));
+    if (JSON.stringify(copies) !== JSON.stringify([realFile, realFile, realFile]) || lossy.length > 0) {
+      failed = true;
+      console.log(`${side}: the outside edit's copies are ${JSON.stringify(copies)}, not three of the real path, and ${lossy.length} messages hold U+FFFD`);
+    } else console.log(`${side}: the outside edit's path, display path and outcome path carry the real path's bytes, and no message holds U+FFFD`);
     // The streamed read's row names the label the provider gave it when its arguments ended.
     const labels = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.providerLabel).filter((value) => value !== undefined);
     if (!labels.includes("note.txt")) {

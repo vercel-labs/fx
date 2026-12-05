@@ -390,6 +390,68 @@ pub fn writeToolPresentationUpdate(w: *std.Io.Writer, tool_call_id: []const u8, 
 /// One row of a file change's `preview` or `review` in `sh.fx/toolCall`'s `diff`: `op` is
 /// `context`, `add`, `remove`, or `elision`, and an elision's `count` says how many lines it
 /// leaves out, when fx knows.
+/// Writes `"<name>":` and a text from the system, such as a resolved path, which can hold
+/// bytes that are not UTF-8. The text stays valid UTF-8 (`writeSystemText`), and when the
+/// bytes are not UTF-8, `"<name>Base64":` also carries the bytes themselves, so a client
+/// can open or group the file as fx's terminal does (R-S14c2-draw X180).
+pub fn writeSystemTextField(w: *std.Io.Writer, comptime name: []const u8, bytes: []const u8) !void {
+    try w.writeAll("\"" ++ name ++ "\":");
+    try writeSystemText(w, bytes);
+    if (std.unicode.utf8ValidateSlice(bytes)) return;
+    try w.writeAll(",\"" ++ name ++ "Base64\":\"");
+    try std.base64.standard.Encoder.encodeWriter(w, bytes);
+    try w.writeByte('"');
+}
+
+/// Writes `bytes` as one JSON string that is valid UTF-8: each byte that does not start a
+/// valid UTF-8 sequence becomes the text `\xNN`, in lowercase hex, as fx's terminal shows it,
+/// and the rest is written as `writeJsonStr` writes it.
+pub fn writeSystemText(w: *std.Io.Writer, bytes: []const u8) !void {
+    if (std.unicode.utf8ValidateSlice(bytes)) return writeJsonStr(bytes, w);
+    try w.writeByte('"');
+    var index: usize = 0;
+    while (index < bytes.len) {
+        const len = validSequenceLen(bytes, index);
+        if (len == 0) {
+            try w.print("\\\\x{x:0>2}", .{bytes[index]});
+            index += 1;
+            continue;
+        }
+        // `writeJsonStr`'s own escape for the sequence, without its quotes.
+        var buf: [8]u8 = undefined;
+        var one: std.Io.Writer = .fixed(&buf);
+        try writeJsonStr(bytes[index..][0..len], &one);
+        try w.writeAll(one.buffered()[1 .. one.buffered().len - 1]);
+        index += len;
+    }
+    try w.writeByte('"');
+}
+
+/// The length of the valid UTF-8 sequence at `index`, or 0 when none starts there.
+fn validSequenceLen(bytes: []const u8, index: usize) usize {
+    const len = std.unicode.utf8ByteSequenceLength(bytes[index]) catch return 0;
+    if (index + len > bytes.len) return 0;
+    return if (std.unicode.utf8ValidateSlice(bytes[index..][0..len])) len else 0;
+}
+
+test "a system text is valid UTF-8 JSON, and only bytes that are not UTF-8 get a copy" {
+    const Case = struct { bytes: []const u8, json: []const u8 };
+    const cases = [_]Case{
+        .{ .bytes = "/w/plain.txt", .json = "\"p\":\"/w/plain.txt\"" },
+        .{ .bytes = "/w/caf\xc3\xa9", .json = "\"p\":\"/w/caf\xc3\xa9\"" },
+        .{ .bytes = "a\xc3", .json = "\"p\":\"a\\\\xc3\",\"pBase64\":\"YcM=\"" },
+        .{ .bytes = "\xed\xa0\x80", .json = "\"p\":\"\\\\xed\\\\xa0\\\\x80\",\"pBase64\":\"7aCA\"" },
+        .{ .bytes = "\x1b\"\xff\xc3\xa9", .json = "\"p\":\"\\u001b\\\"\\\\xff\xc3\xa9\",\"pBase64\":\"GyL/w6k=\"" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try writeSystemTextField(&out.writer, "p", case.bytes);
+        try std.testing.expectEqualStrings(case.json, out.written());
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out.written()));
+    }
+}
+
 pub fn writeDiffRow(w: *std.Io.Writer, op: []const u8, old_line: ?u32, new_line: ?u32, text: []const u8, count: ?usize) !void {
     try w.writeAll("{\"op\":");
     try writeJsonStr(op, w);
@@ -656,8 +718,8 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
     }
     try w.writeByte('}');
     if (path) |value| {
-        try w.writeAll(",\"path\":");
-        try writeJsonStr(value, w);
+        try w.writeByte(',');
+        try writeSystemTextField(w, "path", value);
     }
     if (result_text_continues) try w.writeAll(",\"resultTextContinues\":true");
     try w.writeAll("}}}");
@@ -811,7 +873,7 @@ pub fn toolDiffFits(diff: ToolDiff) bool {
 
 pub fn writeDiffContent(w: *std.Io.Writer, diff: ToolDiff) !void {
     try w.writeAll("{\"type\":\"diff\",\"path\":");
-    try writeJsonStr(diff.path, w);
+    try writeSystemText(w, diff.path);
     try w.writeAll(",\"oldText\":");
     if (diff.old_text) |text| try writeJsonStr(text, w) else try w.writeAll("null");
     try w.writeAll(",\"newText\":");

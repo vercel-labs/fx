@@ -332,12 +332,15 @@ pub const TurnUpdates = struct {
         defer out.deinit();
         const w = &out.writer;
         try writeToolCallMetaStart(w, tool_call_id);
-        try w.writeAll("\"diff\":{\"path\":");
-        try writeJsonStr(path, w);
+        try w.writeAll("\"diff\":{");
+        try acp_types.writeSystemTextField(w, "path", path);
         if (display_path) |shown| {
-            try w.writeAll(",\"displayPath\":");
-            try writeJsonStr(shown, w);
+            try w.writeByte(',');
+            try acp_types.writeSystemTextField(w, "displayPath", shown);
         }
+        // No text before means the file did not exist: fx's terminal words a new empty file's
+        // change as "empty file" and an unchanged file's as "no content changes".
+        if (old_text == null) try w.writeAll(",\"created\":true");
         try w.print(",\"additions\":{d},\"deletions\":{d},\"truncated\":{s},\"preview\":[", .{ preview.additions, preview.deletions, if (preview.truncated) "true" else "false" });
         var wrote = false;
         for (preview.lines) |line| {

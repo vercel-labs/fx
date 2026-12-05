@@ -264,6 +264,9 @@
           "items": { "$ref": "#/$defs/DiffLine" }
         },
         "displayPath": { "description": "On a tool card's diff: the path fx's terminal shows for the file, as the call named it, or as fx resolved it for a file outside the project. It can hold control bytes, so a client makes it safe before it shows it.", "type": "string", "minLength": 1 },
+        "pathBase64": { "description": "On a tool card's diff: the path's own bytes in base64, only when they are not valid UTF-8; the path then writes each such byte as the text \\xNN.", "type": "string", "contentEncoding": "base64", "minLength": 1 },
+        "displayPathBase64": { "description": "On a tool card's diff: the display path's own bytes in base64, only when they are not valid UTF-8; the display path then writes each such byte as the text \\xNN.", "type": "string", "contentEncoding": "base64", "minLength": 1 },
+        "created": { "description": "On a tool card's diff: the file did not exist before the change. Absent means it existed. Always true when present.", "const": true },
         "reviewTruncated": { "description": "fx left out review rows at its limits. Always true when present.", "const": true },
         "reviewOmittedRows": { "description": "How many review rows fx left out.", "type": "integer", "minimum": 1 }
       },
@@ -454,6 +457,7 @@
         "replaces": { "description": "The toolCallId of the provisional card that this card takes the place of.", "type": "string", "minLength": 1 },
         "target": { "description": "What the call works on, such as a file, a command, or a search, as fx names it, with its control bytes written as visible text.", "type": "string" },
         "path": { "description": "The file that the call reads or changes, or its target, as fx resolved it.", "type": "string", "minLength": 1 },
+        "pathBase64": { "description": "The path's own bytes in base64, only when they are not valid UTF-8; the path then writes each such byte as the text \\xNN.", "type": "string", "contentEncoding": "base64", "minLength": 1 },
         "placement": { "description": "Where an admitted shell command runs: on this machine, in the kept remote sandbox, or in a fresh isolated sandbox.", "enum": ["local", "remote", "isolated"] },
         "displayTarget": { "description": "The display target fx resolved for the call, such as a prepared file change's path, a terminal session's command, or the subagents a call concerning all of them names, with its secrets masked. Sent whenever fx has one, even when it equals target; left out when the call has none.", "type": "string" },
         "argumentIntegrity": { "description": "malformedJson when the call's arguments were not JSON, nonObjectJson when they were JSON but not an object. Absent means they were valid. Later values may follow, so this is a string, not an enum; a client treats a value it doesn't know as not valid.", "type": "string", "minLength": 1 },
