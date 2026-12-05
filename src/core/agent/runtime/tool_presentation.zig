@@ -252,6 +252,7 @@ pub const ProvisionalToolStatuses = struct {
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
                 .target = target,
                 .local_target = local_target,
+                .local_arguments_json = arguments_json,
             },
         } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -1323,6 +1324,7 @@ pub noinline fn startToolVisibleLifecycle(
         .command_placement = call.command_placement,
         .target = target,
         .local_target = local_target,
+        .local_arguments_json = call.arguments_json,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{

@@ -5854,6 +5854,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (target) |value| alloc.free(value);
             const local_target = if (started.local_target) |value| try alloc.dupe(u8, value) else null;
             errdefer if (local_target) |value| alloc.free(value);
+            const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_arguments_json) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5863,6 +5865,7 @@ pub fn dupeToolLifecycleEvent(
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .target = target,
                 .local_target = local_target,
+                .local_arguments_json = local_arguments_json,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -5884,6 +5887,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (target) |value| alloc.free(value);
             const local_target = if (started.local_target) |value| try alloc.dupe(u8, value) else null;
             errdefer if (local_target) |value| alloc.free(value);
+            const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_arguments_json) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5896,6 +5901,7 @@ pub fn dupeToolLifecycleEvent(
                 .command_placement = started.command_placement,
                 .target = target,
                 .local_target = local_target,
+                .local_arguments_json = local_arguments_json,
             } };
         },
         .progress => |progress| blk: {
@@ -5958,6 +5964,7 @@ pub fn freeToolLifecycleEvent(
             freeMcpToolName(alloc, started.mcp_tool);
             if (started.target) |target| alloc.free(@constCast(target));
             if (started.local_target) |target| alloc.free(@constCast(target));
+            if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
         },
         .authoritative_started => |started| {
             alloc.free(@constCast(started.id.call_id));
@@ -5971,6 +5978,7 @@ pub fn freeToolLifecycleEvent(
             freeMcpToolName(alloc, started.mcp_tool);
             if (started.target) |target| alloc.free(@constCast(target));
             if (started.local_target) |target| alloc.free(@constCast(target));
+            if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
         },
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
@@ -6057,6 +6065,33 @@ test "a copied start event keeps the MCP tool core named for the call" {
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, event));
         }
     }.run, .{events[1]});
+}
+
+test "a copied start event keeps the leader's unmasked arguments, and a failed copy frees them" {
+    const alloc = std.testing.allocator;
+    var server = "my_srv".*;
+    var tool = "echo".*;
+    const arguments = "{\"command\":\"echo sk-abcdefghijklmnopqrstuvwxyz123456\"}";
+    const events = [_]types.ToolLifecycleEvent{
+        .{ .provisional = .{ .id = .{ .turn_id = 1, .call_id = "a" }, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_target = "echo", .local_arguments_json = arguments } },
+        .{ .authoritative_started = .{ .id = .{ .turn_id = 1, .call_id = "b" }, .reconciles_provisional_call_id = null, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_target = "echo", .local_arguments_json = arguments } },
+    };
+    for (events) |event| {
+        const copy = try dupeToolLifecycleEvent(alloc, event);
+        defer freeToolLifecycleEvent(alloc, copy);
+        const copied = switch (copy) {
+            .provisional => |started| started.local_arguments_json.?,
+            .authoritative_started => |started| started.local_arguments_json.?,
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(arguments, copied);
+        try std.testing.expect(copied.ptr != arguments.ptr);
+        try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+            fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+                freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+            }
+        }.run, .{event});
+    }
 }
 
 fn dupeToolResultMemory(
