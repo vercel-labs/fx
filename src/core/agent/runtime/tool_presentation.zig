@@ -206,7 +206,10 @@ pub const ProvisionalToolStatuses = struct {
         // it already shows; the first string in them is its action.
         const is_subagent = std.mem.eql(u8, tool_name, "subagent");
         if (is_subagent) {
-            observed_label = tooling_presentation.subagentStreamedAgent(arguments_json orelse "") orelse self.trackedLabel(tool_id);
+            // The kept name is the tracked call's own, which `recordTracked`
+            // replaces below, so the row reads a copy.
+            observed_label = tooling_presentation.subagentStreamedAgent(arguments_json orelse "") orelse
+                if (self.trackedLabel(tool_id)) |kept| try scratch.allocator().dupe(u8, kept) else null;
         }
         // Any other builtin call's row names its target, such as the file a
         // read opens, once that value streams in.
