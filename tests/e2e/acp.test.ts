@@ -1804,6 +1804,19 @@ function createIsolatedRoot(prefix: string) {
   };
 }
 
+/** Whether this file system takes a file name that is not UTF-8. */
+const FILE_NAMES_TAKE_ANY_BYTE = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-acp-name-bytes-"));
+  try {
+    writeFileSync(Buffer.concat([Buffer.from(join(dir, "n")), Buffer.from([0xff])]), "");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 /** Writes the agent profile `name` under `workspace`'s `.fx/agents`. */
 function writeAcpProfile(workspace: string, name: string, settings: Record<string, unknown>, prompt?: string) {
   const folder = join(workspace, ".fx", "agents", name);
@@ -5307,6 +5320,50 @@ describe("acp: model-independent", () => {
           gateway.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  // A path's name can hold any byte but '/' and NUL on Linux; macOS file
+  // systems refuse a name that is not UTF-8.
+  test.skipIf(!FILE_NAMES_TAKE_ANY_BYTE)(
+    "ACP writes every frame as valid UTF-8 JSON when an edit's path holds a byte that is not UTF-8",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-utf8-path-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "full-access", sandbox: "none" }));
+      // A folder outside the project whose name holds 0xFF, reached through a
+      // folder link whose own path is valid UTF-8.
+      const folder = Buffer.concat([Buffer.from(join(root.external, "d")), Buffer.from([0xff]), Buffer.from("r")]);
+      const file = Buffer.concat([folder, Buffer.from("/x.txt")]);
+      mkdirSync(folder);
+      writeFileSync(file, "old\n");
+      symlinkSync(folder, join(root.external, "linkdir"));
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("utf8_edit_1", "edit_file", { path: join(root.external, "linkdir", "x.txt"), old_string: "old", new_string: "new" }),
+        finalText("ACP_UTF8_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        expect((await runPrompt(client, "Edit x.txt through the link.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(readFileSync(file, "utf8")).toBe("new\n");
+        // Every frame is valid UTF-8, so a strict reader parses each one.
+        expect(client.invalidUtf8Lines.map((line) => line.toString("latin1"))).toEqual([]);
+        const done = client.rawLines
+          .map((line) => JSON.parse(line))
+          .find((m) => m.method === "session/update" && m.params.update.toolCallId === "utf8_edit_1" && m.params.update.status === "completed");
+        // The byte that is not UTF-8 reads as the text \xff.
+        expect(done.params.update.content[0]).toEqual({
+          type: "diff", path: join(root.external, "d\\xffr", "x.txt"), oldText: "old\n", newText: "new\n",
+        });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
       }
     },
     TIMEOUT * 2,
@@ -28547,6 +28604,26 @@ describe("acp: session state and status", () => {
       expect(unknown.error.data).toEqual({ sessionId: "sess_unknown_status" });
       const missing = (await client.request("session/status", {}, 8, 5_000)) as any;
       expect(missing.error.code).toBe(-32602);
+      expect(client.stderr).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  // An empty id names no session: fx's session-target rule counts it as missing
+  // (`tests/tla/acp/AcpSessionTarget.tla`, -32602 for a missing id).
+  test("session/status answers an empty sessionId as a missing one, with -32602", async () => {
+    const root = createIsolatedRoot("fx-acp-status-empty-");
+    const gateway = startFakeGateway([finalText("STATUS_EMPTY_UNUSED")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1);
+      const missing = (await client.request("session/status", {}, 2, 5_000)) as any;
+      const empty = (await client.request("session/status", { sessionId: "" }, 3, 5_000)) as any;
+      expect(missing.error).toEqual({ code: -32602, message: "Missing sessionId" });
+      expect(empty.error).toEqual(missing.error);
+      expect(empty.result).toBeUndefined();
       expect(client.stderr).toBe("");
     } finally {
       gateway.stop();
