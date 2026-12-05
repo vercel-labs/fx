@@ -156,11 +156,25 @@ pub fn writeSessionUpdate(w: *std.Io.Writer, session_id: []const u8, update_json
     try w.writeAll("}");
 }
 
-pub fn writeAgentMessageChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8) !void {
+/// The text of one `agent_message_chunk` or `agent_thought_chunk`, never
+/// empty. An empty chunk shows nothing, so a client gets none from any
+/// sender: each sender turns its text into a `ChunkText` with `of` and sends
+/// nothing when that gives null, and the two writers take only this.
+pub const ChunkText = struct {
+    bytes: []const u8,
+
+    /// The chunk for `text`, or null when `text` is empty.
+    pub fn of(text: []const u8) ?ChunkText {
+        if (text.len == 0) return null;
+        return .{ .bytes = text };
+    }
+};
+
+pub fn writeAgentMessageChunk(w: *std.Io.Writer, message_id: []const u8, text: ChunkText) !void {
     try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
     try writeJsonStr(message_id, w);
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
-    try writeJsonStr(text, w);
+    try writeJsonStr(text.bytes, w);
     try w.writeAll("}}");
 }
 
@@ -181,9 +195,9 @@ test "writeNotice writes an ACP v1 notice update" {
     try std.testing.expectEqualStrings("{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":\"A \\\"quoted\\\" title\"}", out.written());
 }
 
-pub fn writeAgentThoughtChunk(w: *std.Io.Writer, text: []const u8) !void {
+pub fn writeAgentThoughtChunk(w: *std.Io.Writer, text: ChunkText) !void {
     try w.writeAll("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":");
-    try writeJsonStr(text, w);
+    try writeJsonStr(text.bytes, w);
     try w.writeAll("}}");
 }
 
@@ -450,9 +464,14 @@ test "writeAgentMessageChunk produces valid json" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeAgentMessageChunk(&out.writer, "message-1", "Hello world");
+    try writeAgentMessageChunk(&out.writer, "message-1", ChunkText.of("Hello world").?);
     const expected = "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"message-1\",\"content\":{\"type\":\"text\",\"text\":\"Hello world\"}}";
     try std.testing.expectEqualStrings(expected, out.writer.buffered());
+}
+
+test "a chunk's text is never empty" {
+    try std.testing.expect(ChunkText.of("") == null);
+    try std.testing.expectEqualStrings(" ", ChunkText.of(" ").?.bytes);
 }
 
 test "writeToolCall leaves out a rawInput nested 257 levels deep" {
