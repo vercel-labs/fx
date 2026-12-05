@@ -45,9 +45,9 @@ pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 pub const provider_set = @import("../core/gateway/provider_set.zig");
 pub const stream_provider = @import("agent/agent.zig").stream_provider;
 pub const agent_steps = @import("../core/config/agent_steps.zig");
-pub const context_contract = @import("../core/workspace/context_contract.zig");
 pub const host = @import("host/host.zig");
-/// The workspace socket's types: the folders a session may act in.
+/// The workspace socket's types: the folders a session may act in and the
+/// context contract.
 pub const workspace = @import("workspace/workspace.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;

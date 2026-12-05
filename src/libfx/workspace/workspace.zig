@@ -5,5 +5,7 @@
 
 const access_scope = @import("access_scope.zig");
 
+pub const context_contract = @import("context_contract.zig");
+
 pub const AccessScope = access_scope.AccessScope;
 pub const Entry = access_scope.Entry;

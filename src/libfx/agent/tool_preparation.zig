@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
-const context_contract = @import("../../core/workspace/context_contract.zig");
+const context_contract = @import("../workspace/workspace.zig").context_contract;
 const io_mod = @import("shared").io;
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("shared").types;

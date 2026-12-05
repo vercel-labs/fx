@@ -81,7 +81,7 @@ const model_provider = @import("../../core/config/model_provider.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const credential_authority = @import("../../core/auth/credential_authority.zig");
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
-const context_contract = @import("../../core/workspace/context_contract.zig");
+const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else

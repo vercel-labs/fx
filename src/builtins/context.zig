@@ -11,7 +11,7 @@ const profile_paths = @import("shared").profile_paths;
 const session_runtime = @import("../libfx/session/session.zig");
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
-const context_contract = @import("../core/workspace/context_contract.zig");
+const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const context_limits = @import("../core/config/context_limits.zig");
 const prompt_policy_contract = @import("../core/config/prompt_policy.zig");
 

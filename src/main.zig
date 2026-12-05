@@ -75,7 +75,7 @@ const app_callbacks = @import("core/app/app_callbacks.zig");
 const app_commands = @import("core/app/app_commands.zig");
 const trace_report = @import("core/app/trace_report.zig");
 const change_tracker_mod = @import("core/workspace/change_tracker.zig");
-const context_contract = @import("core/workspace/context_contract.zig");
+const context_contract = @import("libfx/lib.zig").workspace.context_contract;
 const statusline_identity = @import("core/workspace/statusline_identity.zig");
 const collections = @import("shared").collections;
 const agent_steps = @import("core/config/agent_steps.zig");
@@ -6106,7 +6106,7 @@ test {
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
-    _ = @import("core/workspace/context_contract.zig");
+    _ = @import("libfx/lib.zig").workspace.context_contract;
     _ = @import("core/workspace/subagent_turn_metrics.zig");
     _ = @import("core/workspace/output_limit_metrics.zig");
     _ = @import("core/workspace/workspace_access.zig");

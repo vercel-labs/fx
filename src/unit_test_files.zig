@@ -358,7 +358,6 @@ test {
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/capture_store.zig");
     _ = @import("core/workspace/change_tracker.zig");
-    _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/current_branch.zig");
     _ = @import("core/workspace/directory_completion_job.zig");
     _ = @import("core/workspace/file_index.zig");
@@ -635,6 +634,7 @@ test {
     _ = @import("libfx/tools/tool_set.zig");
     _ = @import("libfx/tools/toolbox.zig");
     _ = @import("libfx/workspace/access_scope.zig");
+    _ = @import("libfx/workspace/context_contract.zig");
     _ = @import("main.zig");
     _ = @import("mcp/auth/client.zig");
     _ = @import("mcp/auth/discovery.zig");

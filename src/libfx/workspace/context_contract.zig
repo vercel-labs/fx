@@ -2,8 +2,8 @@ const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const io_mod = @import("shared").io;
 const types = @import("shared").types;
-const context_limits = @import("../config/context_limits.zig");
-const workspace_access = @import("workspace_access.zig");
+const context_limits = @import("../../core/config/context_limits.zig");
+const access_scope = @import("access_scope.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -246,7 +246,7 @@ pub const InstructionFilter = struct {
 /// (`AttachedFiles`).
 pub const InitialContextInput = struct {
     workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope = null,
+    access_scope: ?access_scope.AccessScope = null,
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
@@ -256,7 +256,7 @@ pub const InitialContextInput = struct {
 
 pub const LaterContextInput = struct {
     workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope = null,
+    access_scope: ?access_scope.AccessScope = null,
     targets: []const ApplicableTarget,
     delivered_sources: []const []const u8,
     evaluated_endpoints: []const []const u8,
@@ -386,7 +386,7 @@ pub const HostWorkspaceContext = struct {
 pub const TransientContextInput = struct {
     workspace_root: []const u8,
     host_workspace: ?HostWorkspaceContext = null,
-    access_scope: ?workspace_access.AccessScope = null,
+    access_scope: ?access_scope.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
     model: []const u8 = "",

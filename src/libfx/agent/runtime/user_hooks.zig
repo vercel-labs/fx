@@ -18,7 +18,7 @@ const permission_auto_classifier = @import("../../../host/permissions/auto_class
 const runtime_tool_batch = @import("tool_batch.zig");
 const tool_result_limits = @import("../../tools/tools.zig").tool_result_limits;
 const testing_allocator = @import("shared").testing_allocator;
-const context_contract = @import("../../../core/workspace/context_contract.zig");
+const context_contract = @import("../../workspace/workspace.zig").context_contract;
 const hooks_host = @import("../../../core/hooks_host/hooks_host.zig");
 
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
