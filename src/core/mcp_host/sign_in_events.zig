@@ -17,8 +17,8 @@
 
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 const login_words = @import("login_words.zig");
 
 const Allocator = std.mem.Allocator;

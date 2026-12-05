@@ -8,10 +8,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hook_verbs = @import("../cli/hook_verbs.zig");
-const io_mod = @import("../shared/io.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const testing_listener = @import("../shared/testing_listener.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const io_mod = @import("shared").io;
+const testing_allocator = @import("shared").testing_allocator;
+const testing_listener = @import("shared").testing_listener;
+const profile_paths = @import("shared").profile_paths;
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 
 /// The most bytes the footer's working line holds.

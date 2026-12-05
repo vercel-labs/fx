@@ -8,8 +8,8 @@
 //! still read what the monitors printed; its next normal quit removes it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
 
 const Allocator = std.mem.Allocator;
 

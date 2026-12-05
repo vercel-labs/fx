@@ -1,5 +1,5 @@
 const std = @import("std");
-const stream_provider = @import("../agent/stream_provider.zig");
+const stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
@@ -82,7 +82,7 @@ pub const Set = struct {
             .configured => blk: {
                 const factory = self.configured_fn orelse break :blk .{};
                 const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
-                const bound = provider.bind(registry) catch break :blk .{};
+                const bound = model_provider.bind(provider, registry) catch break :blk .{};
                 const definition = registry.get(bound.label()).?;
                 // The id is borrowed from `definitions`, which outlive the bundle.
                 break :blk named(factory(self.configured_context, definition), definition.id);

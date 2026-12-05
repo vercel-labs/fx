@@ -8,11 +8,11 @@
 //! trace under `file-index/` under the fx profile folder.
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const file_index = @import("file_index.zig");
 const indexer = @import("../indexer/indexer.zig");
 const pathing = @import("pathing.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 
@@ -261,7 +261,7 @@ test "listing sees a file created a moment earlier and honors hidden and custom 
         try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub_path).?);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "x" });
     }
-    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
+    const root = try @import("shared").io.dirRealpathAlloc(arena, tmp.dir, "root");
 
     // The temporary folder sits below an ignored path, so the skipped names
     // apply; `build` is skipped by default.
@@ -302,7 +302,7 @@ test "a listing outside a repository notes the entries it skipped by name" {
         try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub_path).?);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "x" });
     }
-    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
+    const root = try @import("shared").io.dirRealpathAlloc(arena, tmp.dir, "root");
 
     // The temporary folder sits below an ignored path, so the skipped names
     // apply as they do outside a repository. `build/dist` is inside a skipped
@@ -360,7 +360,7 @@ test "a reused tree reports only the skipped entries below the searched folder" 
 test "a saved file-index snapshot loads or is refused on fuzzed bytes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try @import("../shared/io.zig").dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    const dir = try @import("shared").io.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
     defer std.testing.allocator.free(dir);
     try std.testing.fuzz(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -381,7 +381,7 @@ const SnapshotFuzz = struct { dir: []const u8 };
 /// note may name only the skipped names the listing was given.
 fn fuzzSnapshot(context: SnapshotFuzz, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("shared").io;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

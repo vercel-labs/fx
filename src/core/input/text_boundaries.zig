@@ -1,5 +1,5 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
+const display_width = @import("shared").display_width;
 
 pub fn nextCharacterEnd(text: []const u8, start: usize) usize {
     var end = @min(start, text.len);

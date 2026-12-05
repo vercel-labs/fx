@@ -18,13 +18,13 @@
 //   markTranscriptContentDirty, which sets transcript_band_dirty itself.
 
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
-const theme_retint = @import("../../core/shared/theme_retint.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
-const command_output_content = @import("../../core/tooling/tooling.zig").command_output_content;
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
+const shared_theme = @import("shared").theme;
+const theme_retint = @import("shared").theme_retint;
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
+const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
@@ -37,7 +37,7 @@ const input_visual_layout = @import("../input/visual_layout.zig");
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
 const transcript_blocks = render_engine.transcript_blocks;
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 
 const AssistantTurnSegments = transcript_blocks.AssistantTurnSegments;
 const RawEntryClass = transcript_blocks.RawEntryClass;

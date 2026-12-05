@@ -1,15 +1,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const io_mod = @import("shared").io;
+const mem_utils = @import("shared").mem_utils;
+const model_context_encoding = @import("shared").model_context_encoding;
 const pathing = @import("../../core/workspace/pathing.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 const tool_files = @import("../../core/workspace/tool_files.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

@@ -5,8 +5,8 @@
 //! enforces that, the import allowlist and the no-process rule in CI.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const git_config = @import("git_config.zig");
 const layout = @import("layout.zig");
 const scan_mod = @import("scan.zig");

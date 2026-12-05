@@ -1,4 +1,4 @@
-//! Drives the cache-warming planner (`src/core/agent/runtime/cache_warming.zig`)
+//! Drives the cache-warming planner (`src/libfx/agent/runtime/cache_warming.zig`)
 //! for the TLA+ driver in this folder. It reads one JSON operation per line
 //! from the file named by its first argument and writes one JSON result per
 //! operation to the file named by its second.

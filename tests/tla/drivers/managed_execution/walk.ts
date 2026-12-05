@@ -1,4 +1,4 @@
-// Walks fx's quiet notice (src/core/execution/quiet_notice.zig) along its
+// Walks fx's quiet notice (src/core/shared/quiet_notice.zig) along its
 // model, tests/tla/managed_execution/QuietWait.tla.
 //
 // TLC writes the model's state graph. Four of its variables (`under`,
@@ -311,7 +311,7 @@ function report(name: string, walks: Walk[], outcome: ReturnType<typeof check>):
 
 const out = outDir("managed-execution-walk");
 const started = performance.now();
-const module = join(REPO_ROOT, "src", "core", "execution", "quiet_notice.zig");
+const module = join(REPO_ROOT, "src", "core", "shared", "quiet_notice.zig");
 const lab = buildLab(module, out, "quiet_notice_lab");
 const graph = await loadGraph(out);
 const edgeSet = edgeWalks(graph);

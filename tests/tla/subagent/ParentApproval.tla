@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* A subagent's approval request goes to main, and main answers it.        *)
 (*                                                                         *)
-(* `Ask` is `requestChildPermission` in src/core/subagent/execution.zig:   *)
+(* `Ask` is `requestChildPermission` in src/libfx/subagent/execution.zig:  *)
 (* `registerApproval` puts the exact call in the approval registry         *)
 (* (`registerTool` in approval_registry.zig). `PostNote` is                 *)
 (* `noteChildApproval` in tool_host.zig, which posts the one note to main,  *)

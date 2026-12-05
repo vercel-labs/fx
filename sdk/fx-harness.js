@@ -19,7 +19,7 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
     const { checkpoint, ...engineOptions } = options;
     // `env` is refused here as well as by the engine, so the error names
     // createFxAgent() when the agent is created, not when a session opens.
-    for (const name of ["env", "persistence", "checkpointAfterBytes", "sessionId", "inputsDurable", "toolContext"]) {
+    for (const name of ["env", "persistence", "checkpointAfterBytes", "sessionId", "inputsDurable", "hostRunsWithdrawnInputs", "toolContext"]) {
       if (Object.hasOwn(engineOptions, name)) throw new TypeError(`createFxAgent() does not accept ${name}`);
     }
     const idempotent = idempotentTools(engineOptions.tools);
@@ -44,6 +44,8 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
           // The core folds the session from the marks on each record.
           persistence: { ...store, [journalMarksWanted]: true },
           inputsDurable: true,
+          // The durable layer holds each input the turn ends with unplaced and runs it itself.
+          hostRunsWithdrawnInputs: true,
           // A turn's end saves a checkpoint once the records since the last
           // one reach this many bytes, so a short turn writes none and a
           // worker reads back little; where a turn yields, the core saves

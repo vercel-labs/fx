@@ -1,6 +1,6 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 const paste_end_marker = "\x1b[201~";

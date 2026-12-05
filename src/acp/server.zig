@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const managed_execution = @import("../core/execution/managed_execution.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const io_mod = @import("../core/shared/io.zig");
-const host_target = @import("../core/hosts/target.zig");
+const io_mod = @import("shared").io;
+const host_target = @import("shared").target;
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
+const runtime_lifecycle = @import("../libfx/agent/agent.zig").runtime_lifecycle;
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 
@@ -43,46 +43,47 @@ const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
-const token_pass = @import("../core/gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
-const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_log = @import("../libfx/session/session.zig").session_log;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
 const turn_capture = @import("../core/workspace/turn_capture.zig");
-const session_runtime = @import("../core/session/session.zig");
-const session_title_generation = @import("../core/session/session_title_generation.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const session_runtime = @import("../libfx/session/session.zig");
+const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
+const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
-const subagent_tool_host = @import("../core/subagent/tool_host.zig");
-const subagent_reports = @import("../core/subagent/reports.zig");
-const subagent_child_state = @import("../core/subagent/child_state.zig");
-const subagent_authority = @import("../core/subagent/authority.zig");
-const types = @import("../core/shared/types.zig");
+const subagent_tool_host = @import("../host/subagent/tool_host.zig");
+const subagent_reports = @import("../libfx/subagent/subagent.zig").reports;
+const subagent_child_state = @import("../libfx/subagent/subagent.zig").child_state;
+const subagent_authority = @import("../libfx/subagent/subagent.zig").authority;
+const types = @import("shared").types;
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
 const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const agent_checkpoint = @import("../libfx/agent/agent.zig").runtime_checkpoint;
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
+const libfx_steer_requests = @import("../protocol/libfx/libfx_steer_requests.zig");
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../libfx/agent/agent.zig").runtime_journal;
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
 const libfx_journal_requests = @import("../protocol/libfx/libfx_journal_requests.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
@@ -92,7 +93,7 @@ const workspace_binding = @import("workspace_binding.zig");
 const configured_providers = @import("configured_providers.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const process_host = @import("process_host/process_host.zig");
-const session_store_paths = @import("../core/session/session_store_paths.zig");
+const session_store_paths = @import("../libfx/session/session.zig").session_store_paths;
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -1220,7 +1221,7 @@ test "ACP provider routes are host-managed only when configured and never leak i
 pub fn streamProviderFor(
     providers: provider_set.Set,
     provider: model_provider.ProviderId,
-) @import("../core/agent/stream_provider.zig").Provider {
+) @import("../libfx/agent/agent.zig").stream_provider.Provider {
     return providers.select(provider).agent_stream_or_unavailable();
 }
 
@@ -4870,24 +4871,16 @@ fn activeLibfxSession(
     return findSession(state, session_id.string);
 }
 
-/// Queues libfx steering. A journaled input is recorded as accepted under
-/// the session write mutex, which every progress that places an input also
-/// takes, so its acceptance always reaches the host first.
-fn queueLibfxSteering(
-    state: *ServerState,
-    alloc: Allocator,
-    active: *ActiveSessionState,
-    text: []const u8,
-    input_id: ?[]const u8,
-) !void {
-    const id = input_id orelse return active.turn.steering.enqueue(state.alloc, text);
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    try active.turn.steering.enqueueInput(state.alloc, text, id);
-    const journal = if (active.journal) |*value| value else return;
-    journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
-        _ = active.turn.steering.withdraw(state.alloc, id);
-        return err;
+/// The steering state of one libfx session, for the requests in `libfx_steer_requests.zig`.
+fn steeringView(state: *ServerState, active: *ActiveSessionState) libfx_steer_requests.SteeringSession {
+    return .{
+        .alloc = state.alloc,
+        .steering = &active.turn.steering,
+        .journal = if (active.journal) |*journal| journal else null,
+        .write_mutex = &active.session_write_mutex,
+        .cancel_flag = &active.turn.cancel_flag,
+        .yield_requested = &active.turn.yield_requested,
+        .session_id = active.session_id,
     };
 }
 
@@ -4914,14 +4907,7 @@ fn handleKernelWithdraw(
         .code = ErrorCode.invalid_params,
         .message = "Invalid input id",
     });
-    const withdrawn = withdrawn: {
-        active.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer active.session_write_mutex.unlock(io_mod.getIo());
-        // The journal records the withdraw before the steer leaves memory, so a failed append keeps it queued.
-        if (!active.turn.steering.hasInput(id.string)) break :withdrawn false;
-        if (active.journal) |*journal| try journal.append(alloc, active.session_id, .{ .input_withdrawn = id.string });
-        break :withdrawn active.turn.steering.withdraw(state.alloc, id.string);
-    };
+    const withdrawn = try libfx_steer_requests.withdraw(steeringView(state, active), alloc, id.string);
     try state.writer.writeResponse(alloc, msg.id, if (withdrawn) "{\"result\":\"withdrawn\"}" else "{\"result\":\"already_placed\"}");
 }
 
@@ -4939,9 +4925,7 @@ fn handleKernelHandoff(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    if (active.turn.steering.requestHandoff(&active.turn.cancel_flag)) {
-        debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
-    }
+    libfx_steer_requests.handoff(steeringView(state, active));
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -4961,17 +4945,10 @@ fn handleKernelYield(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const journaled = journaled: {
-        active.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer active.session_write_mutex.unlock(io_mod.getIo());
-        break :journaled active.journal != null;
-    };
-    if (!journaled) return state.writer.writeError(alloc, msg.id, .{
+    libfx_steer_requests.yield(steeringView(state, active)) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = sh_fx.method.session_yield ++ " needs a journal to keep the turn in",
     });
-    active.turn.yield_requested.store(true, .seq_cst);
-    debug_trace.logf("acp", "libfx yield requested", .{});
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -5628,7 +5605,7 @@ fn handleKernelSteer(
             .message = "Invalid input id",
         }),
     } else null;
-    queueLibfxSteering(state, alloc, active, text.string, input_id) catch |err| {
+    libfx_steer_requests.steer(steeringView(state, active), alloc, text.string, input_id) catch |err| {
         return state.writer.writeError(alloc, msg.id, .{
             .code = switch (err) {
                 error.SteeringQueueFull, error.SteeringNotActive => ErrorCode.invalid_request,
@@ -5646,11 +5623,6 @@ fn handleKernelSteer(
             },
         });
     };
-    // While the model streams a reply, the steer cuts it short, as in the fx
-    // CLI. The turn shows the steer when a boundary places it.
-    if (active.turn.steering.claimInterrupt(&active.turn.cancel_flag)) {
-        debug_trace.logf("acp", "libfx steer interrupts the streaming reply bytes={d}", .{text.string.len});
-    }
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -6850,7 +6822,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
     state.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
 }
 
-const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
+const FakeAwakeClock = @import("shared").awake_clock_testing.FakeAwakeClock;
 const HeldCredits = @import("../core/gateway/credits_lookup_testing.zig").HeldCredits;
 
 /// A server signed in with an AI Gateway key whose team has no saved Token
@@ -8479,7 +8451,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 });
             };
             pointWebSearchAtSession(session);
-            break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
+            break :blk if (std.mem.eql(u8, old_model, value)) true else dropSpeedsOnModelChange(state, alloc, msg, session);
         };
         // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
@@ -8490,7 +8462,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Invalid provider",
             });
-        const target = parsed_provider.bind(state.configuredProviders()) catch
+        const target = model_provider.bind(parsed_provider, state.configuredProviders()) catch
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
         if (!target.eql(session.provider)) {
@@ -9085,6 +9057,26 @@ fn dropUnsupportedSpeeds(
     }
     if (session.fast_mode and !kept.fast) {
         debug_trace.logf("acp", "fast mode turned off: model={s} does not offer it", .{session.model});
+        if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
+    }
+    return true;
+}
+
+/// A real model change turns Fast and Ultrafast off, as the TUI's typed /model does, even when the new model
+/// offers them. The caller skips it when the model is unchanged. The PreModelSwitch check already decided the
+/// change, so it asks no ConfigChange of its own. Returns false after writing the error response.
+fn dropSpeedsOnModelChange(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+) !bool {
+    if (session.ultrafast_mode) {
+        debug_trace.logf("acp", "ultrafast mode turned off: model changed to {s}", .{session.model});
+        if (!try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+    }
+    if (session.fast_mode) {
+        debug_trace.logf("acp", "fast mode turned off: model changed to {s}", .{session.model});
         if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
     }
     return true;
@@ -14763,6 +14755,194 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     try std.testing.expect(!session.turn.steering.hasInput("in_1"));
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "input_withdrawn") != null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"result\":\"withdrawn\"") != null);
+}
+
+/// The frames a kernel handler writes in a steering pin, in order.
+const SteerFrames = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, line: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, line);
+    }
+
+    fn since(self: *const @This(), before: usize) []const u8 {
+        return self.bytes.items[before..];
+    }
+};
+
+fn steerReply(state: *ServerState, arena: Allocator, frames: *SteerFrames, params_raw: []const u8) ![]const u8 {
+    const before = frames.bytes.items.len;
+    const msg = jsonrpc.Message{ .id = .{ .integer = 9 }, .method = sh_fx.method.session_steer, .params_raw = params_raw };
+    try handleKernelSteer(state, arena, &msg);
+    return frames.since(before);
+}
+
+fn expectRefused(reply: []const u8, code: []const u8, message: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, reply, code) != null);
+    try std.testing.expect(std.mem.find(u8, reply, message) != null);
+}
+
+test "handleKernelSteer refuses each bad steer with its code and text, and answers an accepted one with null" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+    var value = try acceptedInputTestSession(alloc, "s-steer", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+
+    // No turn runs yet, so the steering runtime is not open.
+    const not_open = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"hi\"}");
+    try expectRefused(not_open, "\"code\":-32600", "No prompt is running");
+
+    session.turn.steering.open(alloc);
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"\"}"),
+        "\"code\":-32602",
+        "Steering text cannot be empty",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\"}"),
+        "\"code\":-32602",
+        "Missing steering text",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":5}"),
+        "\"code\":-32602",
+        "Invalid steering text",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"x\",\"id\":5}"),
+        "\"code\":-32602",
+        "Invalid input id",
+    );
+
+    const oversized = try arena.alloc(u8, libfx_steering.max_message_bytes + 1);
+    @memset(oversized, 'a');
+    const too_big = try arena.print("{{\"sessionId\":\"s-steer\",\"text\":\"{s}\"}}", .{oversized});
+    try expectRefused(
+        try steerReply(&state, arena, &frames, too_big),
+        "\"code\":-32602",
+        "Steering text exceeds the 64 KiB limit",
+    );
+
+    try session.turn.steering.enqueueInput(alloc, "first", "in_1");
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"again\",\"id\":\"in_1\"}"),
+        "\"code\":-32602",
+        "Invalid or repeated input id",
+    );
+
+    const accepted = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"go\"}");
+    try std.testing.expect(std.mem.find(u8, accepted, "\"result\":null") != null);
+    try std.testing.expect(std.mem.find(u8, accepted, "\"error\"") == null);
+
+    // A full queue refuses the next steer. Fill it with steers until one is refused.
+    while (session.turn.steering.enqueue(alloc, "x")) |_| {} else |_| {}
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"one more\"}"),
+        "\"code\":-32600",
+        "Steering queue is full",
+    );
+}
+
+test "handleKernelHandoff marks the open turn's steering for handoff and answers null, and an unknown session gets an error" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+    var value = try acceptedInputTestSession(alloc, "s-handoff", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+    session.turn.steering.open(alloc);
+    try std.testing.expect(!session.turn.steering.handoffPending());
+
+    const handoff = jsonrpc.Message{
+        .id = .{ .integer = 4 },
+        .method = sh_fx.method.session_end_turn_for_steer,
+        .params_raw = "{\"sessionId\":\"s-handoff\"}",
+    };
+    try handleKernelHandoff(&state, arena, &handoff);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"result\":null") != null);
+    try std.testing.expect(session.turn.steering.handoffPending());
+
+    const before = frames.bytes.items.len;
+    const unknown = jsonrpc.Message{
+        .id = .{ .integer = 5 },
+        .method = sh_fx.method.session_end_turn_for_steer,
+        .params_raw = "{\"sessionId\":\"no-such-session\"}",
+    };
+    try handleKernelHandoff(&state, arena, &unknown);
+    try std.testing.expect(std.mem.find(u8, frames.since(before), "\"error\"") != null);
+}
+
+test "handleKernelYield asks the running turn to yield when its session has a journal, and refuses without one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+
+    const plain_value = try acceptedInputTestSession(alloc, "s-yield-plain", null);
+    const plain = try openSession(&state, plain_value, null);
+    const plain_msg = jsonrpc.Message{
+        .id = .{ .integer = 6 },
+        .method = sh_fx.method.session_yield,
+        .params_raw = "{\"sessionId\":\"s-yield-plain\"}",
+    };
+    try handleKernelYield(&state, arena, &plain_msg);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"code\":-32602") != null);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "needs a journal to keep the turn in") != null);
+    try std.testing.expect(!plain.turn.yield_requested.load(.seq_cst));
+
+    var value = try acceptedInputTestSession(alloc, "s-yield", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+    const before = frames.bytes.items.len;
+    const msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = sh_fx.method.session_yield,
+        .params_raw = "{\"sessionId\":\"s-yield\"}",
+    };
+    try handleKernelYield(&state, arena, &msg);
+    try std.testing.expect(std.mem.find(u8, frames.since(before), "\"result\":null") != null);
+    try std.testing.expect(session.turn.yield_requested.load(.seq_cst));
 }
 
 test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, and answers it cancelled" {
