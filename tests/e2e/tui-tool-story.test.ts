@@ -2200,6 +2200,26 @@ pinnedTest(
   TIMEOUT * 2,
 );
 
+// A read whose arguments are not JSON is blocked before it runs: fx draws no
+// start row for it, only its failed row (its card says malformedJson).
+const MALFORMED: StoryStep[] = [
+  { at: 0, text: "I will read the note.", calls: [{ name: "read_file", input: "{\"path\":" as unknown as Record<string, unknown> }] },
+  { at: 1, text: "The read was refused." },
+];
+
+pinnedTest(
+  "a read whose arguments are not JSON shows no start row, only its failed row",
+  async () => {
+    const { pane } = await runStory(MALFORMED, {
+      prompt: "read the note",
+      finalText: "The read was refused.",
+    });
+    const lines = paneLines(pane);
+    expect(lines.some((line) => line.includes("invalid JSON arguments"))).toBe(true);
+    expect(lines.some((line) => line.includes("Reading"))).toBe(false);
+  },
+);
+
 pinnedTest(
   "subagent calls do not repeat",
   async () => {
