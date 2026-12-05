@@ -548,6 +548,20 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   }
 });
 
+test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
+  const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
+  const settings = new Set<string>();
+  for (const match of text.matchAll(/"(FX_[A-Z0-9_]+)"/g)) {
+    if (!match[1]!.startsWith("FX_TEST_")) settings.add(match[1]!);
+  }
+  expect(settings).toContain("FX_PROVIDER_ORDER");
+  expect(settings).toContain("FX_SOUND");
+  // Every launcher sets FX_SOUND=0 itself, so a test never plays sound.
+  settings.delete("FX_SOUND");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
+});
+
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
   const switches = new Set<string>();
