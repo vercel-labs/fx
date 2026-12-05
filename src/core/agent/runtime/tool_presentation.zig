@@ -87,6 +87,95 @@ fn fallbackToolDisplay(
     return if (registry.lookup(lookup_name) != null) "tool call" else tool_name;
 }
 
+/// What a streamed call's row is worded from: the tool the model invoked,
+/// with the activity and action label its streamed row starts with
+/// (`ProvisionalToolStatuses.preflight`), the label the model's provider gave
+/// the call when its arguments ended, the arguments so far, and the label the
+/// call's previous streamed row named.
+pub const StreamedCall = struct {
+    tool_name: []const u8,
+    activity_kind: types.ToolActivityKind,
+    action_label: []const u8,
+    label_value: ?[]const u8 = null,
+    arguments_json: ?[]const u8 = null,
+    previous_label: ?[]const u8 = null,
+};
+
+/// A streamed call's row: its text, the tool and activity it shows, and the
+/// label it names, which the call's next streamed row keeps. The text is
+/// null while a toolbox call names nothing yet, and its row stays hidden.
+pub const StreamedRow = struct {
+    text: ?[]const u8,
+    tool_name: []const u8,
+    activity_kind: types.ToolActivityKind,
+    label: ?[]const u8,
+};
+
+/// The row of a call whose arguments still stream, written in `buf`, as
+/// core words it and a front end words it from the call's streamed card.
+pub fn provisionalRow(arena: Allocator, registry: tool_dispatch.Registry, call: StreamedCall, buf: *[512]u8) !StreamedRow {
+    // A toolbox call's row, once its arguments arrive, reads as what it
+    // opens, runs, or searches, since the first string in them may be
+    // any of those.
+    const is_toolbox = std.mem.eql(u8, call.tool_name, toolbox.tool_name);
+    var observed_label = if (is_toolbox) null else call.label_value;
+    var observed_kind = call.activity_kind;
+    var shown_tool_name = call.tool_name;
+    const argument_label: ?[]const u8 = if (is_toolbox) resource: {
+        const json = call.arguments_json orelse break :resource null;
+        if (try toolboxBuiltinRunRow(arena, registry, json, buf)) |row| {
+            observed_label = row.label_value;
+            observed_kind = row.activity_kind;
+            shown_tool_name = row.tool_name;
+            break :resource row.label;
+        }
+        // While the arguments stream in they do not parse yet, but the
+        // action and the whole name after it already say what the call
+        // does, so its row does not read as a bare "Using" until they end.
+        const args = tool_args.parseToolArgsObject(arena, json) catch streamed: {
+            const action = tooling_presentation.toolboxStreamedAction(arena, json) catch break :resource null;
+            break :streamed tool_args.parseToolArgsObject(arena, action orelse break :resource null) catch break :resource null;
+        };
+        const spec = registry.lookup(call.tool_name) orelse break :resource null;
+        const presentation = tool_dispatch.presentationForArgs(spec.*, args);
+        const value = tool_dispatch.presentationLabelValue(presentation, args) orelse break :resource null;
+        const encoded = text_utils.encodeTerminalSafe(arena, value, buf.len) catch break :resource null;
+        if (encoded.truncated) break :resource null;
+        const formatted = formatProvisionalProgressLabel(buf, presentation.action_label, encoded.bytes) catch break :resource null;
+        observed_label = value;
+        observed_kind = presentation.activity_kind;
+        break :resource formatted;
+    } else null;
+    // A subagent call's row names its subagent once its arguments hold
+    // the name, while they stream in or once complete, and keeps a name
+    // it already shows; the first string in them is its action.
+    const is_subagent = std.mem.eql(u8, call.tool_name, "subagent");
+    if (is_subagent) {
+        observed_label = tooling_presentation.subagentStreamedAgent(call.arguments_json orelse "") orelse call.previous_label;
+    }
+    // Any other builtin call's row names its target, such as the file a
+    // read opens, once that value streams in.
+    const builtin = registry.lookup(call.tool_name);
+    const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
+        tooling_presentation.streamedLabelValue(spec.label_arg_kind, call.arguments_json orelse "")
+    else
+        null else null;
+    if (streamed_value) |value| observed_label = value;
+    const shown_label = if (is_subagent and observed_label != null)
+        (try text_utils.encodeTerminalSafe(arena, observed_label.?, 64)).bytes
+    else if (streamed_value) |value|
+        (try text_utils.encodeTerminalSafe(arena, value, 240)).bytes
+    else
+        observed_label;
+    const label = argument_label orelse try formatProvisionalProgressLabel(buf, call.action_label, shown_label);
+    return .{
+        .text = if (is_toolbox and argument_label == null) null else label,
+        .tool_name = shown_tool_name,
+        .activity_kind = observed_kind,
+        .label = observed_label,
+    };
+}
+
 pub const ProvisionalToolStatuses = struct {
     const TrackedStatus = struct {
         id: []u8,
@@ -169,60 +258,16 @@ pub const ProvisionalToolStatuses = struct {
         var buf: [512]u8 = undefined;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        // A toolbox call's row, once its arguments arrive, reads as what it
-        // opens, runs, or searches, since the first string in them may be
-        // any of those.
-        const is_toolbox = std.mem.eql(u8, tool_name, toolbox.tool_name);
-        var observed_label = if (is_toolbox) null else label_value;
-        var observed_kind = activity_kind;
-        var shown_tool_name = tool_name;
-        const argument_label: ?[]const u8 = if (is_toolbox) resource: {
-            const json = arguments_json orelse break :resource null;
-            if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, json, &buf)) |row| {
-                observed_label = row.label_value;
-                observed_kind = row.activity_kind;
-                shown_tool_name = row.tool_name;
-                break :resource row.label;
-            }
-            // While the arguments stream in they do not parse yet, but the
-            // action and the whole name after it already say what the call
-            // does, so its row does not read as a bare "Using" until they end.
-            const args = tool_args.parseToolArgsObject(scratch.allocator(), json) catch streamed: {
-                const action = tooling_presentation.toolboxStreamedAction(scratch.allocator(), json) catch break :resource null;
-                break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
-            };
-            const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
-            const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = tool_dispatch.presentationLabelValue(presentation, args) orelse break :resource null;
-            const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
-            if (encoded.truncated) break :resource null;
-            const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
-            observed_label = value;
-            observed_kind = presentation.activity_kind;
-            break :resource formatted;
-        } else null;
-        // A subagent call's row names its subagent once its arguments hold
-        // the name, while they stream in or once complete, and keeps a name
-        // it already shows; the first string in them is its action.
-        const is_subagent = std.mem.eql(u8, tool_name, "subagent");
-        if (is_subagent) {
-            observed_label = tooling_presentation.subagentStreamedAgent(arguments_json orelse "") orelse self.trackedLabel(tool_id);
-        }
-        // Any other builtin call's row names its target, such as the file a
-        // read opens, once that value streams in.
-        const builtin = hooks.tool_registry.lookup(tool_name);
-        const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
-            tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")
-        else
-            null else null;
-        if (streamed_value) |value| observed_label = value;
-        const shown_label = if (is_subagent and observed_label != null)
-            (try text_utils.encodeTerminalSafe(scratch.allocator(), observed_label.?, 64)).bytes
-        else if (streamed_value) |value|
-            (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes
-        else
-            observed_label;
-        const label = argument_label orelse try formatProvisionalProgressLabel(&buf, action_label, shown_label);
+        const row = try provisionalRow(scratch.allocator(), hooks.tool_registry, .{
+            .tool_name = tool_name,
+            .activity_kind = activity_kind,
+            .action_label = action_label,
+            .label_value = label_value,
+            .arguments_json = arguments_json,
+            .previous_label = self.trackedLabel(tool_id),
+        }, &buf);
+        const observed_label = row.label;
+        const shown_tool_name = row.tool_name;
         const recorded = try self.recordTracked(
             alloc,
             tool_id,
@@ -234,10 +279,10 @@ pub const ProvisionalToolStatuses = struct {
         // what it opens, runs, or searches, so its row never reads a bare
         // "Using": it stays hidden until that name streams in, or until the
         // call itself starts.
-        if (is_toolbox and argument_label == null) {
+        const label = row.text orelse {
             if (recorded) self.tracked.items[index].shown = false;
             return;
-        }
+        };
         self.tracked.items[index].shown = true;
         // A target is a fact for every client, so its secrets are masked, as the card's arguments are.
         const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), try text_utils.maskSecrets(scratch.allocator(), value), 240)).bytes else null;
@@ -251,7 +296,7 @@ pub const ProvisionalToolStatuses = struct {
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
                 .presentation_group_id = self.presentation_group_id,
                 .tool_name = shown_tool_name,
-                .activity_kind = observed_kind,
+                .activity_kind = row.activity_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
                 .target = target,
                 .local_target = local_target,
@@ -5249,6 +5294,64 @@ test "the row worded from a streamed call's end or a call's start is the text co
     var broken_call = read;
     broken_call.argument_integrity = .malformed_json;
     try std.testing.expectEqual(@as(?[]const u8, null), try startRow(.ofHooks(&hooks), arena, broken_call, null, false));
+}
+
+// A front end words a streamed call's row from its streamed card as core
+// does: the tool the model invoked, the activity and action label that tool's
+// streamed row starts with, the provider's label, the arguments so far, and
+// the label the call's previous streamed row named, which it keeps itself.
+test "the row worded from a streamed call's card is the text core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const steps = [_]struct { id: []const u8, name: []const u8, label: ?[]const u8 = null, arguments: ?[]const u8 = null, rows: usize = 1 }{
+        .{ .id = "read", .name = "read_file", .arguments = "{\"pa" },
+        .{ .id = "read", .name = "read_file", .arguments = "{\"path\":\"notes.md\"}" },
+        .{ .id = "read", .name = "read_file", .label = "notes.md", .arguments = "{\"path\":\"notes.md\"}" },
+        .{ .id = "agent", .name = "subagent", .arguments = "{\"action\":\"message\",\"agent\":\"rev" },
+        .{ .id = "agent", .name = "subagent", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\"," },
+        .{ .id = "agent", .name = "subagent", .label = "message", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" },
+        .{ .id = "box", .name = "toolbox", .arguments = "{\"run\":\"glob" },
+        .{ .id = "box", .name = "toolbox", .arguments = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}" },
+        .{ .id = "open", .name = "toolbox", .arguments = "{\"open\":\"fixture\"}" },
+    };
+    var previous = std.StringHashMap(?[]const u8).init(arena);
+    var shown: usize = 0;
+    for (steps) |step| {
+        const metadata = switch (ProvisionalToolStatuses.preflight(hooks.tool_registry, step.name) orelse return error.TestExpectedPreflight) {
+            .eligible => |value| value,
+            .ineligible => return error.TestExpectedEligible,
+        };
+        const before = capture.events.items.len;
+        try statuses.publish(&hooks, alloc, 5, step.id, step.name, metadata.activity_kind, metadata.action_label, step.label, step.arguments);
+        // A toolbox call that names nothing yet shows no row, and no card.
+        if (capture.events.items.len == before) continue;
+        const provisional = capture.events.items[before].provisional;
+        const progress = capture.events.items[before + 1].progress;
+        const invoked = provisional.invoked_tool orelse provisional.tool_name.?;
+        const card_metadata = ProvisionalToolStatuses.preflight(hooks.tool_registry, invoked).?.eligible;
+        var buf: [512]u8 = undefined;
+        const row = try provisionalRow(arena, hooks.tool_registry, .{
+            .tool_name = invoked,
+            .activity_kind = card_metadata.activity_kind,
+            .action_label = card_metadata.action_label,
+            .label_value = provisional.local_label_value,
+            .arguments_json = provisional.local_arguments_json,
+            .previous_label = previous.get(step.id) orelse null,
+        }, &buf);
+        try std.testing.expectEqualStrings(progress.text, row.text orelse return error.TestExpectedRow);
+        try std.testing.expectEqualStrings(provisional.tool_name.?, row.tool_name);
+        try std.testing.expectEqual(provisional.activity_kind, row.activity_kind);
+        try previous.put(step.id, if (provisional.local_target) |value| try arena.dupe(u8, value) else null);
+        shown += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), shown);
 }
 
 test "cancelled command ignores malformed artifact metadata" {
