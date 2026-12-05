@@ -634,6 +634,7 @@ test {
     _ = @import("libfx/tools/tool_result_limits.zig");
     _ = @import("libfx/tools/tool_set.zig");
     _ = @import("libfx/tools/toolbox.zig");
+    _ = @import("libfx/workspace/access_scope.zig");
     _ = @import("main.zig");
     _ = @import("mcp/auth/client.zig");
     _ = @import("mcp/auth/discovery.zig");

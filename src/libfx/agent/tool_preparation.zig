@@ -7,7 +7,7 @@ const types = @import("shared").types;
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const tool_admission = @import("../../host/tools/tool_admission.zig");
 const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
-const workspace_access = @import("../../core/workspace/workspace_access.zig");
+const workspace_access = @import("../workspace/workspace.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else

@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const io_mod = @import("shared").io;
 const pathing = @import("pathing.zig");
+const libfx_workspace = @import("../../libfx/lib.zig").workspace;
 
 const Allocator = std.mem.Allocator;
 
@@ -37,70 +38,13 @@ pub const Error = Allocator.Error || error{
     TooManyDirectories,
 };
 
-pub const Entry = struct {
-    path: []u8,
-    saved: bool,
-    command_line: bool,
-    available: bool,
-    active: bool,
-};
+pub const Entry = libfx_workspace.Entry;
+pub const AccessScope = libfx_workspace.AccessScope;
 
 pub const SavedSource = struct {
     source: []const u8,
     identity: []const u8,
     identity_canonical: bool = true,
-};
-
-pub const AccessScope = struct {
-    primary_directory: []const u8,
-    additional_directories: []const Entry,
-
-    pub fn contains(self: AccessScope, absolute_path: []const u8) bool {
-        return self.rootForPath(absolute_path) != null;
-    }
-
-    pub fn primaryOnly(primary_directory: []const u8) AccessScope {
-        return .{ .primary_directory = primary_directory, .additional_directories = &.{} };
-    }
-
-    /// The folder a tool runs against when its call names none, such as the
-    /// shell tool without `cwd`: the scope's primary directory, or
-    /// `workspace_root` when the caller has no scope.
-    pub fn primaryDirectoryOf(scope: ?AccessScope, workspace_root: []const u8) []const u8 {
-        return (scope orelse primaryOnly(workspace_root)).primary_directory;
-    }
-
-    pub fn additionalRootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
-        for (self.additional_directories) |entry| {
-            if (entry.active and pathing.pathInside(entry.path, absolute_path)) return entry.path;
-        }
-        return null;
-    }
-
-    pub fn rootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
-        if (pathing.pathInside(self.primary_directory, absolute_path)) {
-            return self.primary_directory;
-        }
-        return self.additionalRootForPath(absolute_path);
-    }
-
-    pub fn resolvePath(
-        self: AccessScope,
-        arena: Allocator,
-        input_path: []const u8,
-        mode: @import("shared").types.ResolveMode,
-    ) ![]const u8 {
-        const trimmed = std.mem.trim(u8, input_path, " \t\r\n");
-        if (!std.Io.Dir.path.isAbsolute(trimmed) and !std.mem.startsWith(u8, trimmed, "~")) {
-            return pathing.resolveWorkspacePath(arena, self.primary_directory, input_path, mode);
-        }
-        const resolved = switch (mode) {
-            .existing => try pathing.resolveWorkspaceOrExternalPath(arena, self.primary_directory, input_path),
-            .create => try pathing.resolveWorkspaceOrExternalCreatePath(arena, self.primary_directory, input_path),
-        };
-        if (!self.contains(resolved)) return error.PathOutsideWorkspace;
-        return resolved;
-    }
 };
 
 pub const WorkspaceAccess = struct {
@@ -1181,22 +1125,6 @@ test "workspace access rejects the primary root and capacity overflow" {
         error.TooManyDirectories,
         WorkspaceAccess.init(alloc, primary, &paths, &.{}, false),
     );
-}
-
-test "access scope admits only active roots" {
-    const entries = [_]Entry{
-        .{ .path = @constCast("/shared"), .saved = true, .command_line = false, .available = true, .active = true },
-        .{ .path = @constCast("/offline"), .saved = true, .command_line = false, .available = false, .active = false },
-    };
-    const scope = AccessScope{
-        .primary_directory = "/project",
-        .additional_directories = &entries,
-    };
-
-    try std.testing.expect(scope.contains("/project/src/main.zig"));
-    try std.testing.expect(scope.contains("/shared/lib.zig"));
-    try std.testing.expect(!scope.contains("/offline/file.txt"));
-    try std.testing.expect(!scope.contains("/external/file.txt"));
 }
 
 test "workspace access stages add remove clear without mutating the source" {
