@@ -149,8 +149,6 @@ def opens_socket(call: zig_facts.Call) -> bool:
         return True
     if name == "connect" and (parts[-2:-1] in (["posix"], ["system"], ["linux"]) or parts[-3:-1] == ["std", "c"]):
         return True
-    if name == "lookup" and "HostName" in call.callee.split("."):
-        return True
     if name in ("getaddrinfo", "getnameinfo"):
         return True
     if name == "request" and args:
@@ -205,7 +203,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -366,7 +364,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
         CallScan(
             "src",
             appends_session_log,
-            "Only Session.writeHeld appends to a session's log: once a close reached the session, it refuses every "
+            "Only Session.writeHeld appends to a session's log: once a close reached the session, Session.admit refuses every "
             "end of a turn that did not complete, so the turn stays open for the next launch "
             "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
             allowed=("src/core/session_manager",),

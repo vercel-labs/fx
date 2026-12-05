@@ -48,7 +48,7 @@ pub fn isClosing() bool {
 /// Whether the calling thread runs the close (`enterClose`). The session
 /// takes the close's own writes from it after the mark, and refuses every
 /// other thread's end of a turn that did not complete
-/// (`session_adapter.Session.writeHeld`).
+/// (`session_adapter.Session.admit`).
 pub fn runsClose() bool {
     return runs_close;
 }
@@ -57,7 +57,7 @@ pub fn runsClose() bool {
 /// (`closer.saveAndStop`). From then on every session refuses the end of a
 /// turn that did not complete, also a session the close does not mark: one
 /// busy past the close's wait, or one whose turn starts later
-/// (`session_adapter.Session.writeHeld`).
+/// (`session_adapter.Session.admit`).
 pub fn beginMarks() void {
     marking.store(true, .seq_cst);
 }
