@@ -28,7 +28,8 @@
 // a shell command whose output holds an escape sequence and a byte that is
 // not UTF-8 and that exits 2, a shell request with an invalid field, a
 // call that a deny rule refuses, a read whose arguments stream in first, so
-// its provisional row shows before the call starts, an MCP call, a web fetch that fails, and a
+// its provisional row shows before the call starts, an MCP call, a web fetch that fails, a
+// subagent status call that starts no child, whose outcome says what its result says, and a
 // file edit with its committed diff and deferred completion), command
 // output, MCP progress, web fetch progress, a compaction and the turn's end.
 // The story runs in ask mode, with rules that allow each call but the
@@ -77,6 +78,7 @@ const EXIT_ID = "tui_client_exit_1";
 const INVALID_ID = "tui_client_invalid_1";
 const DENIED_ID = "tui_client_denied_1";
 const STREAM_ID = "tui_client_stream_1";
+const SUBAGENT_ID = "tui_client_subagent_1";
 // The MCP fixture's echo tool, in its mode that sends one progress message before its result.
 const MCP_FIXTURE = join(import.meta.dir, "..", "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
@@ -111,6 +113,8 @@ async function replies() {
     helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
     // The settings' deny rule refuses every glob.
     helpers.fakeGatewayToolCall(DENIED_ID, "glob_files", { pattern: "*.md" }),
+    // A status call that starts no child: its result says ok, which its outcome carries.
+    helpers.fakeGatewayToolCall(SUBAGENT_ID, "subagent", { action: "status" }),
     // A read whose arguments stream in first, so its row shows before the call starts.
     helpers.fakeGatewaySse([
       { type: "tool-input-start", id: STREAM_ID, toolName: "read_file" },
@@ -362,6 +366,14 @@ try {
   const acp = sent.filter((message) => !fromSessionCode(message)).map((message) => acpWalk(message));
   const built = await tuiMessages(folder);
   const tui = built.messages.map((message) => tuiWalk(message));
+  // The subagent call's outcome says what its result says on both sides, so the lists compare it.
+  for (const [side, list] of [["fx acp", acp], ["the TUI", tui]] as const) {
+    const said = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.outcome?.subagent).filter((value) => value !== undefined);
+    if (said.length !== 1 || said[0].ok !== true) {
+      failed = true;
+      console.log(`${side}: the subagent call's outcome says ${JSON.stringify(said)}, not one subagent outcome with ok`);
+    } else console.log(`${side}: the subagent call's outcome says ${JSON.stringify(said[0])}`);
+  }
   // The shadow changes nothing the TUI shows: no warning for an edit it could not report.
   if (built.screen.includes(UNREPORTED_EDIT)) {
     failed = true;
