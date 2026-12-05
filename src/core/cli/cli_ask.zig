@@ -9187,6 +9187,49 @@ test "saved ask initializes the direct subagent host" {
     try std.testing.expect(ctx.v2 != null);
 }
 
+// A wait, or a status that names no agent, concerns every subagent, so the
+// display target of its call names them as the host lists them now. fx ask
+// reads its own subagent host for that, as the TUI does.
+test "fx ask names the subagents a call that concerns them all works on, as the TUI does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const test_home = try TestAskHome.install(alloc, home);
+    defer test_home.deinit();
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+    ctx.session.setConversationLanguageFromUserMessage("look at the subagents");
+    try ctx.initializeSessionStores();
+    // A subagent's lines go only into a session that is on disk, with a turn.
+    try ctx.v2.?.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("delegated") } }, types.ConversationLanguage.default());
+    const subagents = ctx.subagent_host.?;
+    var registry = try subagents.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    var work = subagent_child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-lander"), .message = try alloc.dupe(u8, "Land block B."), .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "1786460757753-lander", "lander", "", work);
+    try subagents.managed.state_store.save(alloc, registry);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all: ToolCall = .{ .id = "status_all", .name = "subagent", .arguments_json = "{\"action\":\"status\"}" };
+    try std.testing.expectEqualStrings("lander", (try resolveToolActionDisplayTarget(&ctx, arena, all)) orelse "");
+    // A call about one subagent names it itself.
+    const one: ToolCall = .{ .id = "status_one", .name = "subagent", .arguments_json = "{\"action\":\"status\",\"agent\":\"lander\"}" };
+    try std.testing.expect((try resolveToolActionDisplayTarget(&ctx, arena, one)) == null);
+}
+
 test "parse options trims explicit stdin fallback" {
     var options = try parseOptionsWithStdin(std.testing.allocator, &.{}, .{ .bytes = " \n prompt from stdin \t" });
     defer options.deinit(std.testing.allocator);

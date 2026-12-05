@@ -11887,6 +11887,61 @@ test "a turn's save empties its running copy, a later update waits for the turn'
     try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
+// A wait, or a status that names no agent, concerns every subagent, so the
+// display target of its call names them as the host lists them now. fx acp
+// reads its own subagent host for that, as the TUI does, so the card's
+// displayTarget is the same in every host.
+test "fx acp names the subagents a call that concerns them all works on, as the TUI does" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, workspace, .auto);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    // A subagent's lines go only into a session that is on disk, with a turn.
+    try session.v2.?.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("delegated") } }, types.ConversationLanguage.default());
+    server.enableSubagentHost(session);
+    const subagents = session.subagent_host.?;
+    const child_state = @import("../core/subagent/child_state.zig");
+    var registry = try subagents.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-lander"), .message = try alloc.dupe(u8, "Land block B."), .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "1786460757753-lander", "lander", "", work);
+    try subagents.managed.state_store.save(alloc, registry);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all: ToolCall = .{ .id = "status_all", .name = "subagent", .arguments_json = "{\"action\":\"status\"}" };
+    try std.testing.expectEqualStrings("lander", (try resolveToolActionDisplayTarget(&ctx, arena, all)) orelse "");
+    // A call about one subagent names it itself.
+    const one: ToolCall = .{ .id = "status_one", .name = "subagent", .arguments_json = "{\"action\":\"status\",\"agent\":\"lander\"}" };
+    try std.testing.expect((try resolveToolActionDisplayTarget(&ctx, arena, one)) == null);
+}
+
 test "a report turn that yields stops as yielded and leaves its journal turn open" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
