@@ -130,12 +130,15 @@ def code_only(text: str) -> str:
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose."""
+    """Every line outside `test` blocks, which use odd arguments on purpose.
+    A line ends at a line feed, as Zig counts lines: str.splitlines() also
+    breaks at U+2028, U+0085, and others, which would misnumber every line
+    after one."""
     lines: list[Line] = []
     depth = 0
     in_test = False
     opened = False
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(text.split("\n"), 1):
         code = code_only(raw)
         if not in_test and TEST_START.match(raw):
             in_test, depth, opened = True, 0, False
@@ -211,7 +214,9 @@ class Checker:
 
     def lines(self, path: str) -> list[Line]:
         if path not in self.cache:
-            self.cache[path] = non_test_lines(path, (self.root / path).read_text())
+            # The bytes as they are: read_text() would make a lone carriage
+            # return a line feed, which Zig does not count as a line break.
+            self.cache[path] = non_test_lines(path, (self.root / path).read_bytes().decode("utf-8"))
         return self.cache[path]
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:
