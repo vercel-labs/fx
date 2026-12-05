@@ -48,6 +48,14 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+// Resolves once a model request that holds `text` has arrived.
+async function untilRequestHolds(text) {
+  for (let attempt = 0; attempt < 500 && !bodies.some((body) => body.includes(text)); attempt++) {
+    await new Promise((done) => setTimeout(done, 10));
+  }
+  assert.ok(bodies.some((body) => body.includes(text)), `no model request held ${text}`);
+}
+
 const finish = (response) => {
   response.end([
     `data: ${JSON.stringify({ type: "text-delta", delta: "done" })}`,
@@ -117,6 +125,8 @@ try {
   const before = modelRequests;
   const withdrawn = agent.prompt("withdraw turn");
   const pending = withdrawn.steer("WITHDRAWN_STEER", "withdrawn-1").then(() => null, (error) => error);
+  // The order CI met: the turn takes the steer into a model request before the withdraw arrives.
+  await untilRequestHolds("WITHDRAWN_STEER");
   assert.equal(await withdrawn.withdraw("withdrawn-1"), "withdrawn");
   gate.resolve();
   holdNext = null;
