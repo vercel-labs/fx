@@ -1,0 +1,19 @@
+𝒇x vX.Y.Z · Run /help for commands
+
+┃ PIN_SERVED hello
+
+  The connection answered.
+
+  ┌─────────────┬──────────────────┐
+  │ Model       │ Served           │
+  ├─────────────┼──────────────────┤
+  │ local-model │ served-model-AAA │
+  └─────────────┴──────────────────┘
+
+* served model: requested model "local-model", but the server answered with "served-model-AAA"
+
+  Ns (↑N ↓N)
+
+┃
+
+ask · local-model

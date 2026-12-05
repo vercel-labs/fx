@@ -17,8 +17,8 @@
 const std = @import("std");
 const checkpoint = @import("checkpoint.zig");
 const trace = @import("trace.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

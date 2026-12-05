@@ -50,7 +50,7 @@ again on each preparation (`src/ui/transcript/tool_group_projection.zig:1164`).
 | What the committed frame painted | the commit state and its retention identity | `runtime.zig:7380` |
 | Released rows waiting to publish | `settleTranscriptPublication` | `store.zig:3458` |
 | A tool's full record | `ToolDetailRecord`: name, arguments, result or blob handle, replay | `src/ui/render_engine/transcript_blocks.zig:55` |
-| The session history | the session log and its blobs | `src/core/session/session_adapter.zig:10` |
+| The session history | the session log and its blobs | `src/libfx/session/session_adapter.zig:10` |
 | Where the newest compaction starts | `snapshot.compaction_offset` | `src/libfx/session_manager/fold.zig:234`; `tests/tla/session_manager/system-design.md:221`, `:240` |
 
 ## Saved formats and contracts that stay

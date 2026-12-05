@@ -399,7 +399,7 @@ function tamper(observations: Observation[]): Observation[] | null {
 /// "Steers" rules forbid.
 const MUTANT = {
   name: "admission-not-reply",
-  file: "src/core/agent/runtime/orchestrator.zig",
+  file: "src/libfx/agent/runtime/orchestrator.zig",
   from: "runtime_assistant_stream.publishTurnPhase(self.stream, .thinking);",
   to: "_ = self.stream;",
 };

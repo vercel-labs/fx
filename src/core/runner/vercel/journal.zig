@@ -3,7 +3,7 @@
 //! records, and the journal is removed. A journal that a crash left is folded into the manifest
 //! at the next run's start, under the lock (sandbox.foldJournal).
 const std = @import("std");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

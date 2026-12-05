@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

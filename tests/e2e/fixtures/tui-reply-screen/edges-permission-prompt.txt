@@ -1,0 +1,32 @@
+𝒇x vX.Y.Z · Run /help for commands
+
+┃ PIN_UNKNOWN call the tool
+
+  I will call a tool that is not there
+
+● Couldn't run no_such_tool · Unsupported tool: no_such_tool ✗
+
+  The tool was not there. PIN_UNKNOWN_DONE
+
+  Ns (↑N ↓N)
+
+┃ PIN_ASK run the build
+
+  I will run the build
+
+● Running sh build.sh
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Permission needed · Choose one                                                           Command
+
+  Would you like to run the following command?
+
+  $ # shell.run profile=user shell=/bin/bash
+    sh build.sh
+
+  ❯ 1. Yes
+    2. Yes, and don't ask again for this exact command
+    3. No
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel

@@ -1,22 +1,21 @@
 const std = @import("std");
-const agents = @import("../agents/agents.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const file_picker_path = @import("../input/file_picker_path.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const file_picker_path = @import("shared").file_picker_path;
 const builtin = @import("builtin");
-const child_wait = @import("../shared/child_wait.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const display_width = @import("../shared/display_width.zig");
-const entity_spans = @import("../shared/entity_spans.zig");
+const child_wait = @import("shared").child_wait;
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const entity_spans = @import("shared").entity_spans;
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
-const io_mod = @import("../shared/io.zig");
-const testing_fifo = @import("../shared/testing_fifo.zig");
+const io_mod = @import("shared").io;
+const testing_fifo = @import("shared").testing_fifo;
 const png_downscale = @import("png_downscale.zig");
-const terminal_env = @import("../shared/terminal_env.zig");
-const types = @import("../shared/types.zig");
+const terminal_env = @import("shared").terminal_env;
+const types = @import("shared").types;
 const pathing = @import("../workspace/pathing.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 pub const max_image_bytes: usize = 20 * 1024 * 1024;
 /// The most images, and image bytes together, one libfx prompt holds: the
@@ -332,12 +331,14 @@ fn captureRejectionNotice(err: anyerror) ?[]const u8 {
     };
 }
 
+/// `agent` is the agent on screen, whose images the composer holds.
 pub fn captureImageAttachmentForAdmission(
     comptime App: type,
     app: *App,
+    agent: anytype,
     attachment: *types.ImageAttachment,
 ) !CaptureAdmissionResult {
-    App.captureImageAttachment(app, agents.screenAgentOf(app), attachment) catch |err| {
+    App.captureImageAttachment(app, agent, attachment) catch |err| {
         const notice = captureRejectionNotice(err) orelse return err;
         if (comptime !@hasDecl(App, "writeDomainNotice")) return err;
         try app.writeDomainNotice(.{
@@ -353,6 +354,7 @@ pub fn captureImageAttachmentForAdmission(
 pub fn captureImageAttachmentsForAdmission(
     comptime App: type,
     app: *App,
+    agent: anytype,
     attachments: []types.ImageAttachment,
 ) !CaptureAdmissionResult {
     var captured: usize = 0;
@@ -360,7 +362,7 @@ pub fn captureImageAttachmentsForAdmission(
         discardImageSnapshots(app.alloc, attachments[0..captured]);
     }
     for (attachments) |*attachment| {
-        switch (try captureImageAttachmentForAdmission(App, app, attachment)) {
+        switch (try captureImageAttachmentForAdmission(App, app, agent, attachment)) {
             .captured => captured += 1,
             .rejected => {
                 discardImageSnapshots(app.alloc, attachments[0..captured]);

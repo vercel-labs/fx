@@ -1,11 +1,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
-const theme_retint = @import("../../core/shared/theme_retint.zig");
-const types = @import("../../core/shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const shared_theme = @import("shared").theme;
+const theme_retint = @import("shared").theme_retint;
+const types = @import("shared").types;
 const HistoryTurn = types.HistoryTurn;
 const FinishedPrompt = types.FinishedPrompt;
 

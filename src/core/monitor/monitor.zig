@@ -6,8 +6,8 @@
 //! the events (`src/core/app/app_monitor_runtime.zig`).
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const command_contract = @import("../execution/command_contract.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 

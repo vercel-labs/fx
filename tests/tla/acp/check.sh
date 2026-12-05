@@ -17,7 +17,7 @@
 # approval and once it is committed. AcpFollow: following a session on several
 # connections and catching up by log position, which hasn't landed in
 # src/acp/ yet. AcpSessionState: session state, session/status, and list
-# change hints, likewise not landed. AcpSharedSession: what the clients of
+# change hints, which fx acp follows. AcpSharedSession: what the clients of
 # one session see of each other's prompts, approvals, cancels, presence, and the
 # list of connected clients,
 # likewise not landed. AcpSubagents: child sessions in the shape of ACP's
@@ -45,6 +45,18 @@
 # join. Each planted bug has a config that must violate
 # the rule it names, and an -others config where every other rule holds. The witness
 # configs must be violated, so the model reaches the states it describes.
+#
+# AcpTuiClient: the TUI as a client of its own session (S14c). Each of a turn's
+# messages comes from one of its hook points, and one delivery puts it on the TUI's
+# in-memory queue and on a joiner's socket, so both read the same messages in the same
+# order; a local host event reaches only the TUI; and the TUI draws each event once,
+# from its worker events in shadow mode and from the messages in protocol mode. Its
+# Today config is the TUI before S14c-2(a) (X150): it never reached an edit's deferred
+# completion, and its turn's end closed that card as failed, which SameMessages alone
+# catches. Its
+# Before config shows the TUI before S14c-1, which builds no messages. Each planted bug
+# has a config that must violate the rule it names, and an -others config where every
+# other rule holds. ../drivers/acp/tui_client/driver.ts runs the real TUI and fx acp.
 #
 # AcpCompactionAudience: who hears a compaction in a shared session, as
 # MCAcpCompactionAudience. Design a delivers the end and the done line in one
@@ -178,6 +190,7 @@
 #   bun ../drivers/acp/leader/check-spec.ts
 #   bun ../drivers/acp/leader/driver.ts   # the real fx acp against AcpLeader
 #   bun ../drivers/acp/tui_leader/check-spec.ts   # AcpTuiLeader: the design, today, planted bugs, witnesses
+#   bun ../drivers/acp/tui_client/driver.ts   # the real TUI and fx acp, the same turn messages; accepted by --model rules, rejected by --model today (X150)
 #   bun ../drivers/acp/takeover/check-spec.ts   # AcpTakeover: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/takeover/driver.ts   # the real fx acp through the takeover plans, against AcpTakeoverTrace
 #   bun ../drivers/acp/join/check-spec.ts
@@ -356,6 +369,18 @@ AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once NoEarlyCold
 AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once-others -
 AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
 AcpCatalogLoad AcpCatalogLoad-witness-joiner WitnessJoinerWaits
+MCAcpTuiClient MCAcpTuiClient -
+MCAcpTuiClient AcpTuiClient-protocol -
+MCAcpTuiClient AcpTuiClientToday SameMessages
+MCAcpTuiClient AcpTuiClientToday-others -
+MCAcpTuiClient AcpTuiClientBefore SameMessages
+MCAcpTuiClient AcpTuiClient-worker-mapping SameMessages
+MCAcpTuiClient AcpTuiClient-worker-mapping-others -
+MCAcpTuiClient AcpTuiClient-local-leak LocalStaysLocal
+MCAcpTuiClient AcpTuiClient-local-leak-others -
+MCAcpTuiClient AcpTuiClient-draw-both DrawnOnce
+MCAcpTuiClient AcpTuiClient-draw-both-others -
+MCAcpTuiClient AcpTuiClient-witness-done WitnessDone
 AcpTakeover AcpTakeover -
 AcpTakeover AcpTakeover-today temporal
 AcpTakeover AcpTakeover-today-rest -

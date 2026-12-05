@@ -18,14 +18,15 @@ Each root may import directly only lib.zig, the files under src/acp/ (until L24
 puts the ACP server behind lib.zig), the files under src/protocol/libfx/, which
 turn libfx's events into protocol messages for the host and the bindings both
 and reach the engine only through lib.zig, its own JavaScript host transports
-(src/gateway/host_*, src/gateway/js_host_* and src/core/hosts/js_host_*) and
+(src/gateway/host_*, src/gateway/js_host_* and src/core/hosts/js_host_*),
+fx's pack in src/builtins/, which is host content, and
 src/napi_fetch_state.zig. Any other path that a root imports directly fails the
 check, even when the file is not in a banned folder. Imports that are not paths,
 such as std or node_api, do not count.
 
 The host, src/main.zig and the files under src/core/app/ and src/core/cli/,
 also reaches libfx's engine only through lib.zig (plan row L16). The engine is
-the files the plan sends to libfx/: src/core/agent/, session/, compactor/,
+the files the plan sends to libfx/: src/libfx/agent/, session/, compactor/,
 subagent/, skills/, mcp/, tooling/ and permissions/, less the screen code
 that goes to the TUI. Each
 direct import the host still makes is a line of scripts/libfx-host-baseline.txt,
@@ -49,39 +50,29 @@ from pathlib import Path
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/", "src/core/cli/")
 LIB = "src/libfx/lib.zig"
-DIRECT_FILES = (LIB, "src/napi_fetch_state.zig")
+# The WebAssembly roots install the host's panic handler themselves; it
+# moves to src/bindings/wasm/ with them in L23.
+DIRECT_FILES = (LIB, "src/napi_fetch_state.zig", "src/core/hosts/wasm_panic.zig")
 DIRECT_PREFIXES = (
     "src/acp/",
     "src/protocol/libfx/",
     "src/gateway/host_",
     "src/gateway/js_host_",
     "src/core/hosts/js_host_",
+    "src/builtins/",
 )
 
 HOST_FILES = ("src/main.zig",)
 HOST_FOLDERS = ("src/core/app/", "src/core/cli/")
 ENGINE_AREAS = (
-    ("agent and worker", ("src/core/agent/",)),
-    ("session", ("src/core/session/",)),
+    ("agent and worker", ("src/libfx/agent/",)),
+    ("session", ("src/libfx/session/",)),
     ("compactor", ("src/libfx/compactor/",)),
-    ("subagent", ("src/core/subagent/",)),
+    ("subagent", ("src/libfx/subagent/",)),
     ("skills", ("src/libfx/skills/",)),
     ("MCP core", ("src/libfx/mcp/",)),
-    ("tool runner", ("src/core/tooling/",)),
+    ("tool runner", ("src/libfx/tools/",)),
     ("permissions", ("src/libfx/permissions/",)),
-)
-# The plan keeps these on the host: the prompt history's storage and host adapter (decision 52).
-HOST_KEPT = (
-    "src/core/session/prompt_history_store.zig",
-    "src/core/session/prompt_history_provider.zig",
-    "src/core/session/js_host_prompt_history.zig",
-)
-# Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.
-TUI_BOUND = (
-    "src/core/agent/assistant_presentation.zig",
-    "src/core/agent/question_prompt.zig",
-    "src/core/agent/wait_card.zig",
-    "src/core/agent/presentation/",
 )
 # Areas whose host imports all go through lib.zig.
 CLOSED_AREAS: tuple[str, ...] = (
@@ -225,8 +216,6 @@ class HostReport:
 
 def engine_area(target: str) -> str | None:
     """The engine area `target` belongs to, or None for a file the host may import."""
-    if target.startswith(HOST_KEPT) or target.startswith(TUI_BOUND):
-        return None
     for name, prefixes in ENGINE_AREAS:
         if target.startswith(prefixes):
             return name

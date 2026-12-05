@@ -1,0 +1,38 @@
+• width and height moved into the object.
+    1. Run sh build.sh.
+    2. Open the window.
+
+  │ The window keeps its size between runs.
+
+  ┌──────────────────┬─────────────────────────────┬───────┐
+  │ File             │ Change                      │ Lines │
+  ├──────────────────┼─────────────────────────────┼───────┤
+  │ desktop/src/     │ one call                    │     1 │
+  │ main.ts          │                             │       │
+  ├──────────────────┼─────────────────────────────┼───────┤
+  │ desktop/src/     │ new options type with a     │    12 │
+  │ window.ts        │ longer description          │       │
+  └──────────────────┴─────────────────────────────┴───────┘
+
+  ─ ts ─────────────────────────────────────────────────────
+  const win = createWindow({ url, width: 1280, height: 800 }
+  );
+  win.show();
+  ──────────────────────────────────────────────────────────
+
+  ────────────────────────────
+  indented code stays as it is
+
+  ────────────────────────────
+
+  ──────────────────────────────────────────────────────────
+
+  PIN_REPLY_DONE
+
+  [1] The notes list every change.
+
+  Ns (↑N ↓N)
+
+┃
+
+gpt-5     Full access enabled: fx permission checks disabled

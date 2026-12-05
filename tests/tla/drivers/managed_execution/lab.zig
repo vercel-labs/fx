@@ -1,4 +1,4 @@
-//! Drives the quiet notice (`src/core/execution/quiet_notice.zig`) for the
+//! Drives the quiet notice (`src/core/shared/quiet_notice.zig`) for the
 //! TLA+ walk in this folder. It reads one JSON operation per line from the
 //! file named by its first argument and writes one JSON result per operation
 //! to the file named by its second.

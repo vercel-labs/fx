@@ -8,7 +8,7 @@
 (* each turn in `runAskTurn`, src/core/cli/cli_ask.zig; the app's worker   *)
 (* loop marks its own turns), the turn has not closed at its final         *)
 (* boundary, and no older mail waits (`postMailWith` in                    *)
-(* src/core/agent/worker_runtime.zig). The turn takes its joined mail at   *)
+(* src/libfx/agent/worker_runtime.zig). The turn takes its joined mail at   *)
 (* each boundary (`takeSteeringBoundaryIntoInner`); a final boundary that  *)
 (* finds none closes the turn. When the turn finishes, mail left for it    *)
 (* waits for the next turn (`finishProcessing`), and the host starts one   *)
@@ -16,7 +16,7 @@
 (* `runReportTurns` in src/acp/prompt.zig). ACP never marks its turns, so  *)
 (* its mail always waits: Joins = FALSE.                                   *)
 (*                                                                         *)
-(* `wait` (`Runtime.waitForMail` in src/core/subagent/tool_host.zig) wakes *)
+(* `wait` (`Runtime.waitForMail` in src/host/subagent/tool_host.zig) wakes *)
 (* on any waiting mail. It says the mail follows only when some of it      *)
 (* joined the running turn, and otherwise that it starts the next turn.    *)
 (* It can also return at once, before it looks at mail: while the user's   *)
@@ -147,7 +147,7 @@ Rest == SelectSeq(queue, LAMBDA e : e.t # turn)
 NothingOlder == \A i \in DOMAIN queue : queue[i].t = turn
 Marks == Joins /\ Bug # "today"
 \* The bound on the worker's wait for mail in the hand-off, in ticks
-\* (`handoff_mail_wait_ms` in src/core/agent/runtime/orchestrator.zig).
+\* (`handoff_mail_wait_ms` in src/libfx/agent/runtime/orchestrator.zig).
 MaxWait == 2
 Index(s, x) == CHOOSE i \in DOMAIN s : s[i] = x
 

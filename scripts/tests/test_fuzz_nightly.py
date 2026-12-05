@@ -94,7 +94,9 @@ class RegistryTests(unittest.TestCase):
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
         fuzz_root = (src / "fuzz_targets.zig").read_text()
-        session_manager = src / "core" / "session_manager"
+        session_manager = src / "libfx" / "session_manager"
+        shared = src / "core" / "shared"
+        shared_root = (shared / "shared.zig").read_text()
         sources = {path: path.read_text() for path in src.rglob("*.zig")}
         for target in load_targets():
             with self.subTest(target=target.name):
@@ -105,6 +107,10 @@ class RegistryTests(unittest.TestCase):
                 self.assertIn("testing.fuzz(", body)
                 in_session_manager = files[0].is_relative_to(session_manager)
                 self.assertEqual(target.module == "session_manager", in_session_manager)
+                in_shared = files[0].is_relative_to(shared)
+                self.assertEqual(target.module == "shared", in_shared)
+                if target.module == "shared":
+                    self.assertIn(f'@import("{files[0].relative_to(shared).as_posix()}")', shared_root)
                 if target.module == "fx":
                     self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
 

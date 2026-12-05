@@ -1,7 +1,7 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const io_mod = @import("../shared/io.zig");
-const types = @import("../shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("workspace_access.zig");
 
@@ -391,7 +391,7 @@ pub const TransientContextInput = struct {
     permission_mode: types.PermissionMode,
     model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent
-    /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
+    /// host (`Runtime.teamNote` in src/host/subagent/tool_host.zig); null
     /// when it has none.
     subagents: ?[]const u8 = null,
 };

@@ -5,8 +5,8 @@
 //! honors a one-shot file latch used by the tmux scenario runner.
 
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const record_tape = @import("../../core/workspace/record_tape.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const frame_surface = @import("frame_surface.zig");

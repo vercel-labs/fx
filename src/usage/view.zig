@@ -5,7 +5,7 @@
 const std = @import("std");
 const report = @import("report.zig");
 const cache = @import("cache.zig");
-const sort_utils = @import("../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

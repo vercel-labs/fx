@@ -1,8 +1,9 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const libfx = @import("../../libfx/lib.zig");
 const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
@@ -23,24 +24,26 @@ const core_input_runtime = @import("../input/runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const tui_messages = @import("tui_messages.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../workspace/diagnostics.zig");
-const diff_mod = @import("../output/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("../../host/tools/file_mutation.zig");
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tool_admission = @import("../../host/tools/tool_admission.zig");
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
-const gateway_error_format = @import("../shared/gateway_error_format.zig");
+const gateway_error_format = @import("shared").gateway_error_format;
 const execution_memory = @import("../../libfx/lib.zig").execution_memory;
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const session_runtime = @import("../../libfx/lib.zig").session;
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
-const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -452,12 +455,15 @@ pub fn Bindings(comptime App: type) type {
                     else
                         null,
                 },
+                .host_tools = if (comptime shows_messages) agentPublishDeferredToolCompletion else null,
                 .terminals = if (comptime @hasDecl(App, "releaseAgentTerminalLease")) agentReleaseTerminalLease else null,
                 .reports = .{
                     .record_tool_call_rejected = agentRecordToolCallRejected,
                     .record_tool_call_failed = agentRecordToolCallFailed,
                 },
                 .presentation = .{
+                    // The main agent's reply is drawn from its turn's messages (`tui_reply_reader.zig`).
+                    .render_assistant_text = !readsReplyFromMessages(agent),
                     .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget")) agentResolveToolActionDisplayTarget else null,
                     .resolve_command_placement = if (comptime @hasDecl(App, "resolveCommandPlacement")) agentResolveCommandPlacement else null,
                     .describe_tool_action = agentDescribeToolAction,
@@ -586,12 +592,12 @@ pub fn Bindings(comptime App: type) type {
         }
 
         pub fn pacerPausedByPrompt(app: *const App, agent: *const AppAgent) bool {
-            const approval = if (comptime agents.hasAgentField(App, "approval_prompt"))
-                agent.approval_prompt.isActive()
+            const approval = if (comptime agent_prompts.has(App, "approval"))
+                agent_prompts.of(app, agent).approval.isActive()
             else
                 false;
-            const question = if (comptime agents.hasAgentField(App, "question_prompt"))
-                agent.question_prompt.isActive()
+            const question = if (comptime agent_prompts.has(App, "question"))
+                agent_prompts.of(app, agent).question.isActive()
             else
                 false;
             const api_key = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
@@ -866,6 +872,7 @@ pub fn Bindings(comptime App: type) type {
         pub fn onCommandOutputChunk(ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, chunk: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            if (messageReads(agent) != null) tui_messages.commandOutput(lifecycle_id, stream, chunk);
             if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             try app_worker_runtime.Runtime(App).pushCommandOutput(app, agent, lifecycle_id, stream, chunk);
         }
@@ -873,6 +880,7 @@ pub fn Bindings(comptime App: type) type {
         pub fn onMcpProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            if (messageReads(agent) != null) tui_messages.mcpProgress(lifecycle_id, text);
             var label_buf: [512]u8 = undefined;
             const label = std.mem.print(
                 &label_buf,
@@ -956,12 +964,14 @@ pub fn Bindings(comptime App: type) type {
         pub fn onWebSearchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebSearchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            if (messageReads(agent) != null) tui_messages.webSearchProgress(call_id, progress);
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
         pub fn onWebFetchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebFetchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            if (messageReads(agent) != null) tui_messages.webFetchProgress(call_id, progress);
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -983,6 +993,9 @@ pub fn Bindings(comptime App: type) type {
 
         fn agentFinalizeTurn(ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime shows_messages) if (messageReads(agent) != null) {
+                tui_messages.endTurn(outcome, disposition, agent.worker.turn_cancel_requested.load(.seq_cst));
+            };
             try agent.worker.pushTurnFinished(std.heap.c_allocator, .{
                 .turn_id = turn_id,
                 .outcome = outcome,
@@ -1236,7 +1249,22 @@ pub fn Bindings(comptime App: type) type {
         ) !ToolExecutionResult {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.executeToolCallWithAdvertised(agent, request);
+            const reads = messageReads(agent) orelse return app.executeToolCallWithAdvertised(agent, request);
+            const message_id = tui_messages.startCall(reads, request.call);
+            const result = app.executeToolCallWithAdvertised(agent, request) catch |err| {
+                tui_messages.failCall(request.call.name, message_id, err);
+                return err;
+            };
+            var completed = result;
+            if (tui_messages.completeCall(request.call, message_id, result)) |deferred| completed.deferred_tool_completion = deferred;
+            return completed;
+        }
+
+        /// A file edit's completed update for the message shadow, after the
+        /// file's hand-off: only a call that `tui_messages.completeCall`
+        /// marked reaches it.
+        fn agentPublishDeferredToolCompletion(_: *anyopaque, completion: agent_runtime.DeferredToolCompletion) agent_runtime.TransportPublicationOutcome {
+            return tui_messages.publishDeferredCompletion(completion);
         }
 
         fn agentRecordToolCallRejected(
@@ -1283,6 +1311,9 @@ pub fn Bindings(comptime App: type) type {
         ) agent_runtime.SecondaryPublicationReport {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            if (messageReads(agent) != null) if (handoff.full_view) |view| {
+                tui_messages.keepCommittedDiff(view.lifecycle_id.call_id, handoff.tracker.raw_path, handoff.tracker.previous_content, view.after_content);
+            };
             return .{
                 .diff = publishCommittedDiff(app, agent, handoff),
                 .tracker = publishCommittedTracker(app, agent, handoff),
@@ -1373,11 +1404,13 @@ pub fn Bindings(comptime App: type) type {
 
         fn beginCompactionActivity(ctx: *anyopaque, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent)) |reads| tui_messages.beginCompaction(reads);
             return agent.worker.beginCompactionActivity(origin, turn_id);
         }
 
         fn runCompactionActivity(ctx: *anyopaque, id: compaction_activity.OperationId, stage: compaction_activity.Stage) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent) != null) tui_messages.runCompaction(stage);
             agent.worker.runCompactionActivity(id, stage);
         }
 
@@ -1393,6 +1426,7 @@ pub fn Bindings(comptime App: type) type {
 
         fn settleCompactionActivity(ctx: *anyopaque, id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent) != null) tui_messages.settleCompaction(feedback);
             agent.worker.settleCompactionActivity(id, feedback);
             if (feedback.outcome == .succeeded) pushCompactionDoneNotice(agent, id);
         }
@@ -1500,11 +1534,63 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).propagateGrant(app, agent, tool_name, target_path, shell_epoch);
         }
 
+        /// Whether this app can show its turns as protocol messages
+        /// (`tui_messages.zig`): the TUI's own app.
+        const shows_messages = blk: {
+            if (!@hasField(App, "main_agent") or !@hasDecl(App, "toolRegistry")) break :blk false;
+            if (!@hasField(AppAgent, "session")) break :blk false;
+            break :blk @hasField(@FieldType(AppAgent, "session"), "agent");
+        };
+
+        /// The reads for the main agent's turn messages, or null when the
+        /// build makes none (libfx, unit tests) or `agent` is another agent.
+        fn messageReads(agent: *AppAgent) ?tui_messages.Reads {
+            if (comptime !shows_messages) return null;
+            if (!tui_messages.enabled()) return null;
+            if (agent != &appOf(agent).main_agent) return null;
+            return .{
+                .context = agent,
+                .tool_registry = messageToolRegistry,
+                .mcp_tool = messageMcpTool,
+                .history = messageHistory,
+                .draw = .{ .ctx = agent, .text = messagePushReplyText, .semantic = semanticPresentationSink(agent) },
+            };
+        }
+
+        /// Whether `agent`'s reply is drawn from its turn's messages, not by
+        /// its engine's render path: the main agent's is. A subagent's reply
+        /// stays on its own worker path.
+        pub fn readsReplyFromMessages(agent: *AppAgent) bool {
+            return messageReads(agent) != null;
+        }
+
+        /// The reply's rendered text, which the reader sends where the engine's render path did.
+        fn messagePushReplyText(context: *anyopaque, text: []const u8) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            try app_worker_runtime.Runtime(App).pushText(appOf(agent), agent, text);
+        }
+
+        fn messageToolRegistry(context: *anyopaque) @import("../../libfx/lib.zig").tool_dispatch.Registry {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            return appOf(agent).toolRegistry(agent);
+        }
+
+        fn messageMcpTool(context: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8) ?types.McpToolName {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            return app_session_runtime.Runtime(App).liveMcpToolName(appOf(agent), agent, arena, name, arguments_json) catch null;
+        }
+
+        fn messageHistory(context: *anyopaque) []const types.HistoryTurn {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            return agent.session.agent.history.items;
+        }
+
         /// The TUI's one sink for the agent loop's events. Each event is lent
         /// for the call, so the worker queue takes a copy, and the screen
         /// thread shows the queue in the loop's order
         /// (`tests/tla/agent_runtime/TurnEvents.tla` InOrder, MemorySafe).
         fn agentEmit(ctx: *anyopaque, event: agent_runtime.TurnEvent) !void {
+            if (messageReads(@ptrCast(@alignCast(ctx)))) |reads| tui_messages.emit(reads, event);
             switch (event) {
                 .worker => |worker| try agentPushEvent(ctx, worker),
                 .text => |emission| try agentPushText(ctx, emission),
@@ -1558,7 +1644,12 @@ pub fn Bindings(comptime App: type) type {
                     .assistant_presentation = .attempt_start,
                 }),
                 .assistant_source => {},
-                .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
+                // The main agent's reply comes from its messages; the engine renders only a subagent's.
+                .assistant_rendered => |text| if (!readsReplyFromMessages(agent)) {
+                    try app_worker_runtime.Runtime(App).pushText(app, agent, text);
+                },
+                .staged_source => |text| if (messageReads(agent)) |reads| tui_messages.stagedSource(reads, text),
+                .staged_dropped => if (messageReads(agent)) |reads| tui_messages.stagedDropped(reads),
                 // pushEvent copies the payload into the queue's ownership.
                 .assistant_restarted => |text| try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .{ .attempt_restart = @constCast(text) },
@@ -1662,7 +1753,7 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             try app_session_runtime.Runtime(App).saveModelRecovery(agent, status);
@@ -3669,6 +3760,7 @@ test "eb03: copyOwnedSteering preserves input_id across arena copy" {
 const CallbackSessionApp = struct {
     alloc: Allocator,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     shell: FakeShell = .{},
     pacer: FakePacer = .{},
     selected_model: std.ArrayList(u8) = .empty,
@@ -4052,7 +4144,10 @@ const CommitSplitTestApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
         stream: types.StreamState = .{},
-        approval_prompt: struct {
+        change_tracker: change_tracker_mod.ChangeTracker = .{},
+    } = .{},
+    main_prompts: struct {
+        approval: struct {
             pub fn isActive(_: *const @This()) bool {
                 return false;
             }
@@ -4063,14 +4158,13 @@ const CommitSplitTestApp = struct {
                 return false;
             }
         } = .{},
-        question_prompt: struct {
+        question: struct {
             pub fn isActive(_: *const @This()) bool {
                 return false;
             }
             pub fn syncFrom(_: *@This(), _: Allocator, _: anytype) !void {}
             pub fn discard(_: *@This(), _: Allocator, _: []const u8) void {}
         } = .{},
-        change_tracker: change_tracker_mod.ChangeTracker = .{},
     } = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{},

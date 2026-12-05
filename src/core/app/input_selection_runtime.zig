@@ -1,5 +1,5 @@
 const std = @import("std");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const composer_selection = @import("../input/composer_selection.zig");
 const composer_replacement = @import("../input/composer_replacement.zig");
 const composer_undo = @import("../input/composer_undo.zig");

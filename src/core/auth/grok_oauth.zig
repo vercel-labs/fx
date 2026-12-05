@@ -2,16 +2,16 @@ const std = @import("std");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
 const grok_session = @import("grok_session.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const io_mod = @import("shared").io;
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -1005,7 +1005,7 @@ const TestUserInfo = struct {
 
 test "a Grok Team account is named by the principal in its access token, not userinfo" {
     const alloc = std.testing.allocator;
-    const text_utils = @import("../shared/text_utils.zig");
+    const text_utils = @import("shared").text_utils;
     const longest_id = text_utils.repeat("t", 1024);
     const payloads = [_][]const u8{
         "{\"principal_type\":\"Team\",\"principal_id\":\"team_test\"}",
@@ -1027,7 +1027,7 @@ test "a Grok Team account is named by the principal in its access token, not use
 
 test "a Grok Team token without a usable principal_id is refused" {
     const alloc = std.testing.allocator;
-    const text_utils = @import("../shared/text_utils.zig");
+    const text_utils = @import("shared").text_utils;
     const payloads = [_][]const u8{
         "{\"principal_type\":\"Team\"}",
         "{\"principal_type\":\"Team\",\"principal_id\":\"\"}",
@@ -1105,7 +1105,7 @@ test "a Grok Team refresh names its Team, and a personal one names no principal"
 }
 
 test "reading the Team from a Grok access token gives back no block that still holds its claims" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     const team = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"Team\",\"principal_id\":\"team_test\"}");
     defer std.testing.allocator.free(team);
     const personal = try testAccessToken(std.testing.allocator, "{\"sub\":\"SECRET_MARK\",\"principal_type\":\"User\"}");
@@ -1461,7 +1461,7 @@ test "a Grok refresh's account lookup is never cut off by a cancel" {
 }
 
 test "Grok StdinManualCodeReader returns TerminalHungUp on a closed TestPty" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -1478,7 +1478,7 @@ test "Grok StdinManualCodeReader returns TerminalHungUp on a closed TestPty" {
 }
 
 test "a Grok refresh reply, code exchange, or revocation gives back no block that still holds a secret" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     const Issuer = struct {
         reply: []const u8,
 

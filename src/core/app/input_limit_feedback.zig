@@ -1,4 +1,4 @@
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 

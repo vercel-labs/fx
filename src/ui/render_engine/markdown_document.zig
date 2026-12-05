@@ -4,8 +4,8 @@
 //! question prompt, use it so Markdown looks the same wherever it shows.
 
 const std = @import("std");
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
-const display_width = @import("../../core/shared/display_width.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
+const display_width = @import("shared").display_width;
 const assistant_wrap = @import("assistant_wrap.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 
@@ -253,7 +253,7 @@ test "markdown document rows each close the styles and links they open" {
 }
 
 test "markdown document frees its entries on allocation failure" {
-    const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     const Check = struct {
         fn run(alloc: Allocator) !void {
             const rows = try renderRows(

@@ -1,10 +1,10 @@
 ------------------------------ MODULE TurnStream ------------------------------
 (***************************************************************************)
 (* How an agent turn streams into the session log and commits, and how a   *)
-(* tool result keeps the time it was made (`src/core/session/`             *)
+(* tool result keeps the time it was made (`src/libfx/session/`             *)
 (* `session_adapter.zig`: `appendProgress`, `commitTurn`, `streamedPrefix`,*)
-(* `samePiece`; `src/core/agent/runtime/tool_batch.zig`,                   *)
-(* `src/core/agent/execution_memory.zig`, `src/core/session/session.zig`). *)
+(* `samePiece`; `src/libfx/agent/runtime/tool_batch.zig`,                   *)
+(* `src/libfx/agent/execution_memory.zig`, `src/libfx/session/session.zig`). *)
 (*                                                                         *)
 (* After every model step the agent rebuilds the whole turn from its       *)
 (* messages, and the adapter encodes it again. The pieces the open turn    *)
@@ -204,7 +204,7 @@ CopyAfter(b) ==
 
 (* A line that ends a turn, unless the next line is an extends marker. The   *)
 (* planted `reader_drops_yielded` reader ends the turn at every              *)
-(* interruption; `reader_drops_crashed` (`src/core/session/`                 *)
+(* interruption; `reader_drops_crashed` (`src/libfx/session/`                 *)
 (* `session_adapter.zig` `replay`) ends it at an interruption with no yield  *)
 (* marker right before it, even when an extends marker follows.              *)
 Ends(i) ==

@@ -1,7 +1,7 @@
 ----------------------------- MODULE TurnEvents -----------------------------
 (***************************************************************************)
 (* What the agent loop tells one front end about a turn, through           *)
-(* AgentRuntimeDeps.emit (src/core/agent/runtime/turn_event.zig and        *)
+(* AgentRuntimeDeps.emit (src/libfx/agent/runtime/turn_event.zig and        *)
 (* deps.zig), and what the front end's client sees.                        *)
 (*                                                                         *)
 (* The loop emits its events one at a time, in its own order. Each event's *)

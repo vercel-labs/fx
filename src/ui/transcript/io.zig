@@ -6,11 +6,11 @@
 // owners.
 
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const record_tape = @import("../../core/workspace/record_tape.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const terminal_diff = @import("../render_engine/terminal_diff.zig");
-const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -130,7 +130,7 @@ test "standalone presentation bell is written without changing the shadow grid" 
 }
 
 test "writeFrameBytes reports a terminal that hung up as a hang-up" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const FakeShell = struct { stdout_file: std.Io.File };
 

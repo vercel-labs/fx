@@ -2,7 +2,7 @@
 //! for runtimes such as libfx whose network access belongs to the host. The
 //! request and its parsing are the CLI's own; only the HTTP client differs.
 const std = @import("std");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const responses_protocol = @import("responses_protocol.zig");

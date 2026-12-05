@@ -1,7 +1,7 @@
 const std = @import("std");
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 
 const Allocator = std.mem.Allocator;
 const max_content_bytes: usize = 4 * 1024 * 1024;

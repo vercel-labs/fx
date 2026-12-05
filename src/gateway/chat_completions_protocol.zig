@@ -1,20 +1,20 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const stream_provider = @import("../core/agent/stream_provider.zig");
-const types = @import("../core/shared/types.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
-const tool_result_errors = @import("../core/tooling/tooling.zig").tool_result_errors;
+const testing_allocator = @import("shared").testing_allocator;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
+const types = @import("shared").types;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
+const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
-const json_depth = @import("../core/shared/json_depth.zig");
+const json_depth = @import("shared").json_depth;
 const configured_provider = @import("../core/config/configured_provider.zig");
 const served_model = @import("../core/config/served_model.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const io_mod = @import("../core/shared/io.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 
@@ -186,7 +186,7 @@ test "chat completions error masking survives JSON and recovery decoding" {
     for (cases) |case| {
         const detail = try redact_error_detail(alloc, case.raw, case.key);
         defer alloc.free(detail);
-        const message = try @import("../core/shared/gateway_error_format.zig").formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
+        const message = try @import("shared").gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
         defer alloc.free(message);
         try std.testing.expect(std.mem.find(u8, message, case.key) == null);
         try std.testing.expect(std.mem.find(u8, message, "rejected") != null);

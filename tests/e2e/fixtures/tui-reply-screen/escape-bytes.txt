@@ -1,0 +1,15 @@
+𝒇x vX.Y.Z · Run /help for commands
+
+┃ PIN_ESCAPE write the reply
+
+  Plain words, then \x1b[31mred words\x1b[0m and a \x1b[2Kcleared line.
+  A title \x1b]0;PIN_TITLE\x07 sequence and a bell \x07 byte.
+  A cursor move \x1b[5A up, and a tab   between words.
+
+  PIN_ESCAPE_DONE
+
+  Ns (↑N ↓N)
+
+┃
+
+full access · gpt-5

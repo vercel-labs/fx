@@ -1,16 +1,16 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
 const host = @import("../core/hosts/host.zig");
-const io_mod = @import("../core/shared/io.zig");
-const testing_fifo = @import("../core/shared/testing_fifo.zig");
-const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
+const io_mod = @import("shared").io;
+const testing_fifo = @import("shared").testing_fifo;
+const model_context_encoding = @import("shared").model_context_encoding;
 const scoped_rules_tag = model_context_encoding.scoped_rules_tag;
 const pathing = @import("../core/workspace/pathing.zig");
-const profile_paths = @import("../core/shared/profile_paths.zig");
-const session_runtime = @import("../core/session/session.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
-const types = @import("../core/shared/types.zig");
+const profile_paths = @import("shared").profile_paths;
+const session_runtime = @import("../libfx/session/session.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 const context_contract = @import("../core/workspace/context_contract.zig");
 const context_limits = @import("../core/config/context_limits.zig");
 const prompt_policy_contract = @import("../core/config/prompt_policy.zig");
@@ -28,7 +28,7 @@ const ProviderContext = context_contract.ProviderContext;
 const StaticContextInput = context_contract.StaticContextInput;
 const TransientContextInput = context_contract.TransientContextInput;
 const workspace_access = @import("../core/workspace/workspace_access.zig");
-const sort_utils = @import("../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 const shell_resolver = @import("../core/terminal/shell_resolver.zig");
 
 pub const gateway_system_prompt = @embedFile("system_prompt.md");
@@ -85,7 +85,7 @@ pub const provider = context_contract.Provider{
 /// In the session-start instructions whenever fx can read instruction files,
 /// so they do not change when a later tool call reaches a folder's rules
 /// (D93). Those rules ride on the step's last tool result
-/// (`carryContextNotes` in src/core/agent/stream_provider.zig, which escapes
+/// (`carryContextNotes` in src/libfx/agent/stream_provider.zig, which escapes
 /// the tag in the tool output itself).
 const project_instruction_guidance =
     "Direct user instructions take precedence over project instructions. " ++

@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../core/shared/io.zig");
-const local_time = @import("../core/shared/local_time.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const agent_frame = @import("../core/shared/agent_frame.zig");
-const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+const io_mod = @import("shared").io;
+const local_time = @import("shared").local_time;
+const debug_trace = @import("shared").debug_trace;
+const agent_frame = @import("shared").agent_frame;
+const recovery_prompt = @import("shared").recovery_prompt;
 const turn_continuation = @import("../libfx/continuation/continuation.zig");
-const mem_utils = @import("../core/shared/mem_utils.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const mem_utils = @import("shared").mem_utils;
+const text_utils = @import("shared").text_utils;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
@@ -41,19 +41,19 @@ const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
-const session_codec = @import("../core/session/session_codec.zig");
-const session_display_metadata = @import("../core/session/session_display_metadata.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
-const session_store_paths = @import("../core/session/session_store_paths.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
-const js_host_session_store = @import("../core/session/js_host_session_store.zig");
-const session_runtime = @import("../core/session/session.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_display_metadata = @import("../libfx/session/session.zig").session_display_metadata;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+const session_store_paths = @import("../libfx/session/session.zig").session_store_paths;
+const session_child_store = @import("../libfx/session/session.zig").session_child_store;
+const js_host_session_store = @import("../libfx/session/session.zig").js_host_session_store;
+const session_runtime = @import("../libfx/session/session.zig");
+const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+const runtime_tool_presentation = @import("../libfx/agent/agent.zig").runtime_tool_presentation;
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const project_config = @import("../libfx/mcp/mcp.zig").project_config;
@@ -64,14 +64,14 @@ const permissions = @import("../libfx/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const host = @import("../core/hosts/host.zig");
-const host_target = @import("../core/hosts/target.zig");
+const host = @import("../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
-const types = @import("../core/shared/types.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
+const types = @import("shared").types;
+const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const builtin_tools = @import("../builtins/tools.zig");
@@ -1932,7 +1932,8 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
 /// `session/status`, in ACP's unstable schema: `open` when this process holds the session in memory,
 /// for any connection, and `saved` when only the store holds it, with the state for a client that
 /// lists `sh.fx/sessionState`. It changes nothing and doesn't attach this connection to the session.
-/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful), and a
+/// missing or empty id gets `-32602`.
 pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw orelse "null", .{}) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
@@ -1940,7 +1941,9 @@ pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *j
     const session_id = sessionId: {
         if (parsed.value != .object) break :sessionId null;
         const value = parsed.value.object.get("sessionId") orelse break :sessionId null;
-        break :sessionId if (value == .string) value.string else null;
+        // An empty id names no session, so it is missing, as `decideSessionTarget` rules
+        // (`tests/tla/acp/AcpSessionTarget.tla`).
+        break :sessionId if (value == .string and value.string.len > 0) value.string else null;
     } orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     if (server.openSessionState(state, session_id)) |session_state| {
         if (!state.extensions.contains(.session_state)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"open\"}");
@@ -4341,7 +4344,7 @@ fn listOnePage(
 test "a paged session/list reads v1's sessions once for the whole listing" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
-    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const profile_paths = @import("shared").profile_paths;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
