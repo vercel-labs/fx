@@ -797,9 +797,15 @@ fn elapsedMs(state: *const State, now_ms: u64) u64 {
 
 // Wording.
 
-fn reasonText(state: *const State) []const u8 {
+/// The status line's name for a reply the content filter blocked.
+const content_filter_name = "Blocked by the content filter";
+
+/// The status line's name for what failed: fx's own words for it, else its
+/// kind's. Null for a kind the status line names in its question instead,
+/// and when nothing failed. Borrows `state`.
+fn causeName(state: *const State) ?[]const u8 {
     if (state.cause_text.len > 0) return state.cause_text.slice();
-    const cause = state.cause orelse return "Retrying";
+    const cause = state.cause orelse return null;
     return switch (cause) {
         .offline => "Offline",
         .dropped => "Connection lost",
@@ -808,8 +814,22 @@ fn reasonText(state: *const State) []const u8 {
         .refused => "Gateway refused the login",
         .rate_limited => "Rate limited",
         .too_long => "Conversation too long",
-        .rejected, .sign_in, .quota, .daily_limit, .content_filter => "Retrying",
+        .content_filter => content_filter_name,
+        .rejected, .sign_in, .quota, .daily_limit => null,
     };
+}
+
+/// The status line's name for the failure the module resends after on its
+/// own (`nextAutomaticTry`), so Ctrl+O names that failed call as the status
+/// row did. Null when the module makes no such send, or the status line
+/// names no failure for it. Borrows `state`.
+pub fn automaticRetryCause(state: *const State) ?[]const u8 {
+    _ = nextAutomaticTry(state) orelse return null;
+    return causeName(state);
+}
+
+fn reasonText(state: *const State) []const u8 {
+    return causeName(state) orelse "Retrying";
 }
 
 /// A wait names the try at its end, as the resend's own line and the failed
@@ -832,7 +852,7 @@ fn retryingStatus(state: *const State) Status {
         // 34 columns, so it needs no short form.
         .without_effort_updates => constText("Retrying without the effort change"),
         // 46 columns, so it needs no short form.
-        .after_content_filter => textOf("Blocked by the content filter · retrying ({d}/{d})", .{
+        .after_content_filter => textOf(content_filter_name ++ " · retrying ({d}/{d})", .{
             state.streak,
             content_filter_resends,
         }),
@@ -890,7 +910,7 @@ fn needStatus(need: Status.Need) Status {
         .daily_limit => needOf(need, "Daily limit reached", ""),
         .content_filter => needOf(
             need,
-            "Blocked by the content filter · press Esc and rephrase",
+            content_filter_name ++ " · press Esc and rephrase",
             "Blocked by content filter · Esc, then rephrase",
         ),
         .rejected => needOf(need, "The provider rejected this request · press Esc", ""),
@@ -1255,6 +1275,69 @@ test "a resend after the user's sign-in or a compaction is no try the module mad
     try testing.expectEqual(@as(?u16, 2), nextAutomaticTry(&blocked));
     _ = step(&blocked, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, 2_000);
     try testing.expectEqual(@as(?u16, 3), nextAutomaticTry(&blocked));
+}
+
+test "a cause is named by fx's words, else its kind's, and a kind the status line asks about is unnamed" {
+    var state: State = .{};
+    try testing.expectEqual(@as(?[]const u8, null), causeName(&state));
+    const names = [_]struct { kind: Failure.Kind, name: ?[]const u8 }{
+        .{ .kind = .offline, .name = "Offline" },
+        .{ .kind = .dropped, .name = "Connection lost" },
+        .{ .kind = .unreadable, .name = "Unreadable reply" },
+        .{ .kind = .server, .name = "Gateway error" },
+        .{ .kind = .refused, .name = "Gateway refused the login" },
+        .{ .kind = .rate_limited, .name = "Rate limited" },
+        .{ .kind = .too_long, .name = "Conversation too long" },
+        .{ .kind = .content_filter, .name = "Blocked by the content filter" },
+        .{ .kind = .rejected, .name = null },
+        .{ .kind = .sign_in, .name = null },
+        .{ .kind = .quota, .name = null },
+        .{ .kind = .daily_limit, .name = null },
+    };
+    for (names) |entry| {
+        state.cause = entry.kind;
+        if (entry.name) |name| {
+            try testing.expectEqualStrings(name, causeName(&state).?);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), causeName(&state));
+        }
+    }
+    noteCause(&state, .dropped, "local sent no first response");
+    try testing.expectEqualStrings("local sent no first response", causeName(&state).?);
+}
+
+test "the cause of the module's own resend is the status row's, and a send it does not make names none" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    try testing.expectEqual(@as(?[]const u8, null), automaticRetryCause(&state));
+    _ = step(&state, .{ .failed = .{ .kind = .server, .retry_after_ms = 4_000 } }, 1_000);
+    try testing.expectEqualStrings("Gateway error", automaticRetryCause(&state).?);
+    const retry = tickUntilSend(&state, 1_000);
+    try testing.expectEqualStrings("Gateway error · retrying (try 2)", retry.plan.status.?.text.slice());
+    try testing.expectEqualStrings("Gateway error", automaticRetryCause(&state).?);
+    _ = fail(&state, .dropped, retry.at_ms + 500);
+    try testing.expectEqualStrings("Connection lost", automaticRetryCause(&state).?);
+    // fx's own words, as the status row shows them.
+    const words = "local did not send a first response within 120 s";
+    _ = tickUntilSend(&state, retry.at_ms + 500);
+    _ = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, retry.at_ms + 10_000);
+    try testing.expectEqualStrings(words, automaticRetryCause(&state).?);
+    // A failure only the user can fix makes no try on its own.
+    const named_retry = tickUntilSend(&state, retry.at_ms + 10_000);
+    _ = fail(&state, .quota, named_retry.at_ms + 500);
+    try testing.expectEqual(@as(?[]const u8, null), automaticRetryCause(&state));
+
+    // A blocked reply goes again at once, under the status row's name.
+    var blocked: State = .{};
+    _ = startNew(&blocked, 0, false);
+    const resent = fail(&blocked, .content_filter, 1_000);
+    try testing.expectEqualStrings("Blocked by the content filter · retrying (1/3)", resent.status.?.text.slice());
+    try testing.expectEqualStrings("Blocked by the content filter", automaticRetryCause(&blocked).?);
+    // A refused effort update goes again on its own, but the status row
+    // names no failure for it.
+    _ = step(&blocked, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, 2_000);
+    try testing.expectEqual(@as(?u16, 3), nextAutomaticTry(&blocked));
+    try testing.expectEqual(@as(?[]const u8, null), automaticRetryCause(&blocked));
 }
 
 test "a resumed request's try goes on from the try that was cut off" {
