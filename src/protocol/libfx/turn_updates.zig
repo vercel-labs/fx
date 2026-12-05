@@ -1196,14 +1196,7 @@ fn writeResultTextPart(w: *std.Io.Writer, tool_call_id: []const u8, part: []cons
 /// The length of the longest prefix of `text` that ends between two characters and that JSON
 /// writes in at most `budget` bytes, inside its quotes.
 fn jsonPrefixWithin(text: []const u8, budget: usize) usize {
-    var used: usize = 0;
-    var char_start: usize = 0;
-    for (text, 0..) |byte, index| {
-        if (byte & 0xC0 != 0x80) char_start = index;
-        used += jsonrpc.jsonStrByteLen(byte);
-        if (used > budget) return char_start;
-    }
-    return text.len;
+    return jsonrpc.jsonStrPrefixWithin(text, budget);
 }
 
 // A result text goes in parts, each cut where its JSON reaches the part's room.

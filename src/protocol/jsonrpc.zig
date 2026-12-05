@@ -105,13 +105,22 @@ pub fn writeJsonValue(value: std.json.Value, w: *std.Io.Writer) std.Io.Writer.Er
     try std.json.Stringify.value(FrameValue{ .value = value }, .{}, w);
 }
 
-/// The bytes `writeJsonStr` writes for `c` inside the quotes, so a sender can cut a text where
-/// its JSON reaches a budget.
-pub fn jsonStrByteLen(c: u8) usize {
-    return switch (c) {
-        '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => 2,
-        else => if (c < 0x20) 6 else 1,
-    };
+/// The length of the longest start of `text` whose JSON, as `writeJsonStr` writes it, takes at
+/// most `budget` bytes inside the quotes, so a sender can cut a text where its JSON reaches a
+/// budget. The cut falls between whole UTF-8 sequences or bytes that are not UTF-8, and each
+/// piece is measured by `writeJsonStr` itself, so the count follows its rules.
+pub fn jsonStrPrefixWithin(text: []const u8, budget: usize) usize {
+    var used: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        const len = if (text[index] < 0x80) 1 else @max(utf8SequenceLen(text[index..]), 1);
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        writeJsonStr(text[index..][0..len], &counter.writer) catch unreachable;
+        used += @intCast(counter.fullCount() - 2);
+        if (used > budget) return index;
+        index += len;
+    }
+    return text.len;
 }
 
 /// Writes JSON a caller built into a frame. Frames are newline-delimited, and
@@ -615,16 +624,6 @@ test "OutgoingFrame formats protocol lines" {
             .params_json = "{\"ok\":true}",
         } }).write(&out.writer);
         try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/request_permission\",\"params\":{\"ok\":true}}\n", out.writer.buffered());
-    }
-}
-
-test "jsonStrByteLen counts each byte as writeJsonStr writes it" {
-    var buffer: [16]u8 = undefined;
-    for (0..256) |value| {
-        const byte: u8 = @intCast(value);
-        var writer: std.Io.Writer = .fixed(&buffer);
-        try writeJsonStr(&.{byte}, &writer);
-        try std.testing.expectEqual(writer.buffered().len - 2, jsonStrByteLen(byte));
     }
 }
 
