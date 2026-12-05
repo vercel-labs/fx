@@ -8,20 +8,20 @@ const mem_utils = @import("../../core/shared/mem_utils.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
 const ui_render = @import("../render.zig");
-const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
-const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
+const code_highlight = @import("../agent/code_highlight.zig");
+const code_highlight_languages = @import("../agent/code_highlight_languages.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
-const tooling_presentation = @import("../../core/tooling/tooling.zig").tool_presentation;
-const toolbox = @import("../../core/tooling/tooling.zig").toolbox;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
-const command_replay_store = @import("../../core/session/command_replay_store.zig");
-const read_tool_result_presentation = @import("../../core/tooling/tooling.zig").read_tool_result_presentation;
+const tooling_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
+const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
+const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
+const read_tool_result_presentation = @import("../../libfx/tools/tools.zig").read_tool_result_presentation;
 const mcp_tool_names = @import("../../libfx/mcp/mcp.zig").tool_names;
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
-const session_adapter = @import("../../core/session/session_adapter.zig");
+const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
@@ -315,7 +315,7 @@ test "a question fx stopped before the person answered says so after a resume" {
 }
 
 /// Whether a row shows a subagent's report or message to main, which its
-/// detail marks (src/core/subagent/reports.zig, Row).
+/// detail marks (src/libfx/subagent/reports.zig, Row).
 fn isSubagentUpdateRow(detail: ?*const ToolDetailRecord) bool {
     const record = detail orelse return false;
     return record.subagent_report;
@@ -415,7 +415,7 @@ noinline fn writeCount(writer: *std.Io.Writer, before: []const u8, count: usize,
 }
 
 /// Core's label for a shell run that returned while its command ran on
-/// (`still_running_label` in src/core/agent/runtime/tool_presentation.zig).
+/// (`still_running_label` in src/libfx/agent/runtime/tool_presentation.zig).
 const still_running_label = "Still running";
 
 /// Whether a command's row reads "Still running": its call returned before
@@ -1277,7 +1277,7 @@ const JsonField = union(enum) { string: []const u8, integer: i64, null_value, ar
 /// or, when it has a "request" field, among that object's fields only: a
 /// call can wrap its fields in {"request": {...}}, or send that object as
 /// JSON text, and core then reads nothing outside it, and nothing at all when
-/// "request" is neither (`unwrapRequest` in src/core/tooling/tool_args.zig). It reads the top-level field
+/// "request" is neither (`unwrapRequest` in src/libfx/tools/tool_args.zig). It reads the top-level field
 /// names to the end of the object, because a "request" field can come after
 /// the key, and it skips each value by jumping from quote to quote. It
 /// decodes only the key's own value, so a write_file call that holds a whole
@@ -1333,7 +1333,7 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
 
 /// The value of `key` in a "request" that a model sent as JSON text, read as
 /// core reads it (`normalizeCompositeObjectValue` in
-/// src/core/tooling/tool_args.zig): text that nests too deep, is not valid
+/// src/libfx/tools/tool_args.zig): text that nests too deep, is not valid
 /// JSON, or is not one object gives no fields.
 fn requestTextField(scratch: std.mem.Allocator, text: []const u8, key: []const u8) std.mem.Allocator.Error!?JsonField {
     if (json_depth.exceeds(text)) return null;
@@ -1447,7 +1447,7 @@ const SubagentTarget = union(enum) {
 };
 
 /// The subagents a `subagent` call acts on (`agent` or `agents`), matching
-/// `src/core/agent/runtime/parallel_execution.zig`: `agent` and `agents`
+/// `src/libfx/agent/runtime/parallel_execution.zig`: `agent` and `agents`
 /// together count as unknown.
 fn subagentTarget(scratch: std.mem.Allocator, record: *const ToolDetailRecord) SubagentTarget {
     const json = record.arguments_json orelse return .unknown;
@@ -1564,7 +1564,7 @@ const StoryTally = struct {
     /// built, so the header names what they show.
     subagent_rows: SubagentRowTally = .{},
     /// Reports and messages from subagents, which show as subagent calls
-    /// that their details mark (src/core/subagent/reports.zig, Row).
+    /// that their details mark (src/libfx/subagent/reports.zig, Row).
     subagent_updates: usize = 0,
     mcp_calls: usize = 0,
     opens: usize = 0,
@@ -1755,7 +1755,7 @@ const StoryTally = struct {
 /// Whether a toolbox call opens a skill: its `kind` says so, it opens a
 /// skill's location, or its result is the skill's text. Core reads an open
 /// without a `kind` as a skill's when no tool or server has the name
-/// (`lookupOf` in src/core/tooling/toolbox.zig).
+/// (`lookupOf` in src/libfx/tools/toolbox.zig).
 fn toolboxOpensSkill(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (storyArgString(scratch, record, "kind")) |kind| return std.mem.eql(u8, kind, "skill");
     const target = storyArgString(scratch, record, "open") orelse return false;
@@ -1888,7 +1888,7 @@ const wait_leads = [_][]const u8{ "waited for ", "waiting for ", stopped_wait_le
 
 /// What core's status of a wait the user stopped leads with:
 /// "Cancelled lander" (`subagentAction` in
-/// src/core/tooling/tool_presentation.zig). Ctrl+O keeps core's words.
+/// src/libfx/tools/tool_presentation.zig). Ctrl+O keeps core's words.
 const stopped_wait_lead = "Cancelled ";
 
 /// The subagents a wait the user stopped waited for, from `lead`, its
@@ -1903,7 +1903,7 @@ fn stoppedWaitNames(scratch: std.mem.Allocator, record: *const ToolDetailRecord,
 }
 
 /// What core puts after a wait's verb when it lists no subagents
-/// (`action_words` in src/core/tooling/tool_presentation.zig).
+/// (`action_words` in src/libfx/tools/tool_presentation.zig).
 const unnamed_wait_roster = "subagents";
 
 /// The subagents a wait's phrase lists after its verb, such as
@@ -1920,7 +1920,7 @@ fn waitRoster(phrase: []const u8) ?[]const u8 {
 
 /// Whether a command call ran a shell command. Core treats a tool name it
 /// does not know, such as a tool an old session used, as a command
-/// (src/core/tooling/tool_dispatch.zig, unregisteredActivityKind), but such a
+/// (src/libfx/tools/tool_dispatch.zig, unregisteredActivityKind), but such a
 /// call names no command, so the story counts it as another call.
 fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (record.activity_kind != .command) return false;
@@ -3063,7 +3063,7 @@ fn activeSubagentLead(scratch: std.mem.Allocator, record: *const ToolDetailRecor
 
 /// The verb a `subagent` call that names an agent reads with while its
 /// arguments stream in, by its action, as core words the call once it runs
-/// (`action_words` in src/core/tooling/tool_presentation.zig). A message's
+/// (`action_words` in src/libfx/tools/tool_presentation.zig). A message's
 /// verb depends on whether it starts its subagent, so it is not here.
 const streaming_subagent_verbs = [_]struct { action: []const u8, verb: []const u8 }{
     .{ .action = "wait", .verb = "Waiting for " },
@@ -3118,7 +3118,7 @@ fn streamingStatusAgent(phrase: []const u8) ?[]const u8 {
 /// What a message's saved result says when it made its subagent, in a
 /// session saved before its host marked that (D101). The result says it only
 /// when other subagents were idle or the user had closed one of that name
-/// (`writeStarted` in src/core/subagent/tool_host.zig).
+/// (`writeStarted` in src/host/subagent/tool_host.zig).
 const new_subagent_result_marker = "starts with no history";
 
 /// Whether a `subagent` call is a message that makes its subagent. An ended
@@ -3387,7 +3387,7 @@ fn searchedOutputName(
 }
 
 /// Core quotes a search in straight quotes (`quotedQuery` in
-/// src/core/tooling/read_tool_result_presentation.zig). One that holds a
+/// src/libfx/tools/read_tool_result_presentation.zig). One that holds a
 /// straight quote goes in curly quotes, so its own quotes stay apart from
 /// the row's.
 fn rowQuotedQuery(scratch: std.mem.Allocator, quoted_query: []const u8) ![]const u8 {
@@ -4304,7 +4304,7 @@ fn fetchRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const St
 
 /// Core's live row of a completed fetch of `url`: the final URL, size,
 /// status, time, and cache state after it, dimmed
-/// (`formatWebFetchCompletion` in src/core/agent/runtime/tool_presentation.zig).
+/// (`formatWebFetchCompletion` in src/libfx/agent/runtime/tool_presentation.zig).
 fn liveFetchStatusForTest(comptime url: []const u8) []const u8 {
     return "● Fetched\x1b[0m \x1b[38;5;245m" ++ url ++ "\x1b[0m \x1b[38;5;245m| " ++ url ++ " | 48213 bytes | HTTP 200 | 412ms | fetched | artifact stored\x1b[0m\n";
 }
@@ -5255,7 +5255,7 @@ fn mcpRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Stor
 }
 
 /// Core's labels for a call that did not run (`permissionDeniedStatusLabel`
-/// in src/core/agent/runtime/tool_admission.zig), and the note an MCP call's
+/// in src/libfx/agent/runtime/tool_admission.zig), and the note an MCP call's
 /// row ends with for each. The longest come first, so "Denied" does not take
 /// "Denied by auto agent".
 const mcp_unrun_labels = [_]struct { core: []const u8, note: []const u8 }{
@@ -5879,14 +5879,14 @@ test "a session's row shortens the command its run sent, not the display folded 
         \\python3 - <<'EOF'
         \\s = open("/tmp/followup-unit.sh").read()
         \\old_wait = '''if mode == "old-wait-text":
-        \\    p = "src/core/subagent/tool_host.zig"
+        \\    p = "src/host/subagent/tool_host.zig"
         \\'''
         \\note = '''it's still running'''
         \\print(old_wait in s, note)
         \\EOF
     ;
     // Core folds each line break and the indent after it into one space.
-    const folded = "python3 - <<'EOF' s = open(\"/tmp/followup-unit.sh\").read() old_wait = '''if mode == \"old-wait-text\": p = \"src/core/subagent/tool_host.zig\" ''' note = '''it's still running''' print(old_wait in s, note) EOF";
+    const folded = "python3 - <<'EOF' s = open(\"/tmp/followup-unit.sh\").read() old_wait = '''if mode == \"old-wait-text\": p = \"src/host/subagent/tool_host.zig\" ''' note = '''it's still running''' print(old_wait in s, note) EOF";
     const run_args = try alloc.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
     defer alloc.free(run_args);
     var run = storyCommandDetail(1, run_args, 0, null);
@@ -8284,7 +8284,7 @@ const known_multiword_labels = [_][]const u8{
 };
 
 /// Core's label for a command the safety review held
-/// (`permissionDeniedStatusLabel` in src/core/agent/runtime/tool_admission.zig).
+/// (`permissionDeniedStatusLabel` in src/libfx/agent/runtime/tool_admission.zig).
 const safety_caution_label = "Safety caution";
 /// Why a held command's row says it was held.
 const safety_caution_note = " · safety caution";
@@ -12524,7 +12524,7 @@ test "a deferred call gets no row and does not count as a run" {
 
 test "commands one after the other share a row, and reads show the file by name" {
     const alloc = std.testing.allocator;
-    const path = "/Users/example/fx worktree/src/core/agent/runtime/orchestrator.zig";
+    const path = "/Users/example/fx worktree/src/libfx/agent/runtime/orchestrator.zig";
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "● Read " ++ path ++ "\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran rg -n retry src\n", .class = .tool_status } },
@@ -12549,7 +12549,7 @@ test "commands one after the other share a row, and reads show the file by name"
     _ = rows.next();
     // The read names the file and its lines, and links to the whole path.
     try std.testing.expectEqualStrings(
-        "├ Read \x1b]8;;file:///Users/example/fx%20worktree/src/core/agent/runtime/orchestrator.zig\x1b\\orchestrator.zig" ++ link_close ++ " L15-200",
+        "├ Read \x1b]8;;file:///Users/example/fx%20worktree/src/libfx/agent/runtime/orchestrator.zig\x1b\\orchestrator.zig" ++ link_close ++ " L15-200",
         rows.next().?,
     );
     // The passing commands before the failure share one row, each step once,

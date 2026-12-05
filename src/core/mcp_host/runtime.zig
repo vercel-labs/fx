@@ -11,7 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const observation = @import("../agent/runtime/observation.zig");
+const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
 const mcp = @import("../../mcp/mcp.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
@@ -31,7 +31,7 @@ const sign_in_events = @import("sign_in_events.zig");
 const loopback = @import("login.zig");
 const elicitation = @import("../../libfx/mcp/mcp.zig").elicitation;
 const core_mrtr = @import("../../libfx/mcp/mcp.zig").mrtr;
-const tool_mcp_runtime = @import("../tooling/tooling.zig").tool_mcp_runtime;
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
 const json_decode = @import("../shared/json_decode.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");

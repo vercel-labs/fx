@@ -6,7 +6,7 @@ const terminal_engine = @import("engine.zig");
 const shell_resolver = @import("shell_resolver.zig");
 const terminal_store = @import("store.zig");
 const host_capabilities = @import("../hosts/host.zig");
-const session_layout = @import("../session/session_layout.zig");
+const session_layout = @import("../../libfx/session/session.zig").session_layout;
 const process_identity = @import("../execution/process_identity.zig");
 const managed_execution_contract = @import("../execution/managed_execution_contract.zig");
 const json_decode = @import("../shared/json_decode.zig");
@@ -5469,7 +5469,7 @@ fn listRecoveredClose(
     signal_error: ?process_provider_mod.ProviderError,
     lists: []RecoveredCloseList,
 ) !void {
-    const session_child_store = @import("../session/session_child_store.zig");
+    const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
     fixture.profile.process_provider = RecoveredCloseProvider.provider;

@@ -1,0 +1,333 @@
+const std = @import("std");
+const io_mod = @import("../../core/shared/io.zig");
+const session_event = @import("session_event.zig");
+const session_log = @import("session_log.zig");
+const session_projection = @import("session_projection.zig");
+const Allocator = std.mem.Allocator;
+
+const paths = @import("session_store_paths.zig");
+
+const validateSessionId = paths.validateSessionId;
+
+const AuthorityClassification = enum {
+    schema_v3,
+    legacy,
+};
+
+const AuthoritySource = enum {
+    native_create,
+    legacy_migration,
+};
+
+pub const AuthorityMarker = struct {
+    session_id: []u8,
+    authority_id: session_event.Identifier,
+    source: AuthoritySource,
+
+    pub fn deinit(self: *AuthorityMarker, alloc: Allocator) void {
+        alloc.free(self.session_id);
+        self.* = undefined;
+    }
+};
+
+/// Classifies a session as schema-v3 or legacy. A directory with no marker but
+/// a complete prepared schema-v3 manifest is a creation orphan and reported as
+/// `error.SessionNotFound` (it must not be read as legacy).
+pub fn classifyAuthority(
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+) !AuthorityClassification {
+    var marker = (try loadClassifiedAuthorityMarker(alloc, session_dir, session_id)) orelse return .legacy;
+    marker.deinit(alloc);
+    return .schema_v3;
+}
+
+/// `classifyAuthority` that keeps the schema-v3 marker it read, so the caller
+/// need not read `authority.json` again; null for a legacy session. Caller
+/// owns the returned marker.
+pub fn loadClassifiedAuthorityMarker(
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+) !?AuthorityMarker {
+    try requireAuthorityFenceAbsent(alloc, session_dir, session_id);
+    if (try loadAuthorityMarkerOptional(alloc, session_dir)) |marker| {
+        var owned = marker;
+        errdefer owned.deinit(alloc);
+        if (!std.mem.eql(u8, owned.session_id, session_id)) return error.InvalidSessionFormat;
+        return owned;
+    }
+    if (try isPreparedCreationOrphan(alloc, session_dir, session_id)) {
+        return error.SessionNotFound;
+    }
+    return null;
+}
+
+fn isPreparedCreationOrphan(
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+) !bool {
+    var file = openSessionFile(session_dir, "session.json", .read_only) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io_mod.getIo());
+    const stat = try file.stat(io_mod.getIo());
+    if (stat.size > session_projection.manifest_max_bytes) {
+        return false;
+    }
+
+    const manifest_bytes = readExactLegacyFile(
+        alloc,
+        &file,
+        stat.size,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
+    defer alloc.free(manifest_bytes);
+    const schema_version = manifestSchemaVersion(alloc, manifest_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (schema_version != 3) return false;
+
+    var manifest = session_projection.decodeManifest(
+        alloc,
+        manifest_bytes,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
+    defer manifest.deinit(alloc);
+    if (!std.mem.eql(u8, manifest.id, session_id)) {
+        return error.InvalidSessionFormat;
+    }
+    return true;
+}
+
+/// Reads and validates `authority.json` if present. Returns null when absent;
+/// `error.InvalidSessionFormat` on a malformed or wrong-schema marker. Caller
+/// owns the returned marker.
+pub fn loadAuthorityMarkerOptional(
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+) !?AuthorityMarker {
+    const bytes = try readOptionalSessionFile(
+        alloc,
+        session_dir,
+        "authority.json",
+        16 * 1024,
+    ) orelse return null;
+    defer alloc.free(bytes);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+        .parse_numbers = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSessionFormat;
+    const object = parsed.value.object;
+    if (try jsonU64(object, "schema_version") != 1 or
+        !std.mem.eql(u8, try objectString(object, "storage_format"), "event_log_v1"))
+    {
+        return error.InvalidSessionFormat;
+    }
+    const source = std.meta.stringToEnum(
+        AuthoritySource,
+        try objectString(object, "source"),
+    ) orelse return error.InvalidSessionFormat;
+    const session_id = try alloc.dupe(u8, try objectString(object, "session_id"));
+    errdefer alloc.free(session_id);
+    try validateSessionId(session_id);
+    return .{
+        .session_id = session_id,
+        .authority_id = try parseIdentifier(try objectString(object, "authority_id")),
+        .source = source,
+    };
+}
+
+/// Fails with `error.SessionAuthorityBoundaryUnavailable` if an in-flight
+/// `authority.pending.json` transition exists for this session (the "fence"),
+/// so read paths refuse a directory mid-migration.
+pub fn requireAuthorityFenceAbsent(
+    _: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    _: []const u8,
+) !void {
+    if (try entryExistsRelative(session_dir, "authority.pending.json")) {
+        return error.SessionAuthorityBoundaryUnavailable;
+    }
+}
+
+/// Reads and exact-parses `authority.pending.json` if present, returning null
+/// when absent. Caller owns the returned transition.
+pub fn exactJsonObject(
+    value: std.json.Value,
+    expected_keys: []const []const u8,
+) !std.json.ObjectMap {
+    if (value != .object or value.object.count() != expected_keys.len) {
+        return error.InvalidSessionFormat;
+    }
+    var iter = value.object.iterator();
+    while (iter.next()) |entry| {
+        var found = false;
+        for (expected_keys) |key| {
+            if (std.mem.eql(u8, entry.key_ptr.*, key)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return error.InvalidSessionFormat;
+    }
+    return value.object;
+}
+
+pub fn readOptionalSessionFile(
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    max_bytes: usize,
+) !?[]u8 {
+    var file = openSessionFile(session_dir, name, .read_only) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, max_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
+}
+
+/// Opens an in-session file with symlink/escape protections, rejecting
+/// non-regular or hard-linked targets as `error.SessionPathUnsafe` without
+/// waiting on a special file such as a FIFO. A read-only open accepts a file
+/// that atomic replacement unlinks after the open: the descriptor remains a
+/// safe, immutable snapshot. `name` is a single path component.
+pub fn openSessionFile(
+    session_dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    mode: session_log.OpenMode,
+) !std.Io.File {
+    std.debug.assert(std.mem.findScalar(u8, name, '/') == null);
+    return io_mod.openExistingRegularFile(
+        session_dir.dir,
+        name,
+        if (mode == .writable) .read_write else .read_only,
+    ) catch |err| switch (err) {
+        error.DurablePathUnsafe, error.SymLinkLoop, error.IsDir, error.NotDir => return error.SessionPathUnsafe,
+        else => return err,
+    };
+}
+
+test "session files open without waiting on a FIFO" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/events.jsonl", .{root}, 0);
+    if (mkfifo(path, 0o600) != 0) return error.SkipZigTest;
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .follow_symlinks = false }) };
+    defer dir.close();
+    // A blocking open of a FIFO waits for a writer that never comes.
+    for ([_]session_log.OpenMode{ .read_only, .writable }) |mode| {
+        try std.testing.expectError(error.SessionPathUnsafe, openSessionFile(&dir, "events.jsonl", mode));
+    }
+    try std.testing.expectEqual(@as(?[]u8, null), try readOptionalSessionFile(alloc, &dir, "missing.json", 16));
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+/// Reports whether `name` exists directly under the session dir, mapping
+/// unsafe link/dir shapes to `error.SessionPathUnsafe`.
+pub fn entryExistsRelative(
+    session_dir: *io_mod.VerifiedDir,
+    name: []const u8,
+) !bool {
+    _ = session_dir.dir.statFile(io_mod.getIo(), name, .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        error.SymLinkLoop, error.NotDir => return error.SessionPathUnsafe,
+        else => return err,
+    };
+    return true;
+}
+
+/// Returns the size of a session's event log, the input to the projection
+/// staleness check. Rejects non-regular or hard-linked files as
+/// `error.SessionPathUnsafe`; a missing log is `error.InvalidSessionFormat`.
+pub fn eventLogSize(
+    session_dir: *io_mod.VerifiedDir,
+    name: []const u8,
+) !u64 {
+    const stat = session_dir.dir.statFile(io_mod.getIo(), name, .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.InvalidSessionFormat,
+        error.SymLinkLoop, error.NotDir => return error.SessionPathUnsafe,
+        else => return err,
+    };
+    if (stat.kind != .file or stat.nlink != 1) return error.SessionPathUnsafe;
+    return stat.size;
+}
+
+/// Parses the top-level `schema_version` from manifest/snapshot bytes.
+/// Any parse problem is `error.InvalidSessionFormat`.
+pub fn manifestSchemaVersion(alloc: Allocator, bytes: []const u8) !u64 {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+        .parse_numbers = false,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSessionFormat;
+    return jsonU64(parsed.value.object, "schema_version");
+}
+
+pub fn objectString(object: std.json.ObjectMap, key: []const u8) error{InvalidSessionFormat}![]const u8 {
+    const value = object.get(key) orelse return error.InvalidSessionFormat;
+    if (value != .string) return error.InvalidSessionFormat;
+    return value.string;
+}
+
+pub fn jsonU64(object: std.json.ObjectMap, key: []const u8) error{InvalidSessionFormat}!u64 {
+    const value = object.get(key) orelse return error.InvalidSessionFormat;
+    return switch (value) {
+        .integer => |number| if (number >= 0)
+            @intCast(number)
+        else
+            error.InvalidSessionFormat,
+        .number_string => |raw| std.fmt.parseUnsigned(u64, raw, 10) catch
+            error.InvalidSessionFormat,
+        else => error.InvalidSessionFormat,
+    };
+}
+
+/// Parses a 32-hex-char canonical identifier, rejecting non-canonical forms.
+pub fn parseIdentifier(raw: []const u8) error{InvalidSessionFormat}!session_event.Identifier {
+    if (raw.len != 32) return error.InvalidSessionFormat;
+    var result: session_event.Identifier = undefined;
+    _ = std.fmt.hexToBytes(&result, raw) catch return error.InvalidSessionFormat;
+    const canonical = std.fmt.bytesToHex(result, .lower);
+    if (!std.mem.eql(u8, &canonical, raw)) return error.InvalidSessionFormat;
+    return result;
+}
+
+/// Reads exactly `size` bytes (+1 guard) of a legacy file into an owned slice.
+pub fn readExactLegacyFile(
+    alloc: Allocator,
+    file: *std.Io.File,
+    size: u64,
+) ![]u8 {
+    const limit = std.math.add(u64, size, 1) catch return error.OutOfMemory;
+    const max_bytes = std.math.cast(usize, limit) orelse return error.OutOfMemory;
+    return io_mod.readFileToEnd(alloc, file, max_bytes);
+}

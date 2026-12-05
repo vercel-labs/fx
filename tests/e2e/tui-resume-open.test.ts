@@ -3,7 +3,7 @@
 // nothing extra, Esc drops the open and keeps the picker, and other keys
 // stay responsive (`tests/tla/session_picker/SessionOpen.tla`). The open
 // is held with FX_TEST_SESSION_OPEN_HELD and FX_TEST_SESSION_OPEN_RELEASE
-// (`src/core/session/session_open_test_controls.zig`), once the session is open
+// (`src/libfx/session/session_open_test_controls.zig`), once the session is open
 // and its writer lock is taken, and its finalize with
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";

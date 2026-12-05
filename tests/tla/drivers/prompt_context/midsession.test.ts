@@ -11,15 +11,15 @@
 //
 // Rules delivered from a subfolder AGENTS.md by a read_file call run by
 // default: fx carries them on that step's tool result
-// (src/core/agent/stream_provider.zig carryContextNotes). So does a resumed
+// (src/libfx/agent/stream_provider.zig carryContextNotes). So does a resumed
 // turn's note that earlier shell handles are gone, which rides on that turn's
 // own message. So does a changed runtime context: an agent branch switch
 // rides on the switching step's tool result, and a permission mode changed
 // between processes on the next turn's message, while the instructions keep
-// the copy the session saved (src/core/agent/runtime/runtime_context.zig).
+// the copy the session saved (src/libfx/agent/runtime/runtime_context.zig).
 // A named skill's text rides on its turn's message, and later turns send that
 // message as the turn sent it, the text included (D95,
-// src/core/agent/runtime/orchestrator.zig carryExplicitSkill).
+// src/libfx/agent/runtime/orchestrator.zig carryExplicitSkill).
 // On GPT-6 a reasoning effort changed between turns keeps the session's first
 // effort on every request and rides as an update message right before that
 // turn's own message (D106, src/gateway/vercel_protocol.zig).

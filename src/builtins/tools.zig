@@ -3,18 +3,18 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const host_target = @import("../core/hosts/target.zig");
 const builtin_gateway = @import("gateway.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
-const tool_projection = @import("../core/tooling/tooling.zig").tool_projection;
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
-const tool_specs = @import("../core/tooling/tooling.zig").tool_specs;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
+const tool_projection = @import("../libfx/tools/tools.zig").tool_projection;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
+const tool_specs = @import("../libfx/tools/tools.zig").tool_specs;
 const types = @import("../core/shared/types.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
 const compactor = @import("../libfx/compactor/compactor.zig");
-const capability_retrieval = @import("../core/tooling/tooling.zig").capability_retrieval;
+const capability_retrieval = @import("../libfx/tools/tools.zig").capability_retrieval;
 const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
-const question_answer = @import("../core/agent/question_answer.zig");
+const question_answer = @import("../libfx/agent/agent.zig").question_answer;
 const subagent_impl = @import("../tools/agent/subagent.zig");
 const vision_impl = @import("../tools/agent/vision.zig");
 const edit_file_impl = @import("../tools/filesystem/edit_file.zig");
@@ -51,7 +51,7 @@ const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
 // it cut, so the file tools tell the model to keep each reply small
-// (`src/core/agent/runtime/output_limit.zig`).
+// (`src/libfx/agent/runtime/output_limit.zig`).
 const write_file_description =
     "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =
@@ -1852,7 +1852,7 @@ test "production registry keeps vision route-filtered from ordinary projections"
 
 test "every built-in tool but toolbox, the tools it replaces, and vision can move" {
     const tool_placement = @import("../core/config/tool_placement.zig");
-    const toolbox_core = @import("../core/tooling/tooling.zig").toolbox;
+    const toolbox_core = @import("../libfx/tools/tools.zig").toolbox;
     for (all) |tool| {
         const fixed = std.mem.eql(u8, tool.name, toolbox_core.tool_name) or
             toolbox_core.isReplaced(tool.name) or

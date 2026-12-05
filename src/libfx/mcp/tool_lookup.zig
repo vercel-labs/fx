@@ -11,7 +11,7 @@
 const std = @import("std");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const tool_args = @import("../tools/tools.zig").tool_args;
 const tool_search = @import("tool_search.zig");
 
 const Allocator = std.mem.Allocator;

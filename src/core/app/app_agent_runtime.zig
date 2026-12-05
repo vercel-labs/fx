@@ -8,8 +8,8 @@ const compaction_activity = @import("../output/compaction_activity.zig");
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const shared_theme = @import("../shared/theme.zig");
-const code_highlight = @import("../agent/presentation/code_highlight.zig");
-const code_highlight_languages = @import("../agent/presentation/code_highlight_languages.zig");
+const code_highlight = @import("../../ui/agent/code_highlight.zig");
+const code_highlight_languages = @import("../../ui/agent/code_highlight_languages.zig");
 const app_callbacks = @import("app_callbacks.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host = @import("../hosts/host.zig");
@@ -1474,7 +1474,7 @@ pub fn Runtime(comptime App: type) type {
         fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../../libfx/lib.zig").cache_warmer.Warmer {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
             if (!app.cache_warming) return null;
-            return agent.session.cacheWarmer();
+            return agent.session.cacheWarmer(.{ .read_fn = auth_runtime.readStoredReplacementToken });
         }
 
         pub fn processContextCompaction(

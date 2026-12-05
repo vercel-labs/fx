@@ -4,15 +4,15 @@
    reply, and a person who may cancel at any time.
 
    The code it follows, cited by path and name:
-     src/core/agent/runtime/orchestrator.zig, processQueuedPromptLoop
+     src/libfx/agent/runtime/orchestrator.zig, processQueuedPromptLoop
        the cancel flag is read after each model reply; the PreToolUse loop
        over the prepared calls breaks once the flag is set; the Stop gate runs
        the user's Stop hooks on the reply, and a continue request reopens the
        loop
-     src/core/agent/runtime/lifecycle.zig, dispatchPreToolUseCheckpoint and
+     src/libfx/agent/runtime/lifecycle.zig, dispatchPreToolUseCheckpoint and
        prepareToolCallFromCheckpoint
        each returns Cancelled before a call, when the cancel flag is set
-     src/core/agent/runtime/user_hooks.zig: permissionDenied, stop, preToolUse,
+     src/libfx/agent/runtime/user_hooks.zig: permissionDenied, stop, preToolUse,
        stopCap, and max_denied_retries
        each cap is checked before its hook starts; a retry or a continue answer
        adds one; deny blocks the call; allow sets the permission hint
@@ -61,7 +61,7 @@ EXTENDS Naturals
 CONSTANTS MaxSteps, StopCapOn, RespectCancel, FailAllows, RetryCapOn, RunChecksCancel
 
 StopCap == 3   \* src/hooks/limits.zig: stop_continuations_per_turn
-RetryCap == 3  \* src/core/agent/runtime/user_hooks.zig: max_denied_retries
+RetryCap == 3  \* src/libfx/agent/runtime/user_hooks.zig: max_denied_retries
 
 VARIABLES phase,      \* the turn's place; see Phases
           steps,      \* model calls so far
@@ -154,7 +154,7 @@ StepLimit ==
                    verdict, grant, ranDenied, ranNoGrant>>
 
 \* The final reply goes to the Stop hook when the cap has room. A capped turn
-\* ends without starting it (src/core/agent/runtime/user_hooks.zig, stop).
+\* ends without starting it (src/libfx/agent/runtime/user_hooks.zig, stop).
 StopBegin ==
     /\ phase = "stop"
     /\ ~Stopped
@@ -210,7 +210,7 @@ ToolAnswer ==
 
 \* The permission check. Its result is the environment's choice. A denied call
 \* starts the PermissionDenied hook while the cap has room
-\* (src/core/agent/runtime/user_hooks.zig, permissionDenied).
+\* (src/libfx/agent/runtime/user_hooks.zig, permissionDenied).
 Gate ==
     /\ phase = "gate"
     /\ ~Stopped

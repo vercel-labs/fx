@@ -5,7 +5,7 @@
 //! clipped, terminal-safe rows.
 
 const std = @import("std");
-const wait_card = @import("../../core/agent/wait_card.zig");
+const wait_card = @import("../../host/agent/wait_card.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");

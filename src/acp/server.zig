@@ -7,8 +7,8 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
+const runtime_lifecycle = @import("../libfx/agent/agent.zig").runtime_lifecycle;
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 
@@ -51,38 +51,38 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
-const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_log = @import("../libfx/session/session.zig").session_log;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
 const turn_capture = @import("../core/workspace/turn_capture.zig");
-const session_runtime = @import("../core/session/session.zig");
-const session_title_generation = @import("../core/session/session_title_generation.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const session_runtime = @import("../libfx/session/session.zig");
+const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
+const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
-const subagent_tool_host = @import("../core/subagent/tool_host.zig");
-const subagent_reports = @import("../core/subagent/reports.zig");
-const subagent_child_state = @import("../core/subagent/child_state.zig");
-const subagent_authority = @import("../core/subagent/authority.zig");
+const subagent_tool_host = @import("../host/subagent/tool_host.zig");
+const subagent_reports = @import("../libfx/subagent/subagent.zig").reports;
+const subagent_child_state = @import("../libfx/subagent/subagent.zig").child_state;
+const subagent_authority = @import("../libfx/subagent/subagent.zig").authority;
 const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
 const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const agent_checkpoint = @import("../libfx/agent/agent.zig").runtime_checkpoint;
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../libfx/agent/agent.zig").runtime_journal;
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
@@ -91,7 +91,7 @@ const workspace_binding = @import("workspace_binding.zig");
 const configured_providers = @import("configured_providers.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const process_host = @import("process_host/process_host.zig");
-const session_store_paths = @import("../core/session/session_store_paths.zig");
+const session_store_paths = @import("../libfx/session/session.zig").session_store_paths;
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -1219,7 +1219,7 @@ test "ACP provider routes are host-managed only when configured and never leak i
 pub fn streamProviderFor(
     providers: provider_set.Set,
     provider: model_provider.ProviderId,
-) @import("../core/agent/stream_provider.zig").Provider {
+) @import("../libfx/agent/agent.zig").stream_provider.Provider {
     return providers.select(provider).agent_stream_or_unavailable();
 }
 

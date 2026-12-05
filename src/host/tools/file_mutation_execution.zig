@@ -1,12 +1,12 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const tool_contracts = @import("../../core/agent/runtime/tool_contracts.zig");
+const tool_contracts = @import("../../libfx/agent/agent.zig").runtime_tool_contracts;
 const diff_mod = @import("../../core/output/diff.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;

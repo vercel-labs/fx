@@ -5,7 +5,7 @@ const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
 const host_target = @import("../../core/hosts/target.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const vision_contracts = @import("../../core/agent/runtime/vision_contracts.zig");
+const vision_contracts = @import("../../libfx/agent/agent.zig").runtime_vision_contracts;
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
@@ -27,23 +27,23 @@ const permission_prompter = @import("../../libfx/permissions/permissions.zig").p
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
-const tool_presentation = @import("../../core/tooling/tooling.zig").tool_presentation;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
+const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 const sandbox_policy = @import("../../core/runner/runner.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
 const types = @import("../../core/shared/types.zig");
-const worker_runtime = @import("../../core/agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const context_limits = @import("../../core/config/context_limits.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const current_branch = @import("../../core/workspace/current_branch.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
-const result_store = @import("../../core/session/result_store.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
+const result_store = @import("../../libfx/session/session.zig").result_store;
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;

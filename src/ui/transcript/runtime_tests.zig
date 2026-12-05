@@ -4,7 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
-const command_output_content = @import("../../core/tooling/tooling.zig").command_output_content;
+const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const render_engine = @import("../render_engine.zig");
@@ -15286,7 +15286,7 @@ test "recovery rebase frame beyond painted screen rows holds history until next 
     };
     defer runtime.deinit(alloc);
 
-    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
     var metrics: Metrics = .{};
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "row-00\nrow-01\nrow-02\n");
     var tail_events = [_]assistant_presentation.Event{.{ .text = @constCast("provisional tail") }};
@@ -16745,7 +16745,7 @@ test "retint rewrites custom theme colors on a variant flip" {
 
 test "retint rewrites inline code and links inside table cells" {
     const alloc = std.testing.allocator;
-    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(80, 14, 10),
         .owned_top_row = 1,
@@ -16795,7 +16795,7 @@ test "retint rewrites inline code and links inside table cells" {
 
 test "a table append that runs out of memory before a frame commits leaves the transcript as it was" {
     // Pins that a failed allocation on the uncommitted append path leaves the transcript and its entries as they were.
-    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
     const backing = testing_allocator.no_resize;
     var induced_failures: usize = 0;
     var fail_after: usize = 0;
@@ -16846,7 +16846,7 @@ test "a table append that runs out of memory before a frame commits leaves the t
 
 test "a code block append that runs out of memory before a frame commits leaves the transcript as it was" {
     // Pins that a failed allocation on the uncommitted append path leaves the transcript and its entries as they were.
-    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
     const backing = testing_allocator.no_resize;
     var induced_failures: usize = 0;
     var fail_after: usize = 0;

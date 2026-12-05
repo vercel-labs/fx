@@ -6,7 +6,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
-const command_output_content = @import("../../core/tooling/tooling.zig").command_output_content;
+const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const assistant_wrap = @import("assistant_wrap.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const transcript_measure = @import("transcript_measure.zig");
@@ -14,9 +14,9 @@ const user_message_card = @import("../assistant/user_message_card.zig");
 const question_resolution = @import("question_resolution.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
-const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
-const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
+const code_highlight = @import("../agent/code_highlight.zig");
+const code_highlight_languages = @import("../agent/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
 
 const Allocator = std.mem.Allocator;
@@ -81,12 +81,12 @@ pub const ToolDetailRecord = struct {
     presentation_group_id: ?types.ToolPresentationGroupId = null,
     command_output_entry_id: ?u32 = null,
     /// Whether the row shows a subagent's report or message to main
-    /// (src/core/subagent/reports.zig, Row), not a call main made. Its call
+    /// (src/libfx/subagent/reports.zig, Row), not a call main made. Its call
     /// has no id, so only this mark tells the two apart.
     subagent_report: bool = false,
     /// Whether the call, a shell check, found its session's command ended,
     /// which its status (`Observed`) does not say when the command passed
-    /// (`checkFoundCommandEnded` in src/core/agent/runtime/tool_presentation.zig).
+    /// (`checkFoundCommandEnded` in src/libfx/agent/runtime/tool_presentation.zig).
     check_found_command_ended: bool = false,
     /// The file a read, edit, or write read or changed, as core resolved it
     /// with symlinks followed, the same for every way the call named the

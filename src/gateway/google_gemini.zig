@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const secret = @import("../core/auth/secret.zig");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const provider_set = @import("../core/gateway/provider_set.zig");
 const io_mod = @import("../core/shared/io.zig");
 const testing_event = @import("../core/shared/testing_event.zig");
@@ -13,7 +13,7 @@ const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_errors = @import("gemini_errors.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const text_utils = @import("../core/shared/text_utils.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 

@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const question_prompt = @import("../../core/agent/question_prompt.zig");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
 const approval_decision = @import("../../libfx/permissions/permissions.zig").approval_decision;
 const paste_blocks = @import("../../core/input/pasted_blocks.zig");
 const paste_framing = @import("../../core/input/paste_framing.zig");

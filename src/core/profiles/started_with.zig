@@ -1,5 +1,5 @@
 //! What a subagent's profile set when the subagent started. fx saves it with
-//! the child, on each of its spawn lines (`src/core/subagent/child_state.zig`),
+//! the child, on each of its spawn lines (`src/libfx/subagent/child_state.zig`),
 //! so a restart, a resume in another repository, or an edit of the profile
 //! file cannot change what the child may do.
 //!

@@ -4,7 +4,7 @@
 //! question prompt, use it so Markdown looks the same wherever it shows.
 
 const std = @import("std");
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
 const transcript_blocks = @import("transcript_blocks.zig");

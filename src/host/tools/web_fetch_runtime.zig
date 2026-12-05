@@ -1,7 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const content_contract = @import("web_fetch_content_contract.zig");
-const web_fetch_artifacts = @import("../../core/session/web_fetch_artifacts.zig");
+const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
 
 const Allocator = std.mem.Allocator;
 

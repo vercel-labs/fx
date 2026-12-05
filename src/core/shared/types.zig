@@ -348,7 +348,7 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Whether the call, a shell check, found its session's command
         /// ended, which its status does not say when the command passed
         /// (`checkFoundCommandEnded` in
-        /// src/core/agent/runtime/tool_presentation.zig). Only the
+        /// src/libfx/agent/runtime/tool_presentation.zig). Only the
         /// transcript's compact rows read it.
         check_found_command_ended: bool = false,
         /// The file a read, edit, or write read or changed, as core resolved
@@ -357,7 +357,7 @@ pub const ToolLifecycleEvent = union(enum) {
         /// (`finishCommittedFileStatus`), or the path a read's result names,
         /// relative to the workspace for a file in it
         /// (`finishExecutedToolStatus`, both in
-        /// src/core/agent/runtime/tool_presentation.zig). Only the
+        /// src/libfx/agent/runtime/tool_presentation.zig). Only the
         /// transcript's compact rows read it.
         resolved_path: ?[]const u8 = null,
     },
@@ -2312,7 +2312,7 @@ pub const ChatMessage = struct {
     standalone_response: bool = false,
     /// Ends a stable run of system instructions that a provider may cache on
     /// its own. Set only by `appendStablePromptContext` in
-    /// `src/core/agent/runtime/orchestrator.zig`. The Gateway request writer
+    /// `src/libfx/agent/runtime/orchestrator.zig`. The Gateway request writer
     /// turns it into an explicit cache marker when the request asks for
     /// prompt caching and the model honors such markers, and ignores it
     /// otherwise.

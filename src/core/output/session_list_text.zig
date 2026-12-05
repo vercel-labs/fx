@@ -10,9 +10,9 @@ const display_width = @import("../shared/display_width.zig");
 const local_time = @import("../shared/local_time.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const session_catalog = @import("../session/session_catalog.zig");
-const session_display_metadata = @import("../session/session_display_metadata.zig");
-const session_store = @import("../session/session_store.zig");
+const session_catalog = @import("../../libfx/session/session.zig").session_catalog;
+const session_display_metadata = @import("../../libfx/session/session.zig").session_display_metadata;
+const session_store = @import("../../libfx/session/session.zig").session_store;
 
 /// How a list prints: color and width for a terminal, the clock ages count
 /// from, and the home folder that workspace paths show as `~`.

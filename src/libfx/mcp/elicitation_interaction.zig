@@ -5,7 +5,7 @@ const mrtr = @import("mrtr.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_mcp_runtime = @import("../tools/tools.zig").tool_mcp_runtime;
 const json_decode = @import("../../core/shared/json_decode.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 
@@ -1500,7 +1500,7 @@ test "interaction review shows every validated current value before submission" 
             "- tags: [\"b\"]",
         },
     };
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"form":{"method":"elicitation/create","params":{"message":"Profile","requestedSchema":{"type":"object","properties":{"name":{"type":"string","minLength":3},"ratio":{"type":"number","minimum":0,"maximum":1},"age":{"type":"integer","minimum":18},"active":{"type":"boolean"},"color":{"type":"string","oneOf":[{"const":"red","title":"Red"},{"const":"blue","title":"Blue"}]},"tags":{"type":"array","items":{"type":"string","anyOf":[{"const":"a","title":"A"},{"const":"b","title":"B"}]},"minItems":1}},"required":["name","ratio","age","active","color","tags"]}}}}
         ,
@@ -1525,7 +1525,7 @@ test "interaction review shows the enumNames title of an enum choice" {
         .answers = &.{ "{\"value\":\"Small\"}", "Submit" },
         .expected_review_values = &.{"- Size: Small"},
     };
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"form":{"method":"elicitation/create","params":{"message":"Size","requestedSchema":{"type":"object","properties":{"size":{"type":"string","title":"Size","enum":["s","m"],"enumNames":["Small","Medium"]}},"required":["size"]}}}}
         ,
@@ -1550,7 +1550,7 @@ test "titled choices have no number and answer by title, and a repeated title ke
         .require_terminal_safe = true,
         .expected_display_fragments = &.{ "Decline (a)", "Cancel", "Decline (c)" },
     };
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"form":{"method":"elicitation/create","params":{"message":"Reply","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","title":"Reply","oneOf":[{"const":"a","title":"Decline"},{"const":"b","title":"Cancel"},{"const":"c","title":"Decline"}]}},"required":["choice"]}}}}
         ,
@@ -1575,7 +1575,7 @@ test "a typed label that matches two choices asks again, and a chosen index name
         .require_terminal_safe = true,
         .expected_display_fragments = &.{"That matches more than one choice. Type its number."},
     };
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"form":{"method":"elicitation/create","params":{"message":"Reply","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","title":"Reply","oneOf":[{"const":"a","title":"Decline"},{"const":"c","title":"Decline"},{"const":"d","title":"Decline (c)"}]}},"required":["choice"]}}}}
         ,
@@ -1598,7 +1598,7 @@ test "a typed title that looks like an option index names its own choice" {
     var fixture = Fixture{
         .answers = &.{ "{\"value\":\"{\\\"option\\\":1}\"}", "Submit" },
     };
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"form":{"method":"elicitation/create","params":{"message":"Reply","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","title":"Reply","oneOf":[{"const":"a","title":"{\"option\":1}"},{"const":"b","title":"Beta"}]}},"required":["choice"]}}}}
         ,
@@ -1661,7 +1661,7 @@ test "URL interaction requires consent and does not open on decline" {
             "Warning: This host uses Punycode and may disguise its destination.",
         },
     };
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"url":{"method":"elicitation/create","params":{"mode":"url","message":"Authorize","url":"https://xn--pple-43d.test/full?state=opaque"}}}
         ,
@@ -1679,7 +1679,7 @@ test "URL interaction requires consent and does not open on decline" {
 
 test "form interaction supports primitive defaults decline and cancellation" {
     const alloc = std.testing.allocator;
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"form":{"method":"elicitation/create","params":{"message":"Defaults","requestedSchema":{"type":"object","properties":{"note":{"type":"string","default":"default-note"},"enabled":{"type":"boolean","default":true},"tags":{"type":"array","items":{"type":"string","enum":["a","b"]},"default":["a"]}},"required":["note","enabled","tags"]}}}}
         ,
@@ -1802,7 +1802,7 @@ test "single-select local identities preserve every colliding wire value" {
 
 test "URL browser failure supports manual continuation and bounded retry" {
     const alloc = std.testing.allocator;
-    const required = @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputRequired{
+    const required = @import("../tools/tools.zig").tool_mcp_runtime.InputRequired{
         .input_requests_json =
         \\{"url":{"method":"elicitation/create","params":{"mode":"url","message":"Authorize","url":"https://example.test/full?state=opaque"}}}
         ,
@@ -2398,7 +2398,7 @@ const Fixture = struct {
     expected_question: ?[]const u8 = null,
     saw_expected_question: bool = false,
 
-    fn origin() @import("../../core/tooling/tooling.zig").tool_mcp_runtime.InputOrigin {
+    fn origin() @import("../tools/tools.zig").tool_mcp_runtime.InputOrigin {
         return originWithServer("fixture");
     }
 

@@ -47,7 +47,7 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 const KINDS: Kind[] = ["tool", "tool_silent", "text", "text_other", "empty_other"];
 const LIMITS = [0, 1, 2, 3];
 const MODEL = "google/gemini-4-argon";
-// The nudge fx sends after an empty reply (src/core/agent/runtime/orchestrator.zig).
+// The nudge fx sends after an empty reply (src/libfx/agent/runtime/orchestrator.zig).
 const NUDGE = "Your last reply had no text and no tool call.";
 const SUMMARIZE = "Summarize what you just did.";
 const tlaDir = join(TLA_ROOT, "agent_runtime");

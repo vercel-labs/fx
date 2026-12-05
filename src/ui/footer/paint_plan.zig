@@ -1,5 +1,5 @@
 const std = @import("std");
-const question_state = @import("../../core/agent/question_prompt.zig");
+const question_state = @import("../../host/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;

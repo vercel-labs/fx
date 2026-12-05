@@ -1,7 +1,7 @@
 ----------------------------- MODULE SessionOpen -----------------------------
 (***************************************************************************)
 (* Opening a saved session from the session picker (`fx -r`, `/resume`):  *)
-(* `SessionPickerOpen` in src/core/session/session_persistence.zig and the     *)
+(* `SessionPickerOpen` in src/libfx/session/session_persistence.zig and the     *)
 (* `startSessionPickerOpen` / `pollSessionPickerOpen` steps in             *)
 (* src/core/app/app_session_runtime.zig.                                   *)
 (*                                                                         *)

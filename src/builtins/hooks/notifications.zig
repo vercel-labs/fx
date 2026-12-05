@@ -1,6 +1,6 @@
 const std = @import("std");
 const agents = @import("../../core/agents/agents.zig");
-const agent_runtime = @import("../../core/agent/agent_runtime.zig");
+const agent_runtime = @import("../../libfx/agent/agent.zig").agent_runtime;
 const hooks = @import("../../libfx/hooks/hooks.zig");
 const notification_contract = @import("../../core/notifications/notification_contract.zig");
 const notification_sound = @import("../../core/notifications/sound.zig");
