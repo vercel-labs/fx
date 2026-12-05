@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -388,7 +389,8 @@ pub fn appendIdenticalFailureEscalation(
     model_output: []const u8,
     failure_count: u32,
 ) Allocator.Error![]const u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}\n\nThis exact call has already failed {d} times this turn with the same arguments. Do not retry it unchanged.",
         .{ model_output, failure_count },
     );
