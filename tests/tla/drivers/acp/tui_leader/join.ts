@@ -10,11 +10,11 @@
 // red. The model and the trace are checked by TLC.
 //
 //   bun tests/tla/drivers/acp/tui_leader/join.ts
-import { createConnection } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { binary } from "../../lib/context";
+import { heldLock, parseAll, recordOf, talk } from "./socket";
 import { outDir } from "./tlc";
 import { RULES, type Observation, validate } from "./trace";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv } from "../../../../evals/eval-helpers";
@@ -39,75 +39,6 @@ const verdicts: Verdict[] = [];
 function check(rule: string, ok: boolean, detail: string): void {
   verdicts.push({ rule, ok, detail });
   console.log(`${ok ? "ok  " : "FAIL"} ${rule}: ${detail}`);
-}
-
-type Lock = { path: string; bytes: string };
-type LeaderRecord = { socket: string; pid: number };
-
-function locks(home: string): Lock[] {
-  const root = join(home, ".fx", "sessions");
-  if (!existsSync(root)) return [];
-  return readdirSync(root, { recursive: true })
-    .map(String)
-    .filter((path) => basename(path) === "lock")
-    .map((path) => ({ path: join(root, path), bytes: readFileSync(join(root, path), "utf8") }));
-}
-
-function heldLock(home: string): Lock | undefined {
-  return locks(home).find((lock) => lock.bytes.trim().length > 0);
-}
-
-function recordOf(bytes: string): LeaderRecord | null {
-  try {
-    const value = JSON.parse(bytes.trim());
-    if (typeof value.socket === "string" && typeof value.pid === "number") return value as LeaderRecord;
-  } catch {
-    // A PID-only lock is not a record.
-  }
-  return null;
-}
-
-// Sends the lines to a socket and collects every reply that comes back within `waitMs`.
-function talk(path: string, lines: string[], waitMs: number): Promise<string[]> {
-  return new Promise((resolve) => {
-    const replies: string[] = [];
-    let buffer = "";
-    const socket = createConnection({ path });
-    const finish = () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(replies);
-    };
-    const timer = setTimeout(finish, waitMs);
-    socket.setEncoding("utf8");
-    socket.on("connect", () => {
-      for (const line of lines) socket.write(`${line}\n`);
-    });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      let end = buffer.indexOf("\n");
-      while (end !== -1) {
-        replies.push(buffer.slice(0, end));
-        buffer = buffer.slice(end + 1);
-        end = buffer.indexOf("\n");
-      }
-    });
-    socket.on("error", finish);
-  });
-}
-
-type Message = { id?: number; method?: string; result?: any; error?: any };
-
-function parseAll(lines: string[]): Message[] {
-  const out: Message[] = [];
-  for (const line of lines) {
-    try {
-      out.push(JSON.parse(line) as Message);
-    } catch {
-      // A reply that is not JSON is not an answer.
-    }
-  }
-  return out;
 }
 
 async function main(): Promise<void> {
