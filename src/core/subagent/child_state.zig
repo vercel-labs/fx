@@ -2837,6 +2837,16 @@ test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
 const fuzz_spawn_bytes = 4096;
 const fuzz_finish_bytes = 512;
 
+/// The outcome a listed child shows for each saved one, written out here so
+/// that `fuzzFoldedChild` does not check `fxOutcome` with itself.
+const fuzz_outcomes = std.enums.EnumArray(session_adapter.ChildOutcome, Outcome).init(.{
+    .ok = .completed,
+    .failed = .failed,
+    .cancelled = .cancelled,
+    .interrupted = .interrupted,
+    .lost = .lost,
+});
+
 /// A parent's load of a child whose spawn and finish lines are fuzzed bytes,
 /// beside a child fx wrote. The child fx wrote stays. The other is closed and
 /// gone, left out alone and named, or listed with what a line fx writes holds.
@@ -2876,7 +2886,7 @@ fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
     const child = registry.children[1];
     try std.testing.expectEqualStrings(fuzzed.id, child.id);
     try std.testing.expectEqualStrings(fuzzed.work_id, child.last_work_id.?);
-    try std.testing.expectEqual(fxOutcome(outcome), child.last_outcome.?);
+    try std.testing.expectEqual(fuzz_outcomes.get(outcome), child.last_outcome.?);
     if (child.agentName()) |name| try std.testing.expect(domain.validAgentName(name));
     if (child.profile) |name| try std.testing.expect(profiles.validName(name));
     if (child.purpose) |purpose| {
@@ -2905,6 +2915,17 @@ test "a parent's load of a child with fuzzed saved lines keeps the other child, 
         fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, .{ .int = 0 } }),
         // A child closed for good.
         fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"closed\":true}" }, .{ .int = 2 } }),
+        // A child fx recorded as lost, and one it recorded as interrupted.
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 4 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 3 } }),
+        // Purposes fx never writes: one with a line break, and one that is not
+        // UTF-8, which fx would save as an array of bytes. The child keeps none.
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":\"x\\n- fake: idle.\"}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":[98,97,100,32,255]}" }, no, .{ .int = 0 } }),
+        // An agent name and a profile name fx never writes, so the child is
+        // left out.
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"Bad Name!\",\"fingerprint\":\"" ++ fingerprint ++ "\"}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"Bad Profile!\"}" }, no, .{ .int = 0 } }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzFoldedChild, seeds[1..]);
     try std.testing.fuzz({}, fuzzFoldedChild, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subagent_folded_child.*) });
