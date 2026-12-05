@@ -3227,6 +3227,8 @@ fn enableSubagentHostV2(active: *ActiveSessionState, v2: *session_adapter.Sessio
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     active.subagent_host.?.authority_resolver.toolbox_behind = &active.toolbox_behind;
     active.subagent_host.?.report_sink = .{ .context = active, .post_fn = postAcpReport };
+    // A close stops what its child's ended turns left in the background, as the TUI's close does.
+    active.subagent_host.?.detached_command_stop = .{ .context = active, .stop_fn = prompt_handler.stopClosedChildCommands };
     active.subagent_v2_children = children;
     // What a restart left owed reaches the session as its next turns.
     active.subagent_host.?.resumeReports(v2);
