@@ -1420,9 +1420,10 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // Each `(#qN)` is a glob qualifier, so each row names echo, then ls,
-      // and neither shows the command as written.
-      const rows = lines.filter((line) => line.startsWith("● "));
-      expect(rows.filter((line) => line.includes(" echo, ls"))).toHaveLength(2);
+      // whether or not this shell runs it, and neither shows the command as
+      // written; a shell that refuses the line may quote it in its error.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
       expect(rows.some((line) => line.includes("#qN"))).toBe(false);
     };
     expectSteps(paneLines(pane));
