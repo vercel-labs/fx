@@ -3456,7 +3456,7 @@ const session_tests = struct {
         try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
         // The failed sync's bytes stay unknown, so the close neither adds a
         // line after them nor syncs them again, and it reports the session
-        // as not live, so `api.Session.close` leaves the index as it was.
+        // as not live.
         const was_live = s.closeReport();
         s.destroy();
         const unsynced = t.fault.closed_unsynced;
