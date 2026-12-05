@@ -760,3 +760,58 @@ test "served session: a save frees the copy in the hold a join replays under, an
     served.holdForCommit(&other).finish(true);
     _ = served.retireSession(&handle);
 }
+
+/// A joiner's writer that keeps every frame's bytes, to compare what two joiners were sent.
+const CaptureJoinerWriter = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    writer: frame_writer.Writer = undefined,
+
+    fn init(self: *CaptureJoinerWriter) void {
+        self.writer = frame_writer.Writer.initCallback(self, write);
+    }
+
+    fn deinit(self: *CaptureJoinerWriter) void {
+        self.bytes.deinit(std.testing.allocator);
+    }
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *CaptureJoinerWriter = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, frame);
+    }
+};
+
+test "served session: two joiners with different extensions get different replays of one copy" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    try served.publishSession(&handle, "s1", "/w");
+    const entry = served.current.?;
+    served.deliver(entry, alloc, "session/update", .{ .extension = .tool_call }, "{\"v\":\"with\"}", "{\"v\":\"without\"}");
+
+    var listing_out: CaptureJoinerWriter = .{};
+    listing_out.init();
+    defer listing_out.deinit();
+    var plain_out: CaptureJoinerWriter = .{};
+    plain_out.init();
+    defer plain_out.deinit();
+    // Each member's version comes from its own connection's initialize (`tests/tla/acp/AcpJoin.tla`
+    // OwnVersion, the planted joiner-shared-filter).
+    var listing: Member = .{ .connection_id = connection.newConnectionId(), .writer = &listing_out.writer, .extensions = sh_fx.Set.initOne(.tool_call), .client_notices = false, .client_compaction = false };
+    var plain: Member = .{ .connection_id = connection.newConnectionId(), .writer = &plain_out.writer, .extensions = .empty, .client_notices = false, .client_compaction = false };
+    {
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        try session_join.replayRunningCopy(listing.joiner(), alloc, entry.id, &entry.running_copy);
+        try session_join.replayRunningCopy(plain.joiner(), alloc, entry.id, &entry.running_copy);
+    }
+    if (connection.follow_supported) {
+        try std.testing.expect(std.mem.indexOf(u8, listing_out.bytes.items, "\"with\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, listing_out.bytes.items, "\"without\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, plain_out.bytes.items, "\"without\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plain_out.bytes.items, "\"with\"") == null);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), listing_out.bytes.items.len + plain_out.bytes.items.len);
+    }
+    _ = served.retireSession(&handle);
+}

@@ -71,7 +71,9 @@
 # and each connection's drain writes its FIFO with no lock held (NoWriteUnderHold,
 # EachFrameOnceInOrder, OutboxBounded). Planted: write-under-hold (also breaks
 # EachFrameOnceInOrder, so its -others leaves that out), listed-after-replay, and
-# outbox-no-cap, each with an -others config.
+# outbox-no-cap, each with an -others config. Each joiner gets the copy and the live
+# updates in its own connection's version (Listing, OwnVersion); planted
+# joiner-shared-filter gives every joiner one connection's version, with an -others config.
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
@@ -406,6 +408,8 @@ MCAcpJoin AcpJoin-listed-after-replay EachFrameOnceInOrder
 MCAcpJoin AcpJoin-listed-after-replay-others -
 MCAcpJoin AcpJoin-outbox-no-cap OutboxBounded
 MCAcpJoin AcpJoin-outbox-no-cap-others -
+MCAcpJoin AcpJoin-joiner-shared-filter OwnVersion
+MCAcpJoin AcpJoin-joiner-shared-filter-others -
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end NoProviderListReadAfterFree

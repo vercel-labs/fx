@@ -36,8 +36,9 @@
 (* built in types.zig. The usage update may be absent: prompt.zig sends    *)
 (* none for a turn whose completions report no tokens. The model counts    *)
 (* one unit per update. fx counts bytes against the copy's limit. Every    *)
-(* joiner takes every kept update; the per-connection capability filter is *)
-(* outside this model. The join's saved-title update is not modelled. A    *)
+(* joiner takes every kept update, each in its own connection's version:   *)
+(* the joiners in Listing take the version with the extension (ver, and    *)
+(* OwnVersion). The join's saved-title update is not modelled. A           *)
 (* repeat load and a load after a close are not modelled. A load replays a *)
 (* saved turn's messages without its tail (sendHistoryTurnAsUpdates in     *)
 (* sessions.zig), so a joiner gets no earlier tail.                        *)
@@ -52,6 +53,7 @@ CONSTANTS
     Rules,      \* TRUE: fx joins; FALSE: before the join, a load is refused
     Outbox,     \* TRUE: the outbox join (s14a3 part 4); FALSE: the replay is written in the hold
     Cap,        \* the frames a connection's FIFO, or a pending outbox, may hold (Outbox)
+    Listing,    \* the joiners whose initialize listed the extension, so they take its version
     JoinPlanted \* the planted bug, or "none"
 
 \* The join's answer and the notice are messages of no turn (t = 0), so every
@@ -78,11 +80,12 @@ VARIABLES
     fifo,       \* per joiner: frames queued for its connection, not yet written (Outbox)
     pend,       \* per joiner: a pending member's outbox (Outbox)
     replay,     \* per joiner: what its join writes before live frames, answer last (Outbox)
-    holdWrote   \* ghost: a client write ran while the audience lock was held
+    holdWrote,  \* ghost: a client write ran while the audience lock was held
+    ver         \* ghost: per joiner: the version of each copy or live update it was given, in order (TRUE: with the extension)
 
 outboxVars == <<fifo, pend, replay, holdWrote>>
 vars == <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner,
-          got, mark, skip, closedLen, early, changed, outboxVars>>
+          got, mark, skip, closedLen, early, changed, outboxVars, ver>>
 
 \* The tail a turn sends at its end. One item stands for its title and its
 \* usage updates, which the code sends in turn (prompt.zig:1552-1553;
@@ -135,6 +138,15 @@ ODrop(j) ==
     \/ (joiner[j] = "loaded" /\ ~ODirect(j) /\ Over(fifo[j]))
     \/ (Pending(j) /\ OHears(j) /\ Over(pend[j]))
 
+\* The version of an update that joiner j is given: its own connection's (Listing). The
+\* planted joiner-shared-filter gives every joiner one connection's version.
+Pick(j) ==
+    IF JoinPlanted = "joiner-shared-filter" THEN (CHOOSE x \in Joiners : TRUE) \in Listing
+    ELSE j \in Listing
+
+\* The versions of the n copy updates a load replays to joiner j.
+Versions(j, n) == [i \in 1..n |-> Pick(j)]
+
 \* One live frame x, delivered in the hold that the turn's send runs in.
 Deliver(x) ==
     IF Outbox
@@ -143,10 +155,14 @@ Deliver(x) ==
          /\ joiner' = [j \in Joiners |-> IF ODrop(j) THEN "dropped" ELSE joiner[j]]
          /\ got' = [j \in Joiners |-> IF ODirect(j) THEN Append(got[j], x) ELSE got[j]]
          /\ holdWrote' = (holdWrote \/ \E j \in Joiners : ODirect(j))
+         /\ ver' = [j \in Joiners |->
+                      IF ODirect(j) \/ (~ODrop(j) /\ (joiner[j] = "loaded" \/ (Pending(j) /\ OHears(j))))
+                      THEN Append(ver[j], Pick(j)) ELSE ver[j]]
          /\ UNCHANGED <<replay, early>>
     ELSE /\ got' = [j \in Joiners |-> IF Hears(j) THEN Append(got[j], x) ELSE got[j]]
          /\ early' = [j \in Joiners |-> early[j] \/ (joiner[j] \in {"listed", "resuming"} /\ Hears(j))]
          /\ holdWrote' = (holdWrote \/ \E j \in Joiners : Hears(j))
+         /\ ver' = [j \in Joiners |-> IF Hears(j) THEN Append(ver[j], Pick(j)) ELSE ver[j]]
          /\ UNCHANGED <<fifo, pend, replay, joiner>>
 
 \* The copy keeps the next update while it has room and has dropped none.
@@ -197,6 +213,7 @@ Init ==
     /\ pend = [j \in Joiners |-> <<>>]
     /\ replay = [j \in Joiners |-> <<>>]
     /\ holdWrote = FALSE
+    /\ ver = [j \in Joiners |-> <<>>]
 
 \* A turn starts: the session's prompt is set (server.zig:3447, startPrompt).
 Start ==
@@ -208,7 +225,7 @@ Start ==
     /\ runItems' = <<>>
     /\ copy' = <<>>
     /\ dropped' = FALSE
-    /\ UNCHANGED <<log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars, ver>>
 
 \* The running turn sends an update: the owner and every joined connection get
 \* it, and the copy keeps it while it has room (server.zig:1018-1027,
@@ -234,7 +251,7 @@ Save ==
     /\ log' = log \o runItems
     /\ copy' = <<>>
     /\ dropped' = FALSE
-    /\ UNCHANGED <<turn, sent, runItems, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<turn, sent, runItems, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars, ver>>
 
 \* The turn's end sends its tail: the owner and every joined connection get it,
 \* and the copy keeps it under the same rule as Send (prompt.zig:1552-1553,
@@ -258,7 +275,7 @@ Release ==
     /\ copy' = <<>>
     /\ dropped' = FALSE
     /\ runItems' = <<>>
-    /\ UNCHANGED <<turn, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<turn, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars, ver>>
 
 \* A connection loads a session another connection has open. It gets the saved
 \* turns' messages without their tails, the copy (which holds the turn's tail
@@ -273,6 +290,7 @@ Load(j) ==
     /\ got' = [got EXCEPT ![j] = log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>) \o <<Ans>>]
     /\ mark' = [mark EXCEPT ![j] = Len(owner)]
     /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]
+    /\ ver' = [ver EXCEPT ![j] = Versions(j, Len(copy))]
     /\ holdWrote' = TRUE
     /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed, fifo, pend, replay>>
 
@@ -286,7 +304,7 @@ Resume(j) ==
     /\ got' = [got EXCEPT ![j] = <<Ans>>]
     /\ mark' = [mark EXCEPT ![j] = Len(owner)]
     /\ holdWrote' = TRUE
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed, fifo, pend, replay>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed, fifo, pend, replay, ver>>
 
 \* The join in its two steps, as fx writes it under the audience lock. A load
 \* writes the saved turns, the running copy, and the notice, and lists the joiner
@@ -299,6 +317,7 @@ LoadList(j) ==
     /\ got' = [got EXCEPT ![j] = log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>)]
     /\ mark' = [mark EXCEPT ![j] = Len(owner)]
     /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]
+    /\ ver' = [ver EXCEPT ![j] = Versions(j, Len(copy))]
     /\ holdWrote' = TRUE
     /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed, fifo, pend, replay>>
 
@@ -307,20 +326,20 @@ AnswerLoad(j) ==
     /\ joiner' = [joiner EXCEPT ![j] = "loaded"]
     /\ got' = [got EXCEPT ![j] = Append(got[j], Ans)]
     /\ holdWrote' = TRUE
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed, fifo, pend, replay>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed, fifo, pend, replay, ver>>
 
 ResumeList(j) ==
     /\ Rules /\ ~Outbox /\ joiner[j] = "out"
     /\ joiner' = [joiner EXCEPT ![j] = "resuming"]
     /\ mark' = [mark EXCEPT ![j] = Len(owner)]
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, skip, closedLen, early, changed, outboxVars, ver>>
 
 AnswerResume(j) ==
     /\ joiner[j] = "resuming"
     /\ joiner' = [joiner EXCEPT ![j] = "resumed"]
     /\ got' = [got EXCEPT ![j] = Append(got[j], Ans)]
     /\ holdWrote' = TRUE
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed, fifo, pend, replay>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed, fifo, pend, replay, ver>>
 
 \* A joined connection closes the session, or ends: it leaves the audience
 \* (server.zig:4915, handleCloseSession; server.zig:1471, detachFollower).
@@ -329,7 +348,7 @@ Close(j) ==
     /\ joiner' = [joiner EXCEPT ![j] = "closed"]
     /\ closedLen' = [closedLen EXCEPT ![j] = Len(got[j])]
     /\ fifo' = [fifo EXCEPT ![j] = <<>>]
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, mark, skip, early, changed, pend, replay, holdWrote>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, mark, skip, early, changed, pend, replay, holdWrote, ver>>
 
 \* A joined connection sends the session a mode or a config option. fx refuses
 \* each one, and it changes nothing (server.zig:3959,
@@ -342,7 +361,7 @@ Close(j) ==
 FollowerChange(j) ==
     /\ Audience(j)
     /\ changed' = changed
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got, mark, skip, closedLen, early, outboxVars>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got, mark, skip, closedLen, early, outboxVars, ver>>
 
 \* The outbox join's first hold (memory only): the member is listed as pending, and its
 \* replay is fixed from the log up to its position and the copy as it is now; a resume's
@@ -355,6 +374,7 @@ ORestore(j, load) ==
     /\ mark' = [mark EXCEPT ![j] = Len(owner)]
     /\ skip' = [skip EXCEPT ![j] = IF load THEN SkipAtJoin ELSE Range(owner)]
     /\ pend' = [pend EXCEPT ![j] = <<>>]
+    /\ ver' = [ver EXCEPT ![j] = IF load THEN Versions(j, Len(copy)) ELSE <<>>]
     /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, closedLen, early, changed, fifo, holdWrote>>
 
 \* The joining connection's own thread, with no lock: the walk up to the position, the
@@ -363,7 +383,7 @@ OWalk(j) ==
     /\ joiner[j] = "pending"
     /\ joiner' = [joiner EXCEPT ![j] = "answered"]
     /\ fifo' = [fifo EXCEPT ![j] = fifo[j] \o replay[j]]
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, mark, skip, closedLen, early, changed, pend, replay, holdWrote>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, mark, skip, closedLen, early, changed, pend, replay, holdWrote, ver>>
 
 \* The second hold (memory only): the outbox moves into the FIFO and the member is live,
 \* or it is dropped when that passes Cap.
@@ -375,7 +395,7 @@ OLive(j) ==
        ELSE /\ joiner' = [joiner EXCEPT ![j] = "loaded"]
             /\ fifo' = [fifo EXCEPT ![j] = fifo[j] \o pend[j]]
     /\ pend' = [pend EXCEPT ![j] = <<>>]
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, mark, skip, closedLen, early, changed, replay, holdWrote>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, mark, skip, closedLen, early, changed, replay, holdWrote, ver>>
 
 \* The connection's drain thread writes its next frame to the client, holding no lock.
 Drain(j) ==
@@ -383,7 +403,7 @@ Drain(j) ==
     /\ fifo[j] /= <<>>
     /\ got' = [got EXCEPT ![j] = Append(got[j], Head(fifo[j]))]
     /\ fifo' = [fifo EXCEPT ![j] = Tail(fifo[j])]
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, mark, skip, closedLen, early, changed, pend, replay, holdWrote>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, mark, skip, closedLen, early, changed, pend, replay, holdWrote, ver>>
 
 Next ==
     \/ Start
@@ -418,6 +438,7 @@ TypeOK ==
     /\ pend \in [Joiners -> Seq(Items)]
     /\ replay \in [Joiners -> Seq(Items \cup {Ans, Note})]
     /\ holdWrote \in BOOLEAN
+    /\ ver \in [Joiners -> Seq(BOOLEAN)]
     /\ early \in [Joiners -> BOOLEAN]
     /\ mark \in [Joiners -> Nat]
     /\ closedLen \in [Joiners -> Nat]
@@ -476,6 +497,10 @@ EachFrameOnceInOrder ==
                     /\ Len(r) >= Len(replay[j])
                     /\ SubSeq(r, 1, Len(replay[j])) = replay[j]
                     /\ Visible(r) = Keep(owner, skip[j])
+
+\* Forbids a copy or live update given to a joiner in another connection's version: each
+\* joiner's version follows its own initialize (G3, the per-connection extension filter).
+OwnVersion == \A j \in Joiners : \A i \in DOMAIN ver[j] : ver[j][i] = (j \in Listing)
 
 \* Forbids a pending member's outbox past its cap.
 OutboxBounded == \A j \in Joiners : Len(pend[j]) <= Cap

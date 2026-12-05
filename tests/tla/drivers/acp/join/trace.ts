@@ -75,6 +75,8 @@ const TRACE_CFG = [
   // fx acp's join today writes its replay in the hold (s14a3 part 4 replaces it).
   "    Outbox = FALSE",
   "    Cap = 0",
+  // The driver's followers list no extension version check (OwnVersion is checked in MCAcpJoin.cfg).
+  "    Listing = {}",
   "    JoinPlanted = \"none\"",
   "INIT TraceInit",
   "NEXT TraceNext",

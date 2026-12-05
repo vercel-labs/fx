@@ -86,15 +86,16 @@ VARIABLES
     staleOk,    \* ghost: a stale socket belonged to a dead process
     turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
     mark, skip, closedLen, early, changed,   \* AcpJoin's variables, unchanged in meaning
-    fifo, pend, replay, holdWrote            \* AcpJoin's outbox variables, unused while Outbox is FALSE
+    fifo, pend, replay, holdWrote,           \* AcpJoin's outbox variables, unused while Outbox is FALSE
+    ver                                      \* AcpJoin's per-joiner versions; the reader lists no extension (Listing is empty)
 
 \* The joiner rules are AcpJoin's, for the one reader connection. Its turns,
 \* joiner, and running copy are the TUI holder's.
 J == INSTANCE AcpJoin WITH Joiners <- {Reader}, MaxTurns <- MaxTurns,
                           MaxSends <- MaxSends, Limit <- Limit, Rules <- TuiJoin, JoinPlanted <- "none",
-                          Outbox <- FALSE, Cap <- 0
+                          Outbox <- FALSE, Cap <- 0, Listing <- {}
 
-outboxVars == <<fifo, pend, replay, holdWrote>>
+outboxVars == <<fifo, pend, replay, holdWrote, ver>>
 leaderVars == <<started, alive, listening, failed, locked, holder, record, leads, killed, folder>>
 readerVars == <<fstep, ftarget, fconn, foundOk, staleOk>>
 turnVars == <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
