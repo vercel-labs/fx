@@ -6256,18 +6256,36 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
         return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
       });
       expect(frames).toHaveLength(0);
-      // An ACP client hears it as agent text when it loads the session, and
-      // the load asks no model.
-      const requests = gateway.requests.length;
-      const client = await AcpRpc.start(fixture, gateway);
-      try {
-        await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
-        const told = client.texts("agent_message_chunk").filter((text) => text.includes("can't read what this session's log saved"));
-        expect(told).toEqual(kept ? [] : [notice.slice("fx ask: ".length, -1)]);
-        expect(gateway.requests.length).toBe(requests);
-        expect(await client.close()).toBe(0);
-      } finally {
-        await client.kill();
+      // An ACP client hears it when it loads the session: as agent text after
+      // the history, or as a Session Notice when it shows notices. One that
+      // resumes without the history and shows no notices gets none, which
+      // would be a stray message. No open asks a model.
+      const text = notice.slice("fx ask: ".length, -1);
+      const clients: { capabilities: object; method: string; kind: string | null }[] = [
+        { capabilities: {}, method: "session/load", kind: "agent_message_chunk" },
+        { capabilities: { session: { notices: {} } }, method: "session/load", kind: "notice" },
+        { capabilities: {}, method: "session/resume", kind: null },
+      ];
+      for (const { capabilities, method, kind } of clients) {
+        const requests = gateway.requests.length;
+        const client = new AcpRpc(fixture, gateway);
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities });
+          expect(initialized.error).toBeUndefined();
+          await client.ok(method, { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+          const told = client.updates.filter((update) => JSON.stringify(update.update ?? {}).includes("can't read what this session's log saved"));
+          expect(told.map((update) => update.update.sessionUpdate)).toEqual(kept || kind === null ? [] : [kind]);
+          if (!kept && kind === "agent_message_chunk") {
+            expect(told[0].update.content.text.trim()).toBe(text);
+            const before = client.updates.slice(0, client.updates.indexOf(told[0]));
+            expect(before.some((update) => update.update?.sessionUpdate === "user_message_chunk")).toBe(true);
+          }
+          if (!kept && kind === "notice") expect(told[0].update.title).toBe(text);
+          expect(gateway.requests.length).toBe(requests);
+          expect(await client.close()).toBe(0);
+        } finally {
+          await client.kill();
+        }
       }
     } finally {
       gateway.stop();
