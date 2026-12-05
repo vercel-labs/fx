@@ -65,7 +65,7 @@ import {
   tokenPassCatalog,
   turnSettled,
 } from "./tmux-helpers";
-import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, startChildSteeringGateway } from "./child-steering";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, childSteeringStopFailure, startChildSteeringGateway } from "./child-steering";
 import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
@@ -18587,6 +18587,35 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // A child whose turn after the parent's message ends on its own leaves the
+  // command that message moved to the background running. The TUI's close of
+  // that child ends it within the same bound as a stop, and so does fx acp's.
+  for (const ending of ["finish", "fail"] as const) {
+    test(
+      `ACP: a parent's close of a subagent whose turn ${ending === "finish" ? "finished" : "failed"} after its message stops the command its steering moved to the background`,
+      async () => {
+        const root = createIsolatedRoot(`fx-acp-child-steered-close-${ending}-`);
+        const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL, ending);
+        try {
+          client = await childSteeringClient(root, run.gateway, join(root.root, "trace.log"));
+          const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+          expect(run.state.steeredChildBody).toContain("steering_notice");
+          expect(run.state.aliveWhenSteered).toBe(true);
+          // Measured in the parent's turn, after the close, while fx acp runs.
+          expect(run.state.stoppedAfterStop, childSteeringStopFailure(run.state)).toBe(true);
+          expect(client.stderr).not.toContain("panic");
+        } finally {
+          await client?.close();
+          run.cleanup();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",
