@@ -1704,19 +1704,24 @@ fn take_login_session(
 }
 
 /// `fx teams`. `checker` checks each team before the list shows, as the TUI
-/// does; null skips the checks.
+/// does; null skips the checks. The caller sets `cancel_flag` to stop the
+/// team list and the checks, such as when the terminal hangs up; `runTeams`
+/// then returns `error.Cancelled` before it sends another request. A refresh
+/// of the login stops only until it starts to send
+/// (`oauth_transport.Cancellable` `cancel_until_sent`).
 pub fn runTeams(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     validator: TeamValidator,
     checker: ?TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
 ) !void {
-    var selection = try loadTeamSelection(alloc, transport);
+    var cancellable: oauth_transport.Cancellable = .{ .inner = transport, .cancel_flag = cancel_flag, .cancel_until_sent = true };
+    var selection = try loadTeamSelection(alloc, cancellable.provider());
     defer selection.deinit(alloc);
-    if (checker) |value| {
-        var cancel_flag = std.atomic.Value(bool).init(false);
-        try checkTeams(alloc, &selection, value, &cancel_flag);
-    }
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (checker) |value| try checkTeams(alloc, &selection, value, cancel_flag);
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     const selected_index = (try selectTeam(alloc, selection.teams.items, selection.currentTeam())) orelse
         return LoginError.NoTeams;
