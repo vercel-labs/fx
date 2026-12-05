@@ -1991,6 +1991,18 @@ async function seedCompactionFault(prefix: string, longLine = false) {
   // usage the session saved, and a count of a few tokens would hide the
   // replies' size from the automatic compaction.
   const gateway = startDynamicFakeGateway(async (body) => {
+    // The tool step prompt reads `compactionFaultFile` first, so its turn
+    // holds a tool step when its next request compacts.
+    if (body.includes(compactionFaultToolPrompt)) {
+      if (body.includes("You write compaction notes")) return fakeGatewayFinalText("Compaction fault notes.");
+      if (!body.includes("COMPACTION_FAULT_FILE")) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "call_fault_read", toolName: "read_file", input: { path: compactionFaultFile } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("COMPACTION_FAULT_TOOL_DONE");
+    }
     const answer = pairs.findLast(([prompt]) => body.includes(prompt!))?.[1] ?? "UNEXPECTED_REQUEST";
     return fakeGatewaySse([
       { type: "text-delta", id: "answer_1", delta: answer },
@@ -2151,6 +2163,93 @@ test("an ACP turn whose own compaction the disk refuses tells the client to reop
     // compaction cannot save its records either, and says the same.
     const next = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault after the reopen.") }, TIMEOUT);
     expect(next.error?.message).toBe(reopenText);
+    expectTornCompactionTail(log);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+const compactionFaultToolPrompt = "Compaction fault tool step.";
+const compactionFaultFile = "fault-notes.txt";
+
+test("a turn whose compaction after a tool step the disk refuses still ends fx ask and ACP with the reopen advice", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-tool-compaction-fault-", true);
+  writeFileSync(join(fixture.workspace, compactionFaultFile), "COMPACTION_FAULT_FILE\n" + "Compaction fault file line.\n".repeat(1000));
+  // The session's last request is about 15.6K tokens and the file adds about
+  // 7K, so at 65% of the window the turn's first request stays under the
+  // threshold and its second, after the tool step, compacts (60% to 70% do).
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "65" };
+  const args = ["--resume", id, compactionFaultToolPrompt];
+  const acpHome = join(fixture.root, "acp-home");
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, args, compactEnv);
+    cpSync(fixture.home, acpHome, { recursive: true });
+
+    const failed = await askWithSizeLimit(fixture, gateway, blocks, args, compactEnv);
+    expect(failed.code).toBe(1);
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectTornCompactionTail(log);
+    expect(readFileSync(log, "utf8")).toContain('"read_file"');
+
+    const acp: Fixture = { ...fixture, home: acpHome };
+    const acpLog = join(storeRoot(acpHome), id, "log.jsonl");
+    client = await AcpRpc.start(acp, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+    const answered = await client.request("session/prompt", { sessionId: id, ...acpPrompt(compactionFaultToolPrompt) }, TIMEOUT);
+    expect(answered.error?.message).toBe(reopenText);
+    expectTornCompactionTail(acpLog);
+    expect(readFileSync(acpLog, "utf8")).toContain('"read_file"');
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+/// The fault fixture's session opened from a second workspace: the turn's
+/// runtime context then differs from the one saved, so the turn holds a
+/// context note of its own and saves itself as failed after the fault.
+function inOtherWorkspace(fixture: Fixture): Fixture {
+  const workspace = join(fixture.root, "other-workspace");
+  mkdirSync(workspace, { recursive: true });
+  return { ...fixture, workspace: realpathSync(workspace) };
+}
+
+test("a turn with work of its own whose compaction the disk refuses still ends fx ask with the reopen advice", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-work-compaction-fault-", true);
+  const other = inOtherWorkspace(fixture);
+  const trace = join(fixture.root, "ask.trace.log");
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const args = ["--resume", id, "Compaction fault fourth."];
+  try {
+    const blocks = await blocksInsideCompaction(other, gateway, id, args, compactEnv);
+    const failed = await askWithSizeLimit(other, gateway, blocks, args, { ...compactEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,session" });
+    expect(failed.code).toBe(1);
+    // The turn's own save fails with the disk error too (D40), but the
+    // error fx reports is still the compaction's.
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectTornCompactionTail(log);
+    expect(readFileSync(trace, "utf8")).toContain("event=sessions_v2_compaction_uncertain");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("an ACP turn with work of its own whose compaction the disk refuses still tells the client to reopen the session", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-work-compaction-fault-", true);
+  const other = inOtherWorkspace(fixture);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(other, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    client = await AcpRpc.start(other, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: other.workspace, mcpServers: [] });
+    const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(failed.error?.message).toBe(reopenText);
     expectTornCompactionTail(log);
   } finally {
     await client?.close();
