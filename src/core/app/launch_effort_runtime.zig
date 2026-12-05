@@ -39,13 +39,12 @@ pub fn Runtime(comptime App: type) type {
                 persistence.process_effort_checked = true;
                 return .send;
             }
-            // A turn that runs already, such as a resumed one, took its effort
-            // when it started, so text typed into it is steering, loaded
-            // catalog or not: it joins the turn at once, and the check waits
-            // for the next prompt that starts a turn. A manual /compact is not
-            // a turn, and a prompt typed during it starts one.
-            if (agent.worker.isProcessing() and agent.worker.contextCompactionStatus() != .running) return .send;
             if (!app.isModelCacheReady()) {
+                // A turn that runs already, such as a resumed one, took its
+                // effort when it started, so text typed into it goes on as
+                // steering; the check waits for the next prompt that starts
+                // a turn.
+                if (agent.worker.isProcessing()) return .send;
                 if (app.isModelCacheFailed()) {
                     persistence.process_effort_checked = true;
                     return .send;
@@ -83,7 +82,7 @@ fn refusalText(alloc: std.mem.Allocator, rejection: []const u8, own: types.Reaso
 }
 
 const TestCatalog = enum { loading, ready, failed };
-const TestWork = enum { idle, turn, compaction };
+const TestWork = enum { idle, turn };
 
 const TestApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
@@ -132,10 +131,6 @@ const TestAgent = struct {
             return self.work != .idle;
         }
 
-        pub fn contextCompactionStatus(self: *@This()) enum { idle, queued, running } {
-            return if (self.work == .compaction) .running else .idle;
-        }
-
         pub fn syncQueuedPromptEffort(self: *@This(), effort: types.ReasoningEffort) void {
             self.synced = effort;
         }
@@ -171,17 +166,6 @@ fn runLaunchCheck(catalog: TestCatalog, work: TestWork, launch: types.ReasoningE
     };
 }
 
-test "text typed into a running turn goes out past an unchecked launch effort, loaded catalog or not" {
-    for ([_]TestCatalog{ .loading, .ready, .failed }) |catalog| {
-        const run = try runLaunchCheck(catalog, .turn, .literal("xhigh"));
-        try std.testing.expectEqual(Outcome.send, run.outcome);
-        // The check waits for the next prompt that starts a turn.
-        try std.testing.expect(!run.checked);
-        try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("xhigh")), run.override);
-        try std.testing.expectEqual(@as(?types.NoticeTone, null), run.notice);
-    }
-}
-
 test "a prompt that starts a turn meets the launch effort check" {
     const refused = try runLaunchCheck(.ready, .idle, .literal("xhigh"));
     try std.testing.expectEqual(Outcome.keep, refused.outcome);
@@ -206,16 +190,6 @@ test "a prompt that starts a turn meets the launch effort check" {
     try std.testing.expectEqual(Outcome.send, failed.outcome);
     try std.testing.expect(failed.checked);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("xhigh")), failed.override);
-}
-
-test "a prompt typed during a manual /compact meets the launch effort check, because it starts a turn" {
-    const refused = try runLaunchCheck(.ready, .compaction, .literal("xhigh"));
-    try std.testing.expectEqual(Outcome.keep, refused.outcome);
-    try std.testing.expectEqual(@as(?types.NoticeTone, .warning), refused.notice);
-
-    const loading = try runLaunchCheck(.loading, .compaction, .literal("xhigh"));
-    try std.testing.expectEqual(Outcome.keep, loading.outcome);
-    try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), loading.notice);
 }
 
 test "an effort chosen after the launch replaces the launch effort, with nothing left to check" {
