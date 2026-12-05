@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -6713,6 +6713,33 @@ test("fx session current reads the session a command of fx's agent runs in, and 
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
+
+test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+  const fixture = createFixture("fx-v2-current-auto-");
+  const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+    if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+    return run("current-read", "fx session current --json");
+  }, { classifierDecision: "clear" });
+  try {
+    // The agent's bare `fx` is this build, as a person's is the fx they run.
+    const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+    const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+    const read = shellOutput(bodies, "current-read");
+    expect(read).toBeDefined();
+    expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+    const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+    expect(reviewed.some((body: string) => body.includes("fx session current"))).toBe(false);
+    expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";
