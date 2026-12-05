@@ -305,7 +305,7 @@ fn readCommandPosition(command: []const u8, digits: command_classification.Redir
     var current = command;
     while (true) {
         var first = command_classification.nextCommandArgument(current, 0, digits) orelse return .{ .effect = null };
-        while (command_classification.is_env_assignment(first.text)) {
+        while (command_classification.startsAssignment(first.text)) {
             first = command_classification.nextCommandArgument(current, first.end, digits) orelse return .{ .effect = null };
         }
 
@@ -469,7 +469,7 @@ fn sudo_like_command_tail(command: []const u8, start: usize, digits: command_cla
             const next = command_classification.nextCommandArgument(command, token.end, digits) orelse return null;
             return command[next.start..];
         }
-        if (command_classification.is_env_assignment(token.text)) {
+        if (command_classification.startsAssignment(token.text)) {
             cursor = token.end;
             continue;
         }
@@ -1976,6 +1976,17 @@ test "an su -c script is read as bash and as dash and zsh read 10>, and su's wor
         "su -c 'su -c >/dev/null \"rm -rf /tmp/x\"'",
         "su -c 'su -c>/dev/null \"rm -rf /tmp/x\"'",
         "su -c 'su -c &>/dev/null \"rm -rf /tmp/x\"'",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) != null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The shell removes the line continuation in an assignment's name, so
+    // the program after `NODE\<newline>_ENV=test` is `rm`, also after `sudo`.
+    for ([_][]const u8{
+        "su -c 'CI=$(echo 1) NODE\\\n_ENV=test rm -rf /tmp/x'",
+        "su -c 'sudo NODE\\\n_ENV=test CI=$(echo 1) rm -rf /tmp/x'",
     }) |command| {
         std.testing.expect(command_risk_note_for(command) != null) catch |err| {
             std.debug.print("command: {s}\n", .{command});
