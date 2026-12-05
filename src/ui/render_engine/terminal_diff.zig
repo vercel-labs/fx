@@ -935,11 +935,18 @@ fn recoverPartialFrame(
     };
     switch (cleanup_result) {
         .complete => {},
-        .partial => |partial| {
+        .partial => |partial| owed: {
+            // A busy terminal takes the rest later: the sink writes it before
+            // any later byte (the commit below traces `cleanup=owed`).
+            if (partial.err == error.WouldBlock) {
+                if (input.sink.owe_bytes) |owe| {
+                    if (owe(input.sink.ctx, cleanup[cleanup_accepted..])) break :owed;
+                }
+            }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup_accepted={d} cleanup_err={s}",
-                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, cleanup_accepted, @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={s}",
+                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, @errorName(partial.err) },
             );
             // The window is gone, so nothing can repair the frame: fx closes
             // as a hang-up does.
@@ -951,13 +958,9 @@ fn recoverPartialFrame(
                 );
                 return error.TerminalHungUp;
             }
-            // A busy terminal takes the rest later: the sink writes it before
-            // any later byte. Any other failure leaves the terminal in a
-            // state nothing can repair.
-            const owe = input.sink.owe_bytes orelse return error.TerminalSyncRecoveryFailed;
-            if (partial.err != error.WouldBlock or !owe(input.sink.ctx, cleanup[cleanup_accepted..])) {
-                return error.TerminalSyncRecoveryFailed;
-            }
+            // Any other failure leaves the terminal in a state nothing can
+            // repair.
+            return error.TerminalSyncRecoveryFailed;
         },
     }
     // A frame that resets the terminal replays the whole flow, and while the

@@ -77,14 +77,45 @@ pub const OwedBytes = struct {
 /// (`terminal_hangup.terminalGone`), so the frame commit can close fx as a
 /// hang-up; every other failure reports its own error.
 pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
-    const result = writeOwedThenBytes(shell, metrics, bytes);
-    if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
-        shell.terminal_owed.would_block = switch (result) {
-            .complete => false,
-            .partial => |partial| partial.err == error.WouldBlock,
-        };
+    // One write takes the owed bytes and then `bytes`, in that order, so none
+    // of `bytes` goes out while any owed byte has not.
+    var accepted_bytes: usize = 0;
+    while (true) {
+        const owed = owedBytes(shell);
+        if (owed.len == 0 and accepted_bytes == bytes.len) break;
+        const written = shell.stdout_file.writeStreaming(
+            io_mod.getIo(),
+            &.{},
+            &.{ owed, bytes[accepted_bytes..] },
+            1,
+        ) catch |err| return notePartialFrame(shell, metrics, bytes[0..accepted_bytes], writeError(shell, err));
+        if (written == 0) return notePartialFrame(shell, metrics, bytes[0..accepted_bytes], error.NoProgress);
+        const owed_written = @min(written, owed.len);
+        if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
+            if (owed_written > 0) {
+                record_tape.recordStdout(owed[0..owed_written]);
+                metrics.ansi_bytes += owed_written;
+                shell.terminal_owed.consume(owed_written);
+            }
+        }
+        accepted_bytes += written - owed_written;
     }
-    return result;
+    if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) shell.terminal_owed.would_block = false;
+    return recordCompleteFrame(metrics, bytes);
+}
+
+/// Records the part of a frame the terminal took, and whether it stopped
+/// because the terminal would block (`terminalTakesBytes`).
+fn notePartialFrame(shell: anytype, metrics: *Metrics, accepted: []const u8, err: anyerror) terminal_diff.FrameSinkWriteResult {
+    if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
+        shell.terminal_owed.would_block = err == error.WouldBlock;
+    }
+    return recordPartialFrame(metrics, accepted, err);
+}
+
+fn owedBytes(shell: anytype) []const u8 {
+    if (comptime !@hasField(@TypeOf(shell.*), "terminal_owed")) return "";
+    return shell.terminal_owed.pending();
 }
 
 /// True unless the last write stopped because the terminal would block and
@@ -98,32 +129,6 @@ pub fn terminalTakesBytes(shell: anytype) bool {
     if (ready == 0) return false;
     shell.terminal_owed.would_block = false;
     return true;
-}
-
-fn writeOwedThenBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
-    if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
-        while (shell.terminal_owed.len > 0) {
-            const owed = shell.terminal_owed.pending();
-            const written = shell.stdout_file.writeStreaming(io_mod.getIo(), &.{}, &.{owed}, 1) catch |err|
-                return recordPartialFrame(metrics, bytes[0..0], writeError(shell, err));
-            if (written == 0) return recordPartialFrame(metrics, bytes[0..0], error.NoProgress);
-            record_tape.recordStdout(owed[0..written]);
-            metrics.ansi_bytes += written;
-            shell.terminal_owed.consume(written);
-        }
-    }
-    var accepted_bytes: usize = 0;
-    while (accepted_bytes < bytes.len) {
-        const written = shell.stdout_file.writeStreaming(
-            io_mod.getIo(),
-            &.{},
-            &.{bytes[accepted_bytes..]},
-            1,
-        ) catch |err| return recordPartialFrame(metrics, bytes[0..accepted_bytes], writeError(shell, err));
-        if (written == 0) return recordPartialFrame(metrics, bytes[0..accepted_bytes], error.NoProgress);
-        accepted_bytes += written;
-    }
-    return recordCompleteFrame(metrics, bytes);
 }
 
 fn writeError(shell: anytype, err: anyerror) anyerror {
