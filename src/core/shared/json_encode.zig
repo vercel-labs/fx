@@ -33,7 +33,7 @@ pub fn valueAlloc(allocator: Allocator, v: anytype, options: Options) Allocator.
 /// Same contract and byte-for-byte output as `jw.write(v)`.
 pub fn write(jw: *Stringify, v: anytype) Writer.Error!void {
     const T = @TypeOf(v);
-    if (T == comptime_int or T == comptime_float) return jw.write(v);
+    if (T == comptime_int or T == comptime_float or @typeInfo(T) == .enum_literal) return jw.write(v);
     const local: T = v;
     try writeDesc(jw, describe(T), @ptrCast(&local));
 }
@@ -527,4 +527,5 @@ test "json_encode matches std.json.Stringify byte-for-byte across shapes and opt
     try expectSameEncode(Unaligned{ .pad = 1, .n = 99, .s = "hi", .opt = 7 }, .{});
     try expectSameEncode(12345, .{});
     try expectSameEncode(3.14159, .{});
+    try expectSameEncode(.some_literal, .{});
 }
