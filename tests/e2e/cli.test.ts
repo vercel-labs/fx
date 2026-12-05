@@ -8135,11 +8135,15 @@ describe("cli: ask input validation", () => {
     }
   }, 60_000);
 
-  test("a subagent's commands name the chat and the subagent, and main's name only the chat", async () => {
+  test("a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
-      // Prints `IDS=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
-      const report = { action: "run", command: "printf 'IDS=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"", ...options };
+      // Prints `IDS=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
+      const report = {
+        action: "run",
+        command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        ...options,
+      };
       const gateway = startDynamicFakeGateway((body: string) => {
         if (body.includes("You are the subagent")) {
           if (body.includes('"worker_ids"')) return fakeGatewayFinalText("CHILD_DONE\n");
@@ -8166,9 +8170,11 @@ describe("cli: ask input validation", () => {
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
-          // An outer fx's values, which no command may see.
+          // The outer fx's values: its chat reaches every command only as
+          // FX_PARENT_SESSION_ID, and its subagent's names reach none.
           FX_SESSION_ID: "outer-session",
           FX_AGENT: "outer-agent",
+          FX_PARENT_SESSION_ID: "outer-parent",
         });
         const result = await runFx(["ask", "--json", "Report the ids, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
         expect({ code: result.code, stderr: result.stderr, options }).toMatchObject({ code: 0 });
@@ -8177,9 +8183,52 @@ describe("cli: ask input validation", () => {
         const bodies = gateway.requests.map((request) => request.body);
         const child = bodies.filter((body) => body.includes("You are the subagent")).join("\n");
         const main = bodies.filter((body) => !body.includes("You are the subagent")).join("\n");
-        expect({ options, found: child.includes(`IDS=${mainId}/worker`) }).toEqual({ options, found: true });
-        expect({ options, found: main.includes(`IDS=${mainId}/unset`) }).toEqual({ options, found: true });
-        expect(bodies.join("\n")).not.toContain("outer-");
+        expect({ options, found: child.includes(`IDS=${mainId}/worker/outer-session`) }).toEqual({ options, found: true });
+        expect({ options, found: main.includes(`IDS=${mainId}/unset/outer-session`) }).toEqual({ options, found: true });
+        expect(bodies.join("\n")).not.toContain("outer-agent");
+        expect(bodies.join("\n")).not.toContain("outer-parent");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 180_000);
+
+  test("a command of an fx that no other fx started gets no FX_PARENT_SESSION_ID, nor an inherited one", async () => {
+    // FX_SESSION_ID that is not a session id names no outer chat.
+    const cases: Array<{ name: string; inherited: Record<string, string> }> = [
+      { name: "top", inherited: { FX_PARENT_SESSION_ID: "stale-parent" } },
+      { name: "bad id", inherited: { FX_SESSION_ID: "bad/id", FX_PARENT_SESSION_ID: "stale-parent" } },
+      { name: "empty id", inherited: { FX_SESSION_ID: "", FX_PARENT_SESSION_ID: "stale-parent" } },
+    ];
+    for (const { name, inherited } of cases) {
+      const home = realpathSync(createIsolatedTestHome());
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("parent_ids", "shell", {
+          request: { action: "run", command: "printf 'PARENT=%s' \"${FX_PARENT_SESSION_ID-unset}\"", profile: "clean" },
+        }),
+        fakeGatewayFinalText("PARENT_IDS_DONE\n"),
+      ]);
+      try {
+        const env = fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "parent-ids-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          ...inherited,
+        });
+        const result = await runFx(["ask", "--json", "Report the outer chat."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ name, code: result.code, stderr: result.stderr }).toMatchObject({ name, code: 0 });
+        const bodies = gateway.requests.map((request) => request.body).join("\n");
+        expect({ name, found: bodies.includes("PARENT=unset") }).toEqual({ name, found: true });
+        expect(bodies).not.toContain("stale-parent");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

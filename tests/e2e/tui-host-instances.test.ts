@@ -3801,12 +3801,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's commands name the chat in FX_SESSION_ID and the subagent in FX_AGENT, at every depth",
+    "a subagent's commands name the chat in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID, at every depth",
     async () => {
-      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
       const report = (label: string, options: object = { profile: "clean" }) => ({
         action: "run",
-        command: "printf '" + label + "=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+        command:
+          "printf '" + label + "=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
         ...options,
       });
       const results: string[] = [];
@@ -3837,8 +3838,16 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           }
           return text("root_ids_done", "ROOT_IDS_SENT");
         },
-        // An outer fx's values, which no command may see.
-        { env: { FX_PERMISSION_MODE: "full-access", FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } },
+        // The outer fx's values: its chat reaches every command only as
+        // FX_PARENT_SESSION_ID, and its subagent's names reach none.
+        {
+          env: {
+            FX_PERMISSION_MODE: "full-access",
+            FX_SESSION_ID: "outer-session",
+            FX_AGENT: "outer-agent",
+            FX_PARENT_SESSION_ID: "outer-parent",
+          },
+        },
         async ({ home, session }) => {
           await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
           await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
@@ -3853,11 +3862,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
           const chat = rootIds[0];
           const all = results.join("\n");
-          expect(all).toContain(`ROOT_IDS=${chat}/unset`);
-          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer`);
-          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper`);
-          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper`);
-          expect(all).not.toContain("outer-");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset/outer-session`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer/outer-session`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).not.toContain("outer-agent");
+          expect(all).not.toContain("outer-parent");
         },
       );
     },

@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 const session_id_random_bytes: usize = 9;
@@ -29,6 +30,17 @@ pub fn validateSessionId(session_id: []const u8) !void {
             return error.InvalidSessionId;
         }
     }
+}
+
+/// The chat of the outer fx, when a command of another fx started this fx:
+/// the `FX_SESSION_ID` that this fx started with, if it is a session id.
+/// Null for an fx that no other fx started. Every program and hook of this
+/// fx gets it as `FX_PARENT_SESSION_ID` (`child_env.Identity.parent_session_id`).
+/// Borrows from fx's environment.
+pub fn outerChat() ?[]const u8 {
+    const id = io_mod.getenv(child_env.session_id_name) orelse return null;
+    validateSessionId(id) catch return null;
+    return id;
 }
 
 /// The ID of the session a folder names, for `--resume <folder>`. The folder
@@ -156,6 +168,27 @@ test "the sessions v2 root is never a v1 session id" {
     try std.testing.expectError(error.InvalidSessionId, validateSessionId(sessions_v2_dir));
     try std.testing.expectError(error.InvalidSessionId, validateSessionId("V2"));
     try validateSessionId("v2x");
+}
+
+test "the outer chat is the session id fx started with, and nothing else is" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    io_mod.setEnvironMap(&environment);
+    defer io_mod.resetEnvironForTest();
+
+    // An fx that no other fx started has none, whatever outer chat it inherited.
+    try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
+    try std.testing.expect(outerChat() == null);
+
+    try environment.put("FX_SESSION_ID", "outer-chat_1.a");
+    try std.testing.expectEqualStrings("outer-chat_1.a", outerChat().?);
+
+    // A value that is not a session id names no chat: a subagent's path, a
+    // path out of the sessions folder, or nothing at all.
+    for ([_][]const u8{ "chat-1/reviewer", "..", "v2", "", "bad id" }) |value| {
+        try environment.put("FX_SESSION_ID", value);
+        try std.testing.expect(outerChat() == null);
+    }
 }
 
 test "a session folder gives its id, with or without a trailing slash" {
