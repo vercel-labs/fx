@@ -3,7 +3,8 @@ const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../../../core/terminal/shell_snapshot.zig");
-const permission_auto_classifier = @import("../../../../host/permissions/auto_classifier.zig");
+const review_verdict = @import("../../../permissions/permissions.zig").review_verdict;
+const review_contract = @import("../review_contract.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../../route_recovery_status.zig");
 const cache_warmer = @import("../cache_warmer.zig");
@@ -463,7 +464,7 @@ pub const PermissionRequestOverride = struct {
         *anyopaque,
         Allocator,
         ToolCall,
-        permission_auto_classifier.ReviewTurnContext,
+        review_contract.ReviewTurnContext,
         PermissionMode,
         []const PermissionGrant,
         ?runtime_tool_contracts.LiveToolAuthority,
@@ -482,7 +483,7 @@ pub const ToolExecutionOverride = struct {
 
 fn captureReviewAuthority(
     alloc: Allocator,
-    review_turn: permission_auto_classifier.ReviewTurnContext,
+    review_turn: review_contract.ReviewTurnContext,
 ) ![]u8 {
     var captured: std.ArrayList(u8) = .empty;
     errdefer captured.deinit(alloc);
@@ -530,7 +531,7 @@ pub const FakeAgentRuntimeDeps = struct {
     permission_user_intent_contexts: std.ArrayList([]u8) = .empty,
     permission_review_models: std.ArrayList([]u8) = .empty,
     permission_review_target_call_ids: std.ArrayList([]u8) = .empty,
-    permission_review_origins: std.ArrayList(permission_auto_classifier.ReviewOrigin) = .empty,
+    permission_review_origins: std.ArrayList(review_contract.ReviewOrigin) = .empty,
     permission_review_root_authority_counts: std.ArrayList(usize) = .empty,
     permission_review_feedback_counts: std.ArrayList(usize) = .empty,
     permission_review_pending_call_counts: std.ArrayList(usize) = .empty,
@@ -571,7 +572,7 @@ pub const FakeAgentRuntimeDeps = struct {
     last_live_authority_grant_count: usize = 0,
     last_frozen_file_grants: std.ArrayList(PermissionGrant) = .empty,
     permission_decisions: []const ToolPermissionDecision = &.{},
-    permission_auto_review_results: []const ?permission_auto_classifier.Result = &.{},
+    permission_auto_review_results: []const ?review_verdict.Result = &.{},
     permission_denial_reasons: []const types.ToolPermissionDenialReason = &.{},
     permission_feedback: []const []const u8 = &.{},
     permission_errors: []const ?anyerror = &.{},
@@ -1371,12 +1372,12 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn scriptedAutoReview(
         arena: Allocator,
-        results: []const ?permission_auto_classifier.Result,
+        results: []const ?review_verdict.Result,
         index: usize,
-    ) !?permission_auto_classifier.Result {
+    ) !?review_verdict.Result {
         if (index >= results.len) return null;
         const result = results[index] orelse return null;
-        return permission_auto_classifier.Result{
+        return review_verdict.Result{
             .risk = result.risk,
             .decision = result.decision,
             .rationale = try arena.dupe(u8, result.rationale),
@@ -1387,7 +1388,7 @@ pub const FakeAgentRuntimeDeps = struct {
         raw: *anyopaque,
         arena: Allocator,
         call: ToolCall,
-        review_turn: permission_auto_classifier.ReviewTurnContext,
+        review_turn: review_contract.ReviewTurnContext,
         permission_mode: PermissionMode,
         local_grants: []const PermissionGrant,
         live_authority: ?runtime_tool_contracts.LiveToolAuthority,

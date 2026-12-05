@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const review_verdict = @import("../../permissions/permissions.zig").review_verdict;
+const review_contract = @import("review_contract.zig");
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
 const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../../core/terminal/shell_snapshot.zig");
@@ -41,7 +42,7 @@ const CachedReviewHold = struct {
     exact_id: PermissionActionId,
     detail: union(enum) {
         caution: struct {
-            risk: permission_auto_classifier.Risk,
+            risk: review_verdict.Risk,
             rationale: []u8,
         },
         evidence_incomplete,
@@ -143,12 +144,12 @@ pub const TurnReviewCache = struct {
 };
 
 /// Shows on the host's status line that a safety review waits to try again
-/// (`permission_auto_classifier.WaitStatus`), where a model request's
+/// (`review_contract.WaitStatus`), where a model request's
 /// recovery shows its own waits. The review runs on the turn's thread.
 pub const ReviewWaitLine = struct {
     deps: *const AgentRuntimeDeps,
 
-    pub fn status(self: *ReviewWaitLine) permission_auto_classifier.WaitStatus {
+    pub fn status(self: *ReviewWaitLine) review_contract.WaitStatus {
         return .{ .context = self, .show_fn = show, .clear_fn = clear };
     }
 
@@ -943,7 +944,7 @@ pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
-    review_turn: permission_auto_classifier.ReviewTurnContext,
+    review_turn: review_contract.ReviewTurnContext,
     mode: PermissionMode,
     local_grants: []const PermissionGrant,
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,
@@ -973,7 +974,7 @@ pub fn requestPreparedFileMutationPermissionTraced(
     arena: Allocator,
     call: ToolCall,
     prepared: *tooling_tool_admission.PreparedFileMutationCall,
-    review_turn: permission_auto_classifier.ReviewTurnContext,
+    review_turn: review_contract.ReviewTurnContext,
     mode: PermissionMode,
     local_grants: []const PermissionGrant,
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,

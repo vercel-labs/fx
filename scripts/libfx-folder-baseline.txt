@@ -2,7 +2,6 @@
 # `source -> target` line each. The list only shrinks: each cut goes through
 # a socket. Write it again with python3 -m scripts.check_libfx_folder --write-baseline.
 src/libfx/agent/runtime/assistant_stream.zig -> src/host/agent/assistant_presentation.zig
-src/libfx/agent/runtime/assistant_stream.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/assistant_stream.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/cache_warmer.zig -> src/core/auth/credentials.zig
 src/libfx/agent/runtime/config.zig -> src/core/config/context_limits.zig
@@ -14,7 +13,6 @@ src/libfx/agent/runtime/deps.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/runtime/deps.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/deps.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/deps.zig -> src/core/output/compaction_activity.zig
-src/libfx/agent/runtime/deps.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/deps.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/deps.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/effort_anchor.zig -> src/core/config/model_capabilities.zig
@@ -43,7 +41,6 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_attachments.zi
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/output/compaction_activity.zig
-src/libfx/agent/runtime/orchestrator.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/permissions/auto_classifier_context.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/tools/tool_admission.zig
@@ -70,7 +67,6 @@ src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/provider_set.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/agent/runtime/tests/support.zig -> src/gateway/client.zig
-src/libfx/agent/runtime/tests/support.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tests/support.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tests/support.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/tests/support.zig -> src/host/tools/tool_runtime.zig
@@ -90,18 +86,15 @@ src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_capabilitie
 src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/gateway/token_pass_team.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/agent/runtime/tool_admission.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/tools/shell/shell.zig
 src/libfx/agent/runtime/tool_contracts.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/core/execution/managed_execution.zig
-src/libfx/agent/runtime/tool_presentation.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/core/hooks_host/hooks_host.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/hooks/hooks.zig
-src/libfx/agent/runtime/user_hooks.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/vision_contracts.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/vision_contracts.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/vision_executor.zig -> src/core/config/context_limits.zig
@@ -179,7 +172,6 @@ src/libfx/permissions/approval_decision.zig -> src/core/input/editor_state.zig
 src/libfx/permissions/command_admission.zig -> src/core/execution/command_environment.zig
 src/libfx/permissions/command_admission.zig -> src/core/runner/runner.zig
 src/libfx/permissions/command_admission.zig -> src/core/shell_command/command_effect.zig
-src/libfx/permissions/command_admission.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/permissions/command_admission.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/permissions/direct_command.zig -> src/core/execution/command_contract.zig
 src/libfx/permissions/direct_command.zig -> src/core/execution/command_runner.zig
@@ -263,6 +255,5 @@ src/libfx/tools/tool_presentation.zig -> src/core/terminal/contracts.zig
 src/libfx/tools/tool_presentation.zig -> src/core/terminal/ui_projection.zig
 src/libfx/tools/tool_presentation.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/tools/tool_projection.zig -> src/core/profiles/profiles.zig
-src/libfx/tools/tool_result_errors.zig -> src/host/permissions/auto_classifier.zig
 # Temporary, removed by L18g (src/libfx/model/): the context contract reads the model's context limits.
 src/libfx/workspace/context_contract.zig -> src/core/config/context_limits.zig
