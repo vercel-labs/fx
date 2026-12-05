@@ -1910,7 +1910,7 @@ tmuxTest("TmuxSession.create without stderrPath runs trailing statements in comp
   }
 });
 
-// A reply the test controls: `settle` resolves or rejects it.
+// A reply the test controls with its `resolve` and `reject`.
 function controlledReply() {
   let resolve!: (response: Response) => void;
   let reject!: (error: Error) => void;
