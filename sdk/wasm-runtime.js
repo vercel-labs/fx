@@ -158,6 +158,9 @@ function createRuntime(options) {
   const steering = [];
   let steeringBytes = 0;
   let steeringOpen = false;
+  // A plain turn keeps the steers it never took for the next turn, which takes them at its boundaries
+  // (src/protocol/spec/sh-fx.md "Steers"). A durable turn's journal takes them back instead.
+  let keepUntaken = false;
   // A steer that cannot join the running turn waits to run next.
   let steeringHandoff = false;
   let yieldRequested = false;
@@ -442,12 +445,24 @@ function createRuntime(options) {
     });
   }
 
-  function clearSteering() {
-    steering.length = 0;
-    steeringBytes = 0;
+  function clearFlags() {
     steeringHandoff = false;
     if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened or closed");
     yieldRequested = false;
+  }
+
+  function clearSteering() {
+    if (steering.length > 0 && options.traceWasi) console.error(`fx host dropped ${steering.length} steering messages as a session closed or reopened`);
+    steering.length = 0;
+    steeringBytes = 0;
+    clearFlags();
+  }
+
+  // The turn stops taking steers. A plain turn keeps the ones it never took, for the next turn.
+  function endSteering() {
+    steeringOpen = false;
+    if (keepUntaken) clearFlags();
+    else clearSteering();
   }
 
   function queueSteering(text, id = "") {
@@ -458,7 +473,7 @@ function createRuntime(options) {
       throw new RangeError(`steering text exceeds the ${maxSteeringMessageBytes} byte libfx limit`);
     }
     if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
-      throw new Error("steering queue is full");
+      throw new Error("Steering queue is full");
     }
     steering.push({ id, value });
     steeringBytes += value.length;
@@ -976,7 +991,7 @@ function createRuntime(options) {
     },
     fx_host_tool_result_release() { pendingHostToolResult = null; },
     fx_steering_take: steeringTake,
-    fx_steering_close() { steeringOpen = false; clearSteering(); },
+    fx_steering_close() { endSteering(); },
     // -1 once the turn takes no more steering, else twice how many steers
     // wait, plus one when a handoff does.
     fx_steering_state() { return steeringOpen ? steering.length * 2 + (steeringHandoff ? 1 : 0) : -1; },
@@ -1020,7 +1035,12 @@ function createRuntime(options) {
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
     closeStdin() { steeringOpen = false; clearSteering(); stdin.close(); },
-    openSteering() { clearSteering(); steeringOpen = true; },
+    openSteering(openOptions = {}) {
+      keepUntaken = openOptions?.keepUntaken === true;
+      if (keepUntaken) clearFlags();
+      else clearSteering();
+      steeringOpen = true;
+    },
     steer: queueSteering,
     withdrawSteering,
     // Ends the running turn at its next safe point; false when none runs.
@@ -1035,7 +1055,7 @@ function createRuntime(options) {
       yieldRequested = true;
       return true;
     },
-    closeSteering() { steeringOpen = false; clearSteering(); },
+    closeSteering() { endSteering(); },
     abortHostEffects,
     abort(error) {
       aborted = true;

@@ -32,6 +32,10 @@ parts=(
   "3|bun tests/tla/drivers/drive.mjs handoff --walks 25 --seed 7"
   "3|bun tests/tla/drivers/drive.mjs leased --walks 40 --seed 12"
   "3|bun tests/tla/drivers/drive.mjs queue --walks 40 --seed 4"
+  # The stop limits on an open turn (DurableStops): a stopped turn is halted or
+  # stuck, as a cut-off or hand-off leaves it, so the cutoff and hand-off graphs
+  # are its neighbors. The driver takes about 25 seconds.
+  "3|bun tests/tla/drivers/drive-stops.mjs"
   # Part 4: PromptIntake, ImageStore, AgentRouting, and TenantIsolation.
   "4|bun tests/tla/drivers/drive-intake.mjs --walks 60 --seed 1"
   "4|bun tests/tla/drivers/drive-intake.mjs --walks 30 --seed 2 --durability world"
@@ -39,6 +43,10 @@ parts=(
   "4|bun tests/tla/drivers/drive-images.mjs --walks 20 --seed 2 --backend wasm"
   "4|bun tests/tla/drivers/drive-agents.mjs --walks 60 --seed 11"
   "4|bun tests/tla/drivers/drive-tenants.mjs --walks 60 --seed 11"
+  # A retried prompt with the same message id (RetryOutcome): prompt intake, so it
+  # sits with PromptIntake. Its unsure case waits 30 seconds for an end, so the
+  # driver takes about 40 seconds.
+  "4|bun tests/tla/drivers/drive-retry.mjs"
 )
 
 usage() {

@@ -67,6 +67,7 @@ pub const wasm_panic = @import("../core/hosts/wasm_panic.zig");
 pub const build_options = @import("build_options");
 pub const debug_trace = @import("../core/shared/debug_trace.zig");
 pub const text_utils = @import("../core/shared/text_utils.zig");
+pub const steering_limits = @import("../core/shared/steering_limits.zig");
 pub const types = @import("../core/shared/types.zig");
 pub const json_decode = @import("../core/shared/json_decode.zig");
 pub const json_depth = @import("../core/shared/json_depth.zig");
