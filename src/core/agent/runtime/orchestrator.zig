@@ -6263,7 +6263,7 @@ fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: [
 fn blockedRefoldReason(arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) ![]u8 {
     const shown = text_utils.terminalSafe(model);
     if (stopped_by_changed_hook) {
-        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted it.", .{shown});
+        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.", .{shown});
     }
     return arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
 }
@@ -6274,7 +6274,7 @@ test "a refold a changed PreCompact hook stopped says fx stopped it" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
+        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.",
         try blockedRefoldReason(arena, "example/model-a", true),
     );
     try std.testing.expectEqualStrings(

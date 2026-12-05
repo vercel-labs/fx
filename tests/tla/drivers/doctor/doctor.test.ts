@@ -14,6 +14,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { endPending, untilStopped } from "../../../e2e/fixtures/held-replies";
 import { runTeardownSync } from "../../../evals/eval-helpers";
 import { fxBin, outDir, REPO_ROOT, runTlc, TLA_ROOT } from "../lib/tlc";
 
@@ -32,12 +33,20 @@ const GH_GRANDCHILD = "sleep 59.8765";
 const TLC_TIMEOUT_MS = 180_000;
 
 const servers: Array<{ stop: (force?: boolean) => void }> = [];
+// The replies the servers still hold; the stop after all runs ends them.
+const pending = new Set<() => void>();
 afterAll(() => {
   for (const s of servers) s.stop(true);
+  endPending(pending);
 });
 
 function serve(fetch: (req: Request) => Response | Promise<Response>) {
-  const s = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch });
+  const s = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    fetch: (req) => untilStopped(pending, Promise.resolve(fetch(req)), "driver ended"),
+  });
   servers.push(s);
   return s.port;
 }

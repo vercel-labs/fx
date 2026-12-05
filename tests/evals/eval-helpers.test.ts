@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
+import { endPending, untilStopped } from "../e2e/fixtures/held-replies";
 import { runPaths } from "../e2e/mcp-rules-paths";
 import { startRemoteSetupFixture } from "../e2e/remote-setup-fixture";
 import { Profile } from "../e2e/shell-sessions";
@@ -103,6 +104,9 @@ describe("eval helpers", () => {
     "stops fx when the eval budget runs out and removes its home",
     async () => {
       let modelRequests = 0;
+      // Model requests are never answered; the stop below also ends the
+      // replies the gateway still holds.
+      const pending = new Set<() => void>();
       const gateway = Bun.serve({
         port: 0,
         idleTimeout: 0,
@@ -118,7 +122,7 @@ describe("eval helpers", () => {
           }
           if (req.method === "POST") {
             modelRequests += 1;
-            return new Promise<Response>(() => {});
+            return untilStopped(pending, new Promise<Response>(() => {}), "test ended");
           }
           return new Response("not found", { status: 404 });
         },
@@ -164,6 +168,7 @@ describe("eval helpers", () => {
           }
         }
         gateway.stop(true);
+        endPending(pending);
       }
     },
     15_000,

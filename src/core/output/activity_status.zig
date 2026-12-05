@@ -111,6 +111,9 @@ test "compaction feedback distinguishes authentication and capacity from other s
 test "a compaction stopped by a PreCompact hook has no label, and a plain no-op keeps its own" {
     try std.testing.expectEqualStrings("", compactionFeedbackLabel(.{ .outcome = .no_op, .stopped_by_hook = true }));
     try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(.{ .outcome = .no_op }));
+    // The compactor found no turns to compact (`compactor.compact`), the same
+    // as a compaction that chose none.
+    try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(compaction_activity.failure(error.NothingToCompact, .summary, false)));
 }
 
 const ActivityPart = struct {

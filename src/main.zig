@@ -117,6 +117,7 @@ const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
+const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
@@ -747,6 +748,8 @@ const App = struct {
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     mcp: app_mcp_runtime.State = .{},
+    /// What the last `/trust` listed, for `/trust yes` (app_folder_trust_runtime.zig).
+    folder_trust: app_folder_trust_runtime.State = .{},
     /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
     hook_job: app_hook_job_runtime.State = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
@@ -774,10 +777,6 @@ const App = struct {
     fast_mode: bool = false,
     auto_upgrade_enabled: bool = true,
     rex_resume_rule_enabled: bool = true,
-    /// Resolved review-model override for automatic permission review
-    /// (`review_model` setting or FX_REVIEW_MODEL). Owned; empty keeps the
-    /// reviewer's compiled default.
-    review_model: []u8 = &.{},
 
     statusline_context: bool = false,
     statusline_session: bool = false,
@@ -1276,6 +1275,7 @@ const App = struct {
         }
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
+        self.folder_trust.deinit();
         if (comptime !build_options.libfx) command_auth.shutdown();
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1375,6 +1375,7 @@ const App = struct {
         main_agent.diff_entries.deinit(std.heap.c_allocator);
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
+        self.folder_trust.deinit();
         self.mcp.deinit();
         if (comptime !build_options.libfx) {
             self.mods.deinit();
@@ -1399,7 +1400,6 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
-        if (self.review_model.len > 0) self.alloc.free(self.review_model);
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
@@ -3825,6 +3825,7 @@ const App = struct {
         if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
+        try app_commands.Handlers(App).collectFolderTrustFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -15155,19 +15156,10 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    const hook_engine = @import("hooks/hooks.zig");
     {
-        var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = home });
-        defer parsed.deinit(alloc);
-        var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[0].command, home, home);
-        defer named.deinit(alloc);
-        const digest = try hooks_host.trust.digest(alloc, &parsed.hooks[0], home, named.files);
-        var store = hooks_host.trust.Store{};
-        defer store.deinit(alloc);
-        try store.add(alloc, digest, "wait card gate test hook");
-        const trust_file = try hooks_host.trust.path(alloc, home);
-        defer alloc.free(trust_file);
-        try hooks_host.trust.save(alloc, trust_file, &store);
+        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
+        defer listed.deinit();
+        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
     }
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -15360,20 +15352,9 @@ const HookHeldFixture = struct {
         defer alloc.free(hooks_path);
         try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        const hook_engine = @import("hooks/hooks.zig");
-        var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = self.home });
-        defer parsed.deinit(alloc);
-        var store = hooks_host.trust.Store{};
-        defer store.deinit(alloc);
-        for (0..parsed.hooks.len) |index| {
-            var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[index].command, self.home, self.home);
-            defer named.deinit(alloc);
-            const digest = try hooks_host.trust.digest(alloc, &parsed.hooks[index], self.home, named.files);
-            try store.add(alloc, digest, "hook-held pick test hook");
-        }
-        const trust_file = try hooks_host.trust.path(alloc, self.home);
-        defer alloc.free(trust_file);
-        try hooks_host.trust.save(alloc, trust_file, &store);
+        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
+        defer listed.deinit();
+        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
     }
 
     /// Submits a pick of `openai/gpt-5-mini` at high effort in the model

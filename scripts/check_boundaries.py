@@ -83,7 +83,8 @@ class Scan:
     one of `patterns`, and none declares a container-level variable, mutable
     global state, when `globals` is set: above each file's first top-level
     test when `until_test` is set, and in its code only, outside comments and
-    strings, when `code_only` is set."""
+    strings, when `code_only` is set. The files and folders `allowed`, each
+    of which must be in the tree, may hold them."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
@@ -91,6 +92,7 @@ class Scan:
     until_test: bool = True
     code_only: bool = True
     globals: bool = False
+    allowed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,40 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+    ),
+    "request-door": (
+        Scan(
+            "src",
+            (
+                # std.http.Client.request, which takes a method and a URI:
+                # a literal method, or any method with the URI next, and
+                # std.http.Client.fetch, which opens through it.
+                r"\.request\(\s*\.[A-Z]+\s*,",
+                r"\.request\(\s*[^,()]+,\s*[^,]*\b(?:uri|Uri)\b",
+                r"\.fetch\(\.\{",
+                # A raw connect(2) or a DNS lookup of fx's own.
+                r"(?:posix|system|std\.c)\.connect\(",
+                r"HostName\.lookup\(",
+                r"getaddrinfo\(",
+            ),
+            "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
+            "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
+            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests there, not with std.http.Client or a raw socket:",
+            allowed=(
+                "src/core/shared/net_proxy.zig",
+                "src/core/shared/ipv6_loopback.zig",
+                # fx's connect for the process std.Io, which std.http's
+                # connects reach only under net_proxy.open.
+                "src/core/shared/net_connect.zig",
+                # web_fetch's pinned client, which holds before each lookup
+                # and each connect.
+                "src/tools/web/http_fetch.zig",
+                # The MCP engine imports only std. Its host hands in how a
+                # request opens, and fx's hands in net_proxy.open; this is
+                # the default for the engine's own lab.
+                "src/mcp/host.zig",
+            ),
+        ),
     ),
     "toolbox": (
         NameFrontDoor(
@@ -431,6 +467,9 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
     sources = tree.sources(rule.sources)
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources, code=rule.code_only)
     for source in sources:
         facts = tree.facts_of(source, code=rule.code_only)

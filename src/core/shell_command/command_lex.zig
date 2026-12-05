@@ -126,6 +126,36 @@ pub fn followsPatternOperator(input: []const u8, i: usize) bool {
     return i > 0 and std.mem.findScalar(u8, ksh_pattern_operators, input[i - 1]) != null and !escapedAt(input, i - 1);
 }
 
+/// Whether a `(` follows a word with no space, as a zsh glob qualifier or
+/// a ksh pattern does, and is no function's empty `()`, which may hold
+/// blanks and line continuations, as in `f( )`. After a ksh pattern's
+/// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
+/// `( )` and `()` as a pattern too. The words before the `(` end at
+/// `before`, and `after` is the byte after it.
+pub fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
+    if (before == 0) return false;
+    if (std.mem.findScalar(u8, word_delimiters, command[before - 1]) != null) return false;
+    if (followsPatternOperator(command, before)) return true;
+    var next = after;
+    while (true) {
+        var at = skipLineContinuations(command, next);
+        while (at < command.len and (command[at] == ' ' or command[at] == '\t')) at += 1;
+        if (at == next) break;
+        next = at;
+    }
+    return next < command.len and command[next] != ')';
+}
+
+/// Whether the `(` at `open` opens a ksh pattern or a zsh glob qualifier,
+/// as in `@(a|b)`, `*( )`, `test(N)`, or `'a'(N)`, whose `)` the word goes
+/// on after, so a `#` in it or right after it starts no comment. A line
+/// continuation may come before the `(`. An array's `(`, as in `a=(`, and
+/// a function's empty `()` open none.
+pub fn opensPatternAt(command: []const u8, open: usize) bool {
+    const before = endBeforeContinuations(command, open);
+    return !opensArrayAt(command, before) and qualifiesWordAt(command, before, open + 1);
+}
+
 /// Whether the `|` or `&` at `i` joins the `>` before it, past line
 /// continuations, into `>|` or `>&`. An escaped `\>` is a plain byte, so
 /// the `|` after it is a pipe and the `&` a background job.
@@ -444,10 +474,17 @@ pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
     start = endBeforeContinuations(command, start - 1);
     if (start > 0 and command[start - 1] == '+') start = endBeforeContinuations(command, start - 1);
     const name_end = start;
+    // The name's first byte, which may be no digit: bash and zsh read
+    // `1a=(x)` as no assignment.
+    var first = start;
     while (start > 0 and (std.ascii.isAlphanumeric(command[start - 1]) or command[start - 1] == '_')) {
+        first = start - 1;
         start = endBeforeContinuations(command, start - 1);
     }
-    return start < name_end and (start == 0 or std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null);
+    if (start == name_end or std.ascii.isDigit(command[first])) return false;
+    // A blank or an operator that a `\` quotes is part of the word, as in
+    // `x\ a=(`, so the name starts no word there.
+    return start == 0 or (std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null and !escapedAt(command, start - 1));
 }
 
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
@@ -692,6 +729,32 @@ test "a ksh pattern's operator that a \\ quotes is a plain byte" {
     }) |case| {
         std.testing.expectEqual(case.operator, followsPatternOperator(case.before, case.before.len)) catch |err| {
             std.debug.print("before: {s}\n", .{case.before});
+            return err;
+        };
+    }
+}
+
+test "a ( right after a word opens a pattern, but an array's or a function's empty () opens none" {
+    for ([_]struct { command: []const u8, pattern: bool }{
+        .{ .command = "echo @(a|b)", .pattern = true },
+        .{ .command = "echo test(N)", .pattern = true },
+        .{ .command = "echo 'a'(N)", .pattern = true },
+        .{ .command = "echo @( )", .pattern = true },
+        .{ .command = "echo *()", .pattern = true },
+        .{ .command = "echo @\\\n(a|b)", .pattern = true },
+        .{ .command = "f()", .pattern = false },
+        .{ .command = "f( )", .pattern = false },
+        .{ .command = "f\\@()", .pattern = false },
+        .{ .command = "a=(1 2)", .pattern = false },
+        .{ .command = "a+=(1)", .pattern = false },
+        .{ .command = "a\\\n=(1)", .pattern = false },
+        .{ .command = "(cd x)", .pattern = false },
+        .{ .command = "echo x;(cd x)", .pattern = false },
+        .{ .command = "echo x (cd x)", .pattern = false },
+    }) |case| {
+        const open = std.mem.findScalar(u8, case.command, '(').?;
+        std.testing.expectEqual(case.pattern, opensPatternAt(case.command, open)) catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
             return err;
         };
     }
@@ -949,6 +1012,18 @@ test "an array's ( follows its name and = past line continuations" {
         .{ .before = "+=", .array = false },
         .{ .before = "\\\n=", .array = false },
         .{ .before = "a", .array = false },
+        // A name starts with no digit, and a `\` before a blank or an
+        // operator makes it part of the word before, so none of these
+        // assigns: bash and zsh read `x\ a=(1)` as one word.
+        .{ .before = "1a=", .array = false },
+        .{ .before = "x 9_=", .array = false },
+        .{ .before = "x\\ a=", .array = false },
+        .{ .before = "x\\;a=", .array = false },
+        .{ .before = "x\\(a+=", .array = false },
+        // A `\` that another `\` quotes leaves the blank a blank.
+        .{ .before = "x\\\\ a=", .array = true },
+        .{ .before = "_a=", .array = true },
+        .{ .before = "a1_=", .array = true },
     }) |case| {
         std.testing.expectEqual(case.array, opensArrayAt(case.before, case.before.len)) catch |err| {
             std.debug.print("before: {s}\n", .{case.before});

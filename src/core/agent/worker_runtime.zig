@@ -25,6 +25,7 @@ const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const StartupState = @import("../config/startup_state.zig").StartupState;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
@@ -51,6 +52,12 @@ pub const ActiveTurnSelection = struct {
     }
 };
 
+/// The settings a turn runs with, one value for every host. Each field is
+/// the `StartupState` field of the same name (`fromStartup`), so a new turn
+/// setting needs no host edit; `outside_turn_settings` names the startup
+/// fields that are not turn settings. A copy borrows its lists, except one
+/// from `clone` or `forChild`, which owns them until `deinit`;
+/// `WorkerRuntime.agent_turn_settings` is such a copy.
 pub const AgentTurnSettings = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
     auto_compact_percent: u8 = compactor.default_percent,
@@ -58,14 +65,161 @@ pub const AgentTurnSettings = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Gateway provider routing for turns built from these settings. When set
-    /// on WorkerRuntime.agent_turn_settings the slice is owned by the worker
-    /// and released in WorkerRuntime.deinit; every other copy borrows it. A
-    /// worker takes another run's settings only through
-    /// `WorkerRuntime.inheritTurnSettings`, which copies the slice.
+    /// Gateway provider slugs in preference order; empty leaves routing to
+    /// the gateway.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
+    /// The automatic permission reviewer's model; empty keeps its default.
+    review_model: []const u8 = "",
+
+    /// The turn settings startup resolved, borrowing `startup`'s lists.
+    pub fn fromStartup(startup: *const StartupState) AgentTurnSettings {
+        var settings: AgentTurnSettings = .{};
+        inline for (@typeInfo(AgentTurnSettings).@"struct".field_names) |name| {
+            @field(settings, name) = @field(startup, name);
+        }
+        return settings;
+    }
+
+    /// A copy that owns its lists; the caller frees it with `deinit`.
+    pub fn clone(self: AgentTurnSettings, alloc: std.mem.Allocator) std.mem.Allocator.Error!AgentTurnSettings {
+        var owned = self;
+        owned.provider_order = &.{};
+        owned.review_model = "";
+        errdefer owned.deinit(alloc);
+        if (self.provider_order.len > 0) {
+            const slugs = try alloc.alloc([]const u8, self.provider_order.len);
+            @memset(slugs, "");
+            owned.provider_order = slugs;
+            for (self.provider_order, slugs) |slug, *slot| slot.* = try alloc.dupe(u8, slug);
+        }
+        if (self.review_model.len > 0) owned.review_model = try alloc.dupe(u8, self.review_model);
+        return owned;
+    }
+
+    /// Frees the lists of a copy from `clone` or `forChild`.
+    pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
+        for (self.provider_order) |slug| if (slug.len > 0) alloc.free(slug);
+        if (self.provider_order.len > 0) alloc.free(self.provider_order);
+        if (self.review_model.len > 0) alloc.free(self.review_model);
+        self.provider_order = &.{};
+        self.review_model = "";
+    }
+
+    /// What a child run brings of its own to its parent's settings.
+    pub const Child = struct {
+        /// The effort its admission chose.
+        effort: types.ReasoningEffort,
+        /// Its own fast mode, not its parent's.
+        fast_mode: bool,
+        /// Whether its admission allows ultrafast; it runs ultrafast only
+        /// when its parent does too.
+        ultrafast_allowed: bool,
+    };
+
+    /// A child run's settings: its parent's, with what `child` brings. The
+    /// copy owns its lists, so the child frees only its own (FXC-3129); the
+    /// caller frees it with `deinit`.
+    pub fn forChild(alloc: std.mem.Allocator, parent: AgentTurnSettings, child: Child) std.mem.Allocator.Error!AgentTurnSettings {
+        var settings = try parent.clone(alloc);
+        settings.effort = child.effort;
+        settings.fast_mode = child.fast_mode;
+        settings.ultrafast_mode = parent.ultrafast_mode and child.ultrafast_allowed;
+        return settings;
+    }
 };
+
+/// A `StartupState` field that is not a turn setting, and why.
+pub const OutsideSetting = struct {
+    field: []const u8,
+    reason: []const u8,
+};
+
+/// Every `StartupState` field that `AgentTurnSettings` does not carry. A new
+/// startup field is a turn setting (a field of `AgentTurnSettings`) or is
+/// listed here with its reason; the build fails until it is one of them.
+pub const outside_turn_settings = [_]OutsideSetting{
+    .{ .field = "workspace_root", .reason = "where the session works; the host's tool context and Config carry it" },
+    .{ .field = "workspace_access", .reason = "the folders the session may reach; the host's tool context carries them" },
+    .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
+    .{ .field = "deferred_credential", .reason = "sign-in the terminal resolves after its first frame" },
+    .{ .field = "credential_load_failure", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "auth_mode", .reason = "how the host signs in" },
+    .{ .field = "credential_source_preference", .reason = "which sign-in the host prefers" },
+    .{ .field = "credential_onboarding_skipped", .reason = "sign-in onboarding state" },
+    .{ .field = "stored_key_status", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "fx_login_status", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "configured_providers", .reason = "the custom connection registry the host's provider set holds" },
+    .{ .field = "model_requests_blocked", .reason = "a startup check result, not a setting" },
+    .{ .field = "provider", .reason = "the session's selection; the job carries it" },
+    .{ .field = "selected_model", .reason = "the session's selection; the job carries it" },
+    .{ .field = "configured_model", .reason = "the saved model preference behind the selection" },
+    .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
+    .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
+    .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
+    .{ .field = "permission_rules", .reason = "the session's permissions; admission carries them" },
+    .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "tool_placement", .reason = "which tools the host offers; its tool projection reads it" },
+    .{ .field = "context_enabled", .reason = "whether the host gathers project context, a host service" },
+    .{ .field = "configured_ultrafast_mode", .reason = "where ultrafast came from, for saving preferences; `ultrafast_mode` is the resolved value" },
+    .{ .field = "ultrafast_process_override", .reason = "where ultrafast came from, for saving preferences; `ultrafast_mode` is the resolved value" },
+    .{ .field = "ultrafast_mode_source", .reason = "where ultrafast came from, for saving preferences" },
+    .{ .field = "fast_mode_model_bound", .reason = "the terminal's fast indicator only; no request reads it" },
+    .{ .field = "fast_mode_source", .reason = "where fast mode came from, for saving preferences" },
+    .{ .field = "slash_menu_categories", .reason = "a terminal preference" },
+    .{ .field = "collapse_tool_calls", .reason = "a terminal preference" },
+    .{ .field = "auto_upgrade", .reason = "an update preference" },
+    .{ .field = "rex_resume_rule", .reason = "a terminal preference" },
+    .{ .field = "update_channel", .reason = "an update preference" },
+    .{ .field = "prompt_history_enabled", .reason = "a terminal preference" },
+    .{ .field = "prompt_history_store_allowed", .reason = "a terminal preference" },
+    .{ .field = "config_diagnostics", .reason = "a settings load report" },
+    .{ .field = "statusline_context", .reason = "a terminal preference" },
+    .{ .field = "statusline_session", .reason = "a terminal preference" },
+    .{ .field = "statusline_workspace", .reason = "a terminal preference" },
+    .{ .field = "session_title_generation", .reason = "a host service that titles a session" },
+    .{ .field = "cache_warming", .reason = "a host service between turns" },
+    .{ .field = "rex_session_rename", .reason = "a terminal preference" },
+    .{ .field = "message_background", .reason = "a terminal preference" },
+    .{ .field = "notification_turn_end", .reason = "a terminal preference" },
+    .{ .field = "workspace_capture", .reason = "a host service around each turn" },
+    .{ .field = "sandbox_execution", .reason = "a host service: the sandbox policy the host loads" },
+    .{ .field = "monitor", .reason = "a host service: whether the host offers the monitor tool" },
+    .{ .field = "sandbox_team", .reason = "read only by the terminal's sandbox setup command" },
+    .{ .field = "sandbox_project", .reason = "read only by the terminal's sandbox setup command" },
+    .{ .field = "notification_attention_required", .reason = "a terminal preference" },
+    .{ .field = "notification_max", .reason = "a terminal preference" },
+    .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
+    .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
+    .{ .field = "theme", .reason = "a terminal preference" },
+    .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
+    .{ .field = "theme_source", .reason = "a terminal preference" },
+    .{ .field = "theme_notice", .reason = "a terminal notice" },
+};
+
+/// The first field of `Startup` that is neither a field of `AgentTurnSettings`
+/// nor listed in `outside`, or the first entry of `outside` that names no
+/// field of `Startup` or one `AgentTurnSettings` carries; null when every
+/// field has exactly one place.
+fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?[]const u8 {
+    for (@typeInfo(Startup).@"struct".field_names) |name| {
+        if (@hasField(AgentTurnSettings, name)) continue;
+        for (outside) |entry| {
+            if (std.mem.eql(u8, entry.field, name)) break;
+        } else return name;
+    }
+    for (outside) |entry| {
+        if (!@hasField(Startup, entry.field) or @hasField(AgentTurnSettings, entry.field)) return entry.field;
+    }
+    return null;
+}
+
+comptime {
+    @setEvalBranchQuota(200_000);
+    if (misclassifiedSetting(StartupState, &outside_turn_settings)) |name| @compileError("StartupState." ++ name ++
+        " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason (src/core/agent/worker_runtime.zig)");
+}
 
 pub const SkillBinding = struct {
     name: []u8,
@@ -1007,55 +1161,23 @@ pub const WorkerRuntime = struct {
         for (self.worker_events.items) |event| freeWorkerEvent(alloc, event);
         self.worker_events.deinit(alloc);
 
-        if (self.agent_turn_settings.provider_order.len > 0) {
-            for (self.agent_turn_settings.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.agent_turn_settings.provider_order);
-            self.agent_turn_settings.provider_order = &.{};
-        }
+        self.agent_turn_settings.deinit(alloc);
     }
 
-    /// Copies a gateway provider routing list into worker ownership for
-    /// subsequent turns. `alloc` must match the allocator later passed to
-    /// deinit (hosts use the C allocator for worker-owned memory). Copied
-    /// turn settings borrow the worker-owned list.
-    pub fn setProviderRouting(self: *WorkerRuntime, alloc: std.mem.Allocator, order: []const []const u8, strict: bool) !void {
-        var owned: []const []const u8 = &.{};
-        if (order.len > 0) {
-            const slugs = try alloc.alloc([]const u8, order.len);
-            var filled: usize = 0;
-            errdefer {
-                for (slugs[0..filled]) |slug| alloc.free(@constCast(slug));
-                alloc.free(slugs);
-            }
-            for (order, 0..) |slug, index| {
-                slugs[index] = try alloc.dupe(u8, slug);
-                filled += 1;
-            }
-            owned = slugs;
-        }
-        if (self.agent_turn_settings.provider_order.len > 0) {
-            for (self.agent_turn_settings.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.agent_turn_settings.provider_order);
-        }
-        self.agent_turn_settings.provider_order = owned;
-        self.agent_turn_settings.provider_strict = strict;
+    /// Gives this worker's later turns `settings`, a copy from
+    /// `AgentTurnSettings.clone` or `forChild` that the worker now owns and
+    /// frees in `deinit` with `alloc` (hosts use the C allocator for
+    /// worker-owned memory). Queued prompts borrow its lists in place of the
+    /// old ones, which it frees. Call it while the worker runs no turn: an
+    /// active turn's settings borrow the old lists.
+    pub fn adoptTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, settings: AgentTurnSettings) void {
+        self.agent_turn_settings.deinit(alloc);
+        self.agent_turn_settings = settings;
         for (self.queued_prompts.items) |*prompt| {
-            prompt.agent_settings.provider_order = owned;
-            prompt.agent_settings.provider_strict = strict;
+            prompt.agent_settings.provider_order = settings.provider_order;
+            prompt.agent_settings.provider_strict = settings.provider_strict;
+            prompt.agent_settings.review_model = settings.review_model;
         }
-    }
-
-    /// Gives this worker's turns `settings`, taken from another run: main's
-    /// for a child run, the instance seed's for a launched instance. Each run
-    /// owns the settings lists it frees, so the worker keeps its own copy of
-    /// the provider list, and `settings` stays the caller's. `alloc` must
-    /// match the allocator later passed to deinit. When the copy fails, the
-    /// worker's settings are unchanged.
-    pub fn inheritTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, settings: AgentTurnSettings) !void {
-        try self.setProviderRouting(alloc, settings.provider_order, settings.provider_strict);
-        var own = settings;
-        own.provider_order = self.agent_turn_settings.provider_order;
-        self.agent_turn_settings = own;
     }
 
     pub fn requestStop(self: *WorkerRuntime) void {
@@ -6350,7 +6472,7 @@ fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []con
 
 /// Asks `phase` for `runtime`'s agent, as Ctrl+G does for each agent the app
 /// lists (`AgentsAppRuntime.requestYields`).
-pub fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
     runtime.restart_phase = phase;
     phase.ask();
     runtime.noteRestartAsked();
@@ -6358,7 +6480,7 @@ pub fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
 
 /// Takes back `askRestartForTest`, as a second Ctrl+G does
 /// (`AgentsAppRuntime.cancelYields`).
-pub fn cancelRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+fn cancelRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
     if (phase.takeBack()) runtime.noteRestartCancelled();
 }
 
@@ -9454,60 +9576,117 @@ test "taken prompt keeps original fast mode and effort after later sync" {
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), runtime.agent_turn_settings.effort);
 }
 
-test "inheritTurnSettings gives the worker its own provider list, so freeing it leaves the source's intact" {
+test "forChild gives a child its own lists and its own effort, fast mode and ultrafast, so freeing it leaves the parent's intact" {
     const alloc = std.testing.allocator;
-    var main = WorkerRuntime{};
-    defer main.deinit(alloc);
-    try main.setProviderRouting(alloc, &.{ "openai", "anthropic" }, true);
-    main.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
-    main.agent_turn_settings.max_tool_result_bytes = 4096;
-
-    var child = WorkerRuntime{};
-    {
-        errdefer child.deinit(alloc);
-        try child.inheritTurnSettings(alloc, main.agent_turn_settings);
-        const own = child.agent_turn_settings;
-        const source = main.agent_turn_settings;
-        try std.testing.expect(own.provider_order.ptr != source.provider_order.ptr);
-        try std.testing.expectEqual(@as(usize, 2), own.provider_order.len);
-        for (own.provider_order, source.provider_order) |slug, source_slug| {
-            try std.testing.expect(slug.ptr != source_slug.ptr);
-            try std.testing.expectEqualStrings(source_slug, slug);
-        }
-        try std.testing.expect(own.provider_strict);
-        try std.testing.expectEqual(@as(usize, 4096), own.max_tool_result_bytes);
-        try std.testing.expectEqual(types.ReasoningEffort.literal("high"), own.effort);
-    }
-    child.deinit(alloc);
-
-    // Main still reads its list and frees it at its own deinit; a list the
-    // child freed reads as garbage here, and the testing allocator reports
-    // the second free.
-    try std.testing.expectEqual(@as(usize, 2), main.agent_turn_settings.provider_order.len);
-    try std.testing.expectEqualStrings("openai", main.agent_turn_settings.provider_order[0]);
-    try std.testing.expectEqualStrings("anthropic", main.agent_turn_settings.provider_order[1]);
-}
-
-test "inheritTurnSettings leaves the worker's settings unchanged when its copy fails" {
-    // The slug array, then each slug: index 0 and 1 hold the worker's own
-    // list, and the inherited copy fails at its first slug.
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 3 });
-    const alloc = failing.allocator();
-    var worker = WorkerRuntime{};
-    defer worker.deinit(alloc);
-    try worker.setProviderRouting(alloc, &.{"own"}, false);
-    worker.agent_turn_settings.effort = types.ReasoningEffort.literal("low");
-
-    const from: AgentTurnSettings = .{
+    var parent = try (AgentTurnSettings{
+        .max_tool_result_bytes = 4096,
+        .fast_mode = true,
+        .ultrafast_mode = true,
         .effort = types.ReasoningEffort.literal("high"),
         .provider_order = &.{ "openai", "anthropic" },
         .provider_strict = true,
+        .review_model = "openai/test-review-model",
+    }).clone(alloc);
+    defer parent.deinit(alloc);
+
+    var child = try AgentTurnSettings.forChild(alloc, parent, .{
+        .effort = types.ReasoningEffort.literal("low"),
+        .fast_mode = false,
+        .ultrafast_allowed = false,
+    });
+    try std.testing.expect(child.provider_order.ptr != parent.provider_order.ptr);
+    for (child.provider_order, parent.provider_order) |slug, parent_slug| {
+        try std.testing.expect(slug.ptr != parent_slug.ptr);
+        try std.testing.expectEqualStrings(parent_slug, slug);
+    }
+    try std.testing.expect(child.review_model.ptr != parent.review_model.ptr);
+    try std.testing.expectEqualStrings("openai/test-review-model", child.review_model);
+    try std.testing.expect(child.provider_strict);
+    try std.testing.expectEqual(@as(usize, 4096), child.max_tool_result_bytes);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), child.effort);
+    try std.testing.expect(!child.fast_mode);
+    try std.testing.expect(!child.ultrafast_mode);
+    child.deinit(alloc);
+
+    // A list the child freed would read as garbage here, and the testing
+    // allocator would report the parent's later free as a second one.
+    try std.testing.expectEqualStrings("openai", parent.provider_order[0]);
+    try std.testing.expectEqualStrings("anthropic", parent.provider_order[1]);
+    try std.testing.expectEqualStrings("openai/test-review-model", parent.review_model);
+
+    var allowed = try AgentTurnSettings.forChild(alloc, parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
+    defer allowed.deinit(alloc);
+    try std.testing.expect(allowed.ultrafast_mode and allowed.fast_mode);
+}
+
+test "a clone that runs out of memory frees what it copied" {
+    const Clone = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const from: AgentTurnSettings = .{ .provider_order = &.{ "openai", "anthropic" }, .review_model = "openai/test-review-model" };
+            var copy = try from.clone(alloc);
+            copy.deinit(alloc);
+        }
     };
-    try std.testing.expectError(error.OutOfMemory, worker.inheritTurnSettings(alloc, from));
-    try std.testing.expectEqual(@as(usize, 1), worker.agent_turn_settings.provider_order.len);
-    try std.testing.expectEqualStrings("own", worker.agent_turn_settings.provider_order[0]);
-    try std.testing.expect(!worker.agent_turn_settings.provider_strict);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), worker.agent_turn_settings.effort);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Clone.run, .{});
+}
+
+test "fromStartup takes each turn setting from the startup field of the same name" {
+    var order = [_][]const u8{ "azure", "anthropic" };
+    var review_model = "openai/test-review-model".*;
+    const startup: StartupState = .{
+        .agent_step_limit = 7,
+        .max_tool_result_bytes = 4096,
+        .auto_compact_percent = 60,
+        .first_call_tool_choice = .none,
+        .fast_mode = true,
+        .ultrafast_mode = true,
+        .effort = types.ReasoningEffort.literal("high"),
+        .provider_order = &order,
+        .provider_strict = true,
+        .review_model = &review_model,
+    };
+    const settings = AgentTurnSettings.fromStartup(&startup);
+    try std.testing.expectEqual(@as(usize, 4096), settings.max_tool_result_bytes);
+    try std.testing.expectEqual(@as(u8, 60), settings.auto_compact_percent);
+    try std.testing.expectEqual(types.ToolChoice.none, settings.first_call_tool_choice);
+    try std.testing.expect(settings.fast_mode and settings.ultrafast_mode and settings.provider_strict);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), settings.effort);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), settings.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", settings.review_model);
+}
+
+test "the turn settings guard names a startup field with no place, and a stale or doubled entry" {
+    const outside = [_]OutsideSetting{.{ .field = "theme", .reason = "a terminal preference" }};
+    const Classified = struct { fast_mode: bool, theme: u8 };
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime misclassifiedSetting(Classified, &outside));
+    // A new startup field that is neither a turn setting nor listed.
+    const NewField = struct { fast_mode: bool, theme: u8, new_setting: u8 };
+    try std.testing.expectEqualStrings("new_setting", comptime misclassifiedSetting(NewField, &outside).?);
+    // An entry for a field that startup no longer has.
+    const Removed = struct { fast_mode: bool };
+    try std.testing.expectEqualStrings("theme", comptime misclassifiedSetting(Removed, &outside).?);
+    // An entry for a field the turn settings carry.
+    const doubled = [_]OutsideSetting{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "fast_mode", .reason = "doubled" } };
+    try std.testing.expectEqualStrings("fast_mode", comptime misclassifiedSetting(Classified, &doubled).?);
+}
+
+test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {
+    const alloc = std.testing.allocator;
+    var worker = WorkerRuntime{};
+    defer worker.deinit(alloc);
+    worker.adoptTurnSettings(alloc, try (AgentTurnSettings{ .provider_order = &.{"old"}, .review_model = "old/model" }).clone(alloc));
+    var queued: QueuedPrompt = .{ .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} };
+    queued.agent_settings = worker.agent_turn_settings;
+    try worker.queued_prompts.append(alloc, queued);
+    // The prompt borrows everything it names; the worker frees only the list.
+    defer worker.queued_prompts.clearRetainingCapacity();
+
+    worker.adoptTurnSettings(alloc, try (AgentTurnSettings{ .provider_order = &.{ "new", "next" }, .provider_strict = true, .review_model = "new/model" }).clone(alloc));
+    const prompt = worker.queued_prompts.items[0].agent_settings;
+    try std.testing.expect(prompt.provider_order.ptr == worker.agent_turn_settings.provider_order.ptr);
+    try std.testing.expectEqualStrings("next", prompt.provider_order[1]);
+    try std.testing.expect(prompt.provider_strict);
+    try std.testing.expectEqualStrings("new/model", prompt.review_model);
 }
 
 test "effectiveAgentTurnSettings prefers active turn settings until cleared" {

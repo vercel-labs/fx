@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
@@ -31,18 +32,28 @@ function makeRoot(): Root {
   return { root, home, workspace, bin };
 }
 
-/** A gateway that serves the models list, with `answer` deciding each reply. */
-function gateway(answer: (req: Request) => Response | Promise<Response>) {
+/** A server whose stop at the end of the test also ends each reply still held. */
+function serveUntilTestEnds(fetch: (req: Request) => Response | Promise<Response>) {
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
-    fetch(req) {
-      if (new URL(req.url).pathname !== "/coding-agent/v1/models") return new Response("not found", { status: 404 });
-      return answer(req);
-    },
+    fetch: (req) => untilStopped(pending, Promise.resolve(fetch(req)), "test ended"),
   });
-  cleanups.push(() => server.stop(true));
+  cleanups.push(() => {
+    server.stop(true);
+    endPending(pending);
+  });
+  return server;
+}
+
+/** A gateway that serves the models list, with `answer` deciding each reply. */
+function gateway(answer: (req: Request) => Response | Promise<Response>) {
+  const server = serveUntilTestEnds((req) => {
+    if (new URL(req.url).pathname !== "/coding-agent/v1/models") return new Response("not found", { status: 404 });
+    return answer(req);
+  });
   const base = `http://127.0.0.1:${server.port}`;
   return { FX_GATEWAY_BASE_URL: base, FX_TEST_GATEWAY_MODELS_URL: `${base}/coding-agent/v1/models` };
 }
@@ -489,8 +500,7 @@ describe("fx doctor local checks", () => {
 describe("fx doctor MCP", () => {
   test("each server gets its own line, a hanging one fails in time, and an unapproved one never starts", async () => {
     const r = makeRoot();
-    const hang = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
-    cleanups.push(() => hang.stop(true));
+    const hang = serveUntilTestEnds(() => new Promise<Response>(() => {}));
     const marker = join(r.root, "project-server-started");
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
       mcp: {
@@ -631,8 +641,7 @@ describe("fx doctor MCP", () => {
 
   test.skipIf(!tmuxAvailable())("on a terminal, doctor says on stderr which checks it waits for, erases that before its report, and says nothing with --json", async () => {
     const r = makeRoot();
-    const hang = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
-    cleanups.push(() => hang.stop(true));
+    const hang = serveUntilTestEnds(() => new Promise<Response>(() => {}));
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { slow: { type: "http", url: `http://127.0.0.1:${hang.port}/mcp` } } }));
     // At 30 columns the notice is longer than a row, so doctor cuts it to
     // one row, and erasing it leaves no fragment.

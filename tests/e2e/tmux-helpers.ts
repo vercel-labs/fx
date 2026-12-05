@@ -17,6 +17,7 @@ import {
   FX_BIN,
   REPO_ROOT,
 } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 
 // A pane inherits the tmux server's environment, which a developer's shell
 // may have filled, so a test's tmux launch drops the same names as every
@@ -29,11 +30,11 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 const COMPOSER_LINE = /^[ \t]*(?:┃|❯|>)(?:[ \t]|$)/;
-const MIRRORED_ENV_KEYS = [
+/// Names a pane takes from this process when the test does not set them.
+/// A name on `DEFAULT_UNSET_ENV_KEYS` never belongs here.
+export const MIRRORED_ENV_KEYS = [
   "FX_GATEWAY_BASE_URL",
   "FX_GATEWAY_CHAT_URL",
-  "FX_MAX_AGENT_STEPS",
-  "FX_MODEL",
 ] as const;
 
 export function canonicalSubagentIdForStore(childId: string): string {
@@ -611,87 +612,92 @@ function serveFakeGateway(
   // connection share its port, so the distinct ports count the connections
   // that carried completions.
   const completionPorts = new Set<number>();
+  // The replies still out, each with a way to end it. `stop()` ends them, so a
+  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // A reply leaves the set as soon as it settles, so finished replies are not kept.
+  const pending = new Set<() => void>();
+  const handle = async (req: Request): Promise<Response> => {
+    if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+      modelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      const models = typeof options.models === "function"
+        ? await options.models(req)
+        : options.models;
+      if (models instanceof Response) return models;
+      return Response.json({
+        data: models ?? [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+        }],
+      });
+    }
+    if (req.method === "GET" && options.usage) {
+      const answer = await options.usage(new URL(req.url), req);
+      if (answer) return answer;
+    }
+    if (
+      req.method === "POST" &&
+      new URL(req.url).pathname === "/v4/ai/evaluation-model"
+    ) {
+      evaluationRequests.push({
+        body: await req.text(),
+        headers: new Headers(req.headers),
+      });
+      // Mirrors the real AI Gateway evaluation-model envelope: camelCase
+      // usage and confidence under providerMetadata.typesafe.
+      const evaluationResponse = options.evaluationResponse ??
+        Response.json({
+          answers: {
+            decision: {
+              type: "choice",
+              choice: "clear",
+              probabilities: { clear: 0.99, caution: 0.01 },
+            },
+          },
+          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+          usage: { inputTokens: 100, outputTokens: 10 },
+          warnings: [],
+          providerMetadata: {
+            typesafe: { confidence: { decision: 0.97 } },
+          },
+        });
+      return typeof evaluationResponse === "function"
+        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
+        : evaluationResponse;
+    }
+    if (req.method !== "POST") return new Response("not found", { status: 404 });
+    const body = await req.text();
+    const headers = new Headers(req.headers);
+    if (body.includes("\"permission_decision\"")) {
+      const confirmation = confirmations.replay(body);
+      if (confirmation) {
+        confirmationRequests.push({ body, headers });
+        return confirmation;
+      }
+      classifierRequests.push({ body, headers });
+      const next = classifierResponses.shift();
+      const response = next
+        ? typeof next === "function" ? await next(body) : next
+        : options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : fakeGatewayPermissionDecision("clear");
+      return confirmations.record(body, response);
+    }
+    if (body.includes(TITLE_GENERATION_MARKER)) {
+      titleRequests.push({ body, headers });
+      const next = titleResponses.shift();
+      if (next) return typeof next === "function" ? await next(body, headers) : next;
+      return fakeGatewayTitleDefault();
+    }
+    requests.push({ body, headers });
+    const port = server.requestIP(req)?.port;
+    if (port !== undefined) completionPorts.add(port);
+    return nextCompletion(body);
+  };
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
-    async fetch(req) {
-      if (new URL(req.url).pathname === "/coding-agent/v1/models") {
-        modelRequests.push({ headers: new Headers(req.headers), url: req.url });
-        const models = typeof options.models === "function"
-          ? await options.models(req)
-          : options.models;
-        if (models instanceof Response) return models;
-        return Response.json({
-          data: models ?? [{
-            id: FAKE_GATEWAY_MODEL,
-            type: "language",
-            tags: ["tool-use"],
-          }],
-        });
-      }
-      if (req.method === "GET" && options.usage) {
-        const answer = await options.usage(new URL(req.url), req);
-        if (answer) return answer;
-      }
-      if (
-        req.method === "POST" &&
-        new URL(req.url).pathname === "/v4/ai/evaluation-model"
-      ) {
-        evaluationRequests.push({
-          body: await req.text(),
-          headers: new Headers(req.headers),
-        });
-        // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-        // usage and confidence under providerMetadata.typesafe.
-        const evaluationResponse = options.evaluationResponse ??
-          Response.json({
-            answers: {
-              decision: {
-                type: "choice",
-                choice: "clear",
-                probabilities: { clear: 0.99, caution: 0.01 },
-              },
-            },
-            rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-            usage: { inputTokens: 100, outputTokens: 10 },
-            warnings: [],
-            providerMetadata: {
-              typesafe: { confidence: { decision: 0.97 } },
-            },
-          });
-        return typeof evaluationResponse === "function"
-          ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-          : evaluationResponse;
-      }
-      if (req.method !== "POST") return new Response("not found", { status: 404 });
-      const body = await req.text();
-      const headers = new Headers(req.headers);
-      if (body.includes("\"permission_decision\"")) {
-        const confirmation = confirmations.replay(body);
-        if (confirmation) {
-          confirmationRequests.push({ body, headers });
-          return confirmation;
-        }
-        classifierRequests.push({ body, headers });
-        const next = classifierResponses.shift();
-        const response = next
-          ? typeof next === "function" ? await next(body) : next
-          : options.classifierDecision === "caution"
-            ? fakeGatewayHeldDecision()(body)
-            : fakeGatewayPermissionDecision("clear");
-        return confirmations.record(body, response);
-      }
-      if (body.includes(TITLE_GENERATION_MARKER)) {
-        titleRequests.push({ body, headers });
-        const next = titleResponses.shift();
-        if (next) return typeof next === "function" ? await next(body, headers) : next;
-        return fakeGatewayTitleDefault();
-      }
-      requests.push({ body, headers });
-      const port = server.requestIP(req)?.port;
-      if (port !== undefined) completionPorts.add(port);
-      return nextCompletion(body);
-    },
+    fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped"),
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -709,8 +715,15 @@ function serveFakeGateway(
     completionConnectionCount() {
       return completionPorts.size;
     },
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
+    // `server.stop(true)` closes every connection at once, so fx sees a closed
+    // connection as before, and the replies ended here go nowhere.
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }

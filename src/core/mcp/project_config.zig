@@ -40,6 +40,9 @@ pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
     reject: []const u8,
     approve_all,
+    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
+    /// approved or rejected by itself, which keeps that choice.
+    revoke_all,
     reset,
 };
 
@@ -1189,7 +1192,7 @@ pub fn applyAction(
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all => {
+        .approve_all, .revoke_all => {
             try appendNamesExcept(alloc, &approved, current.approved, null);
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
@@ -1199,6 +1202,7 @@ pub fn applyAction(
     const authority_reduced = switch (action) {
         .approve, .approve_all => false,
         .reject => |name| current.enable_all or containsName(current.approved, name),
+        .revoke_all => current.enable_all,
         .reset => current.enable_all or current.approved.len > 0,
     };
     const approved_slice = try approved.toOwnedSlice(alloc);
@@ -1208,7 +1212,7 @@ pub fn applyAction(
         .choices = .{
             .enable_all = switch (action) {
                 .approve_all => true,
-                .reset => false,
+                .revoke_all, .reset => false,
                 else => current.enable_all,
             },
             .approved = approved_slice,
@@ -2696,4 +2700,23 @@ test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name t
     const rendered = try renderWorkspaceDiagnostic(alloc, diag);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
+}
+
+test "revoke_all takes back approve_all and keeps each server's own choice" {
+    const alloc = std.testing.allocator;
+    var approved = [_][]u8{@constCast("docs")};
+    var rejected = [_][]u8{@constCast("other")};
+    const current: ProjectMcpChoices = .{ .enable_all = true, .approved = &approved, .rejected = &rejected };
+    var transition = try applyAction(alloc, current, .revoke_all);
+    defer transition.choices.deinit(alloc);
+    try std.testing.expect(!transition.choices.enable_all);
+    try std.testing.expect(transition.authority_reduced);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
+    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
+    try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
+
+    var unchanged = try applyAction(alloc, .{}, .revoke_all);
+    defer unchanged.choices.deinit(alloc);
+    try std.testing.expect(!unchanged.authority_reduced);
 }

@@ -45,6 +45,11 @@ NAMED_FILES = (
     "src/core/mods/pins.zig",
     "src/core/mods/manifest.zig",
     "src/core/tooling/toolbox.zig",
+    "src/core/shared/net_proxy.zig",
+    "src/core/shared/ipv6_loopback.zig",
+    "src/mcp/host.zig",
+    "src/core/shared/net_connect.zig",
+    "src/tools/web/http_fetch.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -117,7 +122,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -620,6 +625,29 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/core/indexer/walk.zig:2:     // fork(", result.stderr)
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
+
+
+    def test_a_request_opened_past_net_proxy_open_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/gateway/send.zig": "fn send(client: *Client) !void {\n    var req = try client.request(.POST, uri, .{});\n    _ = try client.fetch(.{ .location = .{ .url = url } });\n    _ = posix.system.connect(fd, &addr, len);\n    try std.Io.net.HostName.lookup(host, io, &queue, .{});\n    try std.posix.connect(fd, addr, len);\n    var other = try client.request(verb, uri, .{}, .{});\n    _ = try writer.request(out, id, \"tools/list\", meta);\n}\n",
+                "src/core/shared/net_proxy.zig": "    return client.request(method, uri, through);\n",
+                "src/gateway/fake.zig": 'test "x" {\n    return client.request(method, uri, options);\n}\n',
+            }
+        )
+        result = repo.check("request-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/gateway/send.zig:2:     var req = try client.request(.POST, uri, .{});", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:3:     _ = try client.fetch(.{ .location = .{ .url = url } });", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:4:     _ = posix.system.connect(fd, &addr, len);", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:5:     try std.Io.net.HostName.lookup(host, io, &queue, .{});", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:6:     try std.posix.connect(fd, addr, len);", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:7:     var other = try client.request(verb, uri, .{}, .{});", result.stderr)
+        # Another function named request, such as the MCP wire writer's, is no HTTP request.
+        self.assertNotIn(b"send.zig:8:", result.stderr)
+        self.assertNotIn(b"net_proxy.zig:", result.stderr)
+        self.assertNotIn(b"fake.zig", result.stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):

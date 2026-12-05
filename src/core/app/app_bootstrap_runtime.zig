@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
 const startup_state = @import("../config/startup_state.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const app_instances_runtime = @import("app_instances_runtime.zig");
@@ -600,22 +601,16 @@ pub fn Runtime(comptime App: type) type {
                     app.personal_shortcuts.map.clear();
                 }
             }
-            agent.worker.agent_turn_settings.max_tool_result_bytes = startup.max_tool_result_bytes;
-            agent.worker.agent_turn_settings.auto_compact_percent = startup.auto_compact_percent;
             if (comptime @hasField(App, "context_limits")) app.context_limits = startup.context_limits;
             if (comptime @hasField(App, "tool_placement")) {
                 app.tool_placement = startup.tool_placement;
                 app.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, &.{});
             }
-            agent.worker.agent_turn_settings.first_call_tool_choice = startup.first_call_tool_choice;
-            agent.worker.agent_turn_settings.fast_mode = startup.fast_mode;
-            agent.worker.agent_turn_settings.ultrafast_mode = startup.ultrafast_mode;
-            agent.worker.agent_turn_settings.effort = startup.effort;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.workspace_capture = startup.workspace_capture;
             }
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            try agent.worker.setProviderRouting(std.heap.c_allocator, startup.provider_order, startup.provider_strict);
+            agent.worker.adoptTurnSettings(std.heap.c_allocator, try worker_runtime.AgentTurnSettings.fromStartup(&startup).clone(std.heap.c_allocator));
             app.context_enabled = startup.context_enabled;
             if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
@@ -634,7 +629,6 @@ pub fn Runtime(comptime App: type) type {
                 try app.instances.seed.captureAgent(app.alloc, agent, permission_mode);
                 if (launch_overrides.effort_from_profile) app.instances.seed.agent_effort = persisted_effort;
             }
-            if (comptime @hasField(App, "review_model")) app.review_model = startup.takeReviewModel();
             if (comptime @hasField(App, "theme_source")) {
                 app.theme_source = startup.takeThemeSource();
                 // The file watch starts from the files startup read, so an
@@ -1054,6 +1048,8 @@ fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
     state.first_call_tool_choice = .none;
     state.workspace_root = try alloc.dupe(u8, "/workspace");
     errdefer alloc.free(state.workspace_root);
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    errdefer alloc.free(state.review_model);
     if (active_capture.?.startup_with_credential) {
         const credential_token = try alloc.dupe(u8, "api-key");
         errdefer alloc.free(credential_token);
@@ -1402,6 +1398,9 @@ test "app_bootstrap_runtime transfers startup state and starts a fresh session" 
     try std.testing.expect(app.agent().worker.agent_turn_settings.fast_mode);
     try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().worker.agent_turn_settings.effort);
+    // The worker keeps its own copy of startup's review model, which the
+    // reviewer of each of its turns reads.
+    try std.testing.expectEqualStrings("openai/test-review-model", app.agent().worker.agent_turn_settings.review_model);
     try std.testing.expect(!app.context_enabled);
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(!app.auto_upgrade_enabled);

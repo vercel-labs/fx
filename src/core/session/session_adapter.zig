@@ -47,6 +47,7 @@ pub const validSessionId = sm.validId;
 const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const io_mod = @import("../shared/io.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
@@ -1881,13 +1882,18 @@ const BlobHost = struct {
         return hash;
     }
 
-    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) session_child_store.BlobError!void {
+    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) session_child_store.RecordError!void {
         const host = from(ctx);
         const io = io_mod.getIo();
         host.life.lockUncancelable(io);
         defer host.life.unlock(io);
         const handle = host.session orelse return error.BlobStoreClosed;
-        const hash = handle.putBlob(bytes) catch |err| return host.storeFailed(err);
+        const hash = handle.putBlob(bytes) catch |err| {
+            // A session an earlier fault failed takes no more writes (D40),
+            // so this compaction can say only what the first one said: reopen.
+            if (handle.failedCause() != null) return error.SessionPersistenceUncertain;
+            return host.storeFailed(err);
+        };
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         try host.records_added.ensureUnusedCapacity(host.alloc, 1);
@@ -2750,6 +2756,7 @@ pub const Session = struct {
     /// token's written starts, with nothing streamed, is superseded rather
     /// than continued (`othersOpenTurn`, D98).
     pub fn commitTurn(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
+        holdUnfinishedEnd(turn);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.commitTurnLocked(turn, language, 0);
@@ -2767,6 +2774,7 @@ pub const Session = struct {
     /// (`othersOpenTurn`). Any other token commits the turn without
     /// captures (D98).
     pub fn commitTurnWithCaptures(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
+        holdUnfinishedEnd(turn);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const token = @backingInt(capture);
@@ -2777,6 +2785,18 @@ pub const Session = struct {
             self.clearCapturesOf(token);
             if (token == self.capture_turn) self.capture_turn = 0 else self.ended_turn = 0;
         }
+    }
+
+    /// Once a close saved the turns, a turn that did not complete never
+    /// ends: a cancel after the save, from a client's `session/cancel`, Esc,
+    /// or a stopped subagent, and a failure after it, such as an open that
+    /// walked away at its deadline, hold here until the closer ends fx. The
+    /// close left the turn open, and the next launch continues it
+    /// (`tests/tla/recovery/HeadlessClose.tla` CloseResumes,
+    /// NoStepAfterClose). A completed turn still commits. It holds before
+    /// the session's lock, which the close takes to mark the turn.
+    fn holdUnfinishedEnd(turn: types.HistoryTurn) void {
+        if (turn == .interrupted) close_latch.holdWhileClosing("turn_end");
     }
 
     /// `owner` is the capture token whose captures the turn takes, current
@@ -4308,6 +4328,9 @@ pub const Session = struct {
     /// held workspace captures go with it, and a continuation it was does not
     /// mark the next turn as one (D98).
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
+        // A failed turn that a host leaves out after a close's save would
+        // end the turn the close left open (`holdUnfinishedEnd`).
+        close_latch.holdWhileClosing("turn_drop");
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.dropOpenTurnLocked(reason);
@@ -4433,7 +4456,16 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
-        _ = try self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }});
+        _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
+            // Some or all of the line may be in the log, and the session
+            // refuses every later write (D29, D40): only a reopen reads what
+            // the log holds, so every host says to reopen.
+            if (writeMayHaveLanded(err)) {
+                debug_trace.logf("session", "event=sessions_v2_compaction_uncertain session={s} err={s}", .{ self.id(), @errorName(err) });
+                return error.SessionPersistenceUncertain;
+            }
+            return err;
+        };
         self.trim = if (trim.tool_steps != 0 or trim.steering != 0) trim else .{};
         // fx's history is now the summary, then the retained turns.
         var kept: std.ArrayList(?u64) = .empty;
@@ -8010,8 +8042,11 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
 /// v1's error names for a failed resume, so every host reports the same
 /// error whichever backend is on.
 /// Whether a failed write may still have reached the log: after any I/O
-/// fault, whatever its cause, durability is unknown (D29).
+/// fault, whatever its cause, durability is unknown (D29). A compaction
+/// reports such a write as `SessionPersistenceUncertain`
+/// (`Session.commitCompaction`).
 pub fn writeMayHaveLanded(err: anyerror) bool {
+    if (err == error.SessionPersistenceUncertain) return true;
     inline for (comptime @typeInfo(sm.IoFault).error_set.error_names.?) |fault_name| {
         if (err == @field(sm.IoFault, fault_name)) return true;
     }
@@ -9923,7 +9958,7 @@ test "streamed pieces are written once, and the commit adds only the rest" {
 }
 
 test "any I/O fault may have left a write in the log" {
-    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig }) |err| {
+    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
         try testing.expect(writeMayHaveLanded(err));
     }
     try testing.expect(!writeMayHaveLanded(error.Busy));
@@ -12045,6 +12080,53 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     const reference_id = try writeCutReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
+}
+
+test "a compaction whose write may have landed reports the save as uncertain, and a reopen reads the log as it is" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const log_bytes = (try t.tmp.dir.statFile(io, log_path, .{})).size;
+    const summary = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(summary);
+    @memset(summary, 's');
+    {
+        // A file-size limit just past the log, with SIGXFSZ ignored: part of
+        // the compaction's line lands, then the write fails with FileTooBig,
+        // as a full disk fails with NoSpaceLeft.
+        var saved_action: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.XFSZ, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &saved_action);
+        defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_action, null);
+        const saved_limit = try std.posix.getrlimit(.FSIZE);
+        try std.posix.setrlimit(.FSIZE, .{ .cur = log_bytes + 512, .max = saved_limit.max });
+        // Safe: it only sets back the limit read above, which stays within the hard limit, so it cannot fail.
+        defer std.posix.setrlimit(.FSIZE, saved_limit) catch {};
+        try testing.expectError(error.SessionPersistenceUncertain, s.commitCompaction(.{ .summary = summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
+    }
+    // The session keeps the fault's own cause for every later write (D40).
+    try testing.expectError(error.FileTooBig, commitPlainTurn(s, "second"));
+    // So a later compaction cannot keep its records either, and says what
+    // the first one said.
+    const records = result_store.compactorStore(try s.childCapability());
+    try testing.expectError(error.SessionPersistenceUncertain, records.write(testing.allocator, "compacted-M1.txt", "M1 first\n"));
+    s.close();
+
+    // The torn line is not a compaction: the reopened session holds the turn.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("first", restored.history[0].assistant.user.text);
 }
 
 /// Commits a turn with no tool steps, as a session's turn before the one under test.
@@ -14694,6 +14776,52 @@ fn lineCount(manager: *sm.Manager, id: []const u8) !usize {
     var page = try manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
     return page.entries.len;
+}
+
+test "once a close saved, a turn's cancelled end holds until fx ends, and a completed turn still commits" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPrompt(s, "before");
+    close_latch.close();
+    // `tests/tla/recovery/HeadlessClose.tla` Finish: a turn that completes
+    // after the save is saved as it is.
+    const before_completed = s.last_seq;
+    try commitPrompt(s, "completed after the save");
+    try testing.expect(s.last_seq > before_completed);
+
+    // LateEnd: a cancel after the save ends nothing.
+    const Cancelled = struct {
+        session: *Session,
+        failure: ?anyerror = null,
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.session.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("cancelled after the save") }, .terminal_reason = .cancelled } }, types.ConversationLanguage.default()) catch |err| {
+                self.failure = err;
+            };
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var cancelled = Cancelled{ .session = s };
+    const before_cancelled = s.last_seq;
+    const thread = try std.Thread.spawn(.{}, Cancelled.run, .{&cancelled});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const returned_while_closing = cancelled.returned.load(.seq_cst);
+    const seq_while_closing = s.last_seq;
+    // Ends the hold, as only a test can, so the commit goes on.
+    close_latch.resetForTest();
+    thread.join();
+    try testing.expect(!returned_while_closing);
+    try testing.expectEqual(before_cancelled, seq_while_closing);
+    try testing.expectEqual(@as(?anyerror, null), cancelled.failure);
 }
 
 test "fork points list every turn's prompt, an interrupted one included (D58)" {
