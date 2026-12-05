@@ -11226,7 +11226,7 @@ test "a file change and an outcome whose path is not UTF-8 send valid UTF-8 and 
     }
     try std.testing.expectEqualStrings(
         \\"diff":{"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA==","displayPath":"/tmp/o/d\\xffr/x.txt","displayPathBase64":"L3RtcC9vL2T/ci94LnR4dA==","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"remove","oldLine":1,"text":"old"},{"op":"add","newLine":1,"text":"new"}],"review":[{"op":"remove","oldLine":1,"text":"old"},{"op":"add","newLine":1,"text":"new"}]}}}}}}
-        \\{"outcome":{"kind":"completed"},"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA=="}}}}}}
+        \\{"outcome":{"kind":"completed"},"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA=="}}}}}
         \\"content":[{"type":"diff","path":"/tmp/o/d\\xffr/x.txt","oldText":"old\n","newText":"new\n"},{"type":"content","content":{"type":"text","text":"Edited x.txt"}}]}}}
         \\
     , owner.items);
