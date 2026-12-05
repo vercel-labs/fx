@@ -12,11 +12,15 @@
 //! encoder writes (`tests/tla/acp/AcpTuiClient.tla` LocalStaysLocal).
 const std = @import("std");
 const types = @import("../../libfx/lib.zig").types;
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const text_utils = @import("../../libfx/lib.zig").text_utils;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const agent_tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
 
 const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
 
 /// What the TUI knows about the message it is about to send: the drawing
 /// event it stands for, the TUI's own id for the call, and the facts only
@@ -45,38 +49,494 @@ pub const Draw = struct {
     registry: tool_dispatch.Registry,
 };
 
+/// What the reader keeps of one call, from its card and its later updates,
+/// until the call ends or the turn does. Every string is owned.
+const Card = struct {
+    tool_name: []u8,
+    activity: types.ToolActivityKind,
+    started: bool = false,
+    local_arguments_json: ?[]u8 = null,
+    local_display_target: ?[]u8 = null,
+    /// The label the call's last streamed row named, which its next one keeps.
+    previous_label: ?[]u8 = null,
+    mcp_tool_available: bool = false,
+    integrity: types.ToolArgumentIntegrity = .valid,
+    placement: ?types.CommandPlacement = null,
+    diff_stats: ?agent_tool_presentation.DiffStats = null,
+    /// An outcome whose result text goes on in later updates, and the text so far.
+    pending_outcome: ?[]u8 = null,
+    result_text: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *Card, alloc: Allocator) void {
+        alloc.free(self.tool_name);
+        inline for (.{ "local_arguments_json", "local_display_target", "previous_label", "pending_outcome" }) |field| {
+            if (@field(self, field)) |value| alloc.free(value);
+        }
+        self.result_text.deinit(alloc);
+    }
+};
+
+fn replaceOwned(alloc: Allocator, slot: *?[]u8, value: ?[]const u8) !void {
+    const owned = if (value) |text| try alloc.dupe(u8, text) else null;
+    if (slot.*) |old| alloc.free(old);
+    slot.* = owned;
+}
+
 pub const Reader = struct {
+    /// Each call's card, by its `toolCallId`.
+    cards: std.StringHashMapUnmanaged(Card) = .empty,
     /// How many messages that stood for a drawing event the reader could not read.
     dropped: usize = 0,
 
     pub fn deinit(self: *Reader, alloc: Allocator) void {
-        _ = self;
-        _ = alloc;
+        self.turnEnds(alloc);
+        self.cards.deinit(alloc);
     }
 
     /// One message of the turn, as `method` and its JSON `params`, with the
-    /// note of the hook that sends it, or null when no hook set one.
+    /// note of the hook that sends it, or null when no hook set one: a
+    /// message no hook stands for draws nothing.
     pub fn message(self: *Reader, alloc: Allocator, draw: Draw, note: ?Note, method: []const u8, params: []const u8) void {
-        _ = self;
-        _ = alloc;
-        _ = draw;
-        _ = note;
-        _ = method;
-        _ = params;
+        const value = note orelse return;
+        if (!std.mem.eql(u8, method, "session/update")) return;
+        self.read(alloc, draw, value, params) catch |err| {
+            self.dropped += 1;
+            debug_trace.logf("tui_cards", "event=card_message_dropped call_id={s} hook={s} bytes={d} err={s}", .{ value.id.call_id, @tagName(value.kind), params.len, @errorName(err) });
+        };
     }
 
     /// The turn ended: every card's state goes.
     pub fn turnEnds(self: *Reader, alloc: Allocator) void {
-        _ = self;
-        _ = alloc;
+        var iterator = self.cards.iterator();
+        while (iterator.next()) |entry| {
+            entry.value_ptr.deinit(alloc);
+            alloc.free(entry.key_ptr.*);
+        }
+        self.cards.clearRetainingCapacity();
     }
 
     /// How many calls the reader keeps state for.
     pub fn openCards(self: *const Reader) usize {
-        _ = self;
-        return 0;
+        return self.cards.count();
+    }
+
+    fn read(self: *Reader, alloc: Allocator, draw: Draw, note: Note, params: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const root = objectOf(try std.json.parseFromSliceLeaky(Value, arena, params, .{})) orelse return error.InvalidMessage;
+        const update = objectOf(root.get("update")) orelse return error.InvalidMessage;
+        const kind = stringOf(update.get("sessionUpdate")) orelse return error.InvalidMessage;
+        const call_id = stringOf(update.get("toolCallId")) orelse return error.InvalidMessage;
+        const meta = if (objectOf(update.get("_meta"))) |value| objectOf(value.get("sh.fx/toolCall")) else null;
+        const is_card = std.mem.eql(u8, kind, "tool_call");
+        switch (note.kind) {
+            .provisional => if (meta) |facts| {
+                if (is_card and boolOf(facts.get("provisional"))) return self.provisionalCard(alloc, arena, draw, note, call_id, update, facts);
+                if (!is_card and facts.get("outcome") == null) return self.provisionalFacts(alloc, arena, draw, note, call_id, facts);
+            },
+            .started => if (is_card and !(if (meta) |facts| boolOf(facts.get("provisional")) else false)) return self.startedCard(alloc, arena, draw, note, call_id, update, meta),
+            .terminal => if (meta) |facts| {
+                if (facts.get("outcome")) |value| return self.outcome(alloc, arena, draw, note, call_id, objectOf(value) orelse return error.InvalidMessage, facts);
+                if (facts.get("resultTextPart")) |part| return self.outcomePart(alloc, arena, draw, note, call_id, stringOf(part) orelse return error.InvalidMessage, facts);
+                if (facts.get("diff")) |value| return self.diffStats(call_id, objectOf(value) orelse return error.InvalidMessage);
+            },
+            .output => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (stringOf(output.get("stream"))) |stream_name| {
+                const stream = std.meta.stringToEnum(command_output_content.Stream, stream_name) orelse return error.InvalidMessage;
+                const bytes = if (stringOf(output.get("rawBase64"))) |encoded| try decodeBase64(arena, encoded) else try contentText(update);
+                return draw.command_output(draw.ctx, note.id, stream, bytes);
+            },
+            .output_complete => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (boolOf(output.get("complete"))) {
+                return draw.command_output_complete(draw.ctx, note.id);
+            },
+            .preview, .mcp_progress, .web_progress => {},
+        }
+    }
+
+    fn cardFor(self: *Reader, alloc: Allocator, call_id: []const u8, tool_name: []const u8, activity: types.ToolActivityKind) !*Card {
+        const entry = try self.cards.getOrPut(alloc, call_id);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = alloc.dupe(u8, call_id) catch |err| {
+                self.cards.removeByPtr(entry.key_ptr);
+                return err;
+            };
+            const name = alloc.dupe(u8, tool_name) catch |err| {
+                alloc.free(entry.key_ptr.*);
+                self.cards.removeByPtr(entry.key_ptr);
+                return err;
+            };
+            entry.value_ptr.* = .{ .tool_name = name, .activity = activity };
+            return entry.value_ptr;
+        }
+        const card = entry.value_ptr;
+        if (!std.mem.eql(u8, card.tool_name, tool_name)) {
+            const name = try alloc.dupe(u8, tool_name);
+            alloc.free(card.tool_name);
+            card.tool_name = name;
+        }
+        card.activity = activity;
+        return card;
+    }
+
+    fn dropCard(self: *Reader, alloc: Allocator, call_id: []const u8) void {
+        const entry = self.cards.fetchRemove(call_id) orelse return;
+        var card = entry.value;
+        card.deinit(alloc);
+        alloc.free(entry.key);
+    }
+
+    /// A streamed card: the row core words for it from the tool the model
+    /// invoked, the provider's label, the arguments so far and the label
+    /// its last row named.
+    fn provisionalCard(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, update: ObjectMap, facts: ObjectMap) !void {
+        const name = stringOf(update.get("name")) orelse return error.InvalidMessage;
+        const activity = try activityOf(facts) orelse return error.InvalidMessage;
+        const card = try self.cardFor(alloc, call_id, name, activity);
+        return self.streamedRow(alloc, arena, draw, note, card, name, facts);
+    }
+
+    /// New facts of a streamed card, such as the target its arguments now name.
+    fn provisionalFacts(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, facts: ObjectMap) !void {
+        const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
+        if (try activityOf(facts)) |activity| card.activity = activity;
+        return self.streamedRow(alloc, arena, draw, note, card, card.tool_name, facts);
+    }
+
+    fn streamedRow(_: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, card: *Card, name: []const u8, facts: ObjectMap) !void {
+        const invoked = stringOf(facts.get("invokedTool"));
+        const metadata = switch (agent_tool_presentation.ProvisionalToolStatuses.preflight(draw.registry, invoked orelse name) orelse return error.UnknownTool) {
+            .eligible => |value| value,
+            .ineligible => return error.UnknownTool,
+        };
+        var buf: [512]u8 = undefined;
+        const row = try agent_tool_presentation.provisionalRow(arena, draw.registry, .{
+            .tool_name = invoked orelse name,
+            .activity_kind = metadata.activity_kind,
+            .action_label = metadata.action_label,
+            .label_value = note.local_label_value,
+            .arguments_json = note.local_arguments_json,
+            .previous_label = card.previous_label,
+        }, &buf);
+        try draw.lifecycle(draw.ctx, .{ .provisional = .{
+            .id = note.id,
+            .presentation_group_id = try groupOf(facts),
+            .tool_name = name,
+            .activity_kind = card.activity,
+            .arguments_json = try agent_tool_presentation.wholeArguments(arena, note.local_arguments_json),
+            .mcp_tool = mcpOf(facts),
+            .target = stringOf(facts.get("target")),
+            .local_target = note.local_target,
+            .local_arguments_json = note.local_arguments_json,
+            .invoked_tool = invoked,
+            .label_value = stringOf(facts.get("providerLabel")),
+            .local_label_value = note.local_label_value,
+        } });
+        if (row.text) |text| try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = text } });
+        try replaceOwned(alloc, &card.previous_label, note.local_target);
+    }
+
+    /// A call that starts: its card, and the start row core words for it,
+    /// unless its arguments were not valid.
+    fn startedCard(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, update: ObjectMap, meta: ?ObjectMap) !void {
+        const name = stringOf(update.get("name")) orelse return error.InvalidMessage;
+        const facts: ObjectMap = meta orelse .empty;
+        const activity = try activityOf(facts) orelse return error.InvalidMessage;
+        const card = try self.cardFor(alloc, call_id, name, activity);
+        card.started = true;
+        card.mcp_tool_available = boolOf(facts.get("mcpToolAvailable"));
+        card.integrity = try integrityOf(facts);
+        card.placement = if (stringOf(facts.get("placement"))) |placement| std.meta.stringToEnum(types.CommandPlacement, placement) orelse return error.InvalidMessage else null;
+        try replaceOwned(alloc, &card.local_arguments_json, note.local_arguments_json);
+        try replaceOwned(alloc, &card.local_display_target, note.local_display_target);
+        const arguments = if (note.local_arguments_json) |value| try text_utils.maskSecrets(arena, value) else try rawInputOf(arena, update);
+        try draw.lifecycle(draw.ctx, .{ .authoritative_started = .{
+            .id = note.id,
+            .presentation_group_id = try groupOf(facts),
+            .reconciles_provisional_call_id = stringOf(facts.get("replaces")),
+            .tool_name = name,
+            .activity_kind = activity,
+            .arguments_json = arguments,
+            .resolved_display_target = stringOf(facts.get("path")),
+            .mcp_tool = mcpOf(facts),
+            .command_placement = card.placement,
+            .target = stringOf(facts.get("target")),
+            .local_arguments_json = note.local_arguments_json,
+            .mcp_tool_available = card.mcp_tool_available,
+            .display_target = stringOf(facts.get("displayTarget")),
+            .local_display_target = note.local_display_target,
+            .argument_integrity = card.integrity,
+        } });
+        const call: types.ToolCall = .{ .id = note.id.call_id, .name = name, .arguments_json = note.local_arguments_json orelse arguments, .argument_integrity = card.integrity };
+        if (try agent_tool_presentation.startRow(draw.words, arena, call, note.local_display_target, card.mcp_tool_available)) |text| {
+            try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = text } });
+        }
+    }
+
+    fn diffStats(self: *Reader, call_id: []const u8, diff: ObjectMap) !void {
+        const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
+        card.diff_stats = .{
+            .additions = std.math.cast(usize, intOf(diff.get("additions")) orelse 0) orelse return error.InvalidMessage,
+            .deletions = std.math.cast(usize, intOf(diff.get("deletions")) orelse 0) orelse return error.InvalidMessage,
+        };
+    }
+
+    /// The first part of a call's outcome; when its result text goes on, the
+    /// call ends with its last part.
+    fn outcome(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, value: ObjectMap, facts: ObjectMap) !void {
+        const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
+        if (boolOf(facts.get("resultTextContinues"))) {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try std.json.Stringify.value(Value{ .object = facts }, .{}, &out.writer);
+            card.result_text.clearRetainingCapacity();
+            try card.result_text.appendSlice(alloc, stringOf(value.get("resultText")) orelse "");
+            try replaceOwned(alloc, &card.pending_outcome, out.written());
+            return;
+        }
+        try self.end(arena, draw, note, card, value, facts, stringOf(value.get("resultText")));
+        self.dropCard(alloc, call_id);
+    }
+
+    fn outcomePart(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, part: []const u8, facts: ObjectMap) !void {
+        const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
+        const pending = card.pending_outcome orelse return error.NoOutcome;
+        try card.result_text.appendSlice(alloc, part);
+        if (boolOf(facts.get("resultTextContinues"))) return;
+        const first = objectOf(try std.json.parseFromSliceLeaky(Value, arena, pending, .{})) orelse return error.InvalidMessage;
+        const value = objectOf(first.get("outcome")) orelse return error.InvalidMessage;
+        try self.end(arena, draw, note, card, value, first, try arena.dupe(u8, card.result_text.items));
+        self.dropCard(alloc, call_id);
+    }
+
+    /// A call's end: the row core words from its kind and facts, a streamed
+    /// call's own end row for a call that never started, and what Ctrl+O and
+    /// the compact rows read.
+    fn end(_: *Reader, arena: Allocator, draw: Draw, note: Note, card: *Card, value: ObjectMap, facts: ObjectMap, result_text: ?[]const u8) !void {
+        const kind = std.meta.stringToEnum(types.ToolOutcomeKind, stringOf(value.get("kind")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        const outcome_facts = try factsOf(arena, value);
+        const row = if (!card.started)
+            (try agent_tool_presentation.streamedEndRow(arena, draw.registry, card.tool_name, card.previous_label, kind, outcome_facts.reason)) orelse return error.NoRow
+        else
+            try agent_tool_presentation.outcomeRow(draw.words, arena, .{
+                .call = .{ .id = note.id.call_id, .name = card.tool_name, .arguments_json = card.local_arguments_json orelse "{}", .argument_integrity = card.integrity, .command_placement = card.placement },
+                .display_target = card.local_display_target,
+                .activity_kind = card.activity,
+                .kind = kind,
+                .facts = outcome_facts,
+                .noop_text = result_text orelse "",
+                .result_text = result_text orelse "",
+                .diff_stats = card.diff_stats,
+            });
+        var memory: types.ToolResultMemory = .{
+            .notice = stringOf(value.get("notice")),
+            .output_handle = stringOf(value.get("resultFile")),
+            .command_placement = card.placement,
+            .subagent_started = if (objectOf(value.get("subagent"))) |subagent| boolOf(subagent.get("started")) else false,
+        };
+        if (stringOf(value.get("outputFile"))) |handle| {
+            memory.command_output_replay = .{ .available = .{ .handle = handle, .framed_bytes = std.math.cast(usize, intOf(value.get("outputFramedBytes")) orelse 0) orelse return error.InvalidMessage } };
+        } else if (boolOf(value.get("outputUnavailable"))) memory.command_output_replay = .unavailable;
+        if (card.activity == .command) memory.command_process_presentation = processOf(outcome_facts);
+        if (objectOf(value.get("openedRecord"))) |record| memory.opened_record = .{
+            .kind = std.meta.stringToEnum(types.OpenedRecord.Kind, stringOf(record.get("kind")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+            .target = note.opened_target orelse stringOf(record.get("target")) orelse return error.InvalidMessage,
+        };
+        try draw.lifecycle(draw.ctx, .{ .terminal = .{
+            .id = note.id,
+            .outcome = .{ .kind = kind, .summary = row },
+            .result = result_text,
+            .result_memory = memory,
+            .command_artifact_handle = stringOf(value.get("artifactFile")),
+            .check_found_command_ended = boolOf(value.get("commandEnded")),
+            .resolved_path = stringOf(facts.get("path")),
+            .facts = outcome_facts,
+        } });
     }
 };
+
+/// The command's process result a command's outcome says, as core keeps it
+/// for the compact rows: its exit code, its signal, or how it ended without one.
+fn processOf(facts: types.ToolOutcomeFacts) ?types.CommandProcessPresentation {
+    if (facts.exit_code) |code| return .{ .exit_code = code };
+    if (facts.signal) |signal| return .{ .signal = signal };
+    const reason = facts.reason orelse return null;
+    return switch (reason) {
+        .timed_out => .timed_out,
+        .output_capture_failed => .output_capture_failed,
+        else => null,
+    };
+}
+
+/// The facts of an outcome, as core put them on the call's end.
+fn factsOf(arena: Allocator, value: ObjectMap) !types.ToolOutcomeFacts {
+    var facts: types.ToolOutcomeFacts = .{
+        .exit_code = intOf(value.get("exitCode")),
+        .signal = if (intOf(value.get("signal"))) |signal| std.math.cast(u32, signal) orelse return error.InvalidMessage else null,
+        .message = stringOf(value.get("message")),
+        .invalid_fields = if (intOf(value.get("invalidFields"))) |count| std.math.cast(usize, count) orelse return error.InvalidMessage else null,
+        .mcp_tool_available = boolOf(value.get("mcpToolAvailable")),
+    };
+    if (stringOf(value.get("reason"))) |name| {
+        if (try enumOfCamel(arena, types.ToolOutcomeReason, name)) |reason| {
+            facts.reason = reason;
+        } else if (try enumOfCamel(arena, types.TerminalFailurePresentation, name)) |failure| {
+            facts.terminal_failure = failure;
+        } else return error.UnknownReason;
+    }
+    if (stringOf(value.get("cause"))) |name| facts.not_executed_cause = try enumOfCamel(arena, types.NotExecutedCause, name) orelse return error.UnknownReason;
+    if (objectOf(value.get("fetch"))) |fetch| {
+        var completion: types.WebFetchCompletion = .{
+            .bytes = std.math.cast(u64, intOf(fetch.get("bytes")) orelse 0) orelse return error.InvalidMessage,
+            .status = std.math.cast(u16, intOf(fetch.get("httpStatus")) orelse 0) orelse return error.InvalidMessage,
+            .duration_ms = std.math.cast(u64, intOf(fetch.get("durationMs")) orelse 0) orelse return error.InvalidMessage,
+            .cache_hit = boolOf(fetch.get("cacheHit")),
+            .artifact_state = if (stringOf(fetch.get("artifact"))) |artifact| std.meta.stringToEnum(types.WebFetchArtifactState, artifact) orelse return error.InvalidMessage else .none,
+        };
+        completion.setUrl(stringOf(fetch.get("url")) orelse "");
+        facts.web_fetch = completion;
+    }
+    if (objectOf(value.get("search"))) |search| facts.web_search = .{
+        .searches = std.math.cast(u32, intOf(search.get("searches")) orelse 0) orelse return error.InvalidMessage,
+        .duration_ms = std.math.cast(u64, intOf(search.get("durationMs")) orelse 0) orelse return error.InvalidMessage,
+    };
+    if (objectOf(value.get("subagent"))) |subagent| facts.subagent = try subagentOf(arena, subagent);
+    return facts;
+}
+
+/// What a subagent call's outcome says, as the facts core words its row from.
+fn subagentOf(arena: Allocator, value: ObjectMap) !?types.SubagentOutcomeFacts {
+    var facts: types.SubagentOutcomeFacts = .{
+        .ok = if (value.get("ok")) |ok| switch (ok) {
+            .bool => |flag| flag,
+            else => return error.InvalidMessage,
+        } else null,
+        .pending = boolOf(value.get("pending")),
+    };
+    if (value.get("roster")) |roster| {
+        const items = switch (roster) {
+            .array => |array| array.items,
+            else => return error.InvalidMessage,
+        };
+        const names = try arena.alloc([]const u8, items.len);
+        for (items, names) |item, *name| name.* = stringOf(item) orelse return error.InvalidMessage;
+        facts.roster = names;
+    }
+    if (stringOf(value.get("delivery"))) |name| facts.delivery = try enumOfCamel(arena, types.SteeringDelivery, name) orelse return error.InvalidMessage;
+    if (objectOf(value.get("status"))) |status| facts.status = .{
+        .session_title = stringOf(status.get("title")),
+        .model = stringOf(status.get("model")) orelse return error.InvalidMessage,
+        .effort = types.ReasoningEffort.parse(stringOf(status.get("effort")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+        .input_tokens = std.math.cast(u64, intOf(status.get("inputTokens")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+        .context_window = if (intOf(status.get("contextWindow"))) |window| std.math.cast(u32, window) orelse return error.InvalidMessage else null,
+    };
+    // A result that says only that the call started its subagent has no facts of its own.
+    if (facts.ok == null and facts.roster == null and facts.delivery == null and !facts.pending and facts.status == null) return null;
+    return facts;
+}
+
+/// The value of `E` whose name in camelCase is `name`, or null.
+fn enumOfCamel(arena: Allocator, comptime E: type, name: []const u8) !?E {
+    for (std.enums.values(E)) |value| {
+        if (std.mem.eql(u8, try camelName(arena, @tagName(value)), name)) return value;
+    }
+    return null;
+}
+
+fn camelName(arena: Allocator, snake: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var upper = false;
+    for (snake) |byte| {
+        if (byte == '_') {
+            upper = true;
+            continue;
+        }
+        try out.append(arena, if (upper) std.ascii.toUpper(byte) else byte);
+        upper = false;
+    }
+    return out.items;
+}
+
+fn activityOf(facts: ObjectMap) !?types.ToolActivityKind {
+    const name = stringOf(facts.get("activity")) orelse return null;
+    return std.meta.stringToEnum(types.ToolActivityKind, name) orelse error.InvalidMessage;
+}
+
+fn integrityOf(facts: ObjectMap) !types.ToolArgumentIntegrity {
+    const name = stringOf(facts.get("argumentIntegrity")) orelse return .valid;
+    if (std.mem.eql(u8, name, "nonObjectJson")) return .non_object_json;
+    // Any other value says the arguments were not valid.
+    return .malformed_json;
+}
+
+/// The group a card is in, from its `"{turn}-{anchor}"` name.
+fn groupOf(facts: ObjectMap) !?types.ToolPresentationGroupId {
+    const name = stringOf(facts.get("group")) orelse return null;
+    const dash = std.mem.findScalar(u8, name, '-') orelse return error.InvalidMessage;
+    return .{
+        .turn_id = std.fmt.parseInt(u64, name[0..dash], 10) catch return error.InvalidMessage,
+        .anchor_step_id = std.fmt.parseInt(u64, name[dash + 1 ..], 10) catch return error.InvalidMessage,
+    };
+}
+
+fn mcpOf(facts: ObjectMap) ?types.McpToolName {
+    const mcp = objectOf(facts.get("mcp")) orelse return null;
+    return .{ .server = stringOf(mcp.get("server")) orelse return null, .tool = stringOf(mcp.get("tool")) orelse return null };
+}
+
+/// A follower's arguments: the card's `rawInput`, as the message encodes it.
+fn rawInputOf(arena: Allocator, update: ObjectMap) ![]const u8 {
+    const raw = update.get("rawInput") orelse return "{}";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(raw, .{}, &out.writer);
+    return out.written();
+}
+
+/// The text of an update's first content block.
+fn contentText(update: ObjectMap) ![]const u8 {
+    const content = switch (update.get("content") orelse return error.InvalidMessage) {
+        .array => |array| array.items,
+        else => return error.InvalidMessage,
+    };
+    if (content.len == 0) return error.InvalidMessage;
+    const block = objectOf(content[0]) orelse return error.InvalidMessage;
+    const inner = objectOf(block.get("content")) orelse return error.InvalidMessage;
+    return stringOf(inner.get("text")) orelse error.InvalidMessage;
+}
+
+fn decodeBase64(arena: Allocator, encoded: []const u8) ![]const u8 {
+    const decoder = std.base64.standard.Decoder;
+    const out = try arena.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    try decoder.decode(out, encoded);
+    return out;
+}
+
+fn objectOf(value: ?Value) ?ObjectMap {
+    return switch (value orelse return null) {
+        .object => |object| object,
+        else => null,
+    };
+}
+
+fn stringOf(value: ?Value) ?[]const u8 {
+    return switch (value orelse return null) {
+        .string => |text| text,
+        else => null,
+    };
+}
+
+fn boolOf(value: ?Value) bool {
+    return switch (value orelse return false) {
+        .bool => |flag| flag,
+        else => false,
+    };
+}
+
+fn intOf(value: ?Value) ?i64 {
+    return switch (value orelse return null) {
+        .integer => |number| number,
+        else => null,
+    };
+}
 
 // Tests. Each message is the bytes the TUI's turn sends for one hook, and
 // each event is written as one line, so a test reads what the TUI draws.
@@ -145,7 +605,7 @@ const Recorder = struct {
 
 const update_prefix = "{\"sessionId\":\"tui\",\"update\":";
 
-fn update(arena: Allocator, body: []const u8) ![]const u8 {
+fn updateParams(arena: Allocator, body: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ update_prefix, body, "}" });
 }
 
@@ -158,10 +618,10 @@ test "a streamed card and its start draw the rows core draws, with the leader's 
     defer reader.deinit(std.testing.allocator);
     const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "c1" };
     const args = "{\"path\":\"keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt\"}";
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .provisional, .id = id, .local_target = "keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt", .local_arguments_json = args }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .provisional, .id = id, .local_target = "keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt", .local_arguments_json = args }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call","toolCallId":"c1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","group":"7-1","target":"keys/[redacted].txt"}}}
     ));
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = args, .local_display_target = null }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = args, .local_display_target = null }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call","toolCallId":"c1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"keys/[redacted].txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-1","replaces":"c1","target":"keys/[redacted].txt"}}}
     ));
     var buf: [512]u8 = undefined;
@@ -175,7 +635,7 @@ test "a streamed card and its start draw the rows core draws, with the leader's 
     try std.testing.expectEqual(@as(usize, 4), recorder.lines.items.len);
     try std.testing.expectEqualStrings("provisional 7/c1 read_file read group=1 target=keys/[redacted].txt local_target=keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt args=" ++ args ++ " local_args=" ++ args, recorder.lines.items[0]);
     try std.testing.expectEqualStrings(try arena.print("progress c1 {s}", .{streamed.text.?}), recorder.lines.items[1]);
-    try std.testing.expectEqualStrings("started 7/c1 read_file read replaces=c1 args={\"path\":\"keys/[redacted].txt\"} target=keys/[redacted].txt display=null local_display=null integrity=valid", recorder.lines.items[2]);
+    try std.testing.expectEqualStrings(try arena.print("started 7/c1 read_file read replaces=c1 args={s} target=keys/[redacted].txt display=null local_display=null integrity=valid", .{try text_utils.maskSecrets(arena, args)}), recorder.lines.items[2]);
     try std.testing.expectEqualStrings("progress c1 Starting read_file " ++ args ++ " on null", recorder.lines.items[3]);
 }
 
@@ -186,7 +646,7 @@ test "a card whose arguments are not valid draws no start row" {
     var recorder = Recorder{ .arena = arena };
     var reader = Reader{};
     defer reader.deinit(std.testing.allocator);
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = .{ .turn_id = 7, .call_id = "bad" }, .local_arguments_json = "{}" }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = .{ .turn_id = 7, .call_id = "bad" }, .local_arguments_json = "{}" }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call","toolCallId":"bad","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","argumentIntegrity":"malformedJson"}}}
     ));
     try std.testing.expectEqual(@as(usize, 1), recorder.lines.items.len);
@@ -201,11 +661,11 @@ test "a card's outcome draws its end with the row core words, and its state goes
     var reader = Reader{};
     defer reader.deinit(std.testing.allocator);
     const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "internal_1" };
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = "{\"path\":\"notes.md\"}", .local_display_target = "notes.md" }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = "{\"path\":\"notes.md\"}", .local_display_target = "notes.md" }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call","toolCallId":"c1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"notes.md"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","target":"notes.md","displayTarget":"notes.md"}}}
     ));
     try std.testing.expectEqual(@as(usize, 1), reader.openCards());
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = id }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = id }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call_update","toolCallId":"c1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","notice":"one notice","resultText":"hello"},"path":"/w/notes.md"}}}
     ));
     try std.testing.expectEqual(@as(usize, 3), recorder.lines.items.len);
@@ -221,13 +681,13 @@ test "a command's output updates draw its bytes and its end" {
     var reader = Reader{};
     defer reader.deinit(std.testing.allocator);
     const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "c2" };
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .output, .id = id }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .output, .id = id }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call_update","toolCallId":"c2","content":[{"type":"content","content":{"type":"text","text":"caf"}}],"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}
     ));
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .output, .id = id }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .output, .id = id }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call_update","toolCallId":"c2","content":[{"type":"content","content":{"type":"text","text":"\\xc3"}}],"_meta":{"sh.fx/toolCall":{"output":{"stream":"stderr","rawBase64":"ww=="}}}}
     ));
-    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .output_complete, .id = id }, "session/update", try update(arena,
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .output_complete, .id = id }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call_update","toolCallId":"c2","_meta":{"sh.fx/toolCall":{"output":{"complete":true}}}}
     ));
     try std.testing.expectEqual(@as(usize, 3), recorder.lines.items.len);
@@ -245,7 +705,7 @@ test "every card's state goes at the turn's end, however many calls the turn mad
     defer reader.deinit(std.testing.allocator);
     for (0..200) |index| {
         const call_id = try arena.print("c{d}", .{index});
-        reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .provisional, .id = .{ .turn_id = 7, .call_id = call_id }, .local_target = "notes.md", .local_arguments_json = "{\"path\":\"notes.md\"}" }, "session/update", try update(arena, try arena.print(
+        reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .provisional, .id = .{ .turn_id = 7, .call_id = call_id }, .local_target = "notes.md", .local_arguments_json = "{\"path\":\"notes.md\"}" }, "session/update", try updateParams(arena, try arena.print(
             \\{{"sessionUpdate":"tool_call","toolCallId":"{s}","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{{"sh.fx/toolCall":{{"internal":false,"provisional":true,"activity":"read","target":"notes.md"}}}}}}
         , .{call_id})));
     }

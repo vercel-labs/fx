@@ -66,7 +66,9 @@ pub fn providerToolOnlyReads(
 /// `arguments_json` when it is one complete JSON object. A streaming call's
 /// arguments are that only once the provider has sent all of them, since no
 /// valid text can follow a complete object. Null otherwise.
-fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
+/// The arguments a streamed card shows: all of them once they are one JSON
+/// object, else none yet.
+pub fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
     const json = arguments_json orelse return null;
     const start = std.mem.trimStart(u8, json, " \t\r\n");
     if (start.len == 0 or start[0] != '{') return null;
