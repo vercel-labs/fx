@@ -25,7 +25,7 @@ import {
   bearer,
   rotateFxLogin,
   signInFxLoginToTeam,
-  startFakeIssuer,
+  startFakeIssuer as startSharedFakeIssuer,
   storedFxLoginToken,
   unauthorized,
   writeFxLogin as writeSharedFxLogin,
@@ -48,8 +48,9 @@ import {
 } from "./shared-login-fakes";
 
 // What a test here starts or makes is stopped or removed after the test, also
-// when the test throws before its own try reaches its finally (RULES.md
-// R3.9): each fake server, each temp home, and each stalled listener. A test
+// when the test throws before its own try reaches its finally or times out,
+// as Bun runs afterEach then too (RULES.md R3.9): each fake server, each temp
+// home, and each stalled listener. A test
 // that cleans up itself still does; stopping or removing twice does nothing.
 const afterTest: Array<() => void> = [];
 afterEach(() => {
@@ -70,6 +71,7 @@ function stopAfterTest<T extends { stop(): void }>(started: T): T {
 const startFakeGateway = (...args: Parameters<typeof startSharedFakeGateway>) => stopAfterTest(startSharedFakeGateway(...args));
 const startDynamicFakeGateway = (...args: Parameters<typeof startSharedDynamicFakeGateway>) => stopAfterTest(startSharedDynamicFakeGateway(...args));
 const startSharedLoginWorld = (...args: Parameters<typeof startSharedLoginWorldOnce>) => stopAfterTest(startSharedLoginWorldOnce(...args));
+const startFakeIssuer = (...args: Parameters<typeof startSharedFakeIssuer>) => stopAfterTest(startSharedFakeIssuer(...args));
 
 const TIMEOUT = 30_000;
 const EXPIRED_REFRESH_TOKEN = "expired-refresh-token";

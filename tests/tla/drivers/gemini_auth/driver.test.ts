@@ -6,7 +6,7 @@
 // kills is checked by TLC through tests/tla/gemini_auth/GeminiDpopRefreshTrace.tla,
 // Design A of tests/tla/gemini_auth/GeminiDpopRefresh.tla. Every real run must
 // be ACCEPTED.
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,14 @@ type RunResult = {
 
 const runs = new Map<string, { events: GeminiAuthEvent[]; config: TraceConfig; verdict: Verdict }>();
 
+// The homes withWorld made that it has not removed yet. A test that times out
+// never reaches withWorld's finally, but Bun still runs afterEach.
+const liveHomes = new Set<string>();
+afterEach(() => {
+  for (const home of liveHomes) cleanupHome(home);
+  liveHomes.clear();
+});
+
 async function withWorld(
   name: string,
   opts: Omit<WorldOptions, "home">,
@@ -89,8 +97,9 @@ async function withWorld(
   fn: (world: FakeGoogleWorld) => Promise<void>,
 ): Promise<RunResult> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-gemini-auth-${name}-`));
-  // The home goes on every path: a start that throws, a body that throws or
-  // times out, a stop that throws, and the trace check.
+  liveHomes.add(home);
+  // The home goes when withWorld ends on any path: a start, a body, or a stop
+  // that throws, and the trace check. A timeout is left to afterEach.
   try {
     const world = startFakeGoogleWorld({ home, ...opts });
     let authExistsAtEnd = false;
@@ -120,6 +129,7 @@ async function withWorld(
     return { events, verdict, world, authExistsAtEnd, diskAtEnd };
   } finally {
     cleanupHome(home);
+    liveHomes.delete(home);
   }
 }
 

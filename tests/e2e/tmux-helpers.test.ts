@@ -2050,36 +2050,69 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
 });
 
 // The code on each line of a TypeScript source, with its comments taken out:
-// block comments, also across lines, and a line comment that starts the line
-// or follows a space. A URL such as http:// keeps its slashes, because no
-// space comes before them.
+// block comments, also across lines, and line comments. A `/*` or `//` inside
+// a string or a template literal stays as code; a template literal, and the
+// code in its `${...}`, may span lines and nest. A regex literal is not
+// recognized, so one that holds a quote, or an unescaped `/*` or `//`, can
+// confuse it; no file this scan reads has one.
 function codeLines(text: string): string[] {
   let inBlock = false;
-  return text.split("\n").map((raw) => {
-    let rest = raw;
+  let quote: "'" | "\"" | null = null;
+  // Open template literals, and the brace depth of the code in each `${...}`.
+  const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
+  return text.split("\n").map((line) => {
     let code = "";
-    while (rest.length > 0) {
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i]!;
+      const next = line[i + 1];
+      const frame = frames.at(-1);
       if (inBlock) {
-        const close = rest.indexOf("*/");
-        if (close < 0) break;
-        rest = rest.slice(close + 2);
-        inBlock = false;
+        if (c === "*" && next === "/") {
+          inBlock = false;
+          i += 1;
+        }
         continue;
       }
-      const open = rest.indexOf("/*");
-      const lineComment = rest.search(/(^|\s)\/\//);
-      if (lineComment >= 0 && (open < 0 || lineComment < open)) {
-        code += rest.slice(0, lineComment);
-        break;
+      if (quote !== null || frame?.kind === "template") {
+        code += c;
+        if (c === "\\" && next !== undefined) {
+          code += next;
+          i += 1;
+        } else if (quote !== null) {
+          if (c === quote) quote = null;
+        } else if (c === "`") {
+          frames.pop();
+        } else if (c === "$" && next === "{") {
+          code += next;
+          i += 1;
+          frames.push({ kind: "expr", depth: 0 });
+        }
+        continue;
       }
-      if (open < 0) {
-        code += rest;
-        break;
+      // Outside a string, a backslash is in a regex literal, such as /^\/dev\//:
+      // it and the next character are one character, never a comment marker.
+      if (c === "\\" && next !== undefined) {
+        code += c + next;
+        i += 1;
+        continue;
       }
-      code += rest.slice(0, open);
-      rest = rest.slice(open + 2);
-      inBlock = true;
+      if (c === "/" && next === "*") {
+        inBlock = true;
+        i += 1;
+        continue;
+      }
+      if (c === "/" && next === "/") break;
+      code += c;
+      if (c === "'" || c === "\"") quote = c;
+      else if (c === "`") frames.push({ kind: "template" });
+      else if (frame?.kind === "expr" && c === "{") frame.depth += 1;
+      else if (frame?.kind === "expr" && c === "}") {
+        if (frame.depth === 0) frames.pop();
+        else frame.depth -= 1;
+      }
     }
+    // A quote other than a template literal's ends with its line.
+    quote = null;
     return code;
   });
 }
@@ -2172,6 +2205,16 @@ test("heldReplyProblems finds a server that never ends its set, and an end with 
   ]);
   // A server after an inline comment is still a server.
   expect(heldReplyProblems("a.ts", heldSource(`/* held */ ${serverWith("pending")}`)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems reads a comment marker inside a string or a template literal as code", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const marker = "/* open";', serverWith("pending"))).problems).toEqual([
+    "a.ts:2: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("const text = `a /* b", "c`;", serverWith("pending"))).problems).toEqual([
+    "a.ts:3: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('const url = "http://127.0.0.1"; ' + serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
 });
 
 test("heldReplyProblems fails a call whose set it cannot read and an import under another name", () => {
