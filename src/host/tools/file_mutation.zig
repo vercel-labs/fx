@@ -78,6 +78,10 @@ pub const CommittedFileHandoff = struct {
     preview: diff_mod.FileChangePreview,
     tracker: ChangeTrackerHandoff,
     full_view: ?FullViewSnapshot = null,
+    /// The path the preview shows, before it was made terminal-safe
+    /// (`PreparedFileMutation.display_source_path`), for a front end that
+    /// draws the change itself. Owned.
+    display_source_path: ?[]const u8 = null,
 
     pub fn init(
         preview: diff_mod.FileChangePreview,
@@ -101,6 +105,7 @@ pub const CommittedFileHandoff = struct {
             alloc.free(@constCast(full_view.after_content));
             alloc.free(@constCast(full_view.lifecycle_id.call_id));
         }
+        if (self.display_source_path) |path| alloc.free(@constCast(path));
     }
 
     pub fn attachFullView(
@@ -3233,6 +3238,8 @@ test "apply atomically installs reviewed bytes and returns typed commit metadata
         prepared.prepared.preview.additions,
         committed_handoff.preview.additions,
     );
+    // A front end that draws the change gets the path as the call named it.
+    try std.testing.expectEqualStrings("nested/new.txt", committed_handoff.display_source_path orelse "");
 
     const installed = try readTestFile(call_alloc, &tmp, "nested/new.txt");
     try std.testing.expectEqualStrings("reviewed\n", installed);
@@ -3287,7 +3294,12 @@ test "apply installs reviewed bytes beneath an authorized external anchor" {
         &cancel_flag,
     );
 
-    try std.testing.expect(result == .committed);
+    const committed_handoff = switch (result) {
+        .committed => |handoff| handoff,
+        .rejected => return error.UnexpectedRejectedMutation,
+    };
+    // A file outside the workspace shows by its resolved path, so a symlink cannot make it look local.
+    try std.testing.expectEqualStrings(prepared.prepared.target_path, committed_handoff.display_source_path orelse "");
     const installed = try readTestFile(
         call_alloc,
         &tmp,
