@@ -10052,6 +10052,63 @@ test "three clients of a session get the same bytes for an edit's completion, an
     ++ "\n" ++ completed ++ "\n", owner);
 }
 
+// ACP's own `diff` content takes each side of an edit up to 1 MiB, but JSON
+// writes a control byte six times longer, so two such sides would make the
+// completed update about 12 MiB, past the 8 MiB of fx's own reader
+// (`frame_resource_byte_limit` in src/acp/transport.zig). Such a diff is left
+// out, as a bigger file's is, and the call keeps its text (X165).
+test "an edit whose diff of control bytes would pass the reader's limit completes with its text alone" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Each side is just under ACP's 1 MiB, in lines of control bytes.
+    const line: [127]u8 = @splat(0x01);
+    var old_text: std.Io.Writer.Allocating = .init(alloc);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(alloc);
+    defer new_text.deinit();
+    while (old_text.written().len + line.len + 1 < 1 << 20) {
+        try old_text.writer.print("{s}\n", .{&line});
+        try new_text.writer.print("{s}\n", .{&line});
+    }
+    try new_text.writer.writeAll("added\n");
+    try std.testing.expect(new_text.written().len <= 1 << 20);
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_wide" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+    } } } });
+    const kept = turn_messages.keepCommittedDiff(&ctx.updates, "call_wide", .{ .path = "/tmp/workspace/wide.txt", .old_text = old_text.written(), .new_text = new_text.written() }, "wide.txt");
+    try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_wide", .content_text = "Wrote wide.txt" }));
+
+    var frames = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    var completed: ?[]const u8 = null;
+    while (frames.next()) |frame| {
+        if (frame.len >= 8 * 1024 * 1024) {
+            std.debug.print("a frame of {d} bytes passes the reader's limit\n", .{frame.len});
+            return error.TestFramePastReaderLimit;
+        }
+        if (std.mem.find(u8, frame, "\"status\":\"completed\"") != null) completed = frame;
+    }
+    const frame = completed orelse return error.TestExpectedCompletedUpdate;
+    try std.testing.expect(std.mem.find(u8, frame, "\"type\":\"diff\"") == null);
+    try std.testing.expect(std.mem.find(u8, frame, "Wrote wide.txt") != null);
+    try std.testing.expect(!kept);
+}
+
 /// An old and a new text of `lines` lines that each change, so a file change's review holds one
 /// row for each old line and one for each new line, each with `line` after the line's number.
 const ChangedLines = struct {
