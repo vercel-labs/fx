@@ -4224,7 +4224,7 @@ const LogoutCommandArgs = struct {
 };
 
 const LogoutCommandFlag = enum { disconnect };
-const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, &builtin_commands.google_logout_options);
+const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, builtin_commands.google_logout_options);
 
 fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutCommandArgs {
     var tokens: std.ArrayList([:0]const u8) = .empty;
@@ -4239,7 +4239,7 @@ fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutComm
     }
     var parsed: LogoutCommandArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.google_logout_options, tokens.items);
+    var parser: cli_flags.Parser = .init(builtin_commands.google_logout_options, tokens.items);
     while (parser.next() catch return error.InvalidLogoutArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLogoutArgs;

@@ -852,6 +852,16 @@ pub fn Runtime(comptime App: type) type {
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
+            // A command's `fx mcp call` asks the person, never main, so its
+            // prompt is lent and named for the subagent even in a run main
+            // started (`app_agents_runtime` parentRoutedApproval).
+            if (comptime @hasField(@TypeOf(snapshot), "pending_permission_any_time") and
+                @hasField(@TypeOf(agent.approval_prompt), "any_time"))
+            {
+                if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
+                    agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
+                }
+            }
             const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and
                 @hasDecl(@TypeOf(agent.worker), "copyPendingReview"))
             blk: {

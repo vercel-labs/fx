@@ -496,6 +496,7 @@ test {
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/child_wait.zig");
     _ = @import("core/shared/close_latch.zig");
+    _ = @import("core/shared/cold_blob.zig");
     _ = @import("core/shared/collections.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
     _ = @import("core/shared/debug_trace.zig");
@@ -541,6 +542,7 @@ test {
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");
     _ = @import("core/shared/testing_allocator.zig");
+    _ = @import("core/shared/testing_close_hold.zig");
     _ = @import("core/shared/testing_event.zig");
     _ = @import("core/shared/testing_listener.zig");
     _ = @import("core/shared/testing_pid.zig");

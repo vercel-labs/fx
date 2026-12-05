@@ -832,10 +832,14 @@ fn headerVariableMessage(alloc: Allocator) Allocator.Error!?[]u8 {
             const state = configured_provider.header_value(io_mod.getenv(header.env));
             if (state == .usable) continue;
             count += 1;
-            if (count == 1) only = try alloc.print("the header {s} of connection {s} reads {s}, {s}", .{ header.name, definition.id, header.env, headerProblem(state, true) });
+            if (count == 1) {
+                const problem = try headerFixText(alloc, state, definition.mod_name);
+                defer alloc.free(problem);
+                only = try alloc.print("the header {s} of connection {s} reads {s}, {s}", .{ header.name, definition.id, header.env, problem });
+            }
             if (count > max_listed_headers) continue;
             if (count > 1) try listed.appendSlice(alloc, "; ");
-            try listed.print(alloc, "{s} of connection {s} reads {s}, {s}", .{ header.name, definition.id, header.env, headerProblem(state, false) });
+            try listed.print(alloc, "{s} of connection {s} reads {s}, {s}", .{ header.name, definition.id, header.env, headerProblem(state) });
         }
     }
     if (count == 0) return null;
@@ -843,7 +847,7 @@ fn headerVariableMessage(alloc: Allocator) Allocator.Error!?[]u8 {
         defer only = null;
         return only.?;
     }
-    const advice = profile_paths.displayText("Set or fix each variable, or remove its header from ~/.fx/settings.json");
+    const advice = profile_paths.displayText("Set or fix each variable, or remove its header from ~/.fx/settings.json or its mod");
     const unlisted = count -| max_listed_headers;
     if (unlisted == 0) return try alloc.print("{d} headers can't be sent: {s}. {s}", .{ count, listed.items, advice });
     return try alloc.print("{d} headers can't be sent: {s} ({d} more). {s}", .{ count, listed.items, unlisted, advice });
@@ -864,6 +868,7 @@ fn commandAuthFailureMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     defer if (only) |message| alloc.free(message);
     var count: usize = 0;
     const settings_path = profile_paths.displayText("~/.fx/settings.json");
+    const settings_or_mod = profile_paths.displayText("~/.fx/settings.json or its mod");
     for (registry.definitions) |definition| {
         const argv = switch (definition.auth) {
             .command => |value| value,
@@ -898,22 +903,34 @@ fn commandAuthFailureMessage(alloc: Allocator) Allocator.Error!?[]u8 {
     }
     const unlisted = count -| max_listed_headers;
     if (unlisted == 0) {
-        return try alloc.print("{d} sign-in commands failed: {s}. Run each yourself to sign in, or fix auth.command in {s}", .{ count, listed.items, settings_path });
+        return try alloc.print("{d} sign-in commands failed: {s}. Run each yourself to sign in, or fix auth.command in {s}", .{ count, listed.items, settings_or_mod });
     }
-    return try alloc.print("{d} sign-in commands failed: {s} ({d} more). Run each yourself to sign in, or fix auth.command in {s}", .{ count, listed.items, unlisted, settings_path });
+    return try alloc.print("{d} sign-in commands failed: {s} ({d} more). Run each yourself to sign in, or fix auth.command in {s}", .{ count, listed.items, unlisted, settings_or_mod });
 }
 
-/// Why a header's variable can't be sent; with `fix`, also what to do.
-fn headerProblem(state: configured_provider.HeaderValue, fix: bool) []const u8 {
+/// Why a listed header's variable can't be sent.
+fn headerProblem(state: configured_provider.HeaderValue) []const u8 {
     return switch (state) {
         .usable => "which can be sent",
-        .unset => if (fix) profile_paths.displayText("which is not set; set it, or remove the header from ~/.fx/settings.json") else "which is not set",
-        .empty => if (fix) profile_paths.displayText("which is empty; set it, or remove the header from ~/.fx/settings.json") else "which is empty",
-        .too_long => if (fix)
-            std.fmt.comptimePrint("whose value is longer than {d} bytes; shorten it", .{configured_provider.max_header_value_bytes})
-        else
-            std.fmt.comptimePrint("whose value is longer than {d} bytes", .{configured_provider.max_header_value_bytes}),
-        .unsendable => if (fix) "whose value has a character a header can't carry; fix the variable" else "whose value has a character a header can't carry",
+        .unset => "which is not set",
+        .empty => "which is empty",
+        .too_long => std.fmt.comptimePrint("whose value is longer than {d} bytes", .{configured_provider.max_header_value_bytes}),
+        .unsendable => "whose value has a character a header can't carry",
+    };
+}
+
+/// Why the only header that can't be sent is refused, and what to do: remove
+/// the header from the mod its connection comes from, or from settings.json.
+/// Caller owns the text.
+fn headerFixText(alloc: Allocator, state: configured_provider.HeaderValue, mod_name: ?[]const u8) Allocator.Error![]u8 {
+    const where = if (mod_name) |name| try alloc.print("mod {s}", .{name}) else try alloc.dupe(u8, profile_paths.displayText("~/.fx/settings.json"));
+    defer alloc.free(where);
+    return switch (state) {
+        .usable => alloc.dupe(u8, "which can be sent"),
+        .unset => alloc.print("which is not set; set it, or remove the header from {s}", .{where}),
+        .empty => alloc.print("which is empty; set it, or remove the header from {s}", .{where}),
+        .too_long => alloc.print("whose value is longer than {d} bytes; shorten it", .{configured_provider.max_header_value_bytes}),
+        .unsendable => alloc.dupe(u8, "whose value has a character a header can't carry; fix the variable"),
     };
 }
 
@@ -5815,6 +5832,91 @@ test "modelNotSelectedMessage names the provider and both ways to recover" {
     try std.testing.expect(std.mem.find(u8, configured, "\"models\" in ~/.fx/settings.json") != null);
     try std.testing.expect(std.mem.find(u8, configured, "/model") == null);
     try std.testing.expect(modelNotSelectedMessage(error.OutOfMemory) == null);
+}
+
+test "a mod connection's unset header names the header, its connection, and the mod to fix" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const mods_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_root);
+    try installFixtureMod(alloc, &tmp, mods_root, "demo-kit",
+        \\{"name":"demo-kit","version":"1","providers":{"demo":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"},"model_metadata":{"demo-model":{}},"headers":{"X-Team":{"env":"FX_TEST_MOD_HEADER_UNSET"}}}}}
+    );
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    const msg = (try configuredProviderMessage(alloc, error.MissingConfiguredProviderHeader)).?;
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("the header X-Team of connection demo reads FX_TEST_MOD_HEADER_UNSET, which is not set; set it, or remove the header from mod demo-kit", msg);
+}
+
+test "headers on a settings and a mod connection name settings.json or its mod, and FX_HOME moves the name" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "fx-home/mods");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx-home");
+    defer alloc.free(fx_home);
+    const mods_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx-home/mods");
+    defer alloc.free(mods_root);
+    try writeFixtureFile(tmp.dir, "fx-home/settings.json",
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"},"model_metadata":{"local-model":{}},"headers":{"X-Org":{"env":"FX_TEST_HDR_SETTINGS_UNSET"}}}}}
+    );
+    try installFixtureMod(alloc, &tmp, mods_root, "demo-kit",
+        \\{"name":"demo-kit","version":"1","providers":{"demo":{"protocol":"openai-chat-completions","base_url":"https://example.com/v2","auth":{"type":"none"},"model_metadata":{"demo-model":{}},"headers":{"X-Team":{"env":"FX_TEST_HDR_MOD_UNSET"}}}}}
+    );
+
+    try profile_paths.useFxHome(fx_home, home_root);
+    defer profile_paths.resetFxHomeForTest();
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    const msg = (try configuredProviderMessage(alloc, error.MissingConfiguredProviderHeader)).?;
+    defer alloc.free(msg);
+    try std.testing.expect(std.mem.find(u8, msg, "2 headers can't be sent") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "remove its header from $FX_HOME/settings.json or its mod") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "~/.fx") == null);
+}
+
+test "two failed sign-in commands in settings name settings.json or its mod in the fix" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home_root);
+    const settings_json =
+        \\{"providers":{"glm":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"command","command":["/bin/sh","-c","exit 3"]}},"glm2":{"protocol":"openai-chat-completions","base_url":"https://example.com/v2","auth":{"type":"command","command":["/bin/sh","-c","exit 3"]}}}}
+    ;
+    try writeFixtureFile(tmp.dir, ".fx/settings.json", settings_json);
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    var registry = try loadConfiguredProviders(alloc);
+    defer registry.deinit(alloc);
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
+    const cancel = std.atomic.Value(bool).init(false);
+    for ([_][]const u8{ "glm", "glm2" }) |id| {
+        const definition = registry.get(id).?;
+        try std.testing.expectError(error.HelperFailed, command_auth.token(alloc, .{
+            .identity = definition.binding_identity(),
+            .argv = definition.auth.command,
+        }, &cancel, null));
+    }
+
+    const msg = (try configuredProviderMessage(alloc, error.ConfiguredCommandAuthFailed)).?;
+    defer alloc.free(msg);
+    try std.testing.expect(std.mem.find(u8, msg, "2 sign-in commands failed") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "Run each yourself to sign in, or fix auth.command in ~/.fx/settings.json or its mod") != null);
 }
 
 test "configuredProviderMessage names failed sign-in command without arguments and explains limit" {

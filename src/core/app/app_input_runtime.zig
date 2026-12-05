@@ -3349,18 +3349,20 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.help_menu.close();
                 return false;
             }
+            const slash_registry = app.slashRegistry();
             const selected = app.input_runtime.help_menu.selectedSpec(
-                app.slashRegistry(),
+                slash_registry,
                 app.input_runtime.edit_state.input.items,
             ) orelse {
                 app.shell.render_requests.request(.footer);
                 return true;
             };
-            const inserted_len = selected.command.len + @intFromBool(selected.has_args);
+            const selected_command = slash_registry.commandText(selected.*);
+            const inserted_len = selected_command.len + @intFromBool(selected.has_args);
             if (inserted_len > max_input_len) return true;
             var prepared_input = try app.input_runtime.textReplacementState().prepare(
                 app.alloc,
-                selected.command,
+                selected_command,
             );
             defer prepared_input.deinit(app.alloc);
 
@@ -4215,7 +4217,7 @@ const routing_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
 };
-const routing_test_slash_registry = command_specs.SlashRegistry{ .commands = routing_test_slash_specs[0..] };
+const routing_test_slash_registry = command_specs.SlashRegistry.fromSpecs(routing_test_slash_specs[0..]);
 
 const FakeApprovalCancelApp = struct {
     alloc: std.mem.Allocator,

@@ -90,7 +90,10 @@ VARIABLES
   freed,      \* whether the tool call freed the review memory its prompt borrowed
   queued,     \* design b: main's answer waiting in the loop: "none", "allow", "deny"
   policy,     \* main's own check for each call: "allow" or "refuse"
-  typed,      \* kids whose turn the person typed on their own screen
+  typed,      \* kids whose request stays with the person: a turn the person
+              \* typed on their own screen, or a command's `fx mcp call`, which
+              \* asks on the kid's own worker even in a run the parent started
+              \* (app_agent_runtime.zig mcpCallPrompter, ApprovalPrompt.any_time)
   mail,       \* notes posted and not yet taken by main
   posted,     \* notes posted whose request is not yet marked noted
   seen,       \* notes main's turns took
@@ -118,8 +121,9 @@ WaitingOnWorker(k) == kid[k] = "waiting" /\ decision[k] = "none"
 ShownFromWorker(k) ==
   IF WaitingOnWorker(k) /\ lent # k THEN "prompt" ELSE "none"
 
-\* Whether a child registers its request: a parent-started run does, a turn the
-\* person typed does not. `note_typed` plants the defect of registering one.
+\* Whether a child registers its request: a parent-started run's tool call does;
+\* a turn the person typed, and a command's `fx mcp call` in any run, do not.
+\* `note_typed` plants the defect of registering one.
 RegistersChild(k) == k \notin typed \/ Mutant = "note_typed"
 
 \* Whether a person's answer takes the binding away. Design b does it in the
@@ -128,8 +132,10 @@ RegistersChild(k) == k \notin typed \/ Mutant = "note_typed"
 Withdraws == Design \in {"a", "a2", "b", "c"} /\ Mutant # "no_withdraw"
 
 \* Whether a waiting request may be lent to an instance's screen. The trial lent
-\* any waiting request; a, a2 and b lend only a turn the person typed, and
-\* `lend_routed` plants the defect of lending a parent-routed one.
+\* any waiting request; a, a2 and b lend only one that stays with the person (a
+\* typed turn's, or a command's `fx mcp call`: app_agents_runtime.zig
+\* parentRoutedApproval), and `lend_routed` plants the defect of lending a
+\* parent-routed one.
 Lendable(k) == Design = "trial" \/ Mutant = "lend_routed" \/ k \in typed
 
 \* Whether the worker may free the review memory before the loop has synced the
