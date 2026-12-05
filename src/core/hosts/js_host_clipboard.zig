@@ -1,5 +1,5 @@
 const std = @import("std");
-const host = @import("host.zig");
+const host = @import("../../libfx/lib.zig").host;
 
 extern "fx" fn fx_clipboard_copy(text_ptr: [*]const u8, text_len: usize) i32;
 

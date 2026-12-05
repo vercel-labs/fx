@@ -28,7 +28,9 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^(std|builtin|[a-z_]+\.zig|\.\./shared/(io|debug_trace)\.zig)$'
+allowed='^(std|builtin|shared|[a-z_]+\.zig)$'
+# What the indexer may take from the shared module, by name.
+shared_allowed='^shared\.(io|debug_trace)$'
 reaching_out=""
 inside_imports="$(zig_imports --untracked -- "$folder")"
 while IFS= read -r line; do
@@ -38,6 +40,18 @@ while IFS= read -r line; do
     reaching_out+="$line"$'\n'
   fi
 done < <(saved_imports "$inside_imports")
+inside_files=()
+while IFS= read -r -d '' file; do
+  inside_files+=("$file")
+done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
+if ((${#inside_files[@]} > 0)); then
+  while IFS= read -r line; do
+    member="${line##*:}"
+    if [[ ! "$member" =~ $shared_allowed ]]; then
+      reaching_out+="$line"$'\n'
+    fi
+  done < <(zig_module_members_in shared "${inside_files[@]}")
+fi
 if [[ -n "$reaching_out" ]]; then
   printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" >&2
   exit 1

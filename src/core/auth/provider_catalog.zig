@@ -1,6 +1,6 @@
 const std = @import("std");
 const model_provider = @import("../config/model_provider.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 pub const Entry = struct {
     id: model_provider.ProviderId,

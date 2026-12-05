@@ -6,10 +6,10 @@
 //! came.
 
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const elicitation = @import("elicitation.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const json_decode = @import("shared").json_decode;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

@@ -4,9 +4,9 @@
 //! `src/protocol/jsonrpc.zig`'s.
 const std = @import("std");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const io_mod = @import("../core/shared/io.zig");
-const host_target = @import("../core/hosts/target.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
+const host_target = @import("shared").target;
 const Writer = @import("../protocol/libfx/writer.zig").Writer;
 const frame_reader = @import("../protocol/libfx/reader.zig");
 

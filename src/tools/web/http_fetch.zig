@@ -1,11 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const open_job = @import("../../core/shared/open_job.zig");
-const tls_roots = @import("../../core/shared/tls_roots.zig");
-const test_markers = @import("../../core/shared/test_markers.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const open_job = @import("shared").open_job;
+const tls_roots = @import("shared").tls_roots;
+const test_markers = @import("shared").test_markers;
 const url_policy = @import("url_policy.zig");
 
 const Allocator = std.mem.Allocator;

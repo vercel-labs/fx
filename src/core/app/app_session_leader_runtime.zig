@@ -10,8 +10,8 @@ const leader_mod = @import("../../acp/leader.zig");
 const leader_start = @import("../../acp/leader_start.zig");
 const process_host = @import("../../acp/process_host/process_host.zig");
 const transport = @import("../../acp/transport.zig");
-const session_adapter = @import("../session/session_adapter.zig");
-const io_mod = @import("../shared/io.zig");
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

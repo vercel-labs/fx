@@ -1,8 +1,8 @@
 -------------------------- MODULE ResponseLanguage --------------------------
 (***************************************************************************)
 (* The response language guard of one root fx turn                         *)
-(* (src/core/agent/runtime/response_language.zig, used by the step loop in *)
-(* src/core/agent/runtime/orchestrator.zig).                               *)
+(* (src/libfx/agent/runtime/response_language.zig, used by the step loop in *)
+(* src/libfx/agent/runtime/orchestrator.zig).                               *)
 (*                                                                         *)
 (* When a turn starts, fx infers from the prompt the script it expects the *)
 (* reply in: Latin, or nothing. After each completed reply it decides. A   *)

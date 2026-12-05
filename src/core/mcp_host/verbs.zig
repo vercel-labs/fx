@@ -4,11 +4,11 @@
 //! and the name hints use, and in the `Hosts` they hand in.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const json_depth = @import("../shared/json_depth.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const text_utils = @import("shared").text_utils;
+const json_depth = @import("shared").json_depth;
+const profile_paths = @import("shared").profile_paths;
 const config_runtime = @import("../config/config_runtime.zig");
 const project_config = @import("../../libfx/mcp/mcp.zig").project_config;
 const config_file = @import("config_file.zig");
@@ -23,7 +23,7 @@ const login_words = @import("login_words.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 const login_flow = @import("../auth/login_flow.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const Host = @import("host.zig").Host;

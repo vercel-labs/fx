@@ -1,9 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const types = @import("../../core/shared/types.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
+const types = @import("shared").types;
+const debug_trace = @import("shared").debug_trace;
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -358,8 +358,8 @@ pub fn cloneCommandBlockForPageSnapshot(
 
 test "installed projection retains saved output and fallback after source disposal" {
     const alloc = std.testing.allocator;
-    const io_mod = @import("../../core/shared/io.zig");
-    const result_store = @import("../../core/session/result_store.zig");
+    const io_mod = @import("shared").io;
+    const result_store = @import("../../libfx/session/session.zig").result_store;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");

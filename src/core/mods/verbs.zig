@@ -8,13 +8,13 @@ const configured_provider = @import("../config/configured_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const profiles = @import("../profiles/profiles.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
-const shared_theme = @import("../shared/theme.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const sort_utils = @import("shared").sort_utils;
+const text_utils = @import("shared").text_utils;
+const terminal_hangup = @import("shared").terminal_hangup;
+const shared_theme = @import("shared").theme;
 const mods = @import("mods.zig");
 const mcp_config = mods.mcp_config;
 
@@ -153,7 +153,7 @@ test "a [y/N] answer from a pipe: y confirms, any other line declines, and end o
 }
 
 test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -197,7 +197,7 @@ test "a terminal that hung up before the install question ends the verb with 129
 }
 
 test "stdin is a terminal while its pty is open, and a hang-up once the pty's master closed" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();

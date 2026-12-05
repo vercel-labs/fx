@@ -62,7 +62,7 @@ test "zeroAndFree overwrites bytes before release" {
 }
 
 test "Wiping gives back no block that still holds a secret, and refuses to shrink one" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     var wiping: Wiping = .init(scan.allocator());
     const alloc = wiping.allocator();

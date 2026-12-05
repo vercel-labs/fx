@@ -5,7 +5,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 const command_environment = @import("../execution/command_environment.zig");
-const wildcard = @import("../shared/wildcard.zig");
+const wildcard = @import("shared").wildcard;
 
 const parse = config.parse;
 const Diagnostic = config.Diagnostic;

@@ -8,7 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const native_keychain = @import("native_keychain.zig");
 const secret = @import("../auth/secret.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 /// The largest reply the OAuth session and MCP credential reads accept.
 const reply_limit: usize = 1024 * 1024;

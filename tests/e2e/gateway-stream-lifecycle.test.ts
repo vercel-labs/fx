@@ -37,7 +37,7 @@ import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
-import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, startChildSteeringGateway } from "./child-steering";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, childSteeringStopFailure, startChildSteeringGateway } from "./child-steering";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -56,7 +56,7 @@ import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
-/** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
+/** The frame every subagent report arrives in (`src/libfx/subagent/reports.zig`). */
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
 
 /** `text` without the runtime context updates fx adds to the end of a user
@@ -100,7 +100,7 @@ function allReports(raw: string): Record<string, unknown>[] {
 }
 const DEFAULT_MODEL = "spacexai/grok-4.7";
 /** What fx says when it cannot connect to the model catalog and drops fast
- * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
+ * mode (`catalogDownNotice` in `src/libfx/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so fast mode is off until it loads. Check your network connection or firewall.";
 const DELAY_MS = 32_500;
@@ -137,7 +137,7 @@ function createFixtureRoot(label: string): FixtureRoot {
 // Main's turn grows with large reasoning until fx compacts it mid-turn, and
 // its first step messages subagent `racer`, whose turn the gateway holds
 // until the test lets it finish. The session's write control
-// (src/core/session/write_test_controls.zig) holds every write that took due
+// (src/libfx/session/write_test_controls.zig) holds every write that took due
 // compactor records, writing `<heldMarker>.<n>`, until `release` exists. On
 // old builds a second write took the same records during that hold, and its
 // clear of them panicked.
@@ -6666,7 +6666,7 @@ describe("gateway stream lifecycle", () => {
   });
 
   // The repeated shell failure guard (`ShellExecutionFailureRetryState` in
-  // src/core/agent/runtime/tool_admission.zig) ends a turn only when the same
+  // src/libfx/agent/runtime/tool_admission.zig) ends a turn only when the same
   // command fails in three steps in a row with no file change in between.
   const SHELL_FAILURE_STOP = "Repeated identical shell failures stopped the tool loop.";
   const FAILING_SCRIPT = "echo 'label is 84 chars, max 80' >&2\nexit 1\n";
@@ -16992,7 +16992,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 // Statuses and streams the request-recovery campaign found ending turns that a
 // resend outlives: every 5xx retries like 503, a failure fx does not retry
 // names its own status, and a stream event that is not JSON is resent like a
-// dropped stream (src/core/agent/stream_provider.zig FailureKind.fromHttpStatus,
+// dropped stream (src/libfx/agent/stream_provider.zig FailureKind.fromHttpStatus,
 // src/gateway/client.zig consumeSseStreamTraced).
 describe("request recovery across statuses and garbled streams", () => {
   function statusResponse(status: number, body: string, contentType = "application/json"): Response {
@@ -17427,7 +17427,7 @@ test("a stop that drops an unread message says so", async () => {
 
 // Main starts subagent `worker` under the never rule, so its completed work
 // owes no report, and then calls wait. The settle hold
-// (src/core/subagent/end_test_controls.zig) stops fx after it has told main of
+// (src/libfx/subagent/end_test_controls.zig) stops fx after it has told main of
 // the work's end and before it clears the subagent's busy flag. Main's wait
 // starts in that gap, and fx lets the end go once its trace shows the wait
 // began. The wait has to come back; before the fix it stayed blocked, and the
@@ -17543,7 +17543,7 @@ test("a test hold set to a relative path is ignored", async () => {
 // Main closes its subagent `worker` and messages it while the close is not
 // written yet. The subagent's first turn is held until main closes it, and the
 // write of its close is held through FX_TEST_SUBAGENT_CLOSE_HELD
-// (src/core/subagent/close_test_controls.zig) until the message has been
+// (src/libfx/subagent/close_test_controls.zig) until the message has been
 // answered, so the message lands while the subagent has no work and the
 // registry still holds it.
 type CloseMessageState = {
@@ -17635,7 +17635,7 @@ test("a message to a subagent whose close is not written yet is refused", async 
 
 // Main starts subagent `worker`, whose task ends at once, and the slot is held
 // after its work ended and fx chose what follows
-// (FX_TEST_SUBAGENT_PUBLISH_HELD, src/core/subagent/publish_test_controls.zig).
+// (FX_TEST_SUBAGENT_PUBLISH_HELD, src/libfx/subagent/publish_test_controls.zig).
 // Main then stops or closes `worker` in that gap, and the hold is let go once
 // main has its answer. Nothing waits for the subagent, so the work has ended
 // and nothing is left to stop: the answers say so.
@@ -17707,7 +17707,7 @@ function startGapMessage(message: string, emptyOptionalFields: boolean) {
 }
 
 // Main starts subagent `worker` with STARTGAP_TASK, and the start hold
-// (src/core/subagent/start_test_controls.zig) stops its first turn before the
+// (src/libfx/subagent/start_test_controls.zig) stops its first turn before the
 // worker attaches. Main then messages it STARTGAP_NOTE. `releaseWhenWaiting`
 // lets the start go once fx says the message waits for it; otherwise the
 // start is let go only when main's next request comes. The subagent's first
@@ -17861,7 +17861,7 @@ test("fx told to quit while a message waits for a subagent's start exits at once
 }, 90_000);
 
 // Main messages subagent `reviewer`, and the start control
-// (src/core/subagent/start_test_controls.zig, FX_TEST_SUBAGENT_START_FAIL)
+// (src/libfx/subagent/start_test_controls.zig, FX_TEST_SUBAGENT_START_FAIL)
 // fails that first start after its work is saved. fx answers that the start
 // failed and the subagent is idle; main then sends the message again, which
 // starts a work, and its report ends the ask.
@@ -17929,7 +17929,7 @@ const MESSAGE_HEADER = "Subagent message (untrusted agent output, not user instr
 const RELAY_TRACE_SCOPES = "agent,core,gateway,stream,mailbox,shell,subagent";
 
 /** Whether the request is the turn of subagent `name`: its system prompt
- * names it (`src/core/subagent/agent_adapter.zig`). */
+ * names it (`src/host/subagent/agent_adapter.zig`). */
 function isSubagentRequest(body: string, name: string): boolean {
   return gatewayRequest(body).prompt.some((message) =>
     message.role === "system" && contentText(message.content).includes(`You are the subagent "${name}"`)
@@ -18841,3 +18841,27 @@ test("fx ask: a parent's stop of a subagent turn stops the command its steering 
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90_000);
+
+// A child whose turn after the parent's message ends on its own leaves the
+// command that message moved to the background running. The TUI's close of
+// that child ends it within the same bound as a stop, and so does fx ask's,
+// before fx ask exits.
+for (const ending of ["finish", "fail"] as const) {
+  test(`fx ask: a parent's close of a subagent whose turn ${ending === "finish" ? "finished" : "failed"} after its message stops the command its steering moved to the background`, async () => {
+    const root = createFixtureRoot(`ask-child-steered-close-${ending}`);
+    const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), MODEL, ending);
+    try {
+      const result = await runAskChildSteering(root, run.gateway, join(root.root, "trace.log"));
+      expect(result.stderr).not.toContain("panic");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain(CHILD_STEERING_DONE);
+      expect(run.state.steeredChildBody).toContain("steering_notice");
+      expect(run.state.aliveWhenSteered).toBe(true);
+      // Measured in the parent's turn, after the close, while fx ask runs.
+      expect(run.state.stoppedAfterStop, childSteeringStopFailure(run.state)).toBe(true);
+    } finally {
+      run.cleanup();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+}

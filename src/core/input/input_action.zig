@@ -1,7 +1,7 @@
 const std = @import("std");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
-const question_prompt = @import("../agent/question_prompt.zig");
-const approval_decision = @import("../../libfx/permissions/permissions.zig").approval_decision;
+const question_prompt = @import("../../ui/agent/question_prompt.zig");
+const approval_decision = @import("../../ui/permissions/approval_decision.zig");
 
 /// Describes a mouse-wheel direction after terminal input has been decoded by UI.
 pub const MouseWheel = enum {

@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../shared/io.zig");
-const terminal_env = @import("../shared/terminal_env.zig");
+const io_mod = @import("shared").io;
+const terminal_env = @import("shared").terminal_env;
 const startup_state = @import("../config/startup_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const chatgpt_oauth = @import("../auth/chatgpt_oauth.zig");
@@ -11,7 +11,7 @@ const grok_oauth = @import("../auth/grok_oauth.zig");
 const acp_runner = @import("acp_runner.zig");
 const cli_ask = @import("cli_ask.zig");
 const cli_replay = @import("cli_replay.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 const cli_flags = @import("../slash_commands/cli_flags.zig");
 const completion = @import("completion.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
@@ -23,22 +23,22 @@ const settings_keys = @import("../config/settings_keys.zig");
 const settings_schema = @import("../config/settings_schema.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
-const collections = @import("../shared/collections.zig");
+const collections = @import("shared").collections;
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
 const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const doctor_check = @import("../output/doctor_check.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
-const self_exe = @import("../shared/self_exe.zig");
+const self_exe = @import("shared").self_exe;
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
-const token_pass = @import("../gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -46,7 +46,7 @@ const provider_set = @import("../gateway/provider_set.zig");
 const execution_process_provider = @import("../execution/process_provider.zig");
 const github_publish = @import("../github/github_publish.zig");
 const github_workflows = @import("../github/github_workflows.zig");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const login_flow = @import("../auth/login_flow.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
@@ -62,23 +62,23 @@ const session_codec = @import("../../libfx/lib.zig").session_codec;
 const session_store = @import("../../libfx/lib.zig").session_store;
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
 const skill_contract = @import("../../libfx/lib.zig").skill_contract;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const update_target = @import("../upgrade/update_target.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
     struct {};
 const context_contract = @import("../workspace/context_contract.zig");
-const mode_registry = @import("../modes/mode_registry.zig");
+const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mcp_health = @import("../../libfx/lib.zig").mcp_health;
 const project_config = @import("../../libfx/lib.zig").mcp_project_config;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const text_utils = @import("shared").text_utils;
+const fuzzy_match = @import("shared").fuzzy_match;
+const profile_paths = @import("shared").profile_paths;
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
@@ -1263,7 +1263,7 @@ test "writeFdAll reports WriteFailed rather than BrokenPipe on a non-tty unwrita
 }
 
 test "writeFdAll preserves InputOutput on a closed TestPty while open files keep OutputWriteFailed" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     var output: OwnOutput = .{};
     try std.testing.expectEqual(@as(anyerror, error.TerminalHungUp), output.commandError(error.TerminalHungUp));
 
@@ -1532,7 +1532,7 @@ fn activateProviderSelectionFallible(
     defer settings.deinit(alloc);
 
     if (target == .configured) {
-        const bound = target.bind(settings.providers orelse .{}) catch |err| switch (err) {
+        const bound = model_provider.bind(target, settings.providers orelse .{}) catch |err| switch (err) {
             error.UnknownConfiguredProvider => {
                 const detail = try config_runtime.unknownProviderMessage(alloc, target.label());
                 defer alloc.free(detail);
@@ -9558,7 +9558,7 @@ test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGo
 }
 
 test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 

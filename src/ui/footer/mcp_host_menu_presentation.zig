@@ -3,12 +3,12 @@
 //! The logic is `core/mcp_host/menu.zig`; this only turns it into rows.
 
 const std = @import("std");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
-const display_width = @import("../../core/shared/display_width.zig");
+const profile_paths = @import("shared").profile_paths;
+const display_width = @import("shared").display_width;
 const menu = @import("../../core/mcp_host/menu.zig");
 const verbs = @import("../../core/mcp_host/verbs.zig");
 const row_text = @import("row_text.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const ui_render = @import("../render.zig");
 
 const Allocator = std.mem.Allocator;

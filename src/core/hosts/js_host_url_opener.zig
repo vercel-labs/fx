@@ -1,5 +1,5 @@
 const std = @import("std");
-const host = @import("host.zig");
+const host = @import("../../libfx/lib.zig").host;
 
 extern "fx" fn fx_open_url(url_ptr: [*]const u8, url_len: usize) i32;
 

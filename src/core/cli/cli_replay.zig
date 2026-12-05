@@ -6,11 +6,11 @@
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../slash_commands/cli_flags.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const output_contracts = @import("../output/output_contracts.zig");
 const record_tape = @import("../workspace/record_tape.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -976,7 +976,7 @@ test "argsContainJson uses cli_flags and skips --golden values and operands afte
 }
 
 test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving real file errors" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     try testing.expectEqual(@as(anyerror, error.OutputReaderGone), ProcessOutput.classifyWriteError(-1, error.BrokenPipe));
 
     var tmp = testing.tmpDir(.{});

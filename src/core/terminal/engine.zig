@@ -4,10 +4,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const display_width = @import("../shared/display_width.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const display_width = @import("shared").display_width;
 const contracts = @import("contracts.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

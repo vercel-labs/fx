@@ -1,7 +1,7 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
 const skill_contract = @import("skill_contract.zig");
 const skill_runtime = @import("skill_runtime.zig");
 

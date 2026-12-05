@@ -1,22 +1,22 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
-const host_target = @import("../hosts/target.zig");
+const host_target = @import("shared").target;
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const command_runner = @import("command_runner.zig");
 const contract = @import("managed_execution_contract.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const execution_router = @import("router.zig");
 const sandbox_launch = @import("../runner/runner.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const process_tree = @import("process_tree.zig");
-const types = @import("../shared/types.zig");
-const command_replay_store = @import("../session/command_replay_store.zig");
-const quiet_notice = @import("quiet_notice.zig");
-const session_child_store = @import("../session/session_child_store.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const types = @import("shared").types;
+const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
+const quiet_notice = @import("shared").quiet_notice;
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
+const text_utils = @import("shared").text_utils;
 const yield_test_controls = @import("yield_test_controls.zig");
 
 const Allocator = std.mem.Allocator;
@@ -796,7 +796,7 @@ const Entry = struct {
         return alloc.print("{s}{s}[... {d} bytes truncated ...]\n{s}", .{ head, line_break, omitted, tail });
     }
 
-    fn appendOutput(raw: *anyopaque, _: ?@import("../shared/types.zig").ToolLifecycleId, stream: command_contract.CommandOutputStream, chunk: []const u8) !void {
+    fn appendOutput(raw: *anyopaque, _: ?@import("shared").types.ToolLifecycleId, stream: command_contract.CommandOutputStream, chunk: []const u8) !void {
         const self: *Entry = @ptrCast(@alignCast(raw));
         if (chunk.len == 0) return;
         const zio = io_mod.getIo();
@@ -1730,6 +1730,22 @@ pub const Runtime = struct {
         defer entry.mutex.unlock(zio);
         if (entry.isTerminal()) return;
         entry.steering_detached_turn_id = turn_id;
+    }
+
+    /// Whether a command that steering detached in turn `turn_id` still
+    /// runs with its mark (`markSteeringDetached`), so a later stop of that
+    /// turn's commands has one to stop.
+    pub fn hasSteeringDetached(self: *Runtime, turn_id: u64) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.mutex.lockUncancelable(zio);
+            defer entry.mutex.unlock(zio);
+            if (entry.steering_detached_turn_id == turn_id and !entry.isTerminal()) return true;
+        }
+        return false;
     }
 
     /// The ids of the commands steering detached in turn `turn_id` that
@@ -3624,6 +3640,9 @@ test "a cancel takes only the running commands steering detached in its turn" {
     // An ended command and an unknown id take no mark.
     runtime.markSteeringDetached("ended", 7);
     runtime.markSteeringDetached("missing", 7);
+    try std.testing.expect(runtime.hasSteeringDetached(7));
+    try std.testing.expect(runtime.hasSteeringDetached(8));
+    try std.testing.expect(!runtime.hasSteeringDetached(9));
 
     const taken = try runtime.takeSteeringDetached(alloc, 7);
     defer {
@@ -3632,6 +3651,8 @@ test "a cancel takes only the running commands steering detached in its turn" {
     }
     try std.testing.expectEqual(@as(usize, 1), taken.len);
     try std.testing.expectEqualStrings("steered-in-7", taken[0]);
+    // A taken mark is gone, so nothing of turn 7 is left to stop.
+    try std.testing.expect(!runtime.hasSteeringDetached(7));
 
     // Each id is taken once, and a turn with no steered command takes none.
     const again = try runtime.takeSteeringDetached(alloc, 7);
