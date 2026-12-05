@@ -145,6 +145,13 @@
 #                       the save ends fx itself                            OneEnd
 #   eof-skips-claim     fx acp's end of input closes without the claim,
 #                       so during a signal's close it ends fx with status 0 OneEnd
+#   close-ignores-cancel  a close saves a cancelled turn as closed      CloseKeepsCancel
+#   ack-before-durable  fx says "cancelled" before the mark is synced     CancelKept
+#   mark-not-synced     the mark is a plain line that is never synced     CancelKept
+#   late-cancel-marks   the marker marks a turn whose cancel came after
+#                       the close's save                                   LateCancelLoses
+# headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
+# after a cancel saves the turn as closed (CloseKeepsCancel).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -195,7 +202,7 @@ Resume resume-mutation-send-before-save CrashLoopStops
 Resume resume-mutation-reset-on-resume CrashLoopStops
 Resume resume-mutation-resume-answered DoneNeverResent
 Resume resume-mutation-resume-cancelled CancelNeverResumes
-Resume resume-mutation-no-lock OneWorker
+Resume resume-mutation-no-lock OneWorker -workers 1
 Resume resume-mutation-yield-unclean NoFalseCrash
 Resume resume-mutation-yield-first YieldContinues
 Resume resume-mutation-yield-unsaved NoFalseCrash
@@ -209,6 +216,8 @@ Resume resume-mutation-guard-late CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1
+Resume resume-cancel-today CloseKeepsCancel
+Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -262,4 +271,9 @@ HeadlessClose headless-close-mutation-tool-send-skips-hold NoStepAfterClose
 HeadlessClose headless-close-mutation-late-end-skips-hold CloseResumes
 HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
 HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
+HeadlessClose headless-close-cancel-today CloseKeepsCancel
+HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
+HeadlessClose headless-close-mutation-ack-before-durable CancelKept
+HeadlessClose headless-close-mutation-mark-not-synced CancelKept
+HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
 EOF

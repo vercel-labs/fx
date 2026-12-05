@@ -303,6 +303,12 @@ pub const ActiveSessionState = struct {
     /// so the turn's workspace captures, which watch this, keep running (D98).
     /// Cleared as each prompt starts.
     turn_cancel: std.atomic.Value(bool) = .init(false),
+    /// Set only by the client's own cancel of the running turn
+    /// (`handleUserCancel`), never by the end of input, a close, or a
+    /// session switch: the v2 session writes the turn's durable cancel mark
+    /// when it is set (D108, `session_adapter.Session.watchCancel`). Cleared
+    /// as each prompt starts, before its turn opens.
+    cancel_intent: std.atomic.Value(bool) = .init(false),
     /// The host asked the running libfx turn to stop at its next safe point
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
@@ -1427,6 +1433,12 @@ fn promptRuns(state: *ServerState) bool {
     const active = state.active_prompt orelse return false;
     if (active.reapable.load(.seq_cst)) return false;
     const session = if (state.active_session) |*value| value else return true;
+    // A turn the client cancelled runs until its own end, which can take as
+    // long as its slowest tool. The end of input closes it now instead: the
+    // close writes its cancel mark within one bounded wait, so no later
+    // start continues it (D108, `tests/tla/recovery/HeadlessClose.tla`
+    // CloseKeepsCancel).
+    if (session.cancel_intent.load(.seq_cst)) return true;
     return !session.cancel_flag.load(.seq_cst);
 }
 
@@ -1934,7 +1946,7 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
         .request_cancel => handleRequestCancellation(state, alloc, msg.params_raw),
         .session_cancel => {
             if (notificationTargetsActiveSession(state, alloc, msg.params_raw)) {
-                handleCancel(state, true);
+                handleUserCancel(state);
             }
         },
         .mcp_message => {
@@ -1964,7 +1976,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
 
     if (method == .session_cancel) {
         if (!try requireActiveSessionTarget(state, alloc, msg)) return;
-        handleCancel(state, true);
+        handleUserCancel(state);
         return state.writer.writeResponse(alloc, msg.id, "null");
     }
 
@@ -2080,7 +2092,7 @@ fn handleRequestCancellation(
     if (state.active_prompt) |active| {
         if (active.msg.id) |active_id| {
             if (requestIdsEqual(active_id, requested)) {
-                handleCancel(state, true);
+                handleUserCancel(state);
                 return;
             }
         }
@@ -3052,6 +3064,7 @@ fn startPromptWithInputId(
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
     session.turn_cancel.store(false, .seq_cst);
+    session.cancel_intent.store(false, .seq_cst);
     session.cancel_flag.store(false, .seq_cst);
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
@@ -4716,6 +4729,19 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     // catalog already listed stay in use.
     try std.testing.expect(elapsed_ms < 5_000);
     try std.testing.expectEqualStrings("openai/gpt-5.5", state.capability_resolver.catalogEntries().?[0].id);
+}
+
+/// The client cancelled the running turn: the session's cancel marker writes
+/// the turn's durable cancel mark, off this reader thread, so the next
+/// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
+fn handleUserCancel(state: *ServerState) void {
+    if (state.active_session) |*session| {
+        if (state.active_prompt != null) {
+            session.cancel_intent.store(true, .seq_cst);
+            session_adapter.wakeCancelMarker();
+        }
+    }
+    handleCancel(state, true);
 }
 
 fn handleCancel(state: *ServerState, notify_client: bool) void {

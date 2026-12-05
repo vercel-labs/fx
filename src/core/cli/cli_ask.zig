@@ -161,6 +161,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
+        // The session's cancel marker writes the turn's durable cancel
+        // mark; this handler only wakes it, one write(2) (D108).
+        session_adapter.wakeCancelMarker();
     }
 
     const Scope = struct {
@@ -1209,6 +1212,17 @@ const AskContext = struct {
         try self.startV2SubagentHost(v2);
         // Only now: on a failure above, the errdefer closes `v2`.
         self.v2 = v2;
+        if (self.cancelIntent()) |flag| v2.watchCancel(flag);
+    }
+
+    /// The flag only the person's Ctrl+C sets, which the session's cancel
+    /// mark follows (D108). Null without the process's SIGINT handler: then
+    /// nothing in this run is the person's cancel.
+    fn cancelIntent(self: *const AskContext) ?*std.atomic.Value(bool) {
+        if (comptime supports_headless_interrupt) {
+            if (self.use_process_interrupt_flag) return &headless_interrupt.cancel_requested;
+        }
+        return null;
     }
 
     /// Subagents on v2 keep their state in the parent's log (D22). A host
@@ -2815,6 +2829,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
         .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .cancel_intent = if (ctx.v2 != null) ctx.cancelIntent() else null,
         .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
         .record_usage = if (ctx.v2 != null) recordUsage else null,
