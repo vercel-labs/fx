@@ -8285,18 +8285,23 @@ test "processQueuedPrompt names the try on each failed call it sends again, and 
     try std.testing.expectEqual(@as(usize, 3), live.len);
     try std.testing.expectEqualStrings("ReadFailed", live[0].failure.?);
     try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqualStrings("Connection lost", live[0].retry_cause.?);
     try std.testing.expectEqualStrings("unavailable", live[1].failure.?);
     try std.testing.expectEqual(@as(?u32, 3), live[1].next_try);
+    try std.testing.expectEqualStrings("Gateway error", live[1].retry_cause.?);
     try std.testing.expectEqual(types.ModelCallOutcome.completed, live[2].outcome);
     try std.testing.expectEqual(@as(?u32, 3), live[2].recovered_on_try);
 
     // The saved turn keeps each record as it was first written, and a replay
-    // reads the same tries back from the records.
+    // reads the same tries and causes back from the records.
     const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1].assistant.execution.model_calls;
     try std.testing.expectEqual(@as(usize, 3), saved.len);
     try std.testing.expectEqual(@as(?u32, null), saved[0].next_try);
+    try std.testing.expectEqual(@as(?[]const u8, null), saved[0].retry_cause);
     try std.testing.expectEqual(@as(?u32, 2), full_transcript_metadata.savedNextTry(saved, 0));
+    try std.testing.expectEqualStrings("Connection lost", full_transcript_metadata.savedRetryCause(saved, 0).?);
     try std.testing.expectEqual(@as(?u32, 3), full_transcript_metadata.savedNextTry(saved, 1));
+    try std.testing.expectEqualStrings("Gateway error", full_transcript_metadata.savedRetryCause(saved, 1).?);
     try std.testing.expectEqual(@as(?u32, 3), saved[2].recovered_on_try);
 }
 
@@ -8337,6 +8342,10 @@ fn expectReplayMatchesLive(hooks: *const FakeAgentRuntimeDeps) !void {
         try std.testing.expectEqual(shown.outcome, kept.outcome);
         try std.testing.expectEqual(@as(?u32, null), kept.next_try);
         try std.testing.expectEqual(shown.next_try, full_transcript_metadata.savedNextTry(saved, index));
+        try std.testing.expectEqual(@as(?[]const u8, null), kept.retry_cause);
+        const replayed = full_transcript_metadata.savedRetryCause(saved, index);
+        try std.testing.expectEqual(shown.retry_cause == null, replayed == null);
+        if (shown.retry_cause) |words| try std.testing.expectEqualStrings(words, replayed.?);
         try std.testing.expectEqual(shown.recovered_on_try, kept.recovered_on_try);
     }
 }

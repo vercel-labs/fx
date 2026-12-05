@@ -2070,6 +2070,40 @@ test "a removal after an assignment or a redirection whose word holds a pattern 
     }
 }
 
+test "a removal after a redirection whose target name=( ) holds a pattern gets its note, also after a blank" {
+    // zsh reads each target as a file name pattern, as it reads
+    // `>a=(a|b)`, so it runs `rm`.
+    for ([_][]const u8{
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "su -c 'CI=1 > a=(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The `#` that such a target holds starts no comment, so the line
+    // continuation after it joins `grep`, as zsh joins it.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo hi > a=(x)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "an option word that holds a pattern is read whole, so a > in it hides none of its letters" {
+    // bash with extglob passes `-@(a>n)` on as one word, as it passes
+    // `-@(a|n)`, so each reads as its twin.
+    for ([_][2][]const u8{
+        .{ "git clean -f -@(a>n)", "git clean -f -@(a|n)" },
+        .{ "git clean -f -@(a>h)", "git clean -f -@(a|h)" },
+        .{ "su -c 'git clean -f -@(a>n)'", "su -c 'git clean -f -@(a|n)'" },
+    }) |pair| {
+        std.testing.expectEqualDeep(command_risk_note_for(pair[1]), command_risk_note_for(pair[0])) catch |err| {
+            std.debug.print("command: {s}\n", .{pair[0]});
+            return err;
+        };
+    }
+}
+
 test "command notes read a command as written when its line continuations cannot be joined" {
     // A here-document and a `$'...'` quote keep their pairs, so nothing is joined.
     try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
@@ -2509,7 +2543,7 @@ const fuzz_fragments = [_][]const u8{
     "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
     "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
     "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",      "(",
-    "<(",     ">(",    "&>",     "10>",
+    "<(",     ">(",    "&>",     "10>",      "@(",
 };
 
 const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };

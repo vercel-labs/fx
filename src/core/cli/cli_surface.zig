@@ -5899,27 +5899,43 @@ fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
 /// Revokes the provider's sign-outs that earlier logouts kept because it did
 /// not confirm them (`pending_revocation`). A refused retry keeps them for the
 /// next one and prints nothing: the logout that kept them already warned.
+/// Sign-outs fx dropped before it could revoke them get one stderr line.
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
         .codex => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex_kept };
-            _ = chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Codex", chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .grok => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok_kept };
-            _ = grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Grok", grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .google => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google_kept };
-            _ = google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Google", google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .gateway => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login_kept };
-            _ = login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Vercel", login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         else => {},
     }
+}
+
+/// Tells the person on stderr how many of `provider`'s kept sign-outs fx
+/// dropped before it could revoke them, when the retry reports any.
+fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, provider: []const u8, outcome: pending_revocation.RetryOutcome) void {
+    if (outcome.dropped == 0) return;
+    const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = provider };
+    const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+        return;
+    };
+    defer alloc.free(line);
+    writeStderr(deps, line) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+    };
 }
 
 /// Whether doctor's stderr is a terminal, for its wait notice.

@@ -314,9 +314,11 @@ export function startSharedLoginWorld(opts: {
     home,
     provider,
     issuerUrl,
-    // How many replies are still out: held by a test, or not sent yet.
+    // How many replies are still out on the issuer and the gateway: held by
+    // a test, or not sent yet. `opts.hold` runs on the gateway for fx login
+    // and on the issuer for a subscription.
     heldReplyCount() {
-      return pending.size;
+      return pending.size + gateway.heldReplyCount();
     },
     gateway,
     events,

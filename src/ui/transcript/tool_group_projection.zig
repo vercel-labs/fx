@@ -17397,6 +17397,24 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
     }
 }
 
+test "a redirection's target name=( ) is a pattern, also after a blank, so a # after its ) starts no comment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // zsh reads `> a=(x)#2` as it reads `>a=(x)#2`, one target, so each
+    // command runs echo, then ls.
+    for ([_][]const u8{
+        "echo hi > a=(x)#2; ls -la",
+        "echo hi >| a=(x)#2; ls -la",
+        "echo $(( $(echo hi > a=(x)#2; echo 1) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
 test "a name after a quoted blank or with a digit first opens no array, so its ( is a glob qualifier" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

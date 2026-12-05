@@ -23,6 +23,7 @@ pub const Notify = runtime_mod.Notify;
 pub const Notice = runtime_mod.Notice;
 pub const Status = runtime_mod.Status;
 pub const signalServersForExit = runtime_mod.signalServersForExit;
+pub const endOwnerConnectionsForClose = runtime_mod.endOwnerConnectionsForClose;
 pub const waitRetired = runtime_mod.waitRetired;
 pub const retiredGoneWithin = runtime_mod.retiredGoneWithin;
 pub const menu = @import("menu.zig");

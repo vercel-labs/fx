@@ -3956,16 +3956,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).toMatch(TURN_SUMMARY_WITH_TOKENS);
       expect(scrollback).toContain(finalText);
 
-      // Ctrl+O shows the failure as retried, not as a final error, and the
-      // call that answered as the try that recovered. A wide window keeps
-      // each record on its own rows.
+      // Ctrl+O shows the failure as retried, not as a final error, in the
+      // status row's words, with the failure's kind after the model, and
+      // the call that answered as the try that recovered. A wide window
+      // keeps each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
       const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
-      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/.test(row))).toHaveLength(1);
-      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);

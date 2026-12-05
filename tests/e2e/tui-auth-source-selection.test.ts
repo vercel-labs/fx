@@ -1926,6 +1926,59 @@ tmuxTest("the TUI revokes kept sign-outs on a worker when it starts", async () =
   });
   await waitForRemoval(pending);
   expect(await session.capturePane()).not.toContain("could not be confirmed");
+  expect(await session.capturePane()).not.toContain("dropped before fx could revoke");
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("the TUI says at start that a kept sign-out record it could not read was dropped", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-unreadable-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  chatgptOauth = startFakeChatGptOAuth();
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, []);
+  writeFileSync(pending, "{invalid-json");
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+    ...chatgptOauth.env, FX_MODEL: undefined,
+  });
+  await session.waitForComposer(TIMEOUT);
+  // The pane wraps the warning, so wait for its first words.
+  await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
+  const pane = (await session.capturePane()).replace(/\s+/g, " ");
+  expect(pane).toContain("1 earlier sign-out was dropped before fx could revoke it; it may stay active until it expires.");
+  expect(pane.split("dropped before fx could revoke").length - 1).toBe(1);
+  await waitForRemoval(pending);
+  expect(chatgptOauth.revocations()).toHaveLength(0);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("a TUI that quits during the start retry leaves a record it did not reach for the next start to report", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-quit-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  // The Codex revocation holds the start retry, so the quit comes before it reaches Grok.
+  const options = { revokeDelayMs: 8_000 };
+  chatgptOauth = startFakeChatGptOAuth(options);
+  writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const grokPending = join(home, ".fx", "grok-revocations.json");
+  writeFileSync(grokPending, "{invalid-json", { mode: 0o600 });
+  const env = { ...chatgptOauth.env, FX_MODEL: undefined };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await waitForCodexRevocations(1);
+  await session.sendText("/quit");
+  await session.waitForSessionEnd(TIMEOUT);
+  // The retry did not reach Grok, so its record is still there to report.
+  expect(existsSync(grokPending)).toBe(true);
+
+  options.revokeDelayMs = 0;
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
+  await waitForRemoval(grokPending);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
@@ -3141,6 +3194,13 @@ tmuxTest(
     expect(notice).toContain("The current credential is unchanged.");
     expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
     expect(existsSync(authPath)).toBe(false);
+    // Vercel granted the login before its team list failed: fx revokes it quietly.
+    await waitForRevocations(oauth, 2);
+    expect(completedRevocations(oauth)).toEqual([
+      { tokenTypeHint: "refresh_token", validForm: true },
+      { tokenTypeHint: "access_token", validForm: true },
+    ]);
+    await waitForRemoval(join(home, ".fx", "auth-revocations.json"));
     expect(await session.captureFullScrollback()).not.toContain("Signed in to Vercel.");
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -7949,6 +8009,33 @@ test("a kept sign-out older than 30 days is dropped without a request", async ()
     expect(result.stderr).toBe("");
     expect(codex.requests).toHaveLength(0);
     expect(existsSync(pending)).toBe(false);
+  } finally {
+    codex.stop();
+  }
+});
+
+test("a kept Codex record fx cannot read is reported once, at the next logout", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-kept-unreadable-"));
+  const codex = startFakeChatGptOAuth();
+  try {
+    const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, []);
+    writeFileSync(pending, "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refr");
+    const env = codexLogoutEnv(home, codex.env.FX_TEST_CHATGPT_REVOKE_URL);
+    const first = await runFx(["logout", "codex"], { env, timeoutMs: TIMEOUT });
+    expect(first.code, first.stderr).toBe(0);
+    expect(first.stdout).toContain("No Codex login session found.");
+    // The record held at least one sign-out that fx can no longer revoke.
+    expect(first.stderr).toBe(
+      "fx: 1 earlier Codex sign-out was dropped before fx could revoke it; it may stay active until it expires.\n",
+    );
+    expect(codex.requests).toHaveLength(0);
+    expect(existsSync(pending)).toBe(false);
+
+    // Said once: the next logout has nothing dropped to report.
+    const second = await runFx(["logout", "codex"], { env, timeoutMs: TIMEOUT });
+    expect(second.code, second.stderr).toBe(0);
+    expect(second.stdout).toContain("No Codex login session found.");
+    expect(second.stderr).toBe("");
   } finally {
     codex.stop();
   }

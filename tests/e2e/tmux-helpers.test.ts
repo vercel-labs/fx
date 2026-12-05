@@ -2048,3 +2048,42 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
     if (!closed) f.close();
   }
 });
+
+// Every test server that holds its replies through `untilStopped` must end them
+// with `endPending` once it stops, or a reply a failed test held stays parked
+// (RULES.md R3.9). Most such servers live inside one test, where no runtime
+// test reaches them, so this checks their wiring in the source: each pending
+// set a file passes to `untilStopped` is ended, as many times, on the line
+// right after a `.stop(true)`.
+test("every test server that holds replies through untilStopped ends them after its stop", () => {
+  const testsRoot = join(REPO_ROOT, "tests");
+  const skip = new Set([
+    join(testsRoot, "e2e", "fixtures", "held-replies.ts"),
+    // The helpers' own unit tests, which hold replies with no server.
+    join(testsRoot, "e2e", "tmux-helpers.test.ts"),
+  ]);
+  const problems: string[] = [];
+  let servers = 0;
+  for (const relative of new Bun.Glob("**/*.ts").scanSync({ cwd: testsRoot })) {
+    if (relative.split("/").includes("node_modules")) continue;
+    const path = join(testsRoot, relative);
+    if (skip.has(path)) continue;
+    const text = readFileSync(path, "utf8");
+    if (!text.includes("untilStopped(")) continue;
+    const lines = text.split("\n");
+    const held = new Map<string, number>();
+    for (const match of text.matchAll(/untilStopped\(\s*(\w+)\s*,/g)) held.set(match[1]!, (held.get(match[1]!) ?? 0) + 1);
+    for (const [name, count] of held) {
+      servers += count;
+      let ended = 0;
+      lines.forEach((line, index) => {
+        if (!line.includes(`endPending(${name})`)) return;
+        if ((lines[index - 1] ?? "").includes(".stop(true)")) ended += 1;
+        else problems.push(`${relative}:${index + 1}: endPending(${name}) does not follow a .stop(true)`);
+      });
+      if (ended < count) problems.push(`${relative}: ${count} servers hold replies in ${name}, but only ${ended} end them after a stop`);
+    }
+  }
+  expect(problems).toEqual([]);
+  expect(servers).toBeGreaterThanOrEqual(18);
+});
