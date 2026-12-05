@@ -275,6 +275,17 @@ class CheckLibfxFolderTests(unittest.TestCase):
         ]
         self.assertEqual(["src/libfx/socket.zig -> src/core/config/config.zig"], lines)
 
+    def test_a_planted_path_import_of_the_hooks_engine_fails_even_with_a_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": 'const hooks = @import("../hooks/hooks.zig");\n',
+                "src/hooks/hooks.zig": "",
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/hooks/hooks.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:1 imports src/hooks/hooks.zig", err)
+
     def test_a_planted_embed_of_a_host_file_fails(self) -> None:
         code, err, _ = self.run_check(
             {"src/libfx/socket.zig": 'test "x" {\n    _ = @embedFile("../core/config/config.zig");\n}\n'}
