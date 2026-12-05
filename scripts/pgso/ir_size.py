@@ -310,7 +310,7 @@ class Llvm:
         self.MDAsValue = f("LLVMMetadataAsValue", P, P, P)
         self.MDNumOperands = f("LLVMGetMDNodeNumOperands", C.c_uint, P)
         self.MDOperands = f("LLVMGetMDNodeOperands", None, P, C.POINTER(P))
-        self.GetMDString = f("LLVMGetMDString", C.c_char_p, P, C.POINTER(C.c_uint))
+        self.GetMDString = f("LLVMGetMDString", C.c_void_p, P, C.POINTER(C.c_uint))
         self.CallSiteEnumAttr = f("LLVMGetCallSiteEnumAttribute", P, P, C.c_uint, C.c_uint)
         self.EnumAttrValue = f("LLVMGetEnumAttributeValue", C.c_ulonglong, P)
         self.FirstBlock = f("LLVMGetFirstBasicBlock", P, P)
@@ -825,27 +825,34 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
 
 
 def _function_entry_count(llvm: Llvm, ctx, fn, prof_kind: int) -> int | None:
-    """Returns `fn`'s PGO `function_entry_count` from `!prof` metadata if
-    present, else `None`."""
+    """Returns `fn`'s PGO `function_entry_count` from `!prof` metadata, `None`
+    when no `!prof` metadata is attached, or `-1` (fail closed) when `!prof`
+    metadata is present without a valid `function_entry_count` integer."""
     count = C.c_size_t()
     entries = llvm.GlobalCopyAllMetadata(fn, C.byref(count))
     if not entries:
         return None
+    saw_prof = False
     try:
         for i in range(count.value):
             if llvm.MDEntryKind(entries, i) == prof_kind:
+                saw_prof = True
                 md_val = llvm.MDAsValue(ctx, llvm.MDEntryMD(entries, i))
                 nops = llvm.MDNumOperands(md_val)
                 if nops >= 2:
                     ops = (P * nops)()
                     llvm.MDOperands(md_val, ops)
                     slen = C.c_uint()
-                    tag = llvm.GetMDString(ops[0], C.byref(slen))
-                    if tag == b"function_entry_count" and llvm.IsAConstantInt(ops[1]):
+                    tag_ptr = llvm.GetMDString(ops[0], C.byref(slen))
+                    if (
+                        tag_ptr
+                        and C.string_at(tag_ptr, slen.value) == b"function_entry_count"
+                        and llvm.IsAConstantInt(ops[1])
+                    ):
                         return int(llvm.ConstZExt(ops[1]))
     finally:
         llvm.DisposeValueMetadataEntries(entries)
-    return None
+    return -1 if saw_prof else None
 
 
 def _is_strictly_cold_for_overlay(llvm: Llvm, ctx, fn, minsize: int, prof_kind: int) -> bool:
