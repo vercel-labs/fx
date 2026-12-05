@@ -1936,6 +1936,9 @@ fn activateProviderSelectionFallible(
             };
         }
     }
+    // As `fx login` does once it signed in: the sign-outs a refused retry
+    // before the sign-in left kept go again.
+    if (performed_login) |provider| retryKeptSignOuts(alloc, cfg, deps, provider);
     if (performed_login) |provider| switch (provider) {
         .codex => try writeStdout(deps, "Signed in with Codex.\n"),
         .grok => try writeStdout(deps, "Signed in with Grok.\n"),

@@ -1265,6 +1265,36 @@ describe("MCP login", () => {
     expect(auth.revocations).toBe(2);
   }, 60_000);
 
+  // Before, a shell's `/mcp logout` whose revocation the server refused held
+  // the kept sign-out's lease for its whole send budget, so every other fx's
+  // retry left it while the shell stayed open.
+  test.skipIf(!tmuxAvailable())("a sign-out a shell's logout kept is sent by another fx's logout while the shell stays open", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { revokeStatus?: number } = { revokeStatus: 503 };
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 110, height: 34,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp logout fixture");
+    await tui.waitForText("fx will try again later.", 15_000);
+    expect(auth.revocations).toBe(1);
+    expect(existsSync(keptSignOuts(root))).toBe(true);
+
+    // The server works again, and the shell stays open.
+    delete options.revokeStatus;
+    const other = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(other.stdout).toBe("fixture wasn't signed in.\n");
+    expect(other.stderr).toBe("");
+    expect(other.code).toBe(0);
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+  }, 60_000);
+
   // RFC 7009 confirms a revocation with any 2xx. Before, the retry took only
   // a 200, so a server that answers 204 got the same kept sign-out again at
   // every later command.
