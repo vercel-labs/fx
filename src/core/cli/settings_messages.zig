@@ -15,14 +15,6 @@ pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
     return nearest.best;
 }
 
-/// The packed known key closest to `name` within two edits, if any.
-pub fn closestPacked(name: []const u8, known: []const u8) ?[]const u8 {
-    var nearest: cli_flags.Nearest = .{ .word = name };
-    var iter: settings_keys.WordIter = .{ .bytes = known };
-    while (iter.next()) |candidate| nearest.offer(candidate);
-    return nearest.best;
-}
-
 /// `unknown setting status_line.contxt in ~/.fx/settings.json (did you mean
 /// status_line.context?)`, for a key found in a settings file. Caller owns the
 /// result.
@@ -34,7 +26,7 @@ pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, dis
     try writeDotted(writer, key.parent, key.name);
     try writer.print(" in {s}", .{display_path});
     try writeWorkspace(writer, key.workspace);
-    try writeSuggestion(writer, key.parent, closestPacked(key.name, key.known));
+    try writeSuggestion(writer, key.parent, closest(key.name, key.known));
     return out.toOwnedSlice();
 }
 
@@ -56,7 +48,7 @@ pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u
     errdefer out.deinit();
     try out.writer.writeAll("unknown setting ");
     try writeDotted(&out.writer, part.parent, part.name);
-    try writeSuggestion(&out.writer, part.parent, closestPacked(part.name, part.known));
+    try writeSuggestion(&out.writer, part.parent, closest(part.name, part.known));
     return out.toOwnedSlice();
 }
 
@@ -82,17 +74,17 @@ test "unknown settings name the file, the workspace, and the closest key" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { key: settings_keys.UnknownKey, file: []const u8, expected: []const u8 }{
         .{
-            .key = .{ .name = "fast_mdoe", .known = settings_keys.packWords(&.{ "fast_mode", "model" }) },
+            .key = .{ .name = "fast_mdoe", .known = &.{ "fast_mode", "model" } },
             .file = "~/.fx/settings.json",
             .expected = "unknown setting fast_mdoe in ~/.fx/settings.json (did you mean fast_mode?)",
         },
         .{
-            .key = .{ .name = "contxt", .parent = "status_line", .workspace = "/w", .known = settings_keys.packWords(&.{ "context", "session" }) },
+            .key = .{ .name = "contxt", .parent = "status_line", .workspace = "/w", .known = &.{ "context", "session" } },
             .file = "~/.fx/settings.json",
             .expected = "unknown setting status_line.contxt in ~/.fx/settings.json for workspace /w (did you mean status_line.context?)",
         },
         .{
-            .key = .{ .name = "colour", .known = settings_keys.packWords(&.{ "model", "theme" }) },
+            .key = .{ .name = "colour", .known = &.{ "model", "theme" } },
             .file = ".fx.json",
             .expected = "unknown setting colour in .fx.json",
         },

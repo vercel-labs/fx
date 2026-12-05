@@ -74,7 +74,7 @@ fn writeObjectBody(jw: *std.json.Stringify, place: Place) !void {
     try jw.beginObject();
     for (settings_keys.keys) |key| {
         if (!includes(place, key)) continue;
-        try jw.objectField(key.name());
+        try jw.objectField(key.name);
         try writeKey(jw, key);
     }
     try jw.endObject();
@@ -82,17 +82,9 @@ fn writeObjectBody(jw: *std.json.Stringify, place: Place) !void {
     try jw.write(false);
 }
 
-fn writePackedEnum(jw: *std.json.Stringify, values: settings_keys.WordIter) !void {
-    var iter = values;
-    try jw.objectField("enum");
-    try jw.beginArray();
-    while (iter.next()) |value| try jw.write(value);
-    try jw.endArray();
-}
-
 fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
     try jw.beginObject();
-    try field(jw, "description", key.description());
+    try field(jw, "description", key.description);
     if (key.deprecated()) {
         try jw.objectField("deprecated");
         try jw.write(true);
@@ -113,7 +105,10 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         },
         .string => {
             try field(jw, "type", "string");
-            if (key.values().bytes.len > 0) try writePackedEnum(jw, key.values());
+            if (key.values().len > 0) {
+                try jw.objectField("enum");
+                try jw.write(key.values());
+            }
             if (key.text == .resource_name) {
                 try jw.objectField("minLength");
                 try jw.write(@as(usize, 1));
@@ -142,17 +137,17 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.objectField("additionalProperties");
             try jw.beginObject();
             try field(jw, "type", "string");
-            if (key.values().bytes.len > 0) try writePackedEnum(jw, key.values());
+            if (key.values().len > 0) {
+                try jw.objectField("enum");
+                try jw.write(key.values());
+            }
             try jw.endObject();
         },
         .switches => {
             try field(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
-            var children = key.children();
-            var descriptions = key.childDescriptions();
-            while (children.next()) |child| {
-                const description = descriptions.next().?;
+            for (key.children(), key.childDescriptions()) |child, description| {
                 try jw.objectField(child);
                 try jw.beginObject();
                 try field(jw, "description", description);
@@ -278,8 +273,8 @@ test "the settings.json schema lists every key fx reads there and nothing else" 
     const workspace_properties = workspace.get("properties").?.object;
     try std.testing.expect(!workspace.get("additionalProperties").?.bool);
     for (settings_keys.keys) |key| {
-        try std.testing.expectEqual(!key.workspace_only, properties.contains(key.name()));
-        try std.testing.expectEqual(!key.top_level_only, workspace_properties.contains(key.name()));
+        try std.testing.expectEqual(!key.workspace_only, properties.contains(key.name));
+        try std.testing.expectEqual(!key.top_level_only, workspace_properties.contains(key.name));
     }
 
     try std.testing.expectEqualStrings("#/$defs/workspace", properties.get("workspaces").?.object.get("additionalProperties").?.object.get("$ref").?.string);
@@ -337,7 +332,7 @@ test "the .fx.json schema lists only the project-safe keys" {
     try std.testing.expect(!root.contains("$defs"));
     const properties = root.get("properties").?.object;
     for (settings_keys.keys) |key| {
-        try std.testing.expectEqual(key.where == .project_safe or key.where == .editor, properties.contains(key.name()));
+        try std.testing.expectEqual(key.where == .project_safe or key.where == .editor, properties.contains(key.name));
     }
     try std.testing.expect(properties.contains("$schema"));
     try std.testing.expectEqual(@as(i64, 1024), properties.get("max_tool_result_bytes").?.object.get("minimum").?.integer);
