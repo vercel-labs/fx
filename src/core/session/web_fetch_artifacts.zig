@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const session_child_store = @import("session_child_store.zig");
@@ -57,7 +58,7 @@ pub const Store = struct {
         errdefer owned.deinit();
         const dir = try alloc.dupe(u8, "");
         errdefer alloc.free(dir);
-        const store_id = try alloc.print("sessions-v2:{s}", .{session_id});
+        const store_id = try fmt_rt.allocPrint(alloc, "sessions-v2:{s}", .{session_id});
         return .{
             .allocator = alloc,
             .dir = dir,
@@ -113,7 +114,7 @@ pub const Store = struct {
         var committed = false;
         errdefer if (!committed) self.rollback(bytes.len);
         const hash = try capability.putBlob(bytes);
-        const handle = try alloc.print("artifact-{s}.{s}", .{ &hash, ext });
+        const handle = try fmt_rt.allocPrint(alloc, "artifact-{s}.{s}", .{ &hash, ext });
         errdefer alloc.free(handle);
         const display_path = try capability.blobPath(alloc, .browser_artifacts, handle);
         errdefer alloc.free(display_path);

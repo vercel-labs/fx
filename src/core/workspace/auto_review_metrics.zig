@@ -7,6 +7,7 @@
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -295,7 +296,7 @@ const testing = std.testing;
 
 fn recordForTest(index: usize, outcome: Outcome) void {
     var id_buf: [32]u8 = undefined;
-    const id = std.mem.print(&id_buf, "call-{d}", .{index}) catch unreachable;
+    const id = fmt_rt.bufPrint(&id_buf, "call-{d}", .{index}) catch unreachable;
     record(.{
         .outcome = outcome,
         .risk = if (outcome == .caution) .high else .low,

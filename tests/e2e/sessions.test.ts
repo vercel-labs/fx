@@ -6666,6 +6666,13 @@ test("fx session current reads the session a command of fx's agent runs in, and 
     const reviewer = await byHand({ FX_SESSION_ID: id, FX_AGENT: "reviewer" });
     expect(reviewer.code).toBe(0);
     expect(JSON.parse(reviewer.stdout)).toMatchObject({ id: childId, address: `${id}/reviewer` });
+    // A session id with a `/` in it is no session id, even where the rest
+    // names a subagent: only FX_AGENT names one.
+    for (const bad of [`${id}/reviewer`, `${id}/`]) {
+      const refused = await byHand({ FX_SESSION_ID: bad });
+      expect({ bad, code: refused.code }).toEqual({ bad, code: 1 });
+      expect(JSON.parse(refused.stdout)).toMatchObject({ kind: "session", code: "InvalidSessionId" });
+    }
 
     // Outside fx, no variable names a session.
     const message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";

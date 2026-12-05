@@ -886,13 +886,14 @@ pub fn deleteSandboxNamed(ctx: *Context, name: []const u8) Error!void {
 }
 
 /// I1: one page of this project's sandboxes whose names start with `prefix`, in name order. `cursor`
-/// is the `pagination.next` of the page before, or null for the first page.
+/// is the `pagination.next` of the page before, or null for the first page. The sandbox list reads
+/// its cursor only from `cursor=`; it ignores `until=`, which the teams list uses, and answers page 1.
 pub fn listIsolatedPage(ctx: *Context, prefix: []const u8, cursor: ?[]const u8) Error!transport.Response {
     const team = try escaped(ctx, ctx.team_id);
     const project = try escaped(ctx, ctx.project_id);
     const name_prefix = try escaped(ctx, prefix);
-    const path = if (cursor) |until|
-        try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&until={s}&teamId={s}", .{ project, name_prefix, try escaped(ctx, until), team })
+    const path = if (cursor) |next|
+        try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&cursor={s}&teamId={s}", .{ project, name_prefix, try escaped(ctx, next), team })
     else
         try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&teamId={s}", .{ project, name_prefix, team });
     return callJson(ctx, "list", .GET, path, null);

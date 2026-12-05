@@ -1712,7 +1712,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // Each call is checked with main's approvals when it comes, so the
         // command that began before the approval runs its call with no prompt.
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        expect(approvalOpen(await session.capturePane())).toBe(false);
+        expect(await session.capturePane()).not.toContain("Allow this MCP tool call?");
         // Main's next command's call does not ask either.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 0 });
         for (const n of [1, 2]) expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");

@@ -300,23 +300,35 @@ export function startSharedLoginWorld(opts: {
   // fx login's model requests go to the gateway; for a subscription it only
   // keeps fx away from the real gateway.
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
-  gateway = startDynamicFakeGateway(async (body) => {
-    if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
-    // serveFakeGateway records each request just before it calls this, so
-    // the newest record is this one. Read it before the first await.
-    const headers = gateway.requests[gateway.requests.length - 1]!.headers;
-    return model(body, headers.get("authorization") ?? "");
-  });
-
-  writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  // A world that fails to start leaves nothing running: what started before
+  // the throw is stopped.
+  let startedGateway: { stop(): void } | undefined;
+  try {
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
+      // serveFakeGateway records each request just before it calls this, so
+      // the newest record is this one. Read it before the first await.
+      const headers = gateway.requests[gateway.requests.length - 1]!.headers;
+      return model(body, headers.get("authorization") ?? "");
+    });
+    startedGateway = gateway;
+    writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  } catch (error) {
+    startedGateway?.stop();
+    server.stop(true);
+    endPending(pending);
+    throw error;
+  }
 
   return {
     home,
     provider,
     issuerUrl,
-    // How many replies are still out: held by a test, or not sent yet.
+    // How many replies are still out on the issuer and the gateway: held by
+    // a test, or not sent yet. `opts.hold` runs on the gateway for fx login
+    // and on the issuer for a subscription.
     heldReplyCount() {
-      return pending.size;
+      return pending.size + gateway.heldReplyCount();
     },
     gateway,
     events,

@@ -496,7 +496,9 @@ test {
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");
+    _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
+    _ = @import("core/shared/packed_words.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/gateway_error_format.zig");
     _ = @import("core/shared/history_range.zig");
@@ -546,6 +548,7 @@ test {
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/wildcard.zig");
+    _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");

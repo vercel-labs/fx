@@ -289,10 +289,11 @@ describe("Ctrl+O full detail", () => {
       await ask(session, "Try the flaky route", "Recovered answer.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
+      // The status row's words, and the failure's kind after the model.
       expectInOrder(rows, [
         ["┃ Try the flaky route"],
-        ["rate limited · retrying (try 2)"],
-        ["gateway", MODEL],
+        ["Rate limited · retrying (try 2)"],
+        ["gateway", MODEL, "rate limited"],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 2", genId(7)],
         ["Turn ·"],
@@ -310,8 +311,10 @@ describe("Ctrl+O full detail", () => {
     // Some text, then the stream ends without its finish.
     const cutOff = fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: "CUT_OFF_PART" }]);
     const env = setup([blocked, cutOff, textReply("Recovered answer.", 90, 4, genId(9))]);
-    // The rows each call shows: its failure and next try, or the try that worked.
-    const callRows = (rows: string[]) => rows.filter((row) => / · (retrying \(try|recovered on try)|Error · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
+    // The rows each call shows: its failure and next try, where it went,
+    // or the try that worked.
+    const callRows = (rows: string[]) =>
+      rows.filter((row) => / · (retrying \(try|recovered on try)|Error · |^ {4}gateway · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
     let session: Session | undefined;
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
@@ -320,8 +323,10 @@ describe("Ctrl+O full detail", () => {
       expectNoClutter(live);
       expectInOrder(live, [
         ["┃ Try the blocked route"],
-        ["content filter · retrying (try 2)"],
-        ["interrupted · retrying (try 3)"],
+        ["Blocked by the content filter · retrying (try 2)"],
+        [`    gateway · ${MODEL} · content filter · no gen ID returned`],
+        ["Connection lost · retrying (try 3)"],
+        [`    gateway · ${MODEL} · interrupted · no gen ID returned`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
         ["Turn ·"],
@@ -351,8 +356,8 @@ describe("Ctrl+O full detail", () => {
       },
       textReply("Answered after the crash.", 40, 3, genId(10)),
     ]);
-    const retryRow = /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/;
-    const hintRow = `    gateway · ${MODEL} · server asked to wait 1 s · no gen ID returned`;
+    const retryRow = /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/;
+    const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s · no gen ID returned`;
     let session: Session | undefined;
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
@@ -375,7 +380,7 @@ describe("Ctrl+O full detail", () => {
       expect(resumed.filter((row) => retryRow.test(row))).toEqual(liveRetry);
       expect(resumed.filter((row) => row === hintRow)).toHaveLength(1);
       expect(resumed.some((row) => row.includes("Error ·"))).toBe(false);
-      expectInOrder(resumed, [["┃ Retry, then die"], ["unavailable · retrying (try 2)"], ["Answered after the crash."], [MODEL, "recovered on try 3", genId(10)]]);
+      expectInOrder(resumed, [["┃ Retry, then die"], ["Gateway error · retrying (try 2)"], ["Answered after the crash."], [MODEL, "recovered on try 3", genId(10)]]);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -427,7 +432,7 @@ describe("Ctrl+O full detail", () => {
       const live = await fullDetail(session);
       expectInOrder(live, [
         ["┃ Block me four times"],
-        ["content filter · retrying (try 4)"],
+        ["Blocked by the content filter · retrying (try 4)"],
         ["KEPT_BLOCKED_PART"],
         ["Error ·", "content filter"],
         ["▪ Cancelled"],
@@ -538,7 +543,7 @@ describe("Ctrl+O full detail", () => {
       await ask(session, "Try the broken route", "Second try worked.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
-      expectInOrder(rows, [["┃ Try the broken route"], ["retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
+      expectInOrder(rows, [["┃ Try the broken route"], ["Gateway error · retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
       expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
     } finally {
       await session?.kill();

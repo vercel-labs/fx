@@ -3,6 +3,7 @@
 //! parsing are the CLI's own; only the HTTP client differs. The host adds the
 //! Gemini API key header; only the API key route is supported today.
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
@@ -116,7 +117,7 @@ fn mapHttpError(
     defer alloc.free(body);
     var retry_after_buf: [32]u8 = undefined;
     const retry_after_str: ?[]const u8 = if (opened.retry_after_seconds) |secs|
-        std.mem.print(&retry_after_buf, "{d}", .{secs}) catch null
+        fmt_rt.bufPrint(&retry_after_buf, "{d}", .{secs}) catch null
     else
         null;
     const plan = try google_gemini.classifyHttpFailure(

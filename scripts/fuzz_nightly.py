@@ -30,15 +30,15 @@ import argparse
 import dataclasses
 import hashlib
 import json
-import os
 import pathlib
 import re
-import signal
 import struct
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+
+from scripts import child_process
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
@@ -56,6 +56,9 @@ DEFAULT_CHECK_ITERATIONS = 1000
 DEFAULT_BUILD_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_ROUND_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REPLAY_TIMEOUT_SECONDS = 10 * 60
+# How long one `gh` call may take, so a network that does not answer fails the
+# report instead of the job's own time limit.
+GH_SECONDS = 2 * 60
 
 STATUS_OK = "ok"
 STATUS_FAILURE = "failure"
@@ -142,24 +145,15 @@ def fuzz_command(
 
 
 def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Outcome:
-    """Runs `command` in its own process group, so a timeout also stops the
-    fuzzer processes the build runner started."""
-    process = subprocess.Popen(
-        list(command),
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
+    """Runs `command` in its own process group, so a timeout, Ctrl-C, or
+    SIGTERM also stops the fuzzer processes the build runner started."""
     try:
-        output, _ = process.communicate(timeout=timeout)
-        return Outcome(output, process.returncode)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        return Outcome(output, None)
+        done = child_process.run(
+            list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
+    except subprocess.TimeoutExpired as late:
+        return Outcome(late.output or "", None)
+    return Outcome(done.stdout, done.returncode)
 
 
 def classify(outcome: Outcome, test: str) -> str:
@@ -393,9 +387,12 @@ GhRunner = Callable[[Sequence[str], str | None], str]
 
 
 def run_gh(args: Sequence[str], stdin: str | None) -> str:
-    completed = subprocess.run(
-        ["gh", *args], input=stdin, text=True, capture_output=True, check=True
-    )
+    try:
+        completed = child_process.run(
+            ["gh", *args], timeout_s=GH_SECONDS, input=stdin, text=True, check=True
+        )
+    except subprocess.TimeoutExpired:
+        raise FuzzNightlyError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
     return completed.stdout
 
 

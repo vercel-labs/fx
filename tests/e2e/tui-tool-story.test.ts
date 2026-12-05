@@ -210,6 +210,15 @@ const ARRAY_AND_PATTERN_WORDS: StoryStep[] = [
   { at: 5, text: "All five are done." },
 ];
 
+// `<<<-` is the here-string `<<<` with the word `-`, so the `a=(` after it
+// opens an array whose `# don't` is a comment, in arithmetic's `$( )` and
+// outside it. bash runs echo, then ls.
+const HERE_STRING_ARRAYS: StoryStep[] = [
+  { at: 0, calls: [sh("<<<- a=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo $(( $(<<<- a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
+  { at: 2, text: "Both arrays are done." },
+];
+
 // zsh with extendedglob reads `x\ a=` and `1a=` as no assignment, so the
 // `(#qN)` after each is a glob qualifier whose `#` starts no comment, and ls
 // runs after it. bash rejects both lines, so their rows may show a failure.
@@ -1423,6 +1432,21 @@ test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
+  "an array after a here-string's - keeps its comment, so its row names its steps",
+  async () => {
+    const { pane } = await runStory(HERE_STRING_ARRAYS, {
+      prompt: "print the words",
+      finalText: "Both arrays are done.",
+    });
+    const lines = paneLines(pane);
+    // Each array's comment ends at its line, so each row names echo, then ls.
+    expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+    expect(withoutShellErrors(lines).some((line) => line.startsWith("● ") && line.includes("don't"))).toBe(false);
+  },
+  TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(

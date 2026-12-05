@@ -38,7 +38,7 @@
   "src/core/mcp_host/mcp_call_client.zig": 1,
   "src/core/mcp_host/model.zig": 1,
   "src/core/mcp_host/owner.zig": 10,
-  "src/core/mcp_host/owner_client.zig": 7,
+  "src/core/mcp_host/owner_client.zig": 8,
   "src/core/mcp_host/runtime.zig": 31,
   "src/core/mcp_host/shared_servers.zig": 6,
   "src/core/mods/mods.zig": 1,

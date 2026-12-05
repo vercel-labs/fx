@@ -141,6 +141,8 @@ class PgsoQualificationTests(unittest.TestCase):
             tuple(plan.profile_module for plan in BENCHMARK_PLANS),
         )
         self.assertTrue(all(plan.function_prefixes for plan in BENCHMARK_PLANS))
+        ui_plan = next(plan for plan in BENCHMARK_PLANS if plan.selector == "ui_activity")
+        self.assertIn("core.agent.presentation.inline_render.", ui_plan.function_prefixes)
 
     def test_startup_selection_returns_only_the_assigned_command(self) -> None:
         selected = select_startup_commands(("sessions",))

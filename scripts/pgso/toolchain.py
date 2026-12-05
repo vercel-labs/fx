@@ -9,6 +9,7 @@ import subprocess
 
 from typing import Any
 
+from scripts import child_process
 from scripts.pgso.model import PgsoError
 
 
@@ -27,14 +28,12 @@ def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
 
 def _capture(argv: tuple[str, ...], stage: str) -> str:
     try:
-        result = subprocess.run(
+        result = child_process.run(
             argv,
-            capture_output=True,
+            timeout_s=10,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
-            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not query {stage}: {error}") from error
