@@ -16031,7 +16031,11 @@ test "eb03: failed pending input restore scan shows error notice and keeps recor
     {
         var f = try tmp.dir.openFile(io_mod.getIo(), log_rel, .{ .mode = .read_write });
         defer f.close(io_mod.getIo());
-        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
+        // The open input's own line: the restore reads only the lines of the
+        // inputs still open, so a damaged line elsewhere doesn't stop it.
+        const at = std.mem.find(u8, saved_log, "keep across failed scan").?;
+        const line_start = if (std.mem.findScalarLast(u8, saved_log[0..at], '\n')) |end| end + 1 else 0;
+        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", line_start);
     }
 
     try eb03DrainPendingInputRestore(&app, (&app).agent());

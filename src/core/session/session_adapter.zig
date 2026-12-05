@@ -3712,7 +3712,20 @@ pub const Session = struct {
             .store = self.store,
             .host = self.host,
             .up_to_seq = self.opened_last_seq,
+            .folded = self.foldedOpenInputs(),
         };
+    }
+
+    /// The open inputs the folded state keeps now, copied for a reader, or
+    /// null when it keeps none: a snapshot an older fx wrote, or no memory.
+    fn foldedOpenInputs(self: *Session) ?PendingInputsReader.Folded {
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const state = self.handle.state(scratch.allocator()) catch return null;
+        if (!state.inputs_known) return null;
+        const inputs = self.alloc.alloc(FoldedInput, state.open_inputs.items.len) catch return null;
+        for (state.open_inputs.items, inputs) |input, *copy| copy.* = .{ .id = input.id, .line = .{ .offset = input.offset, .seq = input.seq } };
+        return .{ .alloc = self.alloc, .inputs = inputs, .as_of_seq = state.last_seq };
     }
 
     /// Reads the entire log from the start (ignoring snapshots) and returns,
@@ -3733,22 +3746,8 @@ pub const Session = struct {
         cancel_requested: ?*const std.atomic.Value(bool),
     ) !PendingAcceptedInputs {
         if (comptime !durable_sessions_enabled) return .{};
-        const AcceptedItem = struct {
-            id: u64,
-            text: ?[]u8 = null,
-            images: []PendingAcceptedImage = &.{},
-            unreadable_err: ?anyerror = null,
-        };
         var accepted: std.ArrayList(AcceptedItem) = .empty;
-        var moved = false;
-        errdefer if (!moved) {
-            for (accepted.items) |item_entry| {
-                if (item_entry.text) |t| alloc.free(t);
-                for (item_entry.images) |img| img.deinit(alloc);
-                alloc.free(item_entry.images);
-            }
-            accepted.deinit(alloc);
-        };
+        defer freeAcceptedItems(alloc, &accepted);
         var settled: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer settled.deinit(alloc);
 
@@ -3769,27 +3768,7 @@ pub const Session = struct {
                 }
                 const body = entry.body orelse continue;
                 switch (body) {
-                    .input_accepted => |a| {
-                        if (acceptedInputText(src, alloc, a)) |copy| {
-                            if (dupePendingAcceptedImages(alloc, a.images)) |imgs| {
-                                accepted.append(alloc, .{ .id = a.id, .text = copy, .images = imgs }) catch |append_err| {
-                                    alloc.free(copy);
-                                    for (imgs) |img| img.deinit(alloc);
-                                    alloc.free(imgs);
-                                    return append_err;
-                                };
-                            } else |err| {
-                                alloc.free(copy);
-                                switch (err) {
-                                    error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
-                                    else => return err,
-                                }
-                            }
-                        } else |err| switch (err) {
-                            error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
-                            else => return err,
-                        }
-                    },
+                    .input_accepted => |a| try appendAcceptedItem(src, alloc, &accepted, a),
                     .input_delivered, .input_withdrawn => |r| {
                         try settled.put(alloc, r.id, {});
                     },
@@ -3800,7 +3779,52 @@ pub const Session = struct {
             if (page.damaged) return error.Corrupt;
             from = .{ .at = page.next orelse break };
         }
+        return pendingFromAccepted(alloc, &accepted, &settled);
+    }
 
+    /// An `input_accepted` line read back: its text and images, or why
+    /// they can't be read. Owns its text and images.
+    const AcceptedItem = struct {
+        id: u64,
+        text: ?[]u8 = null,
+        images: []PendingAcceptedImage = &.{},
+        unreadable_err: ?anyerror = null,
+    };
+
+    fn freeAcceptedItems(alloc: Allocator, accepted: *std.ArrayList(AcceptedItem)) void {
+        for (accepted.items) |item_entry| {
+            if (item_entry.text) |t| alloc.free(t);
+            for (item_entry.images) |img| img.deinit(alloc);
+            alloc.free(item_entry.images);
+        }
+        accepted.deinit(alloc);
+    }
+
+    fn appendAcceptedItem(src: Source, alloc: Allocator, accepted: *std.ArrayList(AcceptedItem), a: sm.Body.InputAccepted) !void {
+        if (acceptedInputText(src, alloc, a)) |copy| {
+            if (dupePendingAcceptedImages(alloc, a.images)) |imgs| {
+                accepted.append(alloc, .{ .id = a.id, .text = copy, .images = imgs }) catch |append_err| {
+                    alloc.free(copy);
+                    for (imgs) |img| img.deinit(alloc);
+                    alloc.free(imgs);
+                    return append_err;
+                };
+            } else |err| {
+                alloc.free(copy);
+                switch (err) {
+                    error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
+                    else => return err,
+                }
+            }
+        } else |err| switch (err) {
+            error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
+            else => return err,
+        }
+    }
+
+    /// The accepted inputs `settled` names none of, in their order; takes
+    /// their texts and images out of `accepted`. Caller owns the result.
+    fn pendingFromAccepted(alloc: Allocator, accepted: *std.ArrayList(AcceptedItem), settled: *const std.AutoHashMapUnmanaged(u64, void)) !PendingAcceptedInputs {
         var pending_count: usize = 0;
         var unreadable_count: usize = 0;
         for (accepted.items) |item_entry| {
@@ -3818,19 +3842,17 @@ pub const Session = struct {
         const images_out = try alloc.alloc([]PendingAcceptedImage, pending_count);
         errdefer alloc.free(images_out);
         const unreadable_ids = try alloc.alloc(u64, unreadable_count);
-        moved = true;
 
         var out: usize = 0;
         var bad_out: usize = 0;
-        for (accepted.items) |item_entry| {
-            if (settled.contains(item_entry.id)) {
-                if (item_entry.text) |t| alloc.free(t);
-                for (item_entry.images) |img| img.deinit(alloc);
-                alloc.free(item_entry.images);
-            } else if (item_entry.text) |t| {
+        for (accepted.items) |*item_entry| {
+            if (settled.contains(item_entry.id)) continue;
+            if (item_entry.text) |t| {
                 ids[out] = item_entry.id;
                 texts[out] = t;
                 images_out[out] = item_entry.images;
+                item_entry.text = null;
+                item_entry.images = &.{};
                 out += 1;
             } else {
                 const err = item_entry.unreadable_err orelse error.InvalidSessionFormat;
@@ -3839,13 +3861,32 @@ pub const Session = struct {
                 bad_out += 1;
             }
         }
-        accepted.deinit(alloc);
         return .{
             .ids = ids,
             .texts = texts,
             .images = images_out,
             .unreadable_ids = unreadable_ids,
         };
+    }
+
+    /// What `scanPendingAcceptedInputs` finds, read from the open inputs the
+    /// folded state keeps: their accept lines only. Null when a line is not
+    /// the accept the state names, so the caller scans the log instead.
+    fn readFoldedPendingInputs(src: Source, alloc: Allocator, inputs: []const FoldedInput) !?PendingAcceptedInputs {
+        if (comptime !durable_sessions_enabled) return .{};
+        var accepted: std.ArrayList(AcceptedItem) = .empty;
+        defer freeAcceptedItems(alloc, &accepted);
+        for (inputs) |input| {
+            var page = try src.readTo(alloc, .{ .at = input.line }, .forward, 1);
+            defer page.deinit();
+            if (page.damaged or page.entries.len != 1) return null;
+            const entry = page.entries[0];
+            const body = entry.body orelse return null;
+            if (entry.offset != input.line.offset or body != .input_accepted or body.input_accepted.id != input.id) return null;
+            try appendAcceptedItem(src, alloc, &accepted, body.input_accepted);
+        }
+        const none: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        return try pendingFromAccepted(alloc, &accepted, &none);
     }
 
     fn dupePendingAcceptedImages(
@@ -5677,16 +5718,33 @@ pub const CycleReader = struct {
 /// A session's log as a background thread scans it for pending accepted
 /// inputs (`Session.pendingInputsReader`). Holds `BlobHost` and never touches
 /// `*Session`.
+/// An input the folded state keeps open, and its `input_accepted` line.
+const FoldedInput = struct {
+    id: u64,
+    line: sm.Cursor,
+};
+
 pub const PendingInputsReader = struct {
     store: *Store,
     host: *BlobHost,
     up_to_seq: ?u64,
+    /// The open inputs the folded state kept when the reader was made.
+    folded: ?Folded = null,
+
+    /// Owns `inputs`.
+    pub const Folded = struct {
+        alloc: Allocator,
+        inputs: []FoldedInput,
+        /// The state's last line then: the list is the log's up to it.
+        as_of_seq: u64,
+    };
 
     pub fn deinit(self: *PendingInputsReader) void {
         if (comptime !durable_sessions_enabled) {
             self.* = undefined;
             return;
         }
+        if (self.folded) |folded| folded.alloc.free(folded.inputs);
         BlobHost.release(self.host);
         self.* = undefined;
     }
@@ -5702,6 +5760,13 @@ pub const PendingInputsReader = struct {
         cancel_requested: ?*const std.atomic.Value(bool),
     ) !Session.PendingAcceptedInputs {
         if (comptime !durable_sessions_enabled) return .{};
+        // The folded list is the scan's answer when it holds every line the
+        // scan reads: no limit, or a limit at or past the state's last line,
+        // which the reader is made after.
+        if (self.folded) |folded| if (self.up_to_seq == null or self.up_to_seq.? == folded.as_of_seq) {
+            if (try Session.readFoldedPendingInputs(self.source(), alloc, folded.inputs)) |pending| return pending;
+            debug_trace.logf("session", "event=pending_inputs_folded_mismatch session={s} fallback=scan", .{self.host.id});
+        };
         return Session.scanPendingAcceptedInputs(self.source(), alloc, self.up_to_seq, cancel_requested);
     }
 };
@@ -22736,4 +22801,104 @@ test "kept children stop with the caller and name the last one" {
     const trace = try tracedStoreLog(alloc, path);
     defer alloc.free(trace);
     try testing.expect(std.mem.find(u8, trace, "action=KeptChildrenCancelled session=") != null);
+}
+
+/// Whether two pending-input answers name the same inputs, texts and
+/// unreadable ids, in the same order.
+fn expectSamePending(want: *const Session.PendingAcceptedInputs, got: *const Session.PendingAcceptedInputs) !void {
+    try testing.expectEqualSlices(u64, want.ids, got.ids);
+    try testing.expectEqualSlices(u64, want.unreadable_ids, got.unreadable_ids);
+    for (want.texts, got.texts) |a, b| try testing.expectEqualStrings(a, b);
+}
+
+test "pending inputs read from the folded state are a scan of the whole log, across reopens and snapshots" {
+    // Reopens that resumed from a snapshot this fx wrote.
+    var snapshot_resumes: usize = 0;
+    for (0..16) |seed| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        var s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        const id = try a.dupe(u8, s.id());
+        const language = types.ConversationLanguage.default();
+        try s.commitTurn(assistantTurn("first", "reply"), language);
+        var open: std.ArrayList(u64) = .empty;
+        // Long replies, so the log passes its snapshot interval.
+        const long_reply = try a.alloc(u8, 24_000);
+        @memset(long_reply, 'r');
+        for (0..30) |step| {
+            switch (random.uintLessThan(u8, 6)) {
+                0, 1 => try open.append(a, try s.recordInputAccepted(try a.print("queued {d}", .{step}))),
+                2 => if (open.items.len > 0) {
+                    const input = open.orderedRemove(random.uintLessThan(usize, open.items.len));
+                    var user: types.UserTurn = .{ .text = try a.print("delivered {d}", .{step}) };
+                    user.input_id = input;
+                    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = long_reply } }, language);
+                },
+                3 => if (open.items.len > 0) try s.recordInputWithdrawn(open.orderedRemove(random.uintLessThan(usize, open.items.len))),
+                4 => try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("turn {d}", .{step}) }, .assistant = long_reply } }, language),
+                else => {
+                    s.close();
+                    s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+                    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 100_000);
+                    defer page.deinit();
+                    for (page.entries) |entry| if (entry.kind == .snapshot) {
+                        snapshot_resumes += 1;
+                        break;
+                    };
+                },
+            }
+            var scanned = try s.pendingAcceptedInputs(testing.allocator);
+            defer scanned.deinit(testing.allocator);
+            var reader = s.pendingInputsReader();
+            defer reader.deinit();
+            reader.up_to_seq = null;
+            const reads_before = test_read_to_count.load(.monotonic);
+            var folded = try reader.read(testing.allocator, null);
+            defer folded.deinit(testing.allocator);
+            try testing.expect(reader.folded != null);
+            // One read for each open input, none from line 1.
+            try testing.expectEqual(open.items.len, test_read_to_count.load(.monotonic) - reads_before);
+            try expectSamePending(&scanned, &folded);
+            try testing.expectEqualSlices(u64, open.items, folded.ids);
+        }
+    }
+    try testing.expect(snapshot_resumes > 10);
+}
+
+test "a damaged line before an open input no longer stops its restore" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try s.commitTurn(assistantTurn("first", "reply"), types.ConversationLanguage.default());
+    const input = try s.recordInputAccepted("keep me");
+    s.close();
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The first turn's prompt, damaged under the open handle.
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    const at = std.mem.find(u8, bytes, "\"first\"").?;
+    bytes[at + 1] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    var reader = r.pendingInputsReader();
+    defer reader.deinit();
+    var pending = try reader.read(testing.allocator, null);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{input}, pending.ids);
+    try testing.expectEqualStrings("keep me", pending.texts[0]);
 }

@@ -14,6 +14,10 @@
 # Subagent Sessions, likewise not landed. Their Today configs show fx now, and each
 # must fail on the rule it names. The other configs must pass.
 #
+# AcpHistoryPages: paging a long chat's history back from its newest page
+# while fx appends to the log or rewrites it. Its planted bugs must each fail
+# on the rule they name.
+#
 # AcpStopReasons: ACP v1 stop reasons for fx acp, fx's own names for libfx, and
 # a stop reason that agrees with what the next prompt holds, for every cause: a
 # failed turn that fx keeps in its history ends with end_turn, one it leaves out
@@ -119,6 +123,14 @@ MCAcpSharedSession AcpSharedSessionToday-clients RosterCurrent
 MCAcpSharedSession AcpSharedSessionToday-cancel CancelStops
 MCAcpSharedSession AcpSharedSessionToday-stop StopEffect
 MCAcpSubagents MCAcpSubagents -
+# AcpHistoryPages: a client pages a long chat's history back from its newest
+# page while fx appends to the log or rewrites it. MCAcpHistoryPages must
+# pass; the four planted bugs must each be caught by the rule named.
+AcpHistoryPages MCAcpHistoryPages -
+AcpHistoryPages MCAcpHistoryPagesNoSeqCheck PagesAreTheReplay
+AcpHistoryPages MCAcpHistoryPagesAnyStart PagesAreTheReplay
+AcpHistoryPages MCAcpHistoryPagesPartPlusOne PagesAreTheReplay
+AcpHistoryPages MCAcpHistoryPagesCutLost TopIsWhole
 MCAcpSubagents AcpSubagentsToday-ids WorkReachesClient
 MCAcpSubagents AcpSubagentsToday-replay ReplayComplete
 MCAcpSubagents AcpSubagentsToday-stop ParentStopStopsChildren

@@ -971,6 +971,7 @@ fn handleRestoreSession(
         .mcp_host = session_host,
         .client_system_prompt = client_system_prompt,
         .workspace = if (workspace) |*binding| binding else null,
+        .owed_reports = if (paged) .later else .now,
     }) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -983,6 +984,8 @@ fn handleRestoreSession(
     session_rt_owned = false;
     session_host_owned = false;
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    // A paged load finds the owed reports once its newest page is out.
+    if (paged) server.postOwedReports(state);
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);
@@ -1217,8 +1220,10 @@ fn reloadActiveSession(
     if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
-    if (state.subagent_host == null) server.enableSubagentHost(state);
+    const owed_later = paged and state.subagent_host == null;
+    if (state.subagent_host == null) server.enableSubagentHostResuming(state, if (owed_later) .later else .now);
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    if (owed_later) server.postOwedReports(state);
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);
@@ -1363,6 +1368,8 @@ const SessionActivation = struct {
     /// Workspace named by the request's `cwd`, installed once the previous
     /// session is released. Left empty after a successful activation.
     workspace: ?*workspace_binding.Binding = null,
+    /// When its subagent host posts the reports its log owes.
+    owed_reports: server.OwedReports = .now,
 };
 
 /// Returns the owned persisted client prompt of a restored session, or an
@@ -1431,7 +1438,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    server.enableSubagentHost(state);
+    server.enableSubagentHostResuming(state, activation.owed_reports);
 }
 
 /// A v2 storage fault as one sentence after `what`, such as "Session could
@@ -4686,7 +4693,11 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     {
         var f = try tmp.dir.openFile(io_mod.getIo(), log_rel, .{ .mode = .read_write });
         defer f.close(io_mod.getIo());
-        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
+        // The open input's own line: the restore reads only the lines of the
+        // inputs still open, so a damaged line elsewhere doesn't stop it.
+        const at = std.mem.find(u8, saved_log, "keep across failed acp scan").?;
+        const line_start = if (std.mem.findScalarLast(u8, saved_log[0..at], '\n')) |end| end + 1 else 0;
+        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", line_start);
     }
 
     try notifyPendingAcceptedInputs(&state, alloc, sid);

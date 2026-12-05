@@ -522,7 +522,6 @@ fn writeHistoryResult(w: *std.Io.Writer, page: Page) !void {
 // Tests
 
 const testing = std.testing;
-const builtin = @import("builtin");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 
@@ -1140,4 +1139,89 @@ test "a history request parses or is refused on fuzzed bytes, and its cursor wri
 
 test "every saved input of the acp_history_request fuzz target fits the bytes it reads" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_history_request, fuzz_request_bytes);
+}
+
+/// The reports the active session's host queued for its next prompt, as
+/// `child:work:outcome` lines.
+fn queuedReports(state: *server.ServerState, a: Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    for (state.report_calls.items) |call| try out.writer.print("{s}:{s}:{s}\n", .{ call.child_id, call.work_id, if (call.outcome) |outcome| @tagName(outcome) else "message" });
+    try out.writer.print("queued={d}\n", .{state.worker.queuedPromptCount()});
+    return out.written();
+}
+
+test "a paged load posts the owed reports a whole load posts, and they change no update of its page" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(a, tmp.dir, "workspace");
+    var first = try tmp.dir.createFile(io, "first.jsonl", .{ .read = true });
+    defer first.close(io);
+    var state = try sessions.initAcpSessionTestState(a, workspace, first);
+    defer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home;
+    state.sessions_v2 = try session_adapter.Store.open(a, home);
+    const language = types.ConversationLanguage.default();
+    const id = blk: {
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &state.sessions_v2.?, workspace, .acp, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = language,
+            .permission_state = .{},
+        });
+        defer s.close();
+        for (0..12) |index| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("prompt {d}", .{index}) }, .assistant = try a.print("reply {d}", .{index}) } }, language);
+        // A child's work ended owing its report, and fx stopped before the parent took it.
+        try s.appendChildLines(&.{
+            .{ .spawned = .{ .child = "child-1", .work_id = "work-1" } },
+            .{ .finished = .{ .child = "child-1", .work_id = "work-1", .outcome = .ok, .data = "{\"report\":true}" } },
+        });
+        for (12..16) |index| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("prompt {d}", .{index}) }, .assistant = try a.print("reply {d}", .{index}) } }, language);
+        break :blk try a.dupe(u8, s.id());
+    };
+    const Load = struct {
+        msg: *jsonrpc.Message,
+        fn call(self: *@This(), s: *server.ServerState, arena: Allocator) !void {
+            try sessions.handleLoadSession(s, arena, self.msg);
+        }
+    };
+
+    var whole_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ id, workspace }),
+    };
+    var whole_load: Load = .{ .msg = &whole_msg };
+    const whole_bytes = try capture(&state, a, tmp.dir, "whole.jsonl", &whole_load);
+    const whole_reports = try queuedReports(&state, a);
+    try testing.expect(std.mem.find(u8, whole_reports, "child-1:work-1:completed\n") != null);
+    const whole = try capturedUpdates(a, whole_bytes, &.{ "session_info_update", "available_commands_update" });
+    server.stopSubagentsForSwitch(&state);
+    try server.releaseActiveSession(&state);
+
+    var paged_msg = jsonrpc.Message{
+        .id = .{ .integer = 3 },
+        .method = "session/load",
+        .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[],\"_meta\":{{\"fx\":{{\"historyPages\":true}}}}}}", .{ id, workspace }),
+    };
+    var paged_load: Load = .{ .msg = &paged_msg };
+    const paged_bytes = try capture(&state, a, tmp.dir, "paged.jsonl", &paged_load);
+    try testing.expectEqualStrings(whole_reports, try queuedReports(&state, a));
+    const sent = try capturedUpdates(a, paged_bytes, &.{ "session_info_update", "available_commands_update" });
+    // With no read row in it, the page is the whole load's newest updates as they are.
+    try testing.expect(sent.len > 0 and sent.len <= whole.len);
+    const want = try normalized(a, whole[whole.len - sent.len ..]);
+    const got = try normalized(a, sent);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+    server.stopSubagentsForSwitch(&state);
 }
