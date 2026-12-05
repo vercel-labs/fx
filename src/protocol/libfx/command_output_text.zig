@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("../../libfx/lib.zig").text_utils;
 
 /// Command output arrives in chunks cut at byte counts, so a chunk can end
 /// partway through a UTF-8 character. Holds that unfinished end, at most
@@ -78,43 +78,4 @@ test "command output text holds at most the bytes of an unfinished sequence" {
     defer alloc.free(stray);
     try std.testing.expectEqualStrings("\\xff", stray);
     try std.testing.expectEqual(@as(u8, 0), output.pending_len);
-}
-
-test "command output text is valid UTF-8 and matches the whole output however it is split" {
-    try std.testing.fuzz({}, fuzzCommandOutputText, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "a\xd0\xafb",
-            "\xf0\x9f\x98\x80\xe2\x82\xac",
-            "\xe2\x82",
-            "\xff\xd0",
-            "\x80\x80\x80\xf0\x90\x80",
-            "\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80",
-        }) ++ @import("fuzz_corpus").acp_command_output_utf8.*),
-    });
-}
-
-fn fuzzCommandOutputText(_: void, smith: *std.testing.Smith) !void {
-    const alloc = std.testing.allocator;
-    var buffer: [256]u8 = undefined;
-    const raw = buffer[0..smith.slice(&buffer)];
-    var output: CommandOutputText = .{};
-    var joined: std.ArrayList(u8) = .empty;
-    defer joined.deinit(alloc);
-    var rest = raw;
-    while (rest.len > 0) {
-        const len = 1 + smith.index(rest.len);
-        const text = try output.append(alloc, rest[0..len]);
-        defer alloc.free(text);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-        try joined.appendSlice(alloc, text);
-        rest = rest[len..];
-    }
-    const tail = try output.finish(alloc);
-    defer alloc.free(tail);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(tail));
-    try joined.appendSlice(alloc, tail);
-    const whole = try text_utils.dupeValidUtf8(alloc, raw);
-    defer alloc.free(whole);
-    try std.testing.expectEqualStrings(whole, joined.items);
 }

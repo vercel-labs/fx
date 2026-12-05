@@ -1,19 +1,14 @@
 const std = @import("std");
-const toolbox = @import("../core/tooling/toolbox.zig");
-const acp_types = @import("../protocol/acp/types.zig");
-const server = @import("server.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
-const tool_presentation = @import("../core/tooling/tool_presentation.zig");
-const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
-const tool_set_contract = @import("../core/tooling/tool_set.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const builtin_tools = @import("../builtins/tools.zig");
-const host_target = @import("../core/hosts/target.zig");
-const types = @import("../core/shared/types.zig");
-const catalog_state = @import("../core/mcp/catalog_state.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const toolbox = @import("../../libfx/lib.zig").toolbox;
+const acp_types = @import("../acp/types.zig");
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
+const text_utils = @import("../../libfx/lib.zig").text_utils;
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const types = @import("../../libfx/lib.zig").types;
+const catalog_state = @import("../../libfx/lib.zig").catalog_state;
+const json_decode = @import("../../libfx/lib.zig").json_decode;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -108,16 +103,6 @@ fn describeTitleOrGeneric(registry: tool_dispatch.Registry, arena: Allocator, ca
     };
 }
 
-pub fn activeToolSet(member: *const server.Member) tool_set_contract.ToolSet {
-    if (member.host_tools.tools.len > 0) return member.host_tools.toolSet();
-    if (comptime host_target.is_wasm) return tool_set_contract.empty;
-    return if (member.host.cfg.allowsNativeTools()) builtin_tools.advertisement_set else tool_set_contract.empty;
-}
-
-pub fn activeToolRegistry(state: *const server.Member) tool_dispatch.Registry {
-    return activeToolSet(state).registry;
-}
-
 /// The fields of a shell result (`formatSnapshotRaw` in
 /// src/tools/shell/shell.zig) that a finished call's update shows.
 const ShellResultView = struct {
@@ -187,79 +172,6 @@ pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
         return output;
     }
     return text_utils.utf8PrefixByBytes(output, 200);
-}
-
-test "describeToolCall flags internal discovery and names MCP identity" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const registry = builtin_tools.registry;
-
-    const search = try describeToolCall(registry, arena, .{ .id = "a", .name = "toolbox", .arguments_json = "{\"search\":\"echo\"}" }, null);
-    try std.testing.expect(search.meta.internal);
-    const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_mini_echo\"}" }, null);
-    try std.testing.expect(open.meta.internal);
-    const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
-    try std.testing.expect(!read.meta.internal);
-    try std.testing.expect(read.meta.mcp == null);
-
-    var server_name = "mini".*;
-    var tool_name = "browser_eval".*;
-    const untitled = try describeToolCall(registry, arena, .{ .id = "d", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
-        .server = &server_name,
-        .tool = &tool_name,
-    });
-    try std.testing.expectEqualStrings("browser_eval", untitled.title);
-    try std.testing.expectEqualStrings("mini", untitled.meta.mcp.?.server);
-    var title = "Evaluate JavaScript".*;
-    const titled = try describeToolCall(registry, arena, .{ .id = "e", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
-        .server = &server_name,
-        .tool = &tool_name,
-        .title = &title,
-    });
-    try std.testing.expectEqualStrings("Evaluate JavaScript", titled.title);
-    try std.testing.expect(!titled.meta.internal);
-}
-
-test "read titles say what they read while other tools keep their verb" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const registry = builtin_tools.registry;
-    const read: ToolCall = .{
-        .id = "read",
-        .name = "read_tool_result",
-        .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-0123.bin\",\"query\":\"error:\"}}",
-        .resolved_display_target = "zig build test output for \"error:\"",
-    };
-    try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", (try describeToolCall(registry, arena, read, null)).title);
-    var unresolved = read;
-    unresolved.resolved_display_target = null;
-    try std.testing.expectEqualStrings("Searching command output", (try describeToolCall(registry, arena, unresolved, null)).title);
-    const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectEqualStrings("Reading", (try describeToolCall(registry, arena, file, null)).title);
-}
-
-test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic title" {
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file, null));
-
-    // An unregistered tool with no MCP identity takes the second title site.
-    var failing_unregistered = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
-    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
-
-    // With an MCP identity, the title comes from the identity and nothing allocates.
-    var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    var server_name = "fake".*;
-    var tool_name = "echo".*;
-    const identified = try describeToolCall(builtin_tools.registry, failing_identified.allocator(), unregistered, .{
-        .server = &server_name,
-        .tool = &tool_name,
-    });
-    try std.testing.expectEqualStrings("echo", identified.title);
-    try std.testing.expectEqualStrings("fake", identified.meta.mcp.?.server);
 }
 
 test "toolUpdateContentText clips long output and guards unsafe bytes" {

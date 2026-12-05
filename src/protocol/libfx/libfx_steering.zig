@@ -2,12 +2,12 @@
 //! model: `tests/tla/sdk/DurableSteer.tla`.
 
 const std = @import("std");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
-const runtime_profile = @import("../core/hosts/runtime_profile.zig");
-const jsonrpc = @import("../protocol/jsonrpc.zig");
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const runtime_profile = @import("../../libfx/lib.zig").runtime_profile;
+const jsonrpc = @import("../jsonrpc.zig");
 const connection = @import("connection.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("../../libfx/lib.zig").text_utils;
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;

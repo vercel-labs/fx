@@ -100,9 +100,9 @@ Key rules:
 
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.
 
-* `src/acp/` owns the ACP (Agent Client Protocol) server: its sessions, its prompts, and the connection it reads frames from and writes them to (`transport.zig`). The messages it sends come from `src/protocol/`, and `fx_messages.zig` builds the ones that carry fx's own types, such as a turn's usage or a model call.
+* `src/acp/` owns the ACP (Agent Client Protocol) server: its sessions, its prompts, and the connection it reads frames from (`transport.zig`); it writes them with `src/protocol/libfx/writer.zig`. The messages it sends come from `src/protocol/`, and `src/protocol/libfx/fx_messages.zig` builds the ones that carry fx's own types, such as a turn's usage or a model call.
 
-* `src/protocol/` holds the ACP v1 and `sh.fx` message types (`acp/types.zig` and `fx/sh_fx.zig`), the JSON-RPC 2.0 codec (`jsonrpc.zig`), and the specs in `spec/`. Clients in other repositories use it as the `protocol` module of `build.zig`, whose front door is `protocol.zig`, without the rest of fx, so its files import only `std`, `builtin`, and each other. `scripts/check-protocol-boundary.sh` enforces this in CI.
+* `src/protocol/` holds the ACP v1 and `sh.fx` message types (`acp/types.zig` and `fx/sh_fx.zig`), the JSON-RPC 2.0 codec (`jsonrpc.zig`), and the specs in `spec/`. Clients in other repositories use it as the `protocol` module of `build.zig`, whose front door is `protocol.zig`, without the rest of fx, so its files import only `std`, `builtin`, and each other, and never `src/protocol/libfx/`. That folder turns libfx's events into protocol messages and holds a session's steering and waiting prompts, for the fx host and the bindings both: it imports only `src/libfx/lib.zig`, the rest of `src/protocol/`, `std` and `builtin`, and `lib.zig` never reaches it, even through other files. Every engine file it uses has a name in `lib.zig`. `scripts/check-protocol-boundary.sh` enforces these rules in CI.
 
 * `src/wasm_core_main.zig`, `src/wasm_term_main.zig`, and `src/napi_core_main.zig` are the libfx SDK entry points. Read `sdk/AGENTS.md` before changing them or anything under `sdk/`.
 

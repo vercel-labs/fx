@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const host_target = @import("../core/hosts/target.zig");
+const host_target = @import("../../libfx/lib.zig").host_target;
 
 /// Whether a second connection can exist. A second connection comes only through the
 /// leader socket, which is served exactly where this holds: the same condition as

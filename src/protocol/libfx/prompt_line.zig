@@ -9,8 +9,8 @@
 //! the line holds.
 
 const std = @import("std");
-const io_mod = @import("../core/shared/io.zig");
-const jsonrpc = @import("../protocol/jsonrpc.zig");
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const jsonrpc = @import("../jsonrpc.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const connection = @import("connection.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");

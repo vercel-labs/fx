@@ -1,18 +1,18 @@
 //! The native/Wasm adapter for the shared semantic observer. This deliberately
 //! projects safe fields instead of serializing requests, history, or replay state.
 const std = @import("std");
-const observation = @import("../core/agent/runtime/observation.zig");
-const types = @import("../core/shared/types.zig");
-const limits = @import("../core/config/context_limits.zig");
-const schemas = @import("../core/tooling/model_tool_schema.zig");
-const io_mod = @import("../core/shared/io.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const jsonrpc = @import("../protocol/jsonrpc.zig");
-const transport = @import("transport.zig");
-const acp_types = @import("../protocol/acp/types.zig");
+const observation = @import("../../libfx/lib.zig").observation;
+const types = @import("../../libfx/lib.zig").types;
+const limits = @import("../../libfx/lib.zig").context_limits;
+const schemas = @import("../../libfx/lib.zig").model_tool_schema;
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const jsonrpc = @import("../jsonrpc.zig");
+const frame_writer = @import("writer.zig");
+const acp_types = @import("../acp/types.zig");
 const fx_messages = @import("fx_messages.zig");
-const sh_fx = @import("../protocol/fx/sh_fx.zig");
-const journal = @import("../core/agent/runtime/journal.zig");
+const sh_fx = @import("../fx/sh_fx.zig");
+const journal = @import("../../libfx/lib.zig").journal;
 
 pub const Config = struct { capture_content: bool = false };
 
@@ -43,7 +43,7 @@ pub fn parseErrorMessage(err: anyerror) []const u8 {
 pub const Bridge = struct {
     enabled: bool = false,
     alloc: std.mem.Allocator,
-    writer: *transport.Writer,
+    writer: *frame_writer.Writer,
     session_id: []const u8,
     root_session_id: []const u8,
     parent_session_id: ?[]const u8 = null,
@@ -56,7 +56,7 @@ pub const Bridge = struct {
     config: Config,
     observer: observation.Observer,
 
-    pub fn init(self: *Bridge, alloc: std.mem.Allocator, writer: *transport.Writer, session_id: []const u8, turn_id: ?[]const u8, config: Config) void {
+    pub fn init(self: *Bridge, alloc: std.mem.Allocator, writer: *frame_writer.Writer, session_id: []const u8, turn_id: ?[]const u8, config: Config) void {
         self.* = .{
             .alloc = alloc,
             .writer = writer,
@@ -531,7 +531,7 @@ test "libfx model capture reserves the newest messages before instructions" {
     const Capture = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
-    var writer = transport.Writer.initCallback(null, Capture.write);
+    var writer = frame_writer.Writer.initCallback(null, Capture.write);
     var bridge: Bridge = undefined;
     bridge.init(alloc, &writer, "fixture-session", "fixture-turn", .{ .capture_content = true });
     const instructions = try alloc.alloc(u8, max_content_bytes);
@@ -568,7 +568,7 @@ test "libfx hook bridge owns session and turn identities" {
     const Capture = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
-    var writer = transport.Writer.initCallback(null, Capture.write);
+    var writer = frame_writer.Writer.initCallback(null, Capture.write);
     var session = [_]u8{ 'c', 'h', 'i', 'l', 'd' };
     var turn = [_]u8{ 't', 'u', 'r', 'n' };
     var bridge: Bridge = undefined;
@@ -589,7 +589,7 @@ test "libfx hook bridge disables observation for overlong identities in every bu
         }
     };
     var capture: Capture = .{};
-    var writer = transport.Writer.initCallback(&capture, Capture.write);
+    var writer = frame_writer.Writer.initCallback(&capture, Capture.write);
     var session: [256]u8 = @splat('s');
     var turn: [journal.max_turn_id_bytes + 1]u8 = @splat('t');
     var bridge: Bridge = undefined;
@@ -625,7 +625,7 @@ test "libfx hook encoding failure cannot fail the execution callback" {
         }
     };
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var writer = transport.Writer.initCallback(null, Capture.write);
+    var writer = frame_writer.Writer.initCallback(null, Capture.write);
     var bridge: Bridge = undefined;
     bridge.init(failing.allocator(), &writer, "fixture-session", "fixture-turn", .{});
     bridge.observer.beginTurn("input", false);
