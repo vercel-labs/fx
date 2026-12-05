@@ -574,9 +574,7 @@ fn writeNewSessionResponse(
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
     setObserverHooks(state, observer_hooks);
-    // The reply never waits for the catalog; `catalog_update` sends what
-    // its load changes.
-    catalog_update.takeLanded(state);
+    try takeCatalogForSetupReply(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
     try writeConfigOptions(&options.writer, state, activeConfigChoice(state));
@@ -599,7 +597,16 @@ fn writeNewSessionResponse(
 
     try sendAvailableCommandsForState(state, alloc, session_id);
     prompt_handler.sendStartupNotes(state, session_id);
-    catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
+    if (state.client_config_option_updates) catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
+}
+
+/// Before a setup reply. A client that applies `config_option_update` gets
+/// what fx holds at once, and `catalog_update` sends what the load changes.
+/// Another client reads the models only from the reply, so the reply waits
+/// for the catalog, as before.
+fn takeCatalogForSetupReply(state: *server.ServerState) !void {
+    if (state.client_config_option_updates) return catalog_update.takeLanded(state);
+    try server.refreshModelCatalogForOptions(state);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -1225,9 +1232,7 @@ fn writeLoadSessionResponse(
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
-    // The reply never waits for the catalog; `catalog_update` sends what
-    // its load changes.
-    catalog_update.takeLanded(state);
+    try takeCatalogForSetupReply(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
     var choice = activeConfigChoice(state);
@@ -1247,7 +1252,7 @@ fn writeLoadSessionResponse(
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
     prompt_handler.sendStartupNotes(state, state.active_session.?.session_id);
-    catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
+    if (state.client_config_option_updates) catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
 }
 
 fn freshAcpState(
@@ -2319,7 +2324,12 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
         try writeProviderConfigOption(w, choice.provider, state.configured_providers.definitions);
         try w.writeAll(",");
     }
-    try writeModelConfigOption(w, choice.model, state.capability_resolver.catalogEntriesFor(choice.provider));
+    // A reply that waited for the catalog lists it as before.
+    const catalog = if (state.client_config_option_updates)
+        state.capability_resolver.catalogEntriesFor(choice.provider)
+    else
+        state.capability_resolver.catalogEntries();
+    try writeModelConfigOption(w, choice.model, catalog);
     try w.writeAll(",");
     try writeModeConfigOption(w, state.cfg.mode_registry, choice.mode);
     if (effortConfigState(state)) |config| {
@@ -3587,6 +3597,7 @@ test "ACP session/new on a reader with no file to wait on, as libfx's, answers b
     state.writer = jsonrpc.Writer.initCallback(&capture, Capture.write);
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
     state.input_reader = &reader;
+    state.client_config_option_updates = true;
     // A reader with no file gets no wake, as libfx's.
     catalog_update.openWake(&state, &reader);
     try std.testing.expect(!state.catalog_wake.isOpen());

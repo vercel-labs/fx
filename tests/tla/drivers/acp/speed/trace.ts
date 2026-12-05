@@ -43,11 +43,6 @@ export class Acp {
   private waiters: Array<(line: string) => void> = [];
   private closed = false;
   private nextId = 1;
-  // The configOptions of each config_option_update, by session. fx sends one
-  // when the model catalog lands after a setup reply, at no fixed place
-  // among the other lines.
-  private readonly configUpdates = new Map<string, any[]>();
-  private configUpdateWaiters: Array<() => void> = [];
   stderr = "";
   readonly exited: Promise<number>;
 
@@ -56,7 +51,6 @@ export class Acp {
       const code = await proc.exited;
       this.closed = true;
       for (const waiter of this.waiters.splice(0)) waiter("");
-      for (const wake of this.configUpdateWaiters.splice(0)) wake();
       return code;
     })();
     (async () => {
@@ -67,13 +61,6 @@ export class Acp {
         this.buffer = parts.pop() ?? "";
         for (const line of parts) {
           if (!line.trim()) continue;
-          const message = JSON.parse(line);
-          if (message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update") {
-            this.log({ dir: "in-update", sessionId: message.params.sessionId });
-            this.configUpdates.set(message.params.sessionId, message.params.update.configOptions);
-            for (const wake of this.configUpdateWaiters.splice(0)) wake();
-            continue;
-          }
           const waiter = this.waiters.shift();
           if (waiter) waiter(line);
           else this.lines.push(line);
@@ -96,22 +83,6 @@ export class Acp {
     });
     if (!line) throw new Error(`fx acp exited: ${this.stderr}`);
     return JSON.parse(line);
-  }
-
-  /** The options the client shows for `sessionId` once `ready` holds: the reply's, or a later update's. */
-  async settledOptions(sessionId: string, replyOptions: any[] | undefined, ready: (options: any[]) => boolean): Promise<any[] | undefined> {
-    const latest = () => this.configUpdates.get(sessionId) ?? replyOptions;
-    const deadline = Date.now() + 20_000;
-    while (!ready(latest() ?? [])) {
-      const left = deadline - Date.now();
-      if (this.closed || left <= 0) return latest();
-      // Wakes on the next update, or at the deadline.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, left);
-        this.configUpdateWaiters.push(() => { clearTimeout(timer); resolve(); });
-      });
-    }
-    return latest();
   }
 
   async call(method: string, params: Record<string, unknown>): Promise<any> {

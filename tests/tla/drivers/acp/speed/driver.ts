@@ -26,12 +26,6 @@ const SUP_FAST = [BOTH, FAST_ONLY];
 const SUP_ULTRA = [BOTH];
 const TRACE_CATALOG = { models: MODELS, supFast: SUP_FAST, supUltra: SUP_ULTRA };
 
-/** Whether the model option lists the whole catalog, which a setup reply may not wait for. */
-function listsCatalog(options: any[]): boolean {
-  const model = options.find((option) => option.id === "model");
-  return MODELS.every((id) => model?.options?.some((choice: any) => choice.value === id));
-}
-
 const CATALOG = [
   {
     id: BOTH, name: "GPT-6 Astra", type: "language", owned_by: "openai", tags: ["tool-use", "reasoning"],
@@ -207,7 +201,7 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
     await acp.call("initialize", { protocolVersion: 1 });
     const created = await acp.call("session/new", { cwd: workspace, mcpServers: [] });
     const sessionId = created.result?.sessionId as string | undefined;
-    const view = viewOf(sessionId ? await acp.settledOptions(sessionId, created.result?.configOptions, listsCatalog) : undefined);
+    const view = viewOf(created.result?.configOptions);
     if (!sessionId || !view) throw new Error(`session/new failed: ${JSON.stringify(created.error ?? created.result)}`);
     observations.push({ op: "new", arg: "none", ok: true, speed: "none", hasView: true, view });
 
@@ -253,7 +247,7 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
           acp = spawn();
           await acp.call("initialize", { protocolVersion: 1 });
           const resumed = await acp.call("session/resume", { sessionId, cwd: workspace, mcpServers: [] });
-          const resumedView = resumed.error ? null : viewOf(await acp.settledOptions(sessionId, resumed.result?.configOptions, listsCatalog));
+          const resumedView = resumed.error ? null : viewOf(resumed.result?.configOptions);
           observations.push({
             op: "resume", arg: "none", ok: !resumed.error, speed: "none",
             hasView: resumedView !== null, view: resumedView ?? NO_VIEW,

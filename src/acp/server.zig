@@ -385,6 +385,10 @@ pub const ServerState = struct {
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
+    /// The client applies `config_option_update` (`clientCapabilities._meta.fx.configOptionUpdates`),
+    /// so setup replies answer before the model catalog and its options follow
+    /// in an update (`catalog_update`). Without it, they wait for the catalog.
+    client_config_option_updates: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
@@ -3378,6 +3382,7 @@ const InitializeRequest = struct {
     client_terminal: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
+    client_config_option_updates: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
@@ -3434,6 +3439,7 @@ fn parseInitializeRequest(
     if (capabilities.object.get("terminal")) |value| {
         request.client_terminal = value == .bool and value.bool;
     }
+    request.client_config_option_updates = acp_types.fxMetaBool(capabilities.object, "configOptionUpdates") orelse false;
     request.client_elicitation = elicitation.parseAcpCapabilities(capabilities);
     if (allow_libfx) {
         if (capabilities.object.get("libfx")) |libfx| {
@@ -3537,12 +3543,13 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
-    // Only a start model that nothing chose waits: the catalog's Token Pass
-    // marks can choose it. A chosen model's session answers with what fx
-    // holds, and its options follow the catalog (`catalog_update`).
-    if (state.token_pass_start == null) return settleTokenPassAnswer(state, .take);
+    // For a client that applies `config_option_update`, only a start model
+    // that nothing chose waits: the catalog's Token Pass marks can choose it.
+    // A chosen model's session answers with what fx holds, and its options
+    // follow the catalog (`catalog_update`).
+    if (state.client_config_option_updates and state.token_pass_start == null) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state);
-    settleTokenPassAnswer(state, .wait);
+    settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
 }
 
 fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
@@ -4232,7 +4239,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 .message = "Selected provider is unavailable in this host",
             });
         // Nothing in the reply needs the catalog, so its first load runs
-        // while the client goes on (`awaitFirstCatalogLoad`).
+        // while the client goes on (`awaitFirstCatalogLoad`). Loads wake the
+        // reader only for a client that applies `config_option_update`.
+        state.capability_resolver.load_ended_fd = catalog_update.loadEndedFd(state, request.client_config_option_updates);
         state.capability_resolver.startLoad(state.alloc, startup_catalog, serverCatalogInput(state, null));
         // The checks below read the start model, which the catalog's Token
         // Pass marks can change, so a check that reads the catalog takes its
@@ -4262,6 +4271,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.client_fs_write = request.client_fs_write;
     state.client_terminal = request.client_terminal;
     state.client_notices = request.client_notices;
+    state.client_config_option_updates = request.client_config_option_updates;
     state.client_elicitation = request.client_elicitation;
     state.host_tools.deinit();
     state.host_tools = request.host_tools;
@@ -4844,8 +4854,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     // A change is checked against the model's capabilities, so it takes the
     // catalog a setup reply did not wait for first. A provider switch loads
     // the catalog it switches to. EOF or a cancel of the request during the
-    // wait answers it as cancelled, and nothing changes.
-    if (!std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
+    // wait answers it as cancelled, and nothing changes. A client without
+    // `config_option_update` got the catalog with its setup reply.
+    if (state.client_config_option_updates and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -6216,6 +6227,33 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     // The client sends `initialize` again, after the load ended.
     catalog.released.set(io);
     handleInitialize(&state, alloc, &msg) catch |err| try std.testing.expectEqual(error.Cancelled, err);
+}
+
+test "ACP initialize reads configOptionUpdates as listed only for true under clientCapabilities._meta.fx" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { capabilities: []const u8, listed: bool }{
+        .{ .capabilities = "{\"_meta\":{\"fx\":{\"configOptionUpdates\":true}}}", .listed = true },
+        .{ .capabilities = "{\"_meta\":{\"fx\":{\"configOptionUpdates\":false}}}", .listed = false },
+        .{ .capabilities = "{\"_meta\":{\"fx\":{\"configOptionUpdates\":\"true\"}}}", .listed = false },
+        .{ .capabilities = "{\"_meta\":{\"fx\":{}}}", .listed = false },
+        .{ .capabilities = "{\"_meta\":{\"configOptionUpdates\":true}}", .listed = false },
+        .{ .capabilities = "{\"configOptionUpdates\":true}", .listed = false },
+        .{ .capabilities = "{}", .listed = false },
+    };
+    for (cases) |case| {
+        const params = try alloc.print("{{\"protocolVersion\":1,\"clientCapabilities\":{s}}}", .{case.capabilities});
+        defer alloc.free(params);
+        var request = try parseInitializeRequest(alloc, params, false);
+        defer request.deinit(alloc);
+        std.testing.expectEqual(case.listed, request.client_config_option_updates) catch |err| {
+            std.debug.print("capabilities: {s}\n", .{case.capabilities});
+            return err;
+        };
+    }
+    // Params with no capabilities at all.
+    var bare = try parseInitializeRequest(alloc, "{\"protocolVersion\":1}", false);
+    defer bare.deinit(alloc);
+    try std.testing.expect(!bare.client_config_option_updates);
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

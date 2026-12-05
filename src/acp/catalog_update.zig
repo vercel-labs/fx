@@ -87,7 +87,13 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
         return;
     };
     state.catalog_wake = .{ .fds = fds };
-    state.capability_resolver.load_ended_fd = fds[1];
+}
+
+/// The file catalog loads write to when they end, for a client that applies
+/// `config_option_update` (`ServerState.client_config_option_updates`).
+pub fn loadEndedFd(state: *const server.ServerState, client_applies_updates: bool) ?std.posix.fd_t {
+    if (!client_applies_updates or !state.catalog_wake.isOpen()) return null;
+    return state.catalog_wake.fds[1];
 }
 
 /// Frees the follow-up, if one waits.
@@ -186,7 +192,8 @@ fn waitsForLoad(state: *const server.ServerState) bool {
 /// after it joined the last one.
 pub fn wakeReader(state: *const server.ServerState) void {
     if (comptime host_target.is_wasm) return;
-    if (!state.catalog_wake.isOpen()) return;
+    // Set at `initialize`, before any prompt's thread starts.
+    if (!state.client_config_option_updates or !state.catalog_wake.isOpen()) return;
     // A write that fails finds the pipe full, which already holds a wake.
     _ = std.c.write(state.catalog_wake.fds[1], &[1]u8{0}, 1);
 }

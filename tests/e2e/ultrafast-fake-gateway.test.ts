@@ -201,10 +201,6 @@ async function waitForGatewayModelCatalog(gateway: Gateway): Promise<void> {
 class AcpClient {
   private buffer = "";
   private queue = new LineQueue();
-  // fx sends a config_option_update when the model catalog lands after a
-  // setup reply, at no fixed place among the other lines, so it waits here.
-  private readonly configUpdates: any[] = [];
-  private configUpdateWaiters: Array<() => void> = [];
   private closed = false;
   private stderr = "";
   private readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -225,35 +221,9 @@ class AcpClient {
       this.buffer = lines.pop() ?? "";
       for (const line of lines) {
         if (!line.trim()) continue;
-        const message = JSON.parse(line);
-        if (message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update") {
-          this.configUpdates.push(message.params);
-          for (const wake of this.configUpdateWaiters.splice(0)) wake();
-          continue;
-        }
         this.queue.push(line);
       }
     });
-  }
-
-  /// The setup reply's result with the config options fx last gave the
-  /// client, once `ready` holds for them: the reply's, or a later update's.
-  async settledResult(sessionId: string, result: any, ready: (result: any) => boolean, timeoutMs = 8_000): Promise<any> {
-    const latest = () => {
-      const update = this.configUpdates.filter((params) => params.sessionId === sessionId).at(-1);
-      return update ? { ...result, configOptions: update.update.configOptions } : result;
-    };
-    const deadline = Date.now() + timeoutMs;
-    while (!ready(latest())) {
-      const left = deadline - Date.now();
-      if (left <= 0) throw new Error(`Timed out waiting for the config options to list the model catalog: ${JSON.stringify(latest())}`);
-      // Wakes on the next update, or at the deadline.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, left);
-        this.configUpdateWaiters.push(() => { clearTimeout(timer); resolve(); });
-      });
-    }
-    return latest();
   }
 
   static create(
@@ -884,8 +854,7 @@ describe("ultrafast fake Gateway", () => {
         expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
         const loaded = await client.request("session/load", { sessionId, mcpServers: [] }, 2);
         expect(loaded.error, JSON.stringify(loaded)).toBeUndefined();
-        const loadedResult = await client.settledResult(sessionId, loaded.result, (result) => speedOptions(result).ultrafast !== "absent");
-        expect(loadedResult.configOptions).toContainEqual(expect.objectContaining({
+        expect(loaded.result?.configOptions).toContainEqual(expect.objectContaining({
           id: "ultrafast", currentValue: "true",
         }));
         expect(gateway.requests).toHaveLength(1);
@@ -905,8 +874,7 @@ describe("ultrafast fake Gateway", () => {
         expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
         const resumed = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
         expect(resumed.error, JSON.stringify(resumed)).toBeUndefined();
-        const resumedResult = await client.settledResult(sessionId, resumed.result, (result) => speedOptions(result).ultrafast !== "absent");
-        expect(resumedResult.configOptions).toContainEqual(expect.objectContaining({
+        expect(resumed.result?.configOptions).toContainEqual(expect.objectContaining({
           id: "ultrafast", currentValue: "false",
         }));
         expect(gateway.requests).toHaveLength(2);
@@ -2005,8 +1973,7 @@ describe("ACP speed options", () => {
         await client.request("initialize", { protocolVersion: 1 }, 1);
         const created = await client.request("session/new", { mcpServers: [] }, 2);
         const sessionId = created.result.sessionId as string;
-        const settled = await client.settledResult(sessionId, created.result, (result) => speedOptions(result).fast !== "absent");
-        expect(speedOptions(settled)).toEqual({ fast: "false", ultrafast: "false" });
+        expect(speedOptions(created.result)).toEqual({ fast: "false", ultrafast: "false" });
 
         const set = (id: number, configId: string, value: string) =>
           client.request("session/set_config_option", { sessionId, configId, value }, id);
@@ -2119,7 +2086,7 @@ describe("ACP speed options", () => {
         client = AcpClient.create(root.workspace, env);
         expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
         const resumed = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
-        expect(speedOptions(await client.settledResult(sessionId, resumed.result, (result) => speedOptions(result).fast !== "absent"))).toEqual({ fast: "true", ultrafast: "absent" });
+        expect(speedOptions(resumed.result)).toEqual({ fast: "true", ultrafast: "absent" });
         await client.prompt(sessionId, "Resume Fast.", 3);
         expectFastRequest(gateway.requests[1]!.body);
         const disabled = await client.request("session/set_config_option", { sessionId, configId: "fast", value: "false" }, 4);
@@ -2129,7 +2096,7 @@ describe("ACP speed options", () => {
         client = AcpClient.create(root.workspace, env);
         expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
         const standard = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
-        expect(speedOptions(await client.settledResult(sessionId, standard.result, (result) => speedOptions(result).fast !== "absent"))).toEqual({ fast: "false", ultrafast: "absent" });
+        expect(speedOptions(standard.result)).toEqual({ fast: "false", ultrafast: "absent" });
         await client.prompt(sessionId, "Resume standard.", 3);
         expectNoLaneRequest(gateway.requests[2]!.body);
       } finally {
