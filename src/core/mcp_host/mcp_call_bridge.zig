@@ -1987,7 +1987,11 @@ const AgentEnder = struct {
             fn done(ender: *AgentEnder) bool {
                 return ender.returned.load(.acquire);
             }
-        }.done) catch {};
+        }.done) catch |err| {
+            // A wait that times out leaves `returned` unset, which the caller
+            // asserts; it then leaves the stuck thread unjoined.
+            std.debug.assert(err == error.TestTimedOut or err == error.Canceled);
+        };
         return self.returned.load(.acquire);
     }
 };
