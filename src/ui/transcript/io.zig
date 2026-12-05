@@ -66,7 +66,7 @@ pub const OwedBytes = struct {
     }
 
     fn consume(self: *OwedBytes, written: usize) void {
-        std.mem.copyForwards(u8, self.buf[0 .. self.len - written], self.buf[written..self.len]);
+        @memmove(self.buf[0 .. self.len - written], self.buf[written..self.len]);
         self.len -= written;
     }
 };

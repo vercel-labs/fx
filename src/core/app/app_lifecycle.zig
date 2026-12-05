@@ -21,7 +21,6 @@ const transcript_presentation = @import("../output/transcript_presentation.zig")
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
