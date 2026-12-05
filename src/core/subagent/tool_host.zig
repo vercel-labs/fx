@@ -4613,10 +4613,6 @@ const FixtureRelease = struct {
         self.event.reset();
     }
 
-    fn isSet(self: *const FixtureRelease) bool {
-        return self.event.isSet();
-    }
-
     fn waitTimeout(self: *FixtureRelease, io: std.Io, timeout: std.Io.Timeout) !void {
         return self.event.waitTimeout(io, timeout);
     }
@@ -9167,10 +9163,7 @@ test "wait waits for a report its runtime still holds after the subagent went id
         fixture.release.set(io_mod.getIo());
         // The subagent is idle and its report is in the hand-off, not yet
         // on the worker: the window a slow main loop leaves open.
-        runtime.waitQuiet(test_wait_limit) catch |err| {
-            std.debug.print("runtime did not go quiet in time\n", .{});
-            return err;
-        };
+        try waitUntilQuiet(runtime);
         hand_off.posted.waitTimeout(io_mod.getIo(), test_wait_limit) catch |err| {
             std.debug.print("the hand-off was not posted in time\n", .{});
             return err;
@@ -10372,14 +10365,19 @@ fn waitForActiveWork(runtime: *Runtime, arena: Allocator, child_id: []const u8, 
     return error.Timeout;
 }
 
+/// How long a test waits for a subagent host to go quiet.
+pub const quiet_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
 /// Waits, in a test, until no child of `runtime` works and no message waits
-/// for one. A close of a working child is not written by then: its slot
-/// writes the close once the work has ended and stopped counting as working,
-/// so a test that reads the registry after such a close waits with
-/// `waitUntilClosed` too.
-fn waitUntilQuiet(runtime: *Runtime) !void {
-    runtime.waitQuiet(test_wait_limit) catch |err| {
-        std.debug.print("runtime did not go quiet in time\n", .{});
+/// for one, at most `quiet_wait_limit`, and says so when it ran out. Every
+/// test that waits for a host to go quiet uses it, here and in `src/main.zig`.
+/// A close of a working child is not written by then: its slot writes the
+/// close once the work has ended and stopped counting as working, so a test
+/// that reads the registry after such a close waits with `waitUntilClosed`
+/// too.
+pub fn waitUntilQuiet(runtime: *Runtime) !void {
+    runtime.waitQuiet(quiet_wait_limit) catch |err| {
+        std.debug.print("the subagent host did not go quiet in time\n", .{});
         return err;
     };
 }
