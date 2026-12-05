@@ -3597,6 +3597,17 @@ fn shellResolutionFailureMessageTexts(
     ) };
 }
 
+/// Fills `Socket.describe_target_failure` for every fx host: the words for an
+/// error this host's callbacks raised for a call's target.
+pub fn describeTargetFailure(
+    _: *anyopaque,
+    arena: Allocator,
+    call: ToolCall,
+    err: anyerror,
+) anyerror!?model_context_encoding.ModelAndDisplay {
+    return permissionTargetResolutionFailureMessageTexts(arena, call, err);
+}
+
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,

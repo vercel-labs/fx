@@ -8409,6 +8409,7 @@ test "child target failures settle the batch before and after permission without
         defer probe.hooks.deinit();
         probe.hooks.permission_decisions = &.{ .once, .once };
         probe.hooks.exec_plans = &.{.{ .result = .{ .model_output = "good result" } }};
+        probe.hooks.target_failure_describer = test_support.fakeTargetFailureWords;
         var deps = probe.hooks.deps();
         deps.agent_stream_provider = gateway.provider();
         deps.permission_target_for_call = Probe.target;
@@ -11645,6 +11646,25 @@ test "FXC-2576: a batch cancelled after preparation shows a prepared failure pla
     try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
+test "a target failure the host does not word leaves the error to the turn, with no effect" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("bad-target", "read_file", "{\"path\":\"bad\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "unused" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var authority: test_support.AllowReadAuthority = .{};
+    hooks.live_tool_authority = authority.provider();
+    hooks.permission_target_failure = .{ .call_id = "bad-target", .err = error.NotDir };
+    // No describe_target_failure: the engine words nothing itself.
+    try std.testing.expect(hooks.target_failure_describer == null);
+    var fixture = PromptFixture{};
+
+    try std.testing.expectError(error.NotDir, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+}
+
 test "FXC-2576: a live-authority target failure shows plain text live, in ACP, and in the saved session" {
     const Probe = struct {
         hooks: FakeAgentRuntimeDeps,
@@ -11676,6 +11696,9 @@ test "FXC-2576: a live-authority target failure shows plain text live, in ACP, a
     defer gateway.deinit();
     var probe = Probe{ .hooks = FakeAgentRuntimeDeps.init(alloc) };
     defer probe.hooks.deinit();
+    // The host words the failure; the host's own words are pinned in
+    // src/host/tools/target_failure_pins.zig.
+    probe.hooks.target_failure_describer = test_support.fakeTargetFailureWords;
     var deps = probe.hooks.deps();
     deps.agent_stream_provider = gateway.provider();
     deps.permission_target_for_call = Probe.target;
@@ -11693,8 +11716,8 @@ test "FXC-2576: a live-authority target failure shows plain text live, in ACP, a
         fixture.job(),
     );
 
-    const model = "Path is not a directory: bad&quot;dir";
-    const plain = "Path is not a directory: bad\"dir";
+    const model = "Fake host words for NotDir &quot;";
+    const plain = "Fake host words for NotDir \"";
     try std.testing.expectEqual(@as(usize, 0), probe.hooks.executed_names.items.len);
     try expectBodyContains(&gateway, 1, model);
     try std.testing.expectEqualStrings(plain, terminalResultFor(probe.hooks.lifecycle_events.items, "bad-target").?);

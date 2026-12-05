@@ -7,6 +7,7 @@
 const std = @import("std");
 const lib = @import("../../libfx/lib.zig");
 const types = @import("shared").types;
+const tool_admission = @import("tool_admission.zig");
 
 const test_support = lib.agent_test_support;
 const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
@@ -53,6 +54,7 @@ fn expectWords(case: Case) !void {
     defer hooks.deinit();
     var failing: FailingPermission = .{ .err = case.err };
     hooks.permission_request_override = .{ .context = &failing, .request_fn = FailingPermission.request };
+    hooks.target_failure_describer = tool_admission.describeTargetFailure;
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.permission_mode = .ask;
@@ -88,4 +90,36 @@ test "the engine shows the host's words for a target its permission answer could
         std.debug.print("case {s} {s} {s}\n", .{ @errorName(case.err), case.tool, case.arguments });
         return err;
     };
+}
+
+test "real host words of tool_flow.zig: FXC-2576: a live-authority target failure shows plain text live, in ACP, and in the saved session" {
+    const alloc = std.testing.allocator;
+    const calls = [_]types.ToolCall{toolCall("bad-target", "read_file", "{\"path\":\"bad\\\"dir\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "recovered" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var authority: test_support.AllowReadAuthority = .{};
+    hooks.live_tool_authority = authority.provider();
+    hooks.permission_target_failure = .{ .call_id = "bad-target", .err = error.NotDir };
+    hooks.target_failure_describer = tool_admission.describeTargetFailure;
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const model = "Path is not a directory: bad&quot;dir";
+    const plain = "Path is not a directory: bad\"dir";
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try test_support.expectBodyContains(&gateway, 1, model);
+    var shown: ?[]const u8 = null;
+    for (hooks.lifecycle_events.items) |event| {
+        if (event == .terminal and std.mem.eql(u8, event.terminal.id.call_id, "bad-target")) shown = event.terminal.result;
+    }
+    try std.testing.expectEqualStrings(plain, shown.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.failed_shown.items.len);
+    try std.testing.expectEqualStrings(plain, hooks.failed_shown.items[0]);
+    const saved = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results[0];
+    try std.testing.expectEqualStrings(model, saved.output);
+    try std.testing.expectEqualStrings(plain, saved.display_output.?);
 }

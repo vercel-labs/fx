@@ -42,7 +42,7 @@ else
     struct {};
 
 const runtime_config = @import("../config.zig");
-const runtime_deps = @import("../deps.zig");
+pub const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
@@ -602,6 +602,11 @@ pub const FakeAgentRuntimeDeps = struct {
     call_target_resolver: @FieldType(AgentRuntimeDeps, "resolve_call_targets") = fake_disk.resolveCallTargets,
     file_mutation_evaluator: *const @TypeOf(fake_disk.evaluateFileMutation) = fake_disk.evaluateFileMutation,
     file_identity: *const @TypeOf(fake_disk.fileIdentity) = fake_disk.fileIdentity,
+    /// The host's words for an error its callback raised for a call's target.
+    /// The engine tests' fake words none; a host test sets the host's own.
+    target_failure_describer: @FieldType(AgentRuntimeDeps, "describe_target_failure") = null,
+    /// The call whose permission target fails, and with which error.
+    permission_target_failure: ?struct { call_id: []const u8, err: anyerror } = null,
     tool_display_target: ?[]const u8 = null,
     tool_display_target_after_execute: ?[]const u8 = null,
     tool_display_target_resolve_count: usize = 0,
@@ -943,6 +948,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .describe_tool_action_denied = describeDenied,
             .permission_target_for_call = permissionTarget,
             .resolve_call_targets = self.call_target_resolver,
+            .describe_target_failure = self.target_failure_describer,
             .execute_tool_call = execute,
             .start_workspace_capture = if (self.record_workspace_capture) startWorkspaceCapture else null,
             .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -1689,6 +1695,9 @@ pub const FakeAgentRuntimeDeps = struct {
     fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.refreshBeforeRecord();
+        if (self.permission_target_failure) |failure| {
+            if (std.mem.eql(u8, failure.call_id, call.id)) return failure.err;
+        }
         if (self.resolve_permission_target) {
             if (try permissions.staticPermissionTargetForCall(arena, call)) |target| return target;
             return arena.dupe(u8, call.name);
@@ -2599,6 +2608,43 @@ pub fn logIndex(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) ?usize {
         if (std.mem.eql(u8, entry, needle)) return i;
     }
     return null;
+}
+
+/// A fake host's words for a path error its callback raised: a model text
+/// and a different display text, so tests can tell which one reached where.
+/// Other errors get none, as the real host gives none for them.
+/// A live authority provider that allows `read_file` for every call, for
+/// tests of a call's target failure on the live-authority path.
+pub const AllowReadAuthority = struct {
+    pub fn provider(self: *AllowReadAuthority) runtime_deps.LiveToolAuthorityProvider {
+        return .{ .context = self, .resolve_fn = resolve };
+    }
+
+    fn resolve(_: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+        return .{
+            .authority = .{
+                .generation = 1,
+                .root_id = "root",
+                .tools = &.{"read_file"},
+                .integrations = &.{},
+                .rules = .{ .rules = &.{} },
+                .grants = &.{},
+                .permission_mode = .auto,
+            },
+            .decision = .allow,
+        };
+    }
+};
+
+pub fn fakeTargetFailureWords(_: *anyopaque, arena: Allocator, _: ToolCall, err: anyerror) anyerror!?@import("shared").model_context_encoding.ModelAndDisplay {
+    switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied, error.PermissionDenied, error.PathOutsideWorkspace => {},
+        else => return null,
+    }
+    return .{
+        .model = try arena.print("Fake host words for {s} &quot;", .{@errorName(err)}),
+        .display = try arena.print("Fake host words for {s} \"", .{@errorName(err)}),
+    };
 }
 
 pub fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {

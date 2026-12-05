@@ -963,7 +963,7 @@ pub fn requestToolPermissionTraced(
     observed_review.observer = hooks.observer;
     const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, review_schema) catch |err| {
         if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
-        return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
+        return permissionErrorOutcome(hooks, arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -987,6 +987,7 @@ pub fn requestPreparedFileMutationPermissionTraced(
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const request = hooks.request_prepared_file_mutation_permission orelse {
         return permissionErrorOutcome(
+            hooks,
             arena,
             call,
             mode,
@@ -1000,7 +1001,7 @@ pub fn requestPreparedFileMutationPermissionTraced(
     observed_review.observer = hooks.observer;
     const outcome = request(hooks.ctx, arena, call, prepared, observed_review, mode, local_grants, live_authority, advertised_dynamic_tool_names) catch |err| {
         if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
-        return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
+        return permissionErrorOutcome(hooks, arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -1019,6 +1020,7 @@ fn tracePermissionRequest(
 }
 
 fn permissionErrorOutcome(
+    hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
     mode: PermissionMode,
@@ -1026,7 +1028,7 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
+    if (try hooks.describeTargetFailure(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
         return .{ .tool_failure = failure.model, .display_output = failure.display };
     }

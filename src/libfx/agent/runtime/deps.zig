@@ -22,6 +22,7 @@ const context_contract = @import("../../workspace/workspace.zig").context_contra
 const compaction_activity = @import("../../../core/output/compaction_activity.zig");
 const turn_event = @import("turn_event.zig");
 const debug_trace = @import("shared").debug_trace;
+const model_context_encoding = @import("shared").model_context_encoding;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -334,6 +335,12 @@ pub const AgentRuntimeDeps = struct {
     /// brings (D93). Null makes every such call a legacy candidate, as a
     /// failed resolution does.
     resolve_call_targets: ?tool_preparation.ResolveCallTargetsFn = null,
+    /// Words an error that one of the host's own callbacks raised for a call's
+    /// target (`permission_target_for_call`, `request_tool_permission`): the
+    /// text the model reads and the text people see. Which paths and shells
+    /// exist is host knowledge, so the engine never words these errors itself.
+    /// Null, or a null answer, leaves the error as it is.
+    describe_target_failure: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, err: anyerror) anyerror!?model_context_encoding.ModelAndDisplay = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,
@@ -468,6 +475,12 @@ pub const AgentRuntimeDeps = struct {
     /// allocated once `emit` returns.
     pub fn emit(self: *const AgentRuntimeDeps, event: TurnEvent) !void {
         return self.emit_event(self.ctx, event);
+    }
+
+    /// The host's words for an error its callback raised for a call's target.
+    pub fn describeTargetFailure(self: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall, err: anyerror) !?model_context_encoding.ModelAndDisplay {
+        const describe = self.describe_target_failure orelse return null;
+        return describe(self.ctx, arena, call, err);
     }
 
     /// The host's resolution of a call's paths, for the tool preparation.
