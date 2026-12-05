@@ -13,8 +13,8 @@
 // Controls: a log with a planted redundant refresh, one with a resend that no
 // 401 called for, an impossible record, and an empty log must not be
 // accepted.
-import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -211,14 +211,43 @@ function randomRounds(): Scenario[] {
 
 const runs = new Map<string, { events: SharedLoginEvent[]; procs: string[]; verdict: Verdict }>();
 
+// What drive started and has not cleaned up yet: each home, with its world
+// while that world runs. A case that times out never reaches drive's finally,
+// but Bun still runs afterEach, which stops each world before it removes its
+// home. Every home goes, also when a world's stop throws; the first error is
+// thrown after the last home.
+const live = new Map<string, SharedLoginWorld | null>();
+function cleanupLive(): void {
+  const entries = [...live];
+  live.clear();
+  let failed = false;
+  let firstError: unknown;
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  };
+  for (const [home, world] of entries) {
+    attempt(() => world?.stop());
+    attempt(() => rmSync(home, { recursive: true, force: true }));
+  }
+  if (failed) throw firstError;
+}
+afterEach(cleanupLive);
+
 async function drive(scenario: Scenario): Promise<Verdict> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-auth-${scenario.name}-`));
-  let hold: Hold | undefined;
-  issuerHold = () => Promise.resolve();
-  const before = scenario.issuer?.beforeAnswer;
-  let world: SharedLoginWorld;
+  live.set(home, null);
+  // The home goes when drive ends on any path: a start, a case, or a stop
+  // that throws, and the trace check. A timeout is left to afterEach.
   try {
-    world = startSharedLoginWorld({
+    let hold: Hold | undefined;
+    issuerHold = () => Promise.resolve();
+    const before = scenario.issuer?.beforeAnswer;
+    const world = startSharedLoginWorld({
       home,
       provider: scenario.provider,
       issuer: {
@@ -230,24 +259,61 @@ async function drive(scenario: Scenario): Promise<Verdict> {
       },
       hold: (label, attempt) => hold?.(label, attempt),
     });
-  } catch (error) {
-    rmSync(home, { recursive: true, force: true });
-    throw error;
-  }
-  const labels = Array.from({ length: scenario.procs }, (_, i) => `p${i + 1}`);
-  try {
-    await scenario.drive(world, (h) => {
-      hold = h;
-    }, labels);
+    live.set(home, world);
+    const labels = Array.from({ length: scenario.procs }, (_, i) => `p${i + 1}`);
+    try {
+      await scenario.drive(world, (h) => {
+        hold = h;
+      }, labels);
+    } finally {
+      world.stop();
+      if (live.has(home)) live.set(home, null);
+    }
+    const events = [...world.events];
+    const verdict = await checkTrace(events, labels, join(artifacts, scenario.name));
+    runs.set(scenario.name, { events, procs: labels, verdict });
+    return verdict;
   } finally {
-    world.stop();
     rmSync(home, { recursive: true, force: true });
+    live.delete(home);
   }
-  const events = [...world.events];
-  const verdict = await checkTrace(events, labels, join(artifacts, scenario.name));
-  runs.set(scenario.name, { events, procs: labels, verdict });
-  return verdict;
 }
+
+// Bun cannot keep a case that times out on purpose, so this one does what Bun
+// does after a timeout: it calls the afterEach cleanup while drive's case
+// still waits.
+test("the cleanup after a timed-out drive stops its world and removes its home", async () => {
+  const started = Promise.withResolvers<SharedLoginWorld>();
+  const release = Promise.withResolvers<void>();
+  const run = drive({
+    name: "held-for-timeout",
+    procs: 1,
+    drive: async (world) => {
+      started.resolve(world);
+      await release.promise;
+      throw new Error("released after the cleanup");
+    },
+  });
+  const world = await started.promise;
+  cleanupLive();
+  expect(await fetch(world.issuerUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+  expect(existsSync(world.home)).toBe(false);
+  release.resolve();
+  await expect(run).rejects.toThrow("released after the cleanup");
+});
+
+test("the cleanup removes every home and stops every world, also when a world's stop throws", async () => {
+  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-auth-stop-throws-"));
+  const after = mkdtempSync(join(tmpdir(), "fx-tla-auth-after-"));
+  const world = startSharedLoginWorld({ home: after });
+  live.set(throwing, { stop() { throw new Error("stop failed"); } } as unknown as SharedLoginWorld);
+  live.set(after, world);
+  expect(() => cleanupLive()).toThrow("stop failed");
+  expect(existsSync(throwing)).toBe(false);
+  expect(existsSync(after)).toBe(false);
+  expect(live.size).toBe(0);
+  expect(await fetch(world.issuerUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+});
 
 for (const scenario of [...named, ...randomRounds()]) {
   test(
