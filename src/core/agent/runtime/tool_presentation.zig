@@ -1584,7 +1584,7 @@ pub fn publishSubagentCompletionPreview(
         ),
     };
     const line = if (result.subagent_completion) |status|
-        renderedSubagentSummary(hooks, arena, base_line, status)
+        renderedSubagentSummary(.ofHooks(hooks), arena, base_line, status)
     else
         base_line;
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
@@ -1643,93 +1643,34 @@ pub fn finishExecutedToolStatus(
             facts.subagent = subagent;
         }
     }
+    const kind: types.ToolOutcomeKind = if (outcome_decision) |decision|
+        decision.outcome
+    else if (result.status == .success)
+        .completed
+    else
+        .failed;
     const subagent_line = if (facts.subagent) |subagent|
         try tooling_presentation.subagentStatusLineFromFacts(arena, call, subagent)
     else
         null;
-    const base_line = if (subagent_line) |line|
-        line
-    else if (outcome_decision) |decision| blk: {
-        const base = try hooks.describe_tool_action_denied(
-            hooks.ctx,
-            arena,
-            call,
-            display_target,
-            decision.label,
-            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-        );
-        break :blk if (decision.detail) |detail|
-            try arena.print("{s}: {s}", .{ base, detail })
-        else
-            base;
-    } else switch (result.status) {
-        .success => if (file_mutation_contract.resultIsNoop(call.name, result.model_output)) noop: {
+    if (subagent_line == null and outcome_decision == null) switch (result.status) {
+        .success => if (file_mutation_contract.resultIsNoop(call.name, result.model_output)) {
             facts.reason = .unchanged;
             facts.message = (try text_utils.encodeTerminalSafeInline(arena, result.model_output, 256)).bytes;
-            break :noop result.model_output;
-        } else try hooks.describe_tool_action_completed(
-            hooks.ctx,
-            arena,
-            call,
-            display_target,
-            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-        ),
-        .failure => blk: {
-            const base = try hooks.describe_tool_action_denied(
-                hooks.ctx,
-                arena,
-                call,
-                display_target,
-                try tooling_presentation.subagentFailureLabel(call, display_result),
-                dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-            );
-            if (std.mem.eql(u8, call.name, "shell")) {
-                if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
-                    facts.reason = .ended_with_fx;
-                    break :blk try arena.print("{s} · ended when fx exited", .{base});
-                }
-                if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-                    arena,
-                    display_result,
-                )) |correction| {
-                    facts.invalid_fields = correction.invalid_field_count;
-                    break :blk try arena.print(
-                        "{s} · {d} invalid field{s}",
-                        .{
-                            base,
-                            correction.invalid_field_count,
-                            if (correction.invalid_field_count == 1) "" else "s",
-                        },
-                    );
-                }
-            }
-            const detail = (try failureStatusDetail(
-                arena,
-                call,
-                result,
-                display_result,
-                advertised_dynamic_tool_names,
-            )) orelse break :blk base;
-            if (detail.len == 0) break :blk base;
-            if (argumentsReason(call.argument_integrity)) |reason| {
-                facts.reason = reason;
-            } else {
-                facts.message = detail;
-            }
-            break :blk try arena.print("{s}: {s}", .{ base, detail });
         },
+        .failure => try failureFacts(arena, &facts, call, result, display_result, advertised_dynamic_tool_names),
     };
-    const summary_line = if (result.web_fetch_completion) |completion|
-        try formatWebFetchCompletion(arena, base_line, completion)
-    else if (result.web_search_completion) |completion|
-        try formatWebSearchCompletion(arena, base_line, completion)
-    else if (result.subagent_completion) |status|
-        renderedSubagentSummary(hooks, arena, base_line, status)
-    else
-        base_line;
-    const line = if (diff_entry) |payload| blk: {
-        break :blk try formatToolStatusWithStats(arena, summary_line, payload.additions, payload.deletions, hooks.diff_marker_styles);
-    } else summary_line;
+    const line = try executedRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activity_kind,
+        .kind = kind,
+        .facts = facts,
+        .noop_text = result.model_output,
+        .result_text = display_result,
+        .subagent_status = result.subagent_completion,
+        .diff_stats = if (diff_entry) |payload| .{ .additions = payload.additions, .deletions = payload.deletions } else null,
+    });
     const shell_command = activity_kind == .command and
         std.mem.eql(u8, call.name, "shell");
     const presentation_result = try presentedToolResult(
@@ -1758,12 +1699,7 @@ pub fn finishExecutedToolStatus(
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
-                .kind = if (outcome_decision) |decision|
-                    decision.outcome
-                else if (result.status == .success)
-                    .completed
-                else
-                    .failed,
+                .kind = kind,
                 .summary = line,
             },
             .result = presentation_result,
@@ -1774,6 +1710,139 @@ pub fn finishExecutedToolStatus(
             .facts = facts,
         },
     } } });
+}
+
+/// The facts of a failed call's end that its row words after its label: a
+/// `shell` session that ended with fx, how many fields of a `shell` request
+/// were invalid, or why it failed (`failureStatusDetail`).
+fn failureFacts(
+    arena: Allocator,
+    facts: *types.ToolOutcomeFacts,
+    call: ToolCall,
+    result: ToolExecutionResult,
+    display_result: []const u8,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    if (std.mem.eql(u8, call.name, "shell")) {
+        if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
+            facts.reason = .ended_with_fx;
+            return;
+        }
+        if (try tool_result_errors.inspectTerminalActionFieldCorrection(arena, display_result)) |correction| {
+            facts.invalid_fields = correction.invalid_field_count;
+            return;
+        }
+    }
+    const detail = (try failureStatusDetail(arena, call, result, display_result, advertised_dynamic_tool_names)) orelse return;
+    if (detail.len == 0) return;
+    if (argumentsReason(call.argument_integrity)) |reason| {
+        facts.reason = reason;
+    } else {
+        facts.message = detail;
+    }
+}
+
+/// What words a row beyond its call's facts: the host's describe hooks,
+/// which word a call's success or a labelled end from the call alone, the
+/// renderer of a subagent's status line, and the colors of a change's
+/// line counts.
+pub const RowWords = struct {
+    ctx: *anyopaque,
+    describe_completed: @FieldType(AgentRuntimeDeps, "describe_tool_action_completed"),
+    describe_denied: @FieldType(AgentRuntimeDeps, "describe_tool_action_denied"),
+    subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    diff_marker_styles: runtime_deps.DiffMarkerStyles = .{},
+
+    pub fn ofHooks(hooks: *const AgentRuntimeDeps) RowWords {
+        return .{
+            .ctx = hooks.ctx,
+            .describe_completed = hooks.describe_tool_action_completed,
+            .describe_denied = hooks.describe_tool_action_denied,
+            .subagent_status_renderer = hooks.subagent_status_renderer,
+            .diff_marker_styles = hooks.diff_marker_styles,
+        };
+    }
+};
+
+/// The lines a call's change added and removed.
+pub const DiffStats = struct {
+    additions: u32,
+    deletions: u32,
+};
+
+/// A call that ran and ended, as its row is worded from it (`executedRow`).
+pub const ExecutedCall = struct {
+    call: ToolCall,
+    display_target: ?[]const u8 = null,
+    activity_kind: types.ToolActivityKind,
+    kind: types.ToolOutcomeKind,
+    facts: types.ToolOutcomeFacts,
+    /// What the row of a file change that changed nothing reads, when
+    /// `facts.reason` is `unchanged`: the tool's result.
+    noop_text: []const u8 = "",
+    /// The result a failed `subagent` call's label reads its error code from.
+    result_text: []const u8 = "",
+    /// The subagent's status when its turn ended, which the row shows on a
+    /// line of its own.
+    subagent_status: ?types.SubagentStatus = null,
+    diff_stats: ?DiffStats = null,
+};
+
+/// The row of a call that ran and ended, from its facts: a subagent's own
+/// line, a command's or a `shell` action's end (`outcomeDecisionFromFacts`),
+/// or a plain success or failure, then a web fetch's, a web search's or a
+/// subagent's details and a change's line counts.
+pub fn executedRow(words: RowWords, arena: Allocator, ended: ExecutedCall) ![]const u8 {
+    const call = ended.call;
+    const facts = ended.facts;
+    const subagent_line = if (facts.subagent) |subagent|
+        try tooling_presentation.subagentStatusLineFromFacts(arena, call, subagent)
+    else
+        null;
+    const base_line = if (subagent_line) |line|
+        line
+    else if (try outcomeDecisionFromFacts(arena, call, ended.activity_kind, ended.kind, facts)) |decision| blk: {
+        const base = try words.describe_denied(words.ctx, arena, call, ended.display_target, decision.label, facts.mcp_tool_available);
+        break :blk if (decision.detail) |detail|
+            try arena.print("{s}: {s}", .{ base, detail })
+        else
+            base;
+    } else if (ended.kind == .completed) blk: {
+        if (facts.reason == .unchanged) break :blk ended.noop_text;
+        break :blk try words.describe_completed(words.ctx, arena, call, ended.display_target, facts.mcp_tool_available);
+    } else blk: {
+        const base = try words.describe_denied(
+            words.ctx,
+            arena,
+            call,
+            ended.display_target,
+            try tooling_presentation.subagentFailureLabel(call, ended.result_text),
+            facts.mcp_tool_available,
+        );
+        if (std.mem.eql(u8, call.name, "shell")) {
+            if (facts.reason == .ended_with_fx) break :blk try arena.print("{s} · ended when fx exited", .{base});
+            if (facts.invalid_fields) |count| {
+                break :blk try arena.print("{s} · {d} invalid field{s}", .{ base, count, if (count == 1) "" else "s" });
+            }
+        }
+        const reason_detail: ?[]const u8 = if (facts.reason) |reason| switch (reason) {
+            .invalid_json => "invalid JSON arguments",
+            .non_object_arguments => "non-object arguments",
+            else => null,
+        } else null;
+        const detail = reason_detail orelse facts.message orelse break :blk base;
+        break :blk try arena.print("{s}: {s}", .{ base, detail });
+    };
+    const summary_line = if (facts.web_fetch) |completion|
+        try formatWebFetchCompletion(arena, base_line, completion)
+    else if (facts.web_search) |completion|
+        try formatWebSearchCompletion(arena, base_line, completion)
+    else if (ended.subagent_status) |status|
+        renderedSubagentSummary(words, arena, base_line, status)
+    else
+        base_line;
+    const stats = ended.diff_stats orelse return summary_line;
+    return formatToolStatusWithStats(arena, summary_line, stats.additions, stats.deletions, words.diff_marker_styles);
 }
 
 /// Why a call's arguments failed, or null for valid arguments.
@@ -2432,10 +2501,7 @@ pub fn terminalActionOutcomeDecision(
             .condition_met => .{ .outcome = .completed, .label = "Condition met for" },
             .safety_ceiling => .{ .outcome = .completed, .label = "Wait limit reached for" },
             .cancelled => .{ .outcome = .cancelled, .label = "Cancelled" },
-            .exited => |code| .{
-                .outcome = if (code == 0) .completed else .failed,
-                .label = try arena.print("Exited {d}", .{code}),
-            },
+            .exited => |code| try exitedDecision(arena, code),
             .signal => |signal| .{
                 .outcome = .failed,
                 .label = try arena.print("Terminated by signal {d}", .{signal}),
@@ -2450,6 +2516,51 @@ pub fn terminalActionOutcomeDecision(
                 .detail = failed.detail(),
             },
     };
+}
+
+fn exitedDecision(arena: Allocator, code: i64) !ToolOutcomeDecision {
+    return .{
+        .outcome = if (code == 0) .completed else .failed,
+        .label = try arena.print("Exited {d}", .{code}),
+    };
+}
+
+/// The label and kind a command's or a `shell` action's end gives its row,
+/// from the facts core sends for it (`commandFacts`, `terminalActionFacts`),
+/// as `commandOutcomeDecision`, `runningCommandDecision` and
+/// `terminalActionOutcomeDecision` word them. A command's facts come first,
+/// as core decides a command's end before a `shell` action's. A cancelled
+/// `shell` action has no fact but its `kind`. Null when the facts name no
+/// such end, and the row reads as a plain success or failure.
+pub fn outcomeDecisionFromFacts(
+    arena: Allocator,
+    call: ToolCall,
+    activity_kind: types.ToolActivityKind,
+    kind: types.ToolOutcomeKind,
+    facts: types.ToolOutcomeFacts,
+) !?ToolOutcomeDecision {
+    if (activity_kind == .command) {
+        if (facts.exit_code) |code| return try commandOutcomeDecision(arena, .{ .exit_code = code });
+        if (facts.signal) |signal| return try commandOutcomeDecision(arena, .{ .signal = signal });
+        if (facts.reason) |reason| switch (reason) {
+            .timed_out => return try commandOutcomeDecision(arena, .timed_out),
+            .output_capture_failed => return try commandOutcomeDecision(arena, .output_capture_failed),
+            .still_running => return .{ .outcome = .completed, .label = still_running_label },
+            else => {},
+        };
+    }
+    if (!std.mem.eql(u8, call.name, "shell")) return null;
+    if (facts.terminal_failure) |failure| return try terminalActionOutcomeDecision(arena, .{ .failed = failure });
+    if (facts.reason) |reason| switch (reason) {
+        .started => return try terminalActionOutcomeDecision(arena, .{ .returned = .started }),
+        .condition_met => return try terminalActionOutcomeDecision(arena, .{ .returned = .condition_met }),
+        .wait_limit_reached => return try terminalActionOutcomeDecision(arena, .{ .returned = .safety_ceiling }),
+        else => {},
+    };
+    if (facts.exit_code) |code| return try exitedDecision(arena, code);
+    if (facts.signal) |signal| return try terminalActionOutcomeDecision(arena, .{ .returned = .{ .signal = signal } });
+    if (kind == .cancelled) return try terminalActionOutcomeDecision(arena, .{ .returned = .cancelled });
+    return null;
 }
 
 fn failureStatusDetail(
@@ -2661,12 +2772,12 @@ test "a committed file change tells the transcript the file core resolved" {
 }
 
 fn renderedSubagentSummary(
-    hooks: *const AgentRuntimeDeps,
+    words: RowWords,
     arena: Allocator,
     base: []const u8,
     status: types.SubagentStatus,
 ) []const u8 {
-    const renderer = hooks.subagent_status_renderer orelse return base;
+    const renderer = words.subagent_status_renderer orelse return base;
     var buf: [256]u8 = undefined;
     const status_line = renderer.render(&buf, status);
     if (status_line.len == 0) return base;
@@ -4668,6 +4779,113 @@ test "terminal action outcomes map to one typed visible decision" {
         } else {
             try std.testing.expect(decision.detail == null);
         }
+    }
+}
+
+test "a front end words a command's or a shell action's end from the outcome's facts as core does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const run: ToolCall = .{ .id = "r", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build\"}" };
+    const Expect = struct {
+        fn same(want: ToolOutcomeDecision, got: ?ToolOutcomeDecision) !void {
+            const decision = got orelse return error.TestExpectedDecision;
+            try std.testing.expectEqual(want.outcome, decision.outcome);
+            try std.testing.expectEqualStrings(want.label, decision.label);
+            if (want.detail) |detail| {
+                try std.testing.expectEqualStrings(detail, decision.detail orelse return error.TestExpectedDetail);
+            } else {
+                try std.testing.expect(decision.detail == null);
+            }
+        }
+    };
+    const processes = [_]types.CommandProcessPresentation{ .{ .exit_code = 0 }, .{ .exit_code = 2 }, .{ .signal = 9 }, .timed_out, .output_capture_failed };
+    for (processes) |process| {
+        var facts: types.ToolOutcomeFacts = .{};
+        commandFacts(&facts, process);
+        const want = (try commandOutcomeDecision(arena, process)).?;
+        try Expect.same(want, try outcomeDecisionFromFacts(arena, run, .command, want.outcome, facts));
+    }
+    var running: types.ToolOutcomeFacts = .{};
+    commandFacts(&running, null);
+    try Expect.same(.{ .outcome = .completed, .label = still_running_label }, try outcomeDecisionFromFacts(arena, run, .command, .completed, running));
+
+    const actions = [_]types.TerminalActionPresentation{
+        .{ .returned = .started },
+        .{ .returned = .condition_met },
+        .{ .returned = .safety_ceiling },
+        .{ .returned = .cancelled },
+        .{ .failed = .session_not_found },
+        .{ .failed = .cancelled },
+    };
+    for (actions) |action| {
+        var facts: types.ToolOutcomeFacts = .{};
+        terminalActionFacts(&facts, action);
+        const want = (try terminalActionOutcomeDecision(arena, action)).?;
+        try Expect.same(want, try outcomeDecisionFromFacts(arena, run, .command, action.outcomeKind(), facts));
+    }
+    // A command's exit and signal come first; a shell action that is no
+    // command words them as a shell action does.
+    for ([_]types.TerminalActionPresentation{ .{ .returned = .{ .exited = 0 } }, .{ .returned = .{ .exited = 7 } }, .{ .returned = .{ .signal = 9 } } }) |action| {
+        var facts: types.ToolOutcomeFacts = .{};
+        terminalActionFacts(&facts, action);
+        const want = (try terminalActionOutcomeDecision(arena, action)).?;
+        try Expect.same(want, try outcomeDecisionFromFacts(arena, run, .open, action.outcomeKind(), facts));
+    }
+    var exited: types.ToolOutcomeFacts = .{};
+    terminalActionFacts(&exited, .{ .returned = .{ .exited = 0 } });
+    try Expect.same(.{ .outcome = .completed, .label = "Ran" }, try outcomeDecisionFromFacts(arena, run, .command, .completed, exited));
+
+    const read: ToolCall = .{ .id = "f", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+    try std.testing.expect((try outcomeDecisionFromFacts(arena, read, .read, .completed, .{})) == null);
+    try std.testing.expect((try outcomeDecisionFromFacts(arena, run, .command, .completed, .{})) == null);
+    try std.testing.expect((try outcomeDecisionFromFacts(arena, run, .command, .failed, .{ .reason = .ended_with_fx })) == null);
+}
+
+// The row a front end words from a finished call's outcome, its facts and
+// kind, with the host's describe hooks, is the summary core sent with them.
+test "the row worded from a finished call's outcome facts is the summary core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const run: ToolCall = .{ .id = "r", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build\"}" };
+    const check: ToolCall = .{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    const read: ToolCall = .{ .id = "f", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+    const malformed: ToolCall = .{ .id = "m", .name = "read_file", .arguments_json = "{", .argument_integrity = .malformed_json };
+    const write: ToolCall = .{ .id = "w", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" };
+    const wait: ToolCall = .{ .id = "s", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
+    const message: ToolCall = .{ .id = "g", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" };
+    const cases = [_]struct { call: ToolCall, result: ToolExecutionResult, memory: types.ToolResultMemory = .{}, row: []const u8 }{
+        .{ .call = run, .result = .{ .model_output = "{\"exit_code\":0}" }, .memory = .{ .command_process_presentation = .{ .exit_code = 0 } }, .row = "Ran shell" },
+        .{ .call = run, .result = .{ .model_output = "{\"exit_code\":2}" }, .memory = .{ .command_process_presentation = .{ .exit_code = 2 } }, .row = "Exited 2 shell" },
+        .{ .call = run, .result = .{ .model_output = "{}" }, .memory = .{ .command_process_presentation = .{ .signal = 9 } }, .row = "Signaled 9 shell" },
+        .{ .call = run, .result = .{ .model_output = "{\"session_id\":\"shell-1\",\"state\":\"running\"}" }, .row = "Still running shell" },
+        .{ .call = check, .result = .{ .status = .failure, .model_output = "" }, .memory = .{ .terminal_action_presentation = .{ .failed = .session_not_found } }, .row = "Failed shell: terminal session not found" },
+        .{ .call = read, .result = .{ .model_output = "a" }, .row = "started read_file" },
+        .{ .call = read, .result = .{ .status = .failure, .model_output = "", .status_detail = "Expected 1 arguments, but got 3." }, .row = "Failed read_file: Expected 1 arguments, but got 3." },
+        .{ .call = malformed, .result = .{ .status = .failure, .model_output = "" }, .row = "Failed read_file: invalid JSON arguments" },
+        .{ .call = write, .result = .{ .model_output = "No changes to a.txt" }, .row = "No changes to a.txt" },
+        .{ .call = wait, .result = .{ .model_output = "{\"ok\":true,\"subagents\":[\"reviewer\",\"builder\"]}" }, .row = "waited for reviewer, builder" },
+        .{ .call = message, .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\"}" }, .row = "Busy subagent" },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        try finishExecutedToolStatus(&hooks, arena, 5, case.call, true, null, case.result, case.result.model_output, case.memory, null, &.{});
+        const terminal = capture.events.items[capture.events.items.len - 1].terminal;
+        try std.testing.expectEqualStrings(case.row, terminal.outcome.summary);
+        const row = try executedRow(.ofHooks(&hooks), arena, .{
+            .call = case.call,
+            .activity_kind = activityKindForCall(arena, test_tool_registry, case.call),
+            .kind = terminal.outcome.kind,
+            .facts = terminal.facts,
+            .noop_text = case.result.model_output,
+            .result_text = case.result.model_output,
+            .subagent_status = if (terminal.facts.subagent) |subagent| subagent.status else null,
+        });
+        try std.testing.expectEqualStrings(terminal.outcome.summary, row);
     }
 }
 
