@@ -314,18 +314,22 @@ class Tree:
         self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
 
-    def is_file(self, path: str) -> bool:
-        """Whether `path` names a file, through any link. A name git lists that
-        is gone, such as a file deleted but not yet staged, and a link to
-        nothing name none; a link loop or a folder that cannot be searched
-        fails the check."""
+    def mode(self, path: str) -> int | None:
+        """The file mode of `path`, through any link, or None when nothing is
+        there: a name git lists that is gone, such as a file deleted but not
+        yet staged, or a link to nothing. A link loop or a folder that cannot
+        be searched fails the check."""
         try:
-            info = os.stat(self.root / path)
+            return os.stat(self.root / path).st_mode
         except (FileNotFoundError, NotADirectoryError):
-            return False
+            return None
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
-        return stat.S_ISREG(info.st_mode)
+
+    def is_file(self, path: str) -> bool:
+        """Whether `path` names a regular file, through any link (`mode`)."""
+        mode = self.mode(path)
+        return mode is not None and stat.S_ISREG(mode)
 
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
@@ -450,9 +454,16 @@ def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
             # source, leads nowhere. A file reached through a link to a
             # folder, such as agents/sub/x.zig when agents/sub is a link out
             # of the folder, is not one of them: Zig reads it, and its
-            # imports, from agents/sub as written.
-            if imported.real is None or imported.path in own or not tree.is_file(imported.path):
+            # imports, from agents/sub as written. A path that is there but
+            # is not a regular file, such as a folder or a named pipe, fails
+            # the check: its imports cannot be read.
+            if imported.real is None or imported.path in own:
                 continue
+            mode = tree.mode(imported.path)
+            if mode is None:
+                continue
+            if not stat.S_ISREG(mode):
+                raise CheckError(f"{display(imported.file)}:{imported.line} imports {display(imported.path)}, which is not a regular file")
             steps.append(imported)
     tree.load(imported.path for imported in steps)
     one_step = []

@@ -503,6 +503,19 @@ class NoReachTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/core/agents/a.zig:1:@import("../x.zig") leads to src/core/x.zig:1:@import("../ui/z.zig")', result.stderr)
 
+    def test_an_import_that_is_not_a_regular_file_fails_the_check(self) -> None:
+        # The deep review of #4326: an import of a named pipe or a folder
+        # was skipped as a file that is not there, so its imports were never
+        # checked.
+        for case, make in {"a named pipe": os.mkfifo, "a folder": os.mkdir}.items():
+            with self.subTest(case):
+                repo = Repo(self)
+                repo.write({"src/core/agents/a.zig": 'const x = @import("../x.zig");\n'})
+                make(repo.path / "src" / "core" / "x.zig")
+                result = repo.check("agents")
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertEqual(b"boundary check: src/core/agents/a.zig:1 imports src/core/x.zig, which is not a regular file\n", result.stderr)
+
     def test_a_file_reached_through_a_link_to_a_folder_is_followed(self) -> None:
         # The deep review of #4220: agents/sub is a link to src/, so Zig
         # reads agents/sub/helper.zig, which is src/helper.zig, and its
@@ -745,6 +758,11 @@ class NameFrontDoorTests(unittest.TestCase):
             # destructuring declaration declared no names.
             "through the first name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = b;\n    return std.mem.eql(u8, n, a);\n}\n',
             "through the last name of a destructuring var": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, var b = .{ "x", tb.tool_name };\n    _ = a;\n    _ = &b;\n    return std.mem.eql(u8, n, b);\n}\n',
+            # The deep review of #4326 found the ones below missed: a list in
+            # parentheses gave each name no value.
+            "through a destructuring list in parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = (.{ tb.tool_name, "x" });\n    _ = b;\n    return std.mem.eql(u8, n, a);\n}\n',
+            "through a destructuring list in two parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = ((.{ "x", tb.tool_name }));\n    _ = a;\n    return std.mem.eql(u8, n, b);\n}\n',
+            "through a constant in parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a = ((tb.tool_name));\n    return std.mem.eql(u8, n, a);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
@@ -780,6 +798,7 @@ class NameFrontDoorTests(unittest.TestCase):
             # Each name of a destructuring declaration takes the element at
             # its place, and only that one.
             "another name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = a;\n    return std.mem.eql(u8, n, b);\n}\n',
+            "another name of a destructuring list in parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = (.{ tb.tool_name, "x" });\n    _ = a;\n    return std.mem.eql(u8, n, b);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
