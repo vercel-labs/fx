@@ -360,6 +360,39 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
+// The catalog loads after the first frame, so the launch `--effort` meets the
+// model's levels at the first prompt rather than at launch.
+test.skipIf(!tmuxAvailable())("a launch --effort the model does not list keeps the first prompt in the composer, says so, and sends nothing", async () => {
+  const threeLevels = [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
+  const current = await launch({ args: "--effort xhigh", catalog: threeLevels, width: 220 });
+  const { session, gateway } = current;
+  await session.sendText("first question");
+  await session.waitForText(`Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). The next prompt uses the model's default effort.`, 5_000);
+  expect(gateway.requests).toHaveLength(0);
+
+  // The prompt stayed in the composer; Enter sends it at the session's effort.
+  await session.sendKeys("Enter");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  expect(gateway.requests).toHaveLength(1);
+  expect(gateway.requests[0]!.body).toContain("first question");
+  expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("reasoning");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a launch --effort the model lists goes out with the first prompt", async () => {
+  const current = await launch({ args: "--effort xhigh" });
+  const { session, gateway } = current;
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  expect(gateway.requests).toHaveLength(1);
+  expect(JSON.parse(gateway.requests[0]!.body).reasoning).toBe("xhigh");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
   // GPT-6 drops its whole prompt cache when the request's own effort changes
   // (D106).

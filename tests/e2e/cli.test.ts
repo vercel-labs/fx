@@ -8231,6 +8231,157 @@ describe("cli: ask success", () => {
     60_000,
   );
 
+  test(
+    "fx ask keeps its flags as the session's choices: a resume with no flags goes on with them, a flag on a resume wins and is kept, and an environment value is not kept",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-run-choices-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/choices-model";
+      const envModel = "openai/env-model";
+      const entry = (id: string) => ({
+        id,
+        type: "language",
+        owned_by: "openai",
+        tags: ["reasoning", "tool-use"],
+        context_window: 400_000,
+        max_tokens: 64_000,
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        fast_options: [{ type: "toggle" }],
+      });
+      const gateway = startFakeGateway(
+        Array.from({ length: 6 }, (_, index) => fakeGatewayFinalText(`reply ${index}`)),
+        { models: [entry(model), entry(envModel)] },
+      );
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model })}\n`);
+        const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+          runFx(["ask", "--auto", ...args], {
+            cwd: realpathSync(workspace),
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-run-choices-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_SOUND: "0",
+              ...extraEnv,
+            },
+            timeoutMs: 60_000,
+          });
+        // What the last request asked for.
+        const sent = () => {
+          const request = gateway.requests.at(-1)!;
+          const body = JSON.parse(request.body);
+          return {
+            model: request.headers.get("ai-language-model-id"),
+            reasoning: body.reasoning ?? null,
+            fast: body.providerOptions?.gateway?.speed === "fast",
+          };
+        };
+
+        expect((await ask(["--effort", "high", "--fast", "first"])).code).toBe(0);
+        expect(sent()).toEqual({ model, reasoning: "high", fast: true });
+
+        expect((await ask(["--resume", "last", "no flags"])).code).toBe(0);
+        expect(sent()).toEqual({ model, reasoning: "high", fast: true });
+
+        expect((await ask(["--resume", "last", "--effort", "low", "--no-fast", "new flags"])).code).toBe(0);
+        expect(sent()).toEqual({ model, reasoning: "low", fast: false });
+
+        expect((await ask(["--resume", "last", "no flags again"])).code).toBe(0);
+        expect(sent()).toEqual({ model, reasoning: "low", fast: false });
+
+        expect((await ask(["--resume", "last", "from the environment"], { FX_MODEL: envModel })).code).toBe(0);
+        expect(sent().model).toBe(envModel);
+
+        expect((await ask(["--resume", "last", "after the environment"])).code).toBe(0);
+        expect(sent()).toEqual({ model, reasoning: "low", fast: false });
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "fx ask refuses an --effort its model does not list, on a first and a resumed run, before any request",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-unlisted-effort-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/three-levels";
+      const gateway = startFakeGateway(
+        [fakeGatewayFinalText("saved"), fakeGatewayFinalText("high ran")],
+        {
+          models: [{
+            id: model,
+            type: "language",
+            owned_by: "openai",
+            tags: ["reasoning", "tool-use"],
+            context_window: 400_000,
+            max_tokens: 64_000,
+            reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+          }],
+        },
+      );
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model })}\n`);
+        const ask = (args: string[]) =>
+          runFx(["ask", "--auto", ...args], {
+            cwd: realpathSync(workspace),
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-unlisted-effort-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_SOUND: "0",
+            },
+            timeoutMs: 60_000,
+          });
+        const refusal = `fx ask: Reasoning effort "xhigh" is not available for model "${model}" (available: low, medium, high)\n`;
+
+        const first = await ask(["--effort", "xhigh", "first"]);
+        expect(first.code).toBe(2);
+        expect(first.stderr).toContain(refusal);
+        expect(gateway.requests).toHaveLength(0);
+
+        const saved = await ask(["save a session"]);
+        expect(saved.code).toBe(0);
+        expect(gateway.requests).toHaveLength(1);
+
+        const resumed = await ask(["--resume", "last", "--effort", "xhigh", "resumed"]);
+        expect(resumed.code).toBe(2);
+        expect(resumed.stderr).toContain(refusal);
+        expect(gateway.requests).toHaveLength(1);
+
+        const json = await ask(["--json", "--effort", "xhigh", "as json"]);
+        expect(json.code).toBe(2);
+        expect(JSON.parse(json.stdout)).toMatchObject({ exit_code: 2 });
+        expect(json.stdout).toContain("UnavailableReasoningEffort");
+        expect(gateway.requests).toHaveLength(1);
+
+        // A level the model lists is sent as asked.
+        const listed = await ask(["--effort", "high", "listed"]);
+        expect(listed.code).toBe(0);
+        expect(gateway.requests).toHaveLength(2);
+        expect(JSON.parse(gateway.requests[1]!.body).reasoning).toBe("high");
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
   // GPT-6 loses the whole prompt cache when the request's own `reasoning`
   // changes, so a session keeps its first effort there and sends each later
   // change as an update message before that turn's user message (D106).
