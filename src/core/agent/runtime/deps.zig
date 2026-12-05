@@ -324,6 +324,13 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// Whether `name` is a dynamic tool the step offered (one of
+    /// `advertised_dynamic_tool_names`) that the host's MCP host has now: the
+    /// test by which the host's describe hooks word a row as an MCP call.
+    /// Core asks it at a call's start and at its end, for a name the tool
+    /// registry does not know, and the card and the outcome carry the
+    /// answer. A host whose rows never name an MCP tool leaves it unset.
+    dynamic_tool_available: ?*const fn (ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool = null,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,

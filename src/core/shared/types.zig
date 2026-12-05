@@ -333,6 +333,9 @@ pub const ToolOutcomeFacts = struct {
     web_search: ?WebSearchCompletion = null,
     /// What a `subagent` call's result says, for its row.
     subagent: ?SubagentOutcomeFacts = null,
+    /// The call's tool is a dynamic tool the step offered that the host's MCP
+    /// host had when core described the call's end (`dynamic_tool_available`).
+    mcp_available: bool = false,
 };
 
 /// What a `subagent` call's result says, as facts, for a front end that
@@ -451,6 +454,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// core does. `arguments_json` and every message's `rawInput` mask them.
         /// Borrowed for this push only.
         local_arguments_json: ?[]const u8 = null,
+        /// The call's tool is a dynamic tool the step offered that the host's
+        /// MCP host had when core described the call's start
+        /// (`dynamic_tool_available`).
+        mcp_available: bool = false,
     },
     progress: struct {
         id: ToolLifecycleId,

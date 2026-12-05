@@ -890,6 +890,27 @@ pub fn Runtime(comptime App: type) type {
             return formatToolAction(ctx, arena, call, display_target, .active, null);
         }
 
+        /// Whether `name` is a dynamic tool the step offered that this agent's
+        /// MCP host has now: the test `formatToolAction` words an MCP row by,
+        /// which core asks at a call's start and end for the card's facts.
+        pub fn dynamicToolAvailable(
+            app: *App,
+            agent: *AppAgent,
+            name: []const u8,
+            advertised_dynamic_tool_names: []const []const u8,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) bool {
+            _ = .{ app, agent, name, advertised_dynamic_tool_names, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url };
+            return false;
+        }
+
         pub fn describeToolActionCompleted(
             app: *App,
             agent: *AppAgent,
@@ -3336,6 +3357,40 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     const builtin_advertised = [_][]const u8{"shell"};
     _ = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, run_call, null, &builtin_advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
+}
+
+// The TUI words a dynamic tool's row by whether the step offered it and its
+// MCP host has it: "Running MCP" while it is there, and a plain "Completed"
+// once it has gone. Its answer to core's question is that same test, so the
+// card's facts and the TUI's rows agree.
+test "the TUI's rows and its answer for a dynamic tool there at the start and gone at the end" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const advertised = [_][]const u8{"mcp_lookup"};
+    const call: ToolCall = .{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
+
+    app.mcp_name = "mcp_lookup";
+    try std.testing.expectEqualStrings(
+        "● Running MCP\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
+        try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+    );
+    try std.testing.expect(Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url));
+
+    app.mcp_name = "mcp_other";
+    try std.testing.expectEqualStrings(
+        "● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
+        try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+    );
+    try std.testing.expect(!Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url));
+
+    // A name the tool registry knows is no dynamic tool, even when offered.
+    app.mcp_name = "shell";
+    const shell_advertised = [_][]const u8{"shell"};
+    try std.testing.expect(!Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), "shell", &shell_advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url));
 }
 
 test "app agent runtime formats registered tool labels from context registry" {

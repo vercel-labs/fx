@@ -3955,6 +3955,63 @@ test "a subagent row reads its result without keeping a parse of it in the turn"
     }
 }
 
+// A front end words a dynamic tool's row by whether the step offered it and
+// the host's MCP host had it when core described the call, which only the
+// host knows: core asks the host at the call's start and at each end that
+// words its row, and the card and the outcome carry the answer. The tool can
+// go away between the two.
+test "a dynamic tool's start and end carry whether it was there when core described each" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const Availability = struct {
+        var there = true;
+        var asks: usize = 0;
+        fn check(_: *anyopaque, name: []const u8, advertised: []const []const u8) bool {
+            asks += 1;
+            return there and advertised.len == 1 and std.mem.eql(u8, advertised[0], name);
+        }
+    };
+    var hooks = capture.hooks();
+    hooks.dynamic_tool_available = Availability.check;
+    const advertised = [_][]const u8{"mcp_lookup"};
+    const call = ToolCall{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
+    const out = "{\"ok\":true}";
+
+    Availability.there = true;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &advertised));
+    try std.testing.expect(capture.events.items[0].authoritative_started.mcp_available);
+    // Gone by the end.
+    Availability.there = false;
+    try finishExecutedToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = out }, out, .{}, null, &advertised);
+    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+
+    // Each other end that words its row with the host's hooks asks too.
+    Availability.there = true;
+    try finishExecutedToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = out }, out, .{}, null, &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try finishDeferredToolStatus(&hooks, arena, 5, call, &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try finishDeniedToolStatus(&hooks, arena, 5, call, true, null, "Denied", &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+
+    // A name the tool registry knows is no dynamic tool, and core does not ask.
+    Availability.asks = 0;
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    const read_advertised = [_][]const u8{"read_file"};
+    const before = capture.events.items.len;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, read, null, &read_advertised));
+    try std.testing.expect(!capture.events.items[before].authoritative_started.mcp_available);
+    try finishExecutedToolStatus(&hooks, arena, 5, read, true, null, .{ .model_output = "a" }, "a", .{}, null, &read_advertised);
+    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expectEqual(@as(usize, 0), Availability.asks);
+}
+
 // A front end words a subagent call's row from facts, as core words it from
 // the call's result (`subagentStatusLine`): what the result says, read with
 // the same rules, and the subagent's status when its turn ended.
