@@ -179,8 +179,7 @@ pub fn opensPatternAfterWordAt(command: []const u8, open: usize) bool {
 /// continuations, into `>|` or `>&`. An escaped `\>` is a plain byte, so
 /// the `|` after it is a pipe and the `&` a background job.
 fn followsRedirect(input: []const u8, i: usize) bool {
-    const at = indexBeforeContinuations(input, i) orelse return false;
-    return input[at] == '>' and !escapedAt(input, at);
+    return followsAngle(input, i, ">");
 }
 
 pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegment {
@@ -486,7 +485,9 @@ pub const word_delimiters = whitespace ++ ";&|()<>";
 /// Whether a `(` opens an array's words, as in `files=(a b)` or
 /// `files+=(c)`. The words before the `(` end at `before_end`. A line
 /// continuation may come before the `=` or the `+`, and in the name, as the
-/// shell reads `files\<newline>+=(c)` as `files+=(c)`.
+/// shell reads `files\<newline>+=(c)` as `files+=(c)`. A redirection's
+/// target assigns nothing, so the `(` of `> a=(a|b)` or `>|a=(a|b)` opens no
+/// array: zsh reads both as a file name pattern, as it reads `>a=(a|b)`.
 pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
     var start = endBeforeContinuations(command, before_end);
     if (start == 0 or command[start - 1] != '=') return false;
@@ -501,9 +502,42 @@ pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
         start = endBeforeContinuations(command, start - 1);
     }
     if (start == name_end or std.ascii.isDigit(command[first])) return false;
+    if (start == 0) return true;
     // A blank or an operator that a `\` quotes is part of the word, as in
     // `x\ a=(`, so the name starts no word there.
-    return start == 0 or (std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null and !escapedAt(command, start - 1));
+    const delimiter = start - 1;
+    if (std.mem.findScalar(u8, whitespace ++ ";&|(", command[delimiter]) == null or escapedAt(command, delimiter)) return false;
+    return !startsRedirectionTarget(command, delimiter);
+}
+
+/// Whether the word after the byte at `i`, which no `\` quotes, is a
+/// redirection's target: the byte is the last of the operator, as the `&`
+/// of `>&` or the `|` of `>|`, or one of the blanks after it, as in `> a`.
+fn startsRedirectionTarget(command: []const u8, i: usize) bool {
+    var last = i;
+    while (command[last] == ' ' or command[last] == '\t') {
+        last = indexBeforeContinuations(command, last) orelse return false;
+        // A quoted blank or operator is a byte of the word before.
+        if (escapedAt(command, last)) return false;
+    }
+    return switch (command[last]) {
+        '<', '>' => true,
+        '&' => followsAngle(command, last, "<>"),
+        '|' => followsAngle(command, last, ">"),
+        // The `-` of `<<-`.
+        '-' => if (indexBeforeContinuations(command, last)) |lt|
+            command[lt] == '<' and !escapedAt(command, lt) and followsAngle(command, lt, "<")
+        else
+            false,
+        else => false,
+    };
+}
+
+/// Whether the byte before `i`, past line continuations, is one of
+/// `angles` that no `\` quotes.
+fn followsAngle(input: []const u8, i: usize, angles: []const u8) bool {
+    const at = indexBeforeContinuations(input, i) orelse return false;
+    return std.mem.findScalar(u8, angles, input[at]) != null and !escapedAt(input, at);
 }
 
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
@@ -1079,6 +1113,29 @@ test "an array's ( follows its name and = past line continuations" {
     try std.testing.expectEqual(@as(usize, 2), endBeforeContinuations("a=\\\n\\\n", 6));
     try std.testing.expectEqual(@as(usize, 5), endBeforeContinuations("a=\\\\\n", 5));
     try std.testing.expectEqual(@as(usize, 0), endBeforeContinuations("\\\n", 2));
+}
+
+test "a redirection's target opens no array, also after blanks" {
+    // zsh reads each target as a file name pattern and runs the command, as
+    // it does for `>a=(a|b)`; bash rejects them all.
+    for ([_][]const u8{
+        "> a=",      "x > a=", ">> a=", "2> a=",     ">| a=",  ">|a=",     ">& a=",     ">&a=",
+        "<& a=",     "&> a=",  "< a=",  ">\t \ta+=", "<<- a=", ">\\\n a=", "> \\\n a=", ">|\\\n a=",
+        "x\\\\> a=",
+    }) |before| {
+        std.testing.expect(!opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+    // After a control operator, a quoted `>`, or a target that a quoted blank
+    // ends, the name starts a new command, so its `(` opens an array.
+    for ([_][]const u8{ "x & a=", "x | a=", "x && a=", "x |& a=", "x; a=", "\\> a=", ">\\  a=" }) |before| {
+        std.testing.expect(opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
 }
 
 /// Pieces of generated commands, weighted toward the quoting, escapes, and
