@@ -404,6 +404,11 @@ pub const Reader = struct {
         }
         const additions = std.math.cast(usize, intOf(first.get("additions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
         const deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        // The host's review notices, which a file change sends only as counts
+        // (`diff.captureReviewLines`): no line added or removed, and rows left out at its limit.
+        if (additions == 0 and deletions == 0 and review.items.len == 0) try review.append(arena, .{ .op = .notice, .text = "No content changes" });
+        const omitted = std.math.cast(usize, intOf(first.get("reviewOmittedRows")) orelse 0) orelse return error.InvalidMessage;
+        if (omitted > 0) try review.append(arena, .{ .op = .notice, .text = try arena.print("{d} more rows not saved ⋯", .{omitted}) });
         card.diff_stats = .{ .additions = additions, .deletions = deletions };
         try draw.diff_block(draw.ctx, note.id, .{
             .path = try systemTextOf(arena, first, "path") orelse return error.InvalidMessage,
@@ -1069,7 +1074,7 @@ test "a file change and an outcome whose paths are not UTF-8 give the TUI the pa
     reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = id }, "session/update", try updateParams(arena,
         \\{"sessionUpdate":"tool_call_update","toolCallId":"edit","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"},"path":"/o/d\\xffr/x.txt","pathBase64":"L28vZP9yL3gudHh0"}}}
     ));
-    try std.testing.expectEqualStrings("diff edit /o/d\xffr/x.txt shown=/o/d\xffr/x.txt +0/-0 preview=0 review=0", recorder.lines.items[2]);
+    try std.testing.expectEqualStrings("diff edit /o/d\xffr/x.txt shown=/o/d\xffr/x.txt +0/-0 preview=0 review=1", recorder.lines.items[2]);
     try std.testing.expectEqual(@as(?bool, true), recorder.created);
     try std.testing.expect(std.mem.endsWith(u8, recorder.lines.items[recorder.lines.items.len - 1], " path=/o/d\xffr/x.txt"));
 }
