@@ -2070,6 +2070,49 @@ fn checkExternalStructuredFileGrantOfferAllocationFailures(
     );
 }
 
+test "an external file change's grant root comes from its targets, with no read of the disk" {
+    const alloc = std.testing.allocator;
+    // Nothing here is on this disk: only the host's walk knows that the
+    // parent folder exists.
+    const canonical = "/host/only/ext/notes/new.txt";
+    const parent_end = "/host/only/ext/notes".len;
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{
+        .{
+            .kind = .target,
+            .disposition = .target_entry,
+            .path_end = canonical.len,
+            .expected_identity = null,
+            .rule = .ask,
+            .session_grant_allowed = false,
+        },
+        .{
+            .kind = .parent,
+            .disposition = .existing_parent,
+            .path_end = parent_end,
+            .expected_identity = .{ .device = 1, .inode = 2, .kind = .directory },
+            .rule = .ask,
+            .session_grant_allowed = false,
+        },
+    };
+    const offer = try structuredFileGrantOffer(alloc, "/tmp/workspace", "write_file", .{
+        .canonical_target_path = canonical,
+        .anchor = .{
+            .scope = .external,
+            .path_end = parent_end,
+            .identity = .{ .device = 1, .inode = 2, .kind = .directory },
+            .relative_components = &.{.{ .start = parent_end + 1, .end = canonical.len }},
+        },
+        .traversal_directories = &.{},
+        .items = &items,
+        .prompt_required = true,
+    });
+    defer deinitTestFileGrantOffer(alloc, offer);
+    try std.testing.expectEqualStrings("/host/only/ext/notes", offer.scope.external_tree);
+    for (offer.grants) |grant| {
+        try std.testing.expectEqualStrings("/host/only/ext/notes/**", grant.target_path);
+    }
+}
+
 test "structured file grant offer cleans partial allocations" {
     const alloc = std.testing.allocator;
     var items: [1]file_mutation_contract.EvaluatedPermissionTarget = undefined;
