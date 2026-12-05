@@ -98,6 +98,7 @@
 //! `Admission.refusal` says why a capture was refused; nothing is deleted
 //! beyond whole inactive sessions.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1128,10 +1129,10 @@ const JournalLine = struct {
 /// never followed. A journal over `max_journal_bytes` is rotated first, so
 /// it never grows without a bound.
 fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalLine) !void {
-    const head = try arena.print("{{\"v\":1,\"phase\":\"{s}\",\"at_ms\":{d},\"session_key\":\"{s}\",\"reason\":\"{s}\",\"refs\":{d}", .{ @tagName(entry.phase), entry.at_ms, entry.key, @tagName(entry.reason), entry.refs });
+    const head = try fmt_rt.allocPrint(arena, "{{\"v\":1,\"phase\":\"{s}\",\"at_ms\":{d},\"session_key\":\"{s}\",\"reason\":\"{s}\",\"refs\":{d}", .{ @tagName(entry.phase), entry.at_ms, entry.key, @tagName(entry.reason), entry.refs });
     const line = switch (entry.phase) {
-        .intent => try arena.print("{s}}}\n", .{head}),
-        .done => try arena.print("{s},\"kept\":{d},\"failed\":{d}}}\n", .{ head, entry.kept, entry.failed }),
+        .intent => try fmt_rt.allocPrint(arena, "{s}}}\n", .{head}),
+        .done => try fmt_rt.allocPrint(arena, "{s},\"kept\":{d},\"failed\":{d}}}\n", .{ head, entry.kept, entry.failed }),
     };
     // An exclusive create never follows a symlink, so only a regular file
     // with one link is opened for the append.
@@ -1142,7 +1143,7 @@ fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalL
     defer file.close(io);
     var end = (try file.stat(io)).size;
     if (end > max_journal_bytes) {
-        const rotated = try arena.print("{s}.1", .{path});
+        const rotated = try fmt_rt.allocPrint(arena, "{s}.1", .{path});
         // A failed rename only means the journal keeps growing a while longer.
         const renamed: bool = blk: {
             std.Io.Dir.renameAbsolute(path, rotated, io) catch |err| {

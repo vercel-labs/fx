@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
@@ -687,31 +688,31 @@ pub fn inventory() []const EntrypointInventory {
 }
 
 pub fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("required_fragments:\n");
     for (requiredFragments()) |fragment| {
-        try writer.print("- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
+        try fmt_rt.print(writer, "- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
     }
 }
 
 pub fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("entrypoints:\n");
     for (inventory()) |item| {
-        try writer.print("- entrypoint: {s}\n", .{item.entrypoint.label()});
-        try writer.print("  assembly_path: {s}\n", .{item.assembly_path});
-        try writer.print("  static_context: {s}\n", .{item.static_context});
-        try writer.print("  transient_context: {s}\n", .{item.transient_context});
-        try writer.print("  tools: {s}\n", .{item.tools});
-        try writer.print("  permission: {s}\n", .{item.permission});
-        try writer.print("  session: {s}\n", .{item.session});
-        try writer.print("  drift_status: {s}\n", .{item.drift_status.label()});
-        try writer.print("  drift: {s}\n", .{item.drift});
+        try fmt_rt.print(writer, "- entrypoint: {s}\n", .{item.entrypoint.label()});
+        try fmt_rt.print(writer, "  assembly_path: {s}\n", .{item.assembly_path});
+        try fmt_rt.print(writer, "  static_context: {s}\n", .{item.static_context});
+        try fmt_rt.print(writer, "  transient_context: {s}\n", .{item.transient_context});
+        try fmt_rt.print(writer, "  tools: {s}\n", .{item.tools});
+        try fmt_rt.print(writer, "  permission: {s}\n", .{item.permission});
+        try fmt_rt.print(writer, "  session: {s}\n", .{item.session});
+        try fmt_rt.print(writer, "  drift_status: {s}\n", .{item.drift_status.label()});
+        try fmt_rt.print(writer, "  drift: {s}\n", .{item.drift});
     }
 }
 
 pub fn writeEntrypointLayoutSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll(
         \\model_visible_layout:
         \\- entrypoint: interactive
