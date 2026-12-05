@@ -904,6 +904,13 @@ pub const WorkerRuntime = struct {
     /// iteration without waiting; read once. Guarded by `worker_mutex`.
     drain_continuation_due: bool = false,
     worker_processing: bool = false,
+    /// A count that `noteTurnBegins` adds one to, and wakes, each time a turn
+    /// begins on this worker. The managed owner sets it while the worker runs
+    /// one of its works, so a message waiting for that work's turn to begin
+    /// wakes then (`managed_owner.Owner.start_changes`). Guarded by
+    /// `worker_mutex`, which a turn's begin holds, so once `watchTurnBegins`
+    /// clears it no begin writes to the count any more.
+    turn_begins: ?*std.atomic.Value(u32) = null,
     /// Set when a turn begins, or goes on after the user answers its
     /// question, its approval, or a request that waits for them;
     /// `takeBeganWork` clears it. A turn can begin
@@ -1788,6 +1795,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
+        self.noteTurnBegins();
         self.active_turn_id = turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3124,6 +3132,7 @@ pub const WorkerRuntime = struct {
             self.worker_cancel_requested.store(false, .seq_cst);
             self.worker_processing = true;
             self.began_work = true;
+            self.noteTurnBegins();
             self.active_turn_id = task.turn_id;
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
@@ -3200,6 +3209,7 @@ pub const WorkerRuntime = struct {
         self.dropContinueSelectionLocked();
         self.worker_processing = true;
         self.began_work = true;
+        self.noteTurnBegins();
         self.active_turn_id = job.turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3271,6 +3281,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
+        self.noteTurnBegins();
         self.active_turn_id = turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3404,6 +3415,24 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.worker_processing;
+    }
+
+    /// Sets the count each turn's begin adds one to (`turn_begins`), or
+    /// clears it with null. After it returns with null, no begin touches the
+    /// old count, so its owner may free it.
+    pub fn watchTurnBegins(self: *WorkerRuntime, count: ?*std.atomic.Value(u32)) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.turn_begins = count;
+    }
+
+    /// Tells the watcher in `turn_begins`, if any, that a turn began: after
+    /// `worker_processing` is set, so a waiter that sees the count move sees
+    /// the turn too. The caller holds `worker_mutex`.
+    fn noteTurnBegins(self: *WorkerRuntime) void {
+        const count = self.turn_begins orelse return;
+        _ = count.fetchAdd(1, .release);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
     }
 
     /// Whether a turn began or went on since the last call (`began_work`).
