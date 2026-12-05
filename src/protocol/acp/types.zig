@@ -418,6 +418,9 @@ pub const ToolOutcome = struct {
     signal: ?u32 = null,
     /// The tool's own text about the end, such as why it failed.
     message: ?[]const u8 = null,
+    /// A shell call's notice lines, joined by newlines, as core keeps them for a person
+    /// (`shell_result_notice.visibleNotice`).
+    notice: ?[]const u8 = null,
     invalid_fields: ?usize = null,
     /// A shell check found its command ended.
     command_ended: bool = false,
@@ -427,6 +430,9 @@ pub const ToolOutcome = struct {
     /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
     output_file: ?[]const u8 = null,
     output_framed_bytes: ?usize = null,
+    /// The call's result as fx's terminal keeps it for its row and Ctrl+O, or its first part
+    /// when the rest follows in updates of their own. Null when that result is empty.
+    result_text: ?[]const u8 = null,
 };
 
 /// What a web fetch got.
@@ -449,7 +455,7 @@ pub const ToolSearch = struct {
 /// The update that gives a tool card its outcome, for a client that lists
 /// `sh.fx/toolPresentation`: how the call ended, as facts, and the path fx
 /// resolved for it.
-pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outcome: ToolOutcome, path: ?[]const u8) !void {
+pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outcome: ToolOutcome, path: ?[]const u8, result_text_continues: bool) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
     try writeJsonStr(tool_call_id, w);
     try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":");
@@ -463,6 +469,10 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
     if (outcome.message) |message| {
         try w.writeAll(",\"message\":");
         try writeJsonStr(message, w);
+    }
+    if (outcome.notice) |notice| {
+        try w.writeAll(",\"notice\":");
+        try writeJsonStr(notice, w);
     }
     if (outcome.invalid_fields) |count| try w.print(",\"invalidFields\":{d}", .{count});
     if (outcome.command_ended) try w.writeAll(",\"commandEnded\":true");
@@ -482,11 +492,16 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
         try writeJsonStr(name, w);
     }
     if (outcome.output_framed_bytes) |bytes| try w.print(",\"outputFramedBytes\":{d}", .{bytes});
+    if (outcome.result_text) |text| {
+        try w.writeAll(",\"resultText\":");
+        try writeJsonStr(text, w);
+    }
     try w.writeByte('}');
     if (path) |value| {
         try w.writeAll(",\"path\":");
         try writeJsonStr(value, w);
     }
+    if (result_text_continues) try w.writeAll(",\"resultTextContinues\":true");
     try w.writeAll("}}}");
 }
 
@@ -615,15 +630,25 @@ pub const ToolDiff = struct {
 };
 
 /// The most bytes each side of a diff may hold. A bigger file's call keeps
-/// only its text, so each message stays well under the 8 MiB frame limit.
+/// only its text.
 pub const max_tool_diff_side_bytes = 1 << 20;
+
+/// The most bytes a diff may take as JSON writes it. JSON can write a
+/// control byte six times longer than it is, and fx's own reader drops a
+/// frame over 8 MiB, so a diff past this budget is left out too, and the
+/// call keeps only its text (X165).
+pub const max_tool_diff_wire_bytes = 6 << 20;
 
 /// Whether `diff` can go to the client: each side within the limit, and
 /// UTF-8, as JSON text must be.
 pub fn toolDiffFits(diff: ToolDiff) bool {
     if (diff.new_text.len > max_tool_diff_side_bytes or !std.unicode.utf8ValidateSlice(diff.new_text)) return false;
-    const old = diff.old_text orelse return true;
-    return old.len <= max_tool_diff_side_bytes and std.unicode.utf8ValidateSlice(old);
+    if (diff.old_text) |old| {
+        if (old.len > max_tool_diff_side_bytes or !std.unicode.utf8ValidateSlice(old)) return false;
+    }
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    writeDiffContent(&counter.writer, diff) catch return false;
+    return counter.fullCount() <= max_tool_diff_wire_bytes;
 }
 
 pub fn writeDiffContent(w: *std.Io.Writer, diff: ToolDiff) !void {
@@ -1315,7 +1340,7 @@ test "writeToolCallUpdateWithDiff puts the diff before the text, and null oldTex
     );
 }
 
-test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
+test "toolDiffFits takes each side up to the limit, in UTF-8 only, within the wire budget" {
     const alloc = std.testing.allocator;
     const big = try alloc.alloc(u8, max_tool_diff_side_bytes + 1);
     defer alloc.free(big);
@@ -1324,6 +1349,11 @@ test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = null, .new_text = big }));
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = big, .new_text = "x" }));
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = "\xff\xfe", .new_text = "x" }));
+    // Control bytes, which JSON writes six times longer: within each side's limit, a diff can
+    // still pass the wire budget.
+    @memset(big, 0x01);
+    try std.testing.expect(toolDiffFits(.{ .path = "/a", .old_text = null, .new_text = big[0 .. max_tool_diff_side_bytes / 2] }));
+    try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = big[0..max_tool_diff_side_bytes], .new_text = big[0..max_tool_diff_side_bytes] }));
 }
 
 test "the initialize answer names the caller's client id as c and its connection number" {

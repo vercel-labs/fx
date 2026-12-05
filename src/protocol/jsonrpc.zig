@@ -28,6 +28,15 @@ pub fn writeJsonStr(s: []const u8, w: *std.Io.Writer) !void {
     try w.writeByte('"');
 }
 
+/// The bytes `writeJsonStr` writes for `c` inside the quotes, so a sender can cut a text where
+/// its JSON reaches a budget.
+pub fn jsonStrByteLen(c: u8) usize {
+    return switch (c) {
+        '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => 2,
+        else => if (c < 0x20) 6 else 1,
+    };
+}
+
 /// Writes JSON a caller built into a frame. Frames are newline-delimited, and
 /// valid JSON holds a raw CR or LF only as whitespace between tokens, so each
 /// one is written as a space. A host tool call's input, for example, is the
@@ -529,6 +538,16 @@ test "OutgoingFrame formats protocol lines" {
             .params_json = "{\"ok\":true}",
         } }).write(&out.writer);
         try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/request_permission\",\"params\":{\"ok\":true}}\n", out.writer.buffered());
+    }
+}
+
+test "jsonStrByteLen counts each byte as writeJsonStr writes it" {
+    var buffer: [16]u8 = undefined;
+    for (0..256) |value| {
+        const byte: u8 = @intCast(value);
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writeJsonStr(&.{byte}, &writer);
+        try std.testing.expectEqual(writer.buffered().len - 2, jsonStrByteLen(byte));
     }
 }
 

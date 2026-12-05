@@ -746,11 +746,15 @@ When the call ends, a `tool_call_update` of its own carries `outcome`, how the c
 | `reason` | A fact beyond the kind: `timedOut`, `outputCaptureFailed`, `stillRunning`, `started`, `conditionMet`, `waitLimitReached`, `stoppedWaiting`, `endedWithFx`, `invalidJson`, `nonObjectArguments`, `cutOff`, `connectionInterrupted`, `unchanged`; a permission denial's reason, `userDenied`, `policyDenied`, `autoDenied`, `reviewCaution`, `reviewEvidenceIncomplete`, `reviewUnavailable`, `permissionRequired`; or why a shell action failed, `invalidRequest`, `pathOutsideWorkspace`, `unsupportedHost`, `shellUnavailable`, `ptyUnavailable`, `startupFailed`, `processIdentityUnavailable`, `sessionLost`, `sessionNotFound`, `invalidLifecycle`, `authorityDenied`, `authorityRetired`, `leaseConflict`, `cursorGap`, `screenUnavailable`, `protocolIncompatible`, `capacityExceeded`. Later reasons may follow |
 | `exitCode`, `signal` | How the command or shell action exited |
 | `message` | The tool's own text about the end, such as why it failed: secrets masked and control bytes written as visible text. fx can cut it at 256 bytes |
+| `notice` | A shell call's notice lines, joined by newlines, such as the line that says a rule moved the command to this machine, or the host's line for a command it stopped at its time limit. They are the tool's own text, as fx keeps it for a person: fx leaves out the line about startup files, which it shows once in its own notice. fx's terminal shows them under the card's row |
 | `invalidFields` | How many fields of a shell request were invalid |
 | `commandEnded` | A shell check found its command ended |
 | `fetch` | What a web fetch got: `url`, `bytes`, `httpStatus`, `durationMs`, `cacheHit`, and `artifact` (`stored` or `unavailable`) |
 | `search` | How many searches a web search ran (`searches`) and for how long (`durationMs`) |
 | `outputFile`, `outputFramedBytes` | For a `shell` call, the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as `sh.fx/commandResult`'s `outputFile`, and the saved file's size in bytes. It is a name, not a path: a client opens the output through that host, for example with `read_tool_result`, and a reader checks that the file has that size |
+| `resultText` | The call's result as fx's terminal keeps it for the card's row and its full view, which `content.text` cuts at 200 bytes. It can hold control bytes, so a client makes it safe before it shows it. Left out when that result is empty, as for an edit, whose card shows its `diff` |
+
+A result text that one message of 6 MiB cannot hold goes in parts, as a file change's review does: the outcome holds the first part in `resultText`, each later `tool_call_update` of its own holds the next part in `resultTextPart`, and each part but the last has `resultTextContinues` set. fx cuts the text between characters. A client joins the parts in order.
 
 fx sends no presentation when it replays a saved session with `session/load`.
 

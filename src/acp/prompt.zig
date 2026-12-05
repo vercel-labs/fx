@@ -9744,6 +9744,283 @@ test "three clients of a session get the same bytes for a shell call's end, and 
     ++ "\n", owner);
 }
 
+// Pins the result text a card's outcome carries: only the client that lists
+// `sh.fx/toolPresentation` gets, in `outcome.resultText`, the call's result
+// exactly as fx's terminal keeps it for Ctrl+O and the row's reason line,
+// which `content.text` cuts at 200 bytes. A call whose kept result is empty,
+// such as an edit, carries none (R-S14c2-draw G3).
+test "three clients of a session get the same bytes for a call's end, and only the client that lists sh.fx/toolPresentation gets its result text" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const Call = struct { id: []const u8, tool: []const u8, activity: types.ToolActivityKind, result: ?[]const u8 };
+    const calls = [_]Call{
+        .{ .id = "call_1", .tool = "read_file", .activity = .read, .result = "<path>a.txt</path>\n\"quoted\" line\tone" },
+        .{ .id = "call_2", .tool = "edit_file", .activity = .edit, .result = "" },
+        .{ .id = "call_3", .tool = "write_file", .activity = .write, .result = null },
+    };
+    for (calls) |call| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.tool,
+            .activity_kind = call.activity,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .outcome = .{ .kind = .completed, .summary = "Done" },
+            .result = call.result,
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","resultText":"<path>a.txt</path>\n\"quoted\" line\tone"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"edit"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins a shell call's notice lines, such as the line that says a rule moved
+// the command to this machine, which fx's terminal shows under the card's
+// row: only the client that lists `sh.fx/toolPresentation` gets them in
+// `outcome.notice`, as core keeps them for a person (`visibleNotice` in
+// src/core/tooling/shell_result_notice.zig), without the startup-files line.
+// The others keep their bytes (R-S14c2-draw D10).
+test "three clients of a session get the same bytes for a shell call with a notice, and only the client that lists sh.fx/toolPresentation gets the notice" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"runner\":\"remote\"}",
+        .target = "echo hi",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .outcome = .{ .kind = .completed, .summary = "Ran echo hi" },
+        .result_memory = .{ .notice = "fx: ran on local because of your rule for echo*" },
+    } } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"echo hi","runner":"remote"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"echo hi","runner":"remote"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"echo hi","runner":"remote"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"echo hi"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","notice":"fx: ran on local because of your rule for echo*"}}}}}}
+    ++ "\n", owner);
+}
+
+/// What a client that joins a card's result text in order reads in `wire` for `call_id`: the
+/// parts' frames, the text they hold (owned), and whether the last part ended the text. No
+/// frame passes the 8 MiB of fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig).
+const JoinedResultText = struct {
+    frames: std.ArrayList([]const u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    ended: bool = false,
+
+    fn read(alloc: Allocator, wire: []const u8, call_id: []const u8) !JoinedResultText {
+        var joined: JoinedResultText = .{};
+        errdefer joined.deinit(alloc);
+        var lines = std.mem.splitScalar(u8, wire, '\n');
+        while (lines.next()) |frame| {
+            try std.testing.expect(frame.len < 8 * 1024 * 1024);
+            if (std.mem.find(u8, frame, "\"resultText") == null) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+            defer parsed.deinit();
+            const update = parsed.value.object.get("params").?.object.get("update").?.object;
+            if (!std.mem.eql(u8, update.get("toolCallId").?.string, call_id)) continue;
+            const card = update.get("_meta").?.object.get("sh.fx/toolCall").?.object;
+            const part = if (card.get("outcome")) |outcome| first: {
+                // The outcome comes first, once.
+                try std.testing.expectEqual(@as(usize, 0), joined.frames.items.len);
+                break :first outcome.object.get("resultText").?.string;
+            } else later: {
+                // A later part comes only after a part that said the text continues.
+                try std.testing.expect(joined.frames.items.len > 0 and !joined.ended);
+                break :later card.get("resultTextPart").?.string;
+            };
+            try joined.text.appendSlice(alloc, part);
+            if (card.get("resultTextContinues")) |continues| try std.testing.expect(continues.bool);
+            joined.ended = card.get("resultTextContinues") == null;
+            try joined.frames.append(alloc, frame);
+        }
+        return joined;
+    }
+
+    fn deinit(self: *JoinedResultText, alloc: Allocator) void {
+        self.frames.deinit(alloc);
+        self.text.deinit(alloc);
+    }
+};
+
+// A result text that one update cannot hold under the wire budget goes on in
+// later updates of its own, cut between characters, as a file change's review
+// does, since `max_tool_result_bytes` has no maximum. A joiner gets the same
+// parts from the turn's copy (R-S14c2-draw G3).
+test "a result text past one update's budget arrives whole in parts, cut between characters, and a joiner gets the same parts" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Two-byte characters and quotes, which JSON writes twice as long: about 9 MiB on the wire.
+    var result: std.Io.Writer.Allocating = .init(alloc);
+    defer result.deinit();
+    while (result.written().len < 6 << 20) try result.writer.writeAll("é \"quoted\" ");
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_long" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_long" },
+        .outcome = .{ .kind = .completed, .summary = "Read" },
+        .result = result.written(),
+    } } } });
+
+    var live = try JoinedResultText.read(alloc, owner_wire.bytes.items, "call_long");
+    defer live.deinit(alloc);
+    try std.testing.expect(live.frames.items.len >= 2);
+    try std.testing.expect(live.ended);
+    try std.testing.expectEqualStrings(result.written(), live.text.items);
+
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write),
+        .connection_id = 2,
+        .extensions = state.extensions,
+    };
+    defer joiner.deinit();
+    try joinRunningTurn(alloc, session, &joiner);
+    var joined = try JoinedResultText.read(alloc, joiner_wire.bytes.items, "call_long");
+    defer joined.deinit(alloc);
+    try std.testing.expectEqual(live.frames.items.len, joined.frames.items.len);
+    for (live.frames.items, joined.frames.items) |sent, got| try std.testing.expectEqualStrings(sent, got);
+    server.releaseRunningCopy(session, .turn_ended);
+}
+
 // Pins the bytes each client of a shared session gets while a call streams
 // and runs: a provisional card for a row that streams, the facts that name
 // its target, the authoritative card that replaces it, a web fetch's
@@ -10050,6 +10327,63 @@ test "three clients of a session get the same bytes for an edit's completion, an
     ++ "\n" ++
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"diff":{"path":"/tmp/workspace/main.ts","displayPath":"main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}],"review":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}]}}}}}}
     ++ "\n" ++ completed ++ "\n", owner);
+}
+
+// ACP's own `diff` content takes each side of an edit up to 1 MiB, but JSON
+// writes a control byte six times longer, so two such sides would make the
+// completed update about 12 MiB, past the 8 MiB of fx's own reader
+// (`frame_resource_byte_limit` in src/acp/transport.zig). Such a diff is left
+// out, as a bigger file's is, and the call keeps its text (X165).
+test "an edit whose diff of control bytes would pass the reader's limit completes with its text alone" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Each side is just under ACP's 1 MiB, in lines of control bytes.
+    const line: [127]u8 = @splat(0x01);
+    var old_text: std.Io.Writer.Allocating = .init(alloc);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(alloc);
+    defer new_text.deinit();
+    while (old_text.written().len + line.len + 1 < 1 << 20) {
+        try old_text.writer.print("{s}\n", .{&line});
+        try new_text.writer.print("{s}\n", .{&line});
+    }
+    try new_text.writer.writeAll("added\n");
+    try std.testing.expect(new_text.written().len <= 1 << 20);
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_wide" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+    } } } });
+    const kept = turn_messages.keepCommittedDiff(&ctx.updates, "call_wide", .{ .path = "/tmp/workspace/wide.txt", .old_text = old_text.written(), .new_text = new_text.written() }, "wide.txt");
+    try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_wide", .content_text = "Wrote wide.txt" }));
+
+    var frames = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    var completed: ?[]const u8 = null;
+    while (frames.next()) |frame| {
+        if (frame.len >= 8 * 1024 * 1024) {
+            std.debug.print("a frame of {d} bytes passes the reader's limit\n", .{frame.len});
+            return error.TestFramePastReaderLimit;
+        }
+        if (std.mem.find(u8, frame, "\"status\":\"completed\"") != null) completed = frame;
+    }
+    const frame = completed orelse return error.TestExpectedCompletedUpdate;
+    try std.testing.expect(std.mem.find(u8, frame, "\"type\":\"diff\"") == null);
+    try std.testing.expect(std.mem.find(u8, frame, "Wrote wide.txt") != null);
+    try std.testing.expect(!kept);
 }
 
 /// An old and a new text of `lines` lines that each change, so a file change's review holds one
