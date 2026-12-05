@@ -3360,6 +3360,118 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
 }
 
+/// Text that came from outside fx and holds a window title, a color, a link,
+/// a clipboard write, a C1 byte, and DEL. It is valid UTF-8, so it can go
+/// into a call's JSON arguments.
+const hostile_outside_text = "a\x1b]2;T\x07b\x1b[31mc\x1b]8;;http://x.example/\x1b\\L\x1b]8;;\x1b\\d\x1b]52;c;QQ==\x07e\u{9b}f\x7fg";
+/// The same text with broken UTF-8 after it, for values that are no JSON.
+const hostile_outside_bytes = hostile_outside_text ++ "h\xffi\xc3";
+
+/// Fails when `row` holds a control byte other than fx's own SGR styling:
+/// a C0 byte, DEL, a C1 code point, an escape that is no `ESC [ … m`, or
+/// broken UTF-8.
+fn expectOnlyOwnStyling(row: []const u8) !void {
+    if (!std.unicode.utf8ValidateSlice(row)) return error.TestBrokenUtf8;
+    var index: usize = 0;
+    while (index < row.len) {
+        const byte = row[index];
+        if (byte == 0x1b) {
+            var end = index + 1;
+            if (end >= row.len or row[end] != '[') return error.TestUnexpectedEscape;
+            end += 1;
+            while (end < row.len and (std.ascii.isDigit(row[end]) or row[end] == ';' or row[end] == ':')) end += 1;
+            if (end >= row.len or row[end] != 'm') return error.TestUnexpectedEscape;
+            index = end + 1;
+            continue;
+        }
+        if (byte < 0x20 or byte == 0x7f) return error.TestUnexpectedControlByte;
+        // U+0080 to U+009F, the C1 controls, are 0xC2 then 0x80 to 0x9F.
+        if (byte == 0xc2 and index + 1 < row.len and row[index + 1] >= 0x80 and row[index + 1] <= 0x9f) {
+            return error.TestUnexpectedControlByte;
+        }
+        index += 1;
+    }
+}
+
+/// `row` without fx's own `ESC [ … m` styling, which the command highlighter
+/// also puts between the words of a value. The caller owns the result.
+fn withoutOwnStyling(arena: Allocator, row: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < row.len) {
+        if (row[index] == 0x1b and index + 1 < row.len and row[index + 1] == '[') {
+            var end = index + 2;
+            while (end < row.len and row[end] != 'm') end += 1;
+            index = end + 1;
+            continue;
+        }
+        try out.append(arena, row[index]);
+        index += 1;
+    }
+    return out.items;
+}
+
+// Every value a TUI row names comes from outside fx: the model's arguments,
+// a resolved target, a tool name an MCP server or the model chose. Once core
+// draws these rows, a raw escape in one would reach the terminal (R4.6), so
+// each branch writes the value with visible escapes and keeps fx's own SGR.
+test "the TUI's tool rows escape every value from outside fx in every state" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    app.tool_registry = test_builtin_tools.registry;
+
+    const hostile_json = try arena.print("{f}", .{std.json.fmt(hostile_outside_text, .{})});
+    const Case = struct {
+        call: ToolCall,
+        display_target: ?[]const u8 = null,
+        advertised: []const []const u8 = &.{},
+        shows_value: bool = true,
+    };
+    const advertised_hostile = [_][]const u8{hostile_outside_bytes};
+    const cases = [_]Case{
+        // The decoded argument value.
+        .{ .call = .{ .id = "args", .name = "read_file", .arguments_json = try arena.print("{{\"path\":{s}}}", .{hostile_json}) } },
+        // The display target core resolved, and the one a call carries.
+        .{ .call = .{ .id = "target", .name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}" }, .display_target = hostile_outside_bytes },
+        .{ .call = .{ .id = "resolved", .name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}", .resolved_display_target = hostile_outside_bytes } },
+        // A write's path from its arguments, and from its display target.
+        .{ .call = .{ .id = "write", .name = "write_file", .arguments_json = try arena.print("{{\"path\":{s},\"content\":\"x\"}}", .{hostile_json}) } },
+        .{ .call = .{ .id = "write_target", .name = "write_file", .arguments_json = "{\"path\":\"n.txt\",\"content\":\"x\"}" }, .display_target = hostile_outside_bytes },
+        // An MCP tool's name, and a name no spec knows.
+        .{ .call = .{ .id = "mcp", .name = hostile_outside_bytes, .arguments_json = "{}" }, .advertised = &advertised_hostile },
+        .{ .call = .{ .id = "missing", .name = hostile_outside_bytes, .arguments_json = "{}" } },
+        // A subagent's name and message, a web search, a command, and a
+        // toolbox run of a builtin tool.
+        .{ .call = .{ .id = "subagent", .name = "subagent", .arguments_json = try arena.print("{{\"request\":{{\"action\":\"message\",\"agent\":{s},\"message\":{s}}}}}", .{ hostile_json, hostile_json }) }, .shows_value = false },
+        .{ .call = .{ .id = "search", .name = "web_search", .arguments_json = try arena.print("{{\"query\":{s},\"allowed_domains\":[{s}]}}", .{ hostile_json, hostile_json }) } },
+        .{ .call = .{ .id = "command", .name = "shell", .arguments_json = try arena.print("{{\"action\":\"run\",\"command\":{s}}}", .{hostile_json}) } },
+        .{ .call = .{ .id = "toolbox", .name = "toolbox", .arguments_json = try arena.print("{{\"run\":\"read_file\",\"arguments\":{{\"path\":{s}}}}}", .{hostile_json}) } },
+    };
+    app.mcp_name = hostile_outside_bytes;
+    for (cases) |case| {
+        const rows = [_][]const u8{
+            try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, case.call, case.display_target, case.advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+            try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, case.call, case.display_target, case.advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+            try Runtime(FakeApp).describeToolActionDenied(&app, (&app).agent(), arena, case.call, case.display_target, "Failed", case.advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+        };
+        for (rows) |row| {
+            expectOnlyOwnStyling(row) catch |err| {
+                std.debug.print("case {s}: row {f}\n", .{ case.call.id, std.json.fmt(row, .{}) });
+                return err;
+            };
+            if (case.shows_value and std.mem.find(u8, try withoutOwnStyling(arena, row), "\\x1b]2;T\\x07") == null) {
+                std.debug.print("case {s}: value missing in row {f}\n", .{ case.call.id, std.json.fmt(row, .{}) });
+                return error.TestExpectedVisibleValue;
+            }
+        }
+    }
+}
+
 // The TUI words a dynamic tool's row by whether the step offered it and its
 // MCP host has it: "Running MCP" while it is there, and a plain "Completed"
 // once it has gone. Its answer to core's question is that same test, so the
