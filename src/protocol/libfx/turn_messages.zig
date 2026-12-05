@@ -569,14 +569,16 @@ pub fn unfinishedToolCallText(outcome: types.TurnPresentationOutcome, cancel_req
 }
 
 /// The diff ACP's `diff` content can carry for `path`, or null, with the
-/// reason logged, when a side is too big or isn't UTF-8.
+/// reason logged, when a side is too big or isn't UTF-8, or the diff as JSON
+/// writes it passes `acp_types.max_tool_diff_wire_bytes`.
 pub fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.ToolDiff {
     if (acp_types.toolDiffFits(diff)) return diff;
-    debug_trace.logf("acp", "tool call diff left out call_id={s} old_bytes={d} new_bytes={d} limit={d}: a side is too big or not UTF-8", .{
+    debug_trace.logf("acp", "tool call diff left out call_id={s} old_bytes={d} new_bytes={d} limit={d} wire_limit={d}: a side is too big or not UTF-8, or the diff passes the wire budget", .{
         call_id,
         if (diff.old_text) |text| text.len else 0,
         diff.new_text.len,
         acp_types.max_tool_diff_side_bytes,
+        acp_types.max_tool_diff_wire_bytes,
     });
     return null;
 }

@@ -615,15 +615,25 @@ pub const ToolDiff = struct {
 };
 
 /// The most bytes each side of a diff may hold. A bigger file's call keeps
-/// only its text, so each message stays well under the 8 MiB frame limit.
+/// only its text.
 pub const max_tool_diff_side_bytes = 1 << 20;
+
+/// The most bytes a diff may take as JSON writes it. JSON can write a
+/// control byte six times longer than it is, and fx's own reader drops a
+/// frame over 8 MiB, so a diff past this budget is left out too, and the
+/// call keeps only its text (X165).
+pub const max_tool_diff_wire_bytes = 6 << 20;
 
 /// Whether `diff` can go to the client: each side within the limit, and
 /// UTF-8, as JSON text must be.
 pub fn toolDiffFits(diff: ToolDiff) bool {
     if (diff.new_text.len > max_tool_diff_side_bytes or !std.unicode.utf8ValidateSlice(diff.new_text)) return false;
-    const old = diff.old_text orelse return true;
-    return old.len <= max_tool_diff_side_bytes and std.unicode.utf8ValidateSlice(old);
+    if (diff.old_text) |old| {
+        if (old.len > max_tool_diff_side_bytes or !std.unicode.utf8ValidateSlice(old)) return false;
+    }
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    writeDiffContent(&counter.writer, diff) catch return false;
+    return counter.fullCount() <= max_tool_diff_wire_bytes;
 }
 
 pub fn writeDiffContent(w: *std.Io.Writer, diff: ToolDiff) !void {
@@ -1315,7 +1325,7 @@ test "writeToolCallUpdateWithDiff puts the diff before the text, and null oldTex
     );
 }
 
-test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
+test "toolDiffFits takes each side up to the limit, in UTF-8 only, within the wire budget" {
     const alloc = std.testing.allocator;
     const big = try alloc.alloc(u8, max_tool_diff_side_bytes + 1);
     defer alloc.free(big);
@@ -1324,6 +1334,11 @@ test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = null, .new_text = big }));
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = big, .new_text = "x" }));
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = "\xff\xfe", .new_text = "x" }));
+    // Control bytes, which JSON writes six times longer: within each side's limit, a diff can
+    // still pass the wire budget.
+    @memset(big, 0x01);
+    try std.testing.expect(toolDiffFits(.{ .path = "/a", .old_text = null, .new_text = big[0 .. max_tool_diff_side_bytes / 2] }));
+    try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = big[0..max_tool_diff_side_bytes], .new_text = big[0..max_tool_diff_side_bytes] }));
 }
 
 test "the initialize answer names the caller's client id as c and its connection number" {
