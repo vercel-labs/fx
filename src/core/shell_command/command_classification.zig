@@ -1284,6 +1284,13 @@ test "a redirection's target name=( ) is a pattern, also after a blank, so the p
     try std.testing.expectEqual(@as(?usize, "true; a=".len), word_end("true; a=(1 2)", "true; ".len));
 }
 
+test "an array after a here-string's - keeps its comment, so the command after it is read" {
+    // bash and zsh read `<<<- a=(1 # '` as the here-string `-`, an array,
+    // and a comment that hides the `'`, so `grep` runs after the `)`.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("<<<- a=(1 # '\n); grep foo") orelse "null");
+    try std.testing.expect(opensHereDocument("<<<- a=(1 # '\n) <<EOF\nbody\nEOF"));
+}
+
 test "a comment's last \\ leaves the subshell on the next line whole" {
     // The `\` of `# x\` joins no line, so `(echo 1 # don't` opens a subshell
     // whose comment hides the `'`, and the `)` on the next line closes it.
