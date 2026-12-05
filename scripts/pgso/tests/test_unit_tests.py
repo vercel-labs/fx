@@ -352,8 +352,10 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
 
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
+        self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         lines = actions.read_text().splitlines()
+        self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),

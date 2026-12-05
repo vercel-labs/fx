@@ -12,6 +12,7 @@
     ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
     ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
@@ -381,6 +382,8 @@ class Llvm:
         self.IsAAllocaInst = f("LLVMIsAAllocaInst", P, P)
         self.GetNamedAlias = f("LLVMGetNamedGlobalAlias", P, P, C.c_char_p, C.c_size_t)
         self.AliasTarget = f("LLVMAliasGetAliasee", P, P)
+        self.IsAGlobalAlias = f("LLVMIsAGlobalAlias", P, P)
+        self.PointerAddressSpace = f("LLVMGetPointerAddressSpace", C.c_uint, P)
         self.IsAFunction = f("LLVMIsAFunction", P, P)
         self.IsAInlineAsm = f("LLVMIsAInlineAsm", P, P)
         self.IsATerminator = f("LLVMIsATerminatorInst", P, P)
@@ -2220,6 +2223,183 @@ def cold_memops(
     return summary
 
 
+def _has_alias_user(llvm: Llvm, value, depth: int = 0) -> bool:
+    use = llvm.FirstUse(value)
+    while use:
+        user = llvm.GetUser(use)
+        if llvm.IsAGlobalAlias(user):
+            return True
+        if not llvm.IsAInstruction(user) and not llvm.IsAGlobalValue(user) and (depth >= 4 or _has_alias_user(llvm, user, depth + 1)):
+            return True
+        use = llvm.NextUse(use)
+    return False
+
+
+def _string_address_used(llvm: Llvm, value) -> bool:
+    """True when `value` (or a GEP, select, PHI, or constant-expr pointer
+    derived from it) reaches an `icmp` or `ptrtoint` instruction."""
+    stack = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        current, depth = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        use = llvm.FirstUse(current)
+        while use:
+            user = llvm.GetUser(use)
+            if llvm.IsAInstruction(user):
+                opcode = llvm.InstOpcode(user)
+                if llvm.IsAICmpInst(user) or opcode == PTR_TO_INT:
+                    return True
+                if (
+                    llvm.IsAGEPInst(user)
+                    or llvm.IsASelectInst(user)
+                    or llvm.IsAPHINode(user)
+                    or opcode in CASTS
+                ):
+                    if depth >= 8:
+                        return True
+                    stack.append((user, depth + 1))
+            elif llvm.IsAConstantExpr(user):
+                if llvm.ConstOpcode(user) == PTR_TO_INT:
+                    return True
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            elif not llvm.IsAGlobalValue(user):
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            use = llvm.NextUse(use)
+    return False
+
+
+def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+    """Folds internal/private `unnamed_addr` byte-string constants that are
+    exact suffixes of longer constants into constant GEPs into the superstring.
+
+    NUL-terminated C-strings (no interior NUL, explicit `align 1`) merge only
+    into longer NUL-terminated C-strings so every trailing NUL terminator stays
+    intact and Mach-O `__TEXT,__cstring` atoms stay valid. Non-NUL explicit
+    `align 1` byte arrays may merge into longer byte arrays or into the non-NUL
+    body of a surviving C-string. Globals in non-zero address spaces, without
+    `unnamed_addr`, with address comparisons, `ptrtoint`, or `GlobalAlias`
+    users, explicit sections, omitted or >1 alignment, or `llvm.used` entries
+    are left untouched."""
+    ctx, mod = llvm.load(source)
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    listed = _listed_as_used(llvm, mod)
+
+    cstrings: list[tuple[bytes, int, str, object]] = []
+    byte_arrays: list[tuple[bytes, int, str, object]] = []
+    glob = llvm.FirstGlobal(mod)
+    while glob:
+        nxt = llvm.NextGlobal(glob)
+        if (
+            glob not in listed
+            and llvm.GetLinkage(glob) in (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
+            and llvm.IsGlobalConstant(glob)
+            and llvm.GetUnnamedAddress(glob) == GLOBAL_UNNAMED_ADDR
+            and llvm.PointerAddressSpace(llvm.TypeOf(glob)) == 0
+            and not llvm.GetSection(glob)
+            and not llvm.IsThreadLocal(glob)
+            and not llvm.GetComdat(glob)
+            and not llvm.IsExternallyInitialized(glob)
+            and llvm.GetAlignment(glob) == 1
+            and llvm.FirstUse(glob)
+            and not _string_address_used(llvm, glob)
+            and not _has_alias_user(llvm, glob)
+        ):
+            init = llvm.GetInitializer(glob)
+            if init and llvm.IsAConstantDataSequential(init):
+                ty = llvm.GlobalValueType(glob)
+                if (
+                    llvm.TypeKind(ty) == ARRAY
+                    and llvm.TypeKind(llvm.ElementType(ty)) == INTEGER
+                    and llvm.IntWidth(llvm.ElementType(ty)) == 8
+                ):
+                    n = C.c_size_t()
+                    ptr = llvm.GetAsString(init, C.byref(n))
+                    raw = C.string_at(ptr, n.value)
+                    if len(raw) >= 2:
+                        name = llvm.name(glob)
+                        if raw.endswith(b"\x00") and b"\x00" not in raw[:-1]:
+                            cstrings.append((raw, len(raw), name, glob))
+                        elif not raw.endswith(b"\x00"):
+                            byte_arrays.append((raw, len(raw), name, glob))
+        glob = nxt
+
+    def replace_suffix(sub_glob, super_glob, offset: int) -> None:
+        if offset == 0:
+            replacement = super_glob
+        else:
+            replacement = llvm.ConstGEP2(i8, super_glob, (P * 1)(llvm.ConstInt(i64, offset, 0)), 1)
+        llvm.ReplaceAllUses(sub_glob, replacement)
+        llvm.DeleteGlobal(sub_glob)
+
+    # Pool 1: NUL-terminated C-strings sorted by reversed bytes; walking
+    # backwards resolves every transitive suffix chain directly to its longest
+    # surviving superstring.
+    cstrings_sorted = sorted(
+        [(raw[::-1], length, name, g) for raw, length, name, g in cstrings],
+        key=lambda item: (item[0], item[2]),
+    )
+    surviving_cstrings: list[tuple[bytes, int, str, object]] = []
+    merged_cstrings = 0
+    saved_cstring_bytes = 0
+    super_rev: bytes | None = None
+    super_len = 0
+    super_glob = None
+    for rev, length, name, g in reversed(cstrings_sorted):
+        if super_rev is not None and super_rev.startswith(rev):
+            replace_suffix(g, super_glob, super_len - length)
+            merged_cstrings += 1
+            saved_cstring_bytes += length
+        else:
+            super_rev, super_len, super_glob = rev, length, g
+            # Strip trailing NUL so Pool 2 non-NUL arrays can match its suffix.
+            surviving_cstrings.append((rev[1:], length - 1, name, g))
+
+    # Pool 2: non-NUL align-1 byte arrays may merge into longer byte arrays or
+    # into the non-NUL body of a surviving C-string. C-strings themselves are
+    # never merged in this step (kind=1 sorts after kind=0 on exact ties so a
+    # surviving C-string wins as the superstring over an equal non-NUL array).
+    pool2 = [
+        (raw[::-1], length, 0, name, g)
+        for raw, length, name, g in byte_arrays
+    ] + [
+        (body_rev, body_len, 1, name, g)
+        for body_rev, body_len, name, g in surviving_cstrings
+        if body_len >= 2
+    ]
+    pool2.sort(key=lambda item: (item[0], item[2], item[3]))
+    merged_byte_arrays = 0
+    saved_byte_array_bytes = 0
+    super_rev = None
+    super_len = 0
+    super_glob = None
+    for rev, length, is_cstr, _name, g in reversed(pool2):
+        if not is_cstr and super_rev is not None and super_rev.startswith(rev):
+            replace_suffix(g, super_glob, super_len - length)
+            merged_byte_arrays += 1
+            saved_byte_array_bytes += length
+        else:
+            super_rev, super_len, super_glob = rev, length, g
+
+    llvm.save(mod, output)
+    return {
+        "pass": "tail-merge-strings",
+        "cstrings": len(cstrings),
+        "merged_cstrings": merged_cstrings,
+        "saved_cstring_bytes": saved_cstring_bytes,
+        "byte_arrays": len(byte_arrays),
+        "merged_byte_arrays": merged_byte_arrays,
+        "saved_byte_array_bytes": saved_byte_array_bytes,
+        "saved_bytes": saved_cstring_bytes + saved_byte_array_bytes,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -2239,6 +2419,7 @@ def main(argv: list[str] | None = None) -> int:
             "minsize-functions",
             "no-outline",
             "name-functions",
+            "tail-merge-strings",
             "cold-memops",
         ),
     )
@@ -2276,6 +2457,7 @@ def main(argv: list[str] | None = None) -> int:
                 "widen-constants": widen_constants,
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
+                "tail-merge-strings": tail_merge_strings,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:

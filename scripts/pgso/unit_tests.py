@@ -51,7 +51,7 @@ OPTIMIZE_FLAGS = (
 )
 
 # These passes must run on the unit tests and must not skip the module.
-REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "cold-memops")
+REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "tail-merge-strings", "cold-memops")
 
 # This bounds only the run of the prebuilt test binary, which takes about
 # six minutes in CI, so it stays well under CI's limit for compile and run.
