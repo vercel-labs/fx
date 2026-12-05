@@ -418,6 +418,9 @@ pub const ToolOutcome = struct {
     signal: ?u32 = null,
     /// The tool's own text about the end, such as why it failed.
     message: ?[]const u8 = null,
+    /// A shell call's notice lines, joined by newlines, as core keeps them for a person
+    /// (`shell_result_notice.visibleNotice`).
+    notice: ?[]const u8 = null,
     invalid_fields: ?usize = null,
     /// A shell check found its command ended.
     command_ended: bool = false,
@@ -466,6 +469,10 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
     if (outcome.message) |message| {
         try w.writeAll(",\"message\":");
         try writeJsonStr(message, w);
+    }
+    if (outcome.notice) |notice| {
+        try w.writeAll(",\"notice\":");
+        try writeJsonStr(notice, w);
     }
     if (outcome.invalid_fields) |count| try w.print(",\"invalidFields\":{d}", .{count});
     if (outcome.command_ended) try w.writeAll(",\"commandEnded\":true");

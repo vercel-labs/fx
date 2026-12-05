@@ -464,6 +464,7 @@
             "exitCode": { "description": "The exit code of the command or shell action.", "type": "integer" },
             "signal": { "description": "The signal that stopped the command or shell action.", "type": "integer", "minimum": 0 },
             "message": { "description": "The tool's own text about the end, such as why it failed: secrets masked and control bytes written as visible text. fx can cut it at 256 bytes.", "type": "string" },
+            "notice": { "description": "A shell call's notice lines, joined by newlines: the tool's own text, as fx keeps it for a person, without the line about startup files.", "type": "string", "minLength": 1 },
             "invalidFields": { "description": "How many fields of a shell request were invalid.", "type": "integer", "minimum": 0 },
             "commandEnded": { "description": "A shell check found its command ended. Always true when present.", "const": true },
             "fetch": {
