@@ -2151,68 +2151,57 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
-    // Ask flags win over startup and over a resumed session's preferences,
-    // and are the person's choices for the session from this run on, so they
-    // are saved below (`session_codec.RunChoices`).
-    var run_choices: session_codec.RunChoices = .{};
+    // Ask flags win over startup and over a resumed session's preferences.
+    // Each value goes to `session_codec.runChoices` with its source, and what
+    // it returns is saved below as the session's choices.
+    var run_values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
     if (options.provider_override != null) {
-        run_choices.provider = ctx.provider;
-        run_choices.model = ctx.model;
+        run_values.provider = .{ .value = ctx.provider, .source = .flag };
+    } else if (config_runtime.providerEnvOverride() != null) {
+        run_values.provider = .{ .value = ctx.provider, .source = .env };
+    }
+    if (startup.model_source == .process_override) {
+        run_values.model = .{ .value = ctx.model, .source = .env };
     }
     if (options.model_override) |model| {
         ctx.model = model;
-        run_choices.model = model;
+        run_values.model = .{ .value = model, .source = .flag };
     }
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
-        run_choices.effort = effort;
+        run_values.effort = .{ .value = effort, .source = .flag };
     }
     if (options.fast_override) |fast| {
         ctx.turn_settings.fast_mode = fast;
         if (fast) ctx.turn_settings.ultrafast_mode = false;
-        run_choices.fast_mode = fast;
+        run_values.fast_mode = .{ .value = fast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
         // Default fast mode applies to the compiled default model only; an
-        // explicit model override drops it unless --fast restores it.
+        // explicit model override drops it unless --fast restores it, so
+        // the --model flag chose it off.
         ctx.turn_settings.fast_mode = false;
-        run_choices.fast_mode = false;
+        run_values.fast_mode = .{ .value = false, .source = .flag };
     }
     if (options.ultrafast_override) |ultrafast| {
         ctx.turn_settings.ultrafast_mode = ultrafast;
         if (ultrafast) ctx.turn_settings.fast_mode = false;
-        run_choices.ultrafast_mode = ultrafast;
+        run_values.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
         // Ultrafast mode must never follow an explicit model override by default.
         ctx.turn_settings.ultrafast_mode = false;
-        run_choices.ultrafast_mode = false;
+        run_values.ultrafast_mode = .{ .value = false, .source = .flag };
     }
+    const run_choices = session_codec.runChoices(run_values);
     if (options.provider_order_override) |order| {
         ctx.turn_settings.provider_order = order;
     }
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
-    if (options.effort_override) |effort| {
-        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
-            defer alloc.free(message);
-            if (options.output_mode != .json) {
-                try ctx.writeStderr("fx ask: ");
-                try ctx.writeStderr(message);
-                try ctx.writeStderr("\n");
-            }
-            return error.UnavailableReasoningEffort;
-        }
-    }
-    if (run_choices.any()) if (ctx.v2) |v2| {
-        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer ctx.session_write_mutex.unlock(io_mod.getIo());
-        try saveRunChoices(alloc, v2, run_choices);
-    };
-
     if (options.output_mode.isTerminal()) {
         presenter = try ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -2336,6 +2325,27 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
         }
     }
+
+    // The one point where the run's model and its catalog access are final:
+    // after sign-in and Token Pass, and before the first request. The effort
+    // check reads the model's real catalog here, and the run's choices are
+    // saved only once the run goes ahead.
+    if (options.effort_override) |effort| {
+        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
+            defer alloc.free(message);
+            if (options.output_mode != .json) {
+                try ctx.writeStderr("fx ask: ");
+                try ctx.writeStderr(message);
+                try ctx.writeStderr("\n");
+            }
+            return error.UnavailableReasoningEffort;
+        }
+    }
+    if (run_choices.any()) if (ctx.v2) |v2| {
+        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.session_write_mutex.unlock(io_mod.getIo());
+        try saveRunChoices(alloc, v2, run_choices);
+    };
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     scope.restored_image_catalog = restored_image_catalog;

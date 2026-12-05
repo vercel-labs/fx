@@ -80,6 +80,128 @@ pub const RunChoices = struct {
     }
 };
 
+/// Where a run got one of its values.
+pub const ValueSource = enum {
+    /// A flag of this run, such as `--model`.
+    flag,
+    /// An environment variable, such as `FX_MODEL`.
+    env,
+    /// A settings file.
+    settings,
+    /// The launch profile that is active.
+    profile,
+    /// fx's own default.
+    default,
+};
+
+pub fn Sourced(comptime T: type) type {
+    return struct { value: T, source: ValueSource };
+}
+
+/// The values a run ran with, each with its source. A field left null is a
+/// value the run took from its session.
+pub const RunValues = struct {
+    provider: ?Sourced(model_provider.ProviderId) = null,
+    model: ?Sourced([]const u8) = null,
+    /// The model `provider` resolves to from the settings files and its own
+    /// default alone, without an environment value, a flag, or a profile;
+    /// null when it has none, as a Codex connection with no saved model.
+    durable_provider_model: ?[]const u8 = null,
+    effort: ?Sourced(types.ReasoningEffort) = null,
+    fast_mode: ?Sourced(bool) = null,
+    ultrafast_mode: ?Sourced(bool) = null,
+};
+
+/// What a run chose for its session: the values its flags set, and nothing
+/// else. An environment value, a settings file, a launch profile and fx's
+/// defaults shape the run, but are not the session's choices. A session
+/// keeps a provider only with a model of that provider: a flagged provider
+/// is kept with the flagged model, else with `durable_provider_model`, never
+/// with an environment or profile model; without one, the session keeps the
+/// provider and model it had. Borrows the models.
+pub fn runChoices(values: RunValues) RunChoices {
+    var choices: RunChoices = .{};
+    const flagged_model = flagValue([]const u8, values.model);
+    if (flagValue(model_provider.ProviderId, values.provider)) |provider| {
+        if (flagged_model orelse values.durable_provider_model) |model| {
+            choices.provider = provider;
+            choices.model = model;
+        } else {
+            debug_trace.logf("session", "run choice dropped provider={s} reason=no_model_outside_the_environment_or_a_profile", .{provider.label()});
+        }
+    }
+    if (flagged_model) |model| choices.model = model;
+    choices.effort = flagValue(types.ReasoningEffort, values.effort);
+    choices.fast_mode = flagValue(bool, values.fast_mode);
+    choices.ultrafast_mode = flagValue(bool, values.ultrafast_mode);
+    return choices;
+}
+
+fn flagValue(comptime T: type, value: ?Sourced(T)) ?T {
+    const sourced = value orelse return null;
+    return if (sourced.source == .flag) sourced.value else null;
+}
+
+test "a run keeps only its flags, and a flagged provider only with a model of its own outside the environment and the profile" {
+    const settings_model = "openai/settings-model";
+    const env_model = "openai/env-model";
+
+    // --provider with FX_MODEL: the provider's settings model, not FX_MODEL.
+    const with_env = runChoices(.{
+        .provider = .{ .value = .gateway, .source = .flag },
+        .model = .{ .value = env_model, .source = .env },
+        .durable_provider_model = settings_model,
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .gateway), with_env.provider);
+    try std.testing.expectEqualStrings(settings_model, with_env.model.?);
+
+    // --provider under a launch profile: the settings model, not the profile's.
+    const with_profile = runChoices(.{
+        .provider = .{ .value = .gateway, .source = .flag },
+        .model = .{ .value = "openai/profile-model", .source = .profile },
+        .durable_provider_model = settings_model,
+    });
+    try std.testing.expectEqualStrings(settings_model, with_profile.model.?);
+
+    // --provider with --model: both flags.
+    const both_flags = runChoices(.{
+        .provider = .{ .value = .codex, .source = .flag },
+        .model = .{ .value = "gpt-flagged", .source = .flag },
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .codex), both_flags.provider);
+    try std.testing.expectEqualStrings("gpt-flagged", both_flags.model.?);
+
+    // A flagged provider with no model of its own but FX_MODEL is not kept.
+    const no_model = runChoices(.{
+        .provider = .{ .value = .codex, .source = .flag },
+        .model = .{ .value = env_model, .source = .env },
+    });
+    try std.testing.expect(!no_model.any());
+
+    // Values from the environment, the settings, a profile or the defaults are not choices.
+    const unflagged = runChoices(.{
+        .provider = .{ .value = .codex, .source = .env },
+        .model = .{ .value = env_model, .source = .env },
+        .durable_provider_model = settings_model,
+        .effort = .{ .value = .literal("high"), .source = .profile },
+        .fast_mode = .{ .value = true, .source = .settings },
+        .ultrafast_mode = .{ .value = false, .source = .default },
+    });
+    try std.testing.expect(!unflagged.any());
+
+    const flags = runChoices(.{
+        .model = .{ .value = "openai/flagged", .source = .flag },
+        .effort = .{ .value = .literal("low"), .source = .flag },
+        .fast_mode = .{ .value = false, .source = .flag },
+        .ultrafast_mode = .{ .value = true, .source = .flag },
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), flags.provider);
+    try std.testing.expectEqualStrings("openai/flagged", flags.model.?);
+    try std.testing.expect(flags.effort.?.eql(.literal("low")));
+    try std.testing.expectEqual(@as(?bool, false), flags.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), flags.ultrafast_mode);
+}
+
 test "a run's choices replace only what it chose, and Fast and Ultrafast exclude each other" {
     var model = "saved/model".*;
     const saved: DurableSessionPreferences = .{ .model = &model, .effort = .literal("medium"), .fast_mode = false, .ultrafast_mode = true };

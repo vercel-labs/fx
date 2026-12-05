@@ -7,6 +7,7 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 /// What happens to the prompt the person just submitted.
 pub const Outcome = enum {
@@ -28,6 +29,16 @@ pub fn Runtime(comptime App: type) type {
             const persistence = &agent.session_persistence;
             const effort = persistence.process_effort_override orelse return .send;
             if (persistence.process_effort_checked) return .send;
+            // The person's latest choice wins. An effort chosen since the
+            // launch, with /effort, Ctrl+T or the settings, replaced the
+            // launch's, and was checked against the model when it was chosen,
+            // so the launch's has nothing left to check.
+            if (!agent.effort.eql(effort)) {
+                debug_trace.logf("effort", "launch effort dropped effort={s} reason=replaced_by_a_later_choice", .{effort.label()});
+                persistence.process_effort_override = null;
+                persistence.process_effort_checked = true;
+                return .send;
+            }
             // A turn that runs already, such as a resumed one, took its effort
             // when it started, so text typed into it is steering, loaded
             // catalog or not: it joins the turn at once, and the check waits
@@ -52,6 +63,7 @@ pub fn Runtime(comptime App: type) type {
             const rejection = try model_capabilities.chosenEffortRejection(app.alloc, capabilities, effort, model) orelse return .send;
             defer app.alloc.free(rejection);
             const own: types.ReasoningEffort = if (persistence.session_preferences) |preferences| preferences.effort else .auto;
+            debug_trace.logf("effort", "launch effort dropped effort={s} reason=model_does_not_list_it next={s}", .{ effort.label(), own.label() });
             persistence.process_effort_override = null;
             agent.effort = own;
             agent.worker.syncQueuedPromptEffort(own);
@@ -204,6 +216,21 @@ test "a prompt typed during a manual /compact meets the launch effort check, bec
     const loading = try runLaunchCheck(.loading, .compaction, .literal("xhigh"));
     try std.testing.expectEqual(Outcome.keep, loading.outcome);
     try std.testing.expectEqual(@as(?types.NoticeTone, .neutral), loading.notice);
+}
+
+test "an effort chosen after the launch replaces the launch effort, with nothing left to check" {
+    var app: TestApp = .{ .catalog = .ready };
+    defer app.notices.deinit(app.alloc);
+    var agent: TestAgent = .{
+        .session_persistence = .{ .process_effort_override = .literal("xhigh") },
+        .effort = .literal("low"),
+        .worker = .{ .work = .idle },
+    };
+    try std.testing.expectEqual(Outcome.send, try Runtime(TestApp).beforePrompt(&app, &agent, "test/cap-model"));
+    try std.testing.expect(agent.session_persistence.process_effort_checked);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), agent.effort);
+    try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
 }
 
 test "a refused launch effort names the effort the next prompt uses" {

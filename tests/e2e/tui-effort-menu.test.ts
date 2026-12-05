@@ -381,6 +381,24 @@ test.skipIf(!tmuxAvailable())("a launch --effort the model does not list keeps t
   await quit(current);
 }, TIMEOUT);
 
+// The person's latest choice wins: an /effort before the first prompt
+// replaces a launch --effort, so the launch's is not checked or used.
+test.skipIf(!tmuxAvailable())("an /effort before the first prompt replaces an unlisted launch --effort, and the prompt goes out with it", async () => {
+  const threeLevels = [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
+  const current = await launch({ args: "--effort xhigh", catalog: threeLevels, width: 220 });
+  const { session, gateway } = current;
+  await session.sendText("/effort low");
+  await session.waitForText("Reasoning effort set to low", 10_000);
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  expect(gateway.requests).toHaveLength(1);
+  expect(JSON.parse(gateway.requests[0]!.body).reasoning).toBe("low");
+  expect(await session.capturePane()).not.toContain("is not available for model");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("a launch --effort the model lists goes out with the first prompt", async () => {
   const current = await launch({ args: "--effort xhigh" });
   const { session, gateway } = current;
