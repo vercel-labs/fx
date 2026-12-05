@@ -715,6 +715,10 @@ function serveFakeGateway(
     completionConnectionCount() {
       return completionPorts.size;
     },
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     // `server.stop(true)` closes every connection at once, so fx sees a closed
     // connection as before, and the replies ended here go nowhere.
     stop() {

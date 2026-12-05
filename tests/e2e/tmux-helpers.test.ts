@@ -1971,7 +1971,7 @@ test("endPending leaves a settled reply alone, is safe to call twice, and a late
   }
 });
 
-test("the fake gateway's stop closes the connection of a held reply, sends it no 503, and is safe twice", async () => {
+test("the fake gateway's stop ends a held reply, closes its connection with no 503, and is safe twice", async () => {
   const arrived = Promise.withResolvers<void>();
   const gateway = startDynamicFakeGateway(() => {
     arrived.resolve();
@@ -1985,9 +1985,11 @@ test("the fake gateway's stop closes the connection of a held reply, sends it no
     );
     await arrived.promise;
     expect(gateway.requestCount()).toBe(1);
+    expect(gateway.heldReplyCount()).toBe(1);
     gateway.stop();
     gateway.stop();
     stopped = true;
+    expect(gateway.heldReplyCount()).toBe(0);
     const outcome = await call;
     expect(outcome).not.toHaveProperty("status");
     expect(outcome).toHaveProperty("error");
@@ -1997,7 +1999,7 @@ test("the fake gateway's stop closes the connection of a held reply, sends it no
   }
 });
 
-test("the custom provider fixture's close closes the connection of a held reply, sends it no 503, and is safe twice", async () => {
+test("the custom provider fixture's close ends a held reply, closes its connection with no 503, and is safe twice", async () => {
   const arrived = Promise.withResolvers<void>();
   const f = createConfiguredProviderFixture(() => {
     arrived.resolve();
@@ -2012,9 +2014,11 @@ test("the custom provider fixture's close closes the connection of a held reply,
     );
     await arrived.promise;
     expect(f.requests.length).toBe(1);
+    expect(f.heldReplyCount()).toBe(1);
     f.close();
     f.close();
     closed = true;
+    expect(f.heldReplyCount()).toBe(0);
     const outcome = await call;
     expect(outcome).not.toHaveProperty("status");
     expect(outcome).toHaveProperty("error");
