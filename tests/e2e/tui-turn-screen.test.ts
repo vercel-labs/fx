@@ -231,6 +231,35 @@ pinnedTest(
   TIMEOUT * 3,
 );
 
+// Ctrl+O's review rows for a file a write creates and for one a write
+// empties, every line removed (no fx tool deletes a file with a diff). The
+// pin is the full transcript; the small edit's rows are in the turn pin above.
+const REVIEW_DONE = "PIN_REVIEW_DONE";
+const NEW_FILE = ["# Notes", "", "- first", "- second"].join("\n") + "\n";
+
+pinnedTest(
+  "the TUI draws Ctrl+O's review rows for a new file and an emptied file the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    const gateway = startDynamicFakeGateway((body) => {
+      const { toolResults } = lastUserTurn(body);
+      if (toolResults === 0) return storyReply({ text: "I will write the notes.", calls: [{ name: "write_file", input: { path: "notes/new.md", content: NEW_FILE } }] });
+      if (toolResults === 1) return storyReply({ text: "I will empty the window file.", calls: [{ name: "write_file", input: { path: "desktop/src/window.ts", content: "" } }] });
+      return storyReply({ text: REVIEW_DONE });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 120 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Write the notes and empty the window file.");
+    await session.waitForReplyAndTurnEnd(REVIEW_DONE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expectGolden("review-full-transcript", normalizeScreen(await fullTranscript(session), root.root));
+  },
+  TIMEOUT * 2,
+);
+
 // A long reply gives the manual compaction work to do; the pin is what the
 // screen shows after the reply.
 const SEED_DONE = "PIN_SEED_DONE";
