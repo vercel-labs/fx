@@ -17,7 +17,7 @@
 # approval and once it is committed. AcpFollow: following a session on several
 # connections and catching up by log position, which hasn't landed in
 # src/acp/ yet. AcpSessionState: session state, session/status, and list
-# change hints, likewise not landed. AcpSharedSession: what the clients of
+# change hints, which fx acp follows. AcpSharedSession: what the clients of
 # one session see of each other's prompts, approvals, cancels, presence, and the
 # list of connected clients,
 # likewise not landed. AcpSubagents: child sessions in the shape of ACP's
