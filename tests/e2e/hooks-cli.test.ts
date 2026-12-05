@@ -156,7 +156,7 @@ describe("fx hook", () => {
     expect(trusted.code).toBe(0);
     expect(trusted.stdout).toContain(`Trusted this folder: ${root.workspace}`);
     expect(trusted.stdout).toContain(".fx/hooks.json");
-    expect(trusted.stdout).toContain("PreToolUse shell: echo 'no rm' >&2; exit 2");
+    expect(trusted.stdout).toContain("guard  PreToolUse shell: echo 'no rm' >&2; exit 2");
 
     const listed = await hook(root, ["hook", "list"]);
     expect(listed.stdout).toMatch(statusRow("guard", "runs"));
@@ -369,6 +369,36 @@ describe("fx hook", () => {
     expect(trusted.code).toBe(0);
     expect(JSON.parse(trusted.stdout).trusted).toEqual(["guard2"]);
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard2", "runs"));
+  });
+
+  test("trust names each hook by its id, so a renamed hook shows its new id", async () => {
+    const root = createRoot();
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    const renamed = structuredClone(GUARD_HOOKS);
+    renamed.hooks.PreToolUse[0].hooks[0].id = "guard2";
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify(renamed));
+
+    const trusted = await hook(root, ["hook", "trust"]);
+    expect(trusted.code).toBe(0);
+    expect(trusted.stdout).toContain("    guard2  PreToolUse shell: echo 'no rm' >&2; exit 2\n");
+    expect(trusted.stdout).not.toMatch(/^ {4}guard {2}/m);
+  });
+
+  test("fx's own agent cannot enable a hook the person disabled, and the person still can", async () => {
+    const root = createRoot();
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "disable", "guard"])).code).toBe(0);
+    const before = readFileSync(root.trustFile, "utf8");
+
+    const refused = await hook(root, ["hook", "enable", "guard"], { AI_AGENT: "fx" });
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("fx hook enable needs a person, so it does not run inside fx's own agent.");
+    expect(readFileSync(root.trustFile, "utf8")).toBe(before);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
+
+    const enabled = await hook(root, ["hook", "enable", "guard"]);
+    expect(enabled.code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "runs"));
   });
 
   test("disable stops the hook, and enable lets it run again", async () => {

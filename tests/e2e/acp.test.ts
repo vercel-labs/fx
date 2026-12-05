@@ -1061,7 +1061,7 @@ test("configured provider ACP loads no session whose connection changed, and say
       const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
       expect(loaded.error).toEqual({
         code: -32600,
-        message: "This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+        message: "This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
       });
       expect(fixture.requests).toHaveLength(1);
     } finally { await client.close(); }

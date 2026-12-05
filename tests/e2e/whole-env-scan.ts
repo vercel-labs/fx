@@ -13,6 +13,19 @@ const KEYWORDS = new Set([
 ]);
 const NAME = /[A-Za-z_$][\w$]*/y;
 const MAX_DEPTH = 12;
+// After these words a `/` starts a regular expression, not a division.
+const REGEX_AFTER = new Set([
+  "await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void",
+  "yield",
+]);
+// After the `)` that ends the head of these statements, a `/` starts a
+// regular expression. After any other `)` it is a division.
+const REGEX_AFTER_HEAD = new Set(["for", "if", "while"]);
+
+// `text` as a pattern that matches only itself. Names can hold `$`.
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 // The source with comments, strings, template literals, and regular
 // expressions blanked to spaces, so that brackets and names inside them are
@@ -74,7 +87,30 @@ function codeOnly(source: string): string {
     }
     return -1;
   };
+  // The word that ends before `at`, past blanks, or "" when the code there
+  // does not end with a word or ends with a property such as `x.return`.
+  const wordBefore = (at: number): string => {
+    let j = at - 1;
+    while (j >= 0 && /\s/.test(out[j]!)) j -= 1;
+    const end = j + 1;
+    while (j >= 0 && /[\w$]/.test(out[j]!)) j -= 1;
+    return out[j] === "." ? "" : out.slice(j + 1, end).join("");
+  };
+  // The last code character that is not a blank, and where it is.
   let last = "";
+  let lastAt = -1;
+  // The `(` that are still open, and the one that the last `)` closed.
+  const opens: number[] = [];
+  let closedOpen = -1;
+  // Whether a `/` at `at` starts a regular expression: at the start, after
+  // an operator or an opening bracket, after a REGEX_AFTER word, after the
+  // `=>` of an arrow function, or after the `)` of a REGEX_AFTER_HEAD head.
+  const regexMayStart = (at: number): boolean => {
+    if (last === "" || "(,=:[!&|?{};".includes(last)) return true;
+    if (last === ">") return out[lastAt - 1] === "=";
+    if (last === ")") return closedOpen >= 0 && REGEX_AFTER_HEAD.has(wordBefore(closedOpen));
+    return /[\w$]/.test(last) && REGEX_AFTER.has(wordBefore(at));
+  };
   let i = 0;
   while (i < source.length) {
     const c = source[i]!;
@@ -93,7 +129,7 @@ function codeOnly(source: string): string {
     } else if (c === "`") {
       end = templateEnd(i);
       literal = true;
-    } else if (c === "/" && (last === "" || "(,=:[!&|?{};".includes(last))) {
+    } else if (c === "/" && regexMayStart(i)) {
       end = regexEnd(i);
       literal = end >= 0;
     }
@@ -103,7 +139,12 @@ function codeOnly(source: string): string {
       i = end;
       continue;
     }
-    if (!/\s/.test(c)) last = c;
+    if (!/\s/.test(c)) {
+      last = c;
+      lastAt = i;
+    }
+    if (c === "(") opens.push(i);
+    if (c === ")") closedOpen = opens.pop() ?? -1;
     i += 1;
   }
   return out.join("");
@@ -112,7 +153,7 @@ function codeOnly(source: string): string {
 // A pattern for a call of fxChildEnv in `code`: by its own name, also as a
 // namespace member such as `helpers.fxChildEnv(`, or by a name the file
 // imports (`fxChildEnv as name`), destructures (`{ fxChildEnv: name }`), or
-// assigns (`const name = fxChildEnv;`) it as.
+// assigns (`const name = fxChildEnv;`, also with a type) it as.
 function fxChildEnvCall(code: string): RegExp {
   const aliases = new Set<string>();
   const collect = (list: string, entry: RegExp) => {
@@ -127,11 +168,10 @@ function fxChildEnvCall(code: string): RegExp {
   for (const match of code.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=/g)) {
     collect(match[1]!, /^fxChildEnv\s*:\s*([A-Za-z_$][\w$]*)$/);
   }
-  for (const match of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?fxChildEnv\s*[;\n]/g)) {
-    aliases.add(match[1]!);
-  }
-  const byAlias = [...aliases].map((name) => `|(?<![\\w$.])${name.replaceAll("$", "\\$")}\\s*\\(`).join("");
-  return new RegExp(`\\bfxChildEnv\\s*\\(${byAlias}`);
+  const assigned = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:[A-Za-z_$][\w$]*\.)?fxChildEnv\s*(?:[;\n]|$)/g;
+  for (const match of code.matchAll(assigned)) aliases.add(match[1]!);
+  const byAlias = [...aliases].map((name) => `|(?<![\\w$.])${escapeRegex(name)}\\s*\\(`).join("");
+  return new RegExp(`(?<![\\w$])fxChildEnv\\s*\\(${byAlias}`);
 }
 
 // The 1-based lines of the TmuxSession.create calls in `source` whose env
@@ -232,6 +272,14 @@ export function wholeEnvTmuxLines(source: string): number[] {
         const after = skipSpace(i + name.length);
         i += name.length - 1;
         if (KEYWORDS.has(name)) continue;
+        // Object.assign(...) holds what any of its arguments holds.
+        const assign = name === "Object" ? /^\.\s*assign\s*\(/.exec(code.slice(after, after + 32)) : null;
+        const assignCall = assign ? after + assign[0].length - 1 : -1;
+        if (assign && closer.has(assignCall)) {
+          for (const [argStart, argEnd] of items(assignCall)) if (whole(argStart, argEnd, member)) return true;
+          i = closer.get(assignCall)!;
+          continue;
+        }
         if (code[after] === "(") {
           if (callWhole(name, member)) return true;
           i = closer.get(after) ?? i;
@@ -263,50 +311,102 @@ export function wholeEnvTmuxLines(source: string): number[] {
     return false;
   }
 
+  // The declarator whose name or pattern ends at `afterName`: `equals` is the
+  // `=` of its initializer, past any type annotation, or -1 when it has none,
+  // and `end` is where the declarator ends. Without an initializer it ends at
+  // `;`, at `,` outside brackets and type arguments, at a closing bracket, or
+  // at a line break that does not go on with its type.
+  const declarator = (afterName: number): { equals: number; end: number } => {
+    let angles = 0;
+    for (let i = afterName; i < code.length; i += 1) {
+      if (closer.has(i)) {
+        i = closer.get(i)!;
+        continue;
+      }
+      const c = code[i]!;
+      if (";)]}".includes(c) || (c === "," && angles === 0)) return { equals: -1, end: i };
+      if (c === "<") angles += 1;
+      if (c === ">" && code[i - 1] !== "=" && angles > 0) angles -= 1;
+      if (c === "=" && !"=>".includes(code[i + 1]!) && !"=!<>".includes(code[i - 1]!)) {
+        return { equals: i, end: expressionEnd(i + 1) };
+      }
+      if (c === "\n" && angles === 0) {
+        const before = code.slice(afterName, i).trimEnd().at(-1) ?? "";
+        const next = skipSpace(i);
+        const goesOn = (before !== "" && ":|&".includes(before)) ||
+          (code[next] === "=" && code[next + 1] !== "=") || code[next] === "|" || code[next] === "&";
+        if (!goesOn) return { equals: -1, end: i };
+      }
+    }
+    return { equals: -1, end: code.length };
+  };
+
+  // A name that a `const`, `let`, or `var` declares: where the declaration
+  // starts, where the name or its pattern is, where its initializer starts
+  // (-1 for none), and, for a name from an object pattern, the property that
+  // it takes.
+  type Declared = { start: number; at: number; init: number; key: string | undefined };
+  let declaredNames: Map<string, Declared[]> | undefined;
+  // The declarations of `name` in the file, in source order. Every
+  // declarator counts, such as `env` in `let base = 1, env;`.
+  const declarationsOf = (name: string): Declared[] => {
+    if (declaredNames === undefined) {
+      const names = new Map<string, Declared[]>();
+      const add = (declaredName: string, entry: Declared) => {
+        const list = names.get(declaredName);
+        if (list === undefined) names.set(declaredName, [entry]);
+        else list.push(entry);
+      };
+      // `\b` and a check of the character before, not a lookbehind: in Bun a
+      // lookbehind makes this search about 15 times slower.
+      for (const keyword of code.matchAll(/\b(?:const|let|var)(?![\w$])/g)) {
+        const start = keyword.index!;
+        if (code[start - 1] === "$" || code[start - 1] === ".") continue;
+        let s = skipSpace(start + keyword[0].length);
+        while (s < code.length) {
+          const pattern = code[s] === "{" || code[s] === "[";
+          const name = pattern ? undefined : nameAt(s);
+          if (!pattern && name === undefined) break;
+          const { equals, end } = declarator(pattern ? (closer.get(s) ?? s) + 1 : s + name!.length);
+          const init = equals < 0 ? -1 : equals + 1;
+          if (name !== undefined) add(name, { start, at: s, init, key: undefined });
+          if (code[s] === "{" && closer.has(s)) {
+            for (const [a, b] of items(s)) {
+              const entry = /^([\w$]+)(?:\s*:\s*([\w$]+))?$/.exec(code.slice(a, b).trim());
+              if (entry) add(entry[2] ?? entry[1]!, { start, at: s, init, key: entry[1] });
+            }
+          }
+          if (code[end] !== ",") break;
+          s = skipSpace(end + 1);
+        }
+      }
+      for (const list of names.values()) list.sort((a, b) => a.at - b.at);
+      declaredNames = names;
+    }
+    return declaredNames.get(name) ?? [];
+  };
+
   // Follows the declaration of `name` that `at` sees, and what the code after
   // it in its block puts into it before `at`.
   function nameWhole(name: string, at: number, member: string | undefined): boolean {
-    let found: { start: number; init: number; member: string | undefined } | undefined;
-    for (const match of code.slice(0, at).matchAll(new RegExp(`\\b(?:const|let|var)\\s+(?:${name}\\b|\\{)`, "g"))) {
-      const index = match.index!;
-      const [blockStart, blockEnd] = enclosingBlock(index);
-      if (!(blockStart < at && at <= blockEnd)) continue;
-      let afterName = index + match[0].length;
-      let initMember = member;
-      if (match[0].endsWith("{")) {
-        const pattern = afterName - 1;
-        const entry = items(pattern)
-          .map(([a, b]) => code.slice(a, b).trim())
-          .find((text) => text === name || new RegExp(`^[\\w$]+\\s*:\\s*${name}$`).test(text));
-        if (entry === undefined) continue;
-        initMember = entry.includes(":") ? entry.split(":")[0]!.trim() : name;
-        afterName = (closer.get(pattern) ?? pattern) + 1;
-      }
-      // The `=` of the initializer, past any type annotation.
-      let equals = -1;
-      for (let i = afterName; i < code.length; i += 1) {
-        if (closer.has(i)) {
-          i = closer.get(i)!;
-          continue;
-        }
-        if (code[i] === ";") break;
-        if (code[i] === "=" && !"=>".includes(code[i + 1]!) && !"=!<>".includes(code[i - 1]!)) {
-          equals = i;
-          break;
-        }
-      }
-      if (equals >= 0) found = { start: index, init: equals + 1, member: initMember };
+    const quoted = escapeRegex(name);
+    let found: Declared | undefined;
+    for (const entry of declarationsOf(name)) {
+      if (entry.at >= at) break;
+      const [blockStart, blockEnd] = enclosingBlock(entry.start);
+      if (blockStart < at && at <= blockEnd) found = entry;
     }
     if (found === undefined) return false;
-    if (whole(found.init, expressionEnd(found.init), found.member)) return true;
+    if (found.init >= 0 && whole(found.init, expressionEnd(found.init), found.key ?? member)) return true;
 
     const base = found.start;
     const later = code.slice(base, Math.min(at, enclosingBlock(base)[1]));
-    for (const match of later.matchAll(new RegExp(`Object\\.assign\\s*\\(\\s*${name}\\s*,`, "g"))) {
+    for (const match of later.matchAll(new RegExp(`Object\\.assign\\s*\\(\\s*${quoted}\\s*,`, "g"))) {
       const call = base + match.index! + match[0].indexOf("(");
       for (const [start, end] of items(call).slice(1)) if (whole(start, end, member)) return true;
     }
-    for (const match of later.matchAll(new RegExp(`(?<![\\w$.])${name}\\s*=(?![=>])`, "g"))) {
+    // `=`, and the logical assignments `??=`, `||=`, and `&&=`.
+    for (const match of later.matchAll(new RegExp(`(?<![\\w$.])${quoted}\\s*(?:\\?\\?|\\|\\||&&)?=(?![=>])`, "g"))) {
       if (/\b(?:const|let|var)\s+$/.test(later.slice(0, match.index))) continue;
       const init = base + match.index! + match[0].length;
       if (whole(init, expressionEnd(init), member)) return true;
@@ -320,7 +420,7 @@ export function wholeEnvTmuxLines(source: string): number[] {
       if (headerEnd === undefined || entriesEnd === undefined) continue;
       const bodyStart = skipSpace(headerEnd + 1);
       const bodyEnd = code[bodyStart] === "{" ? closer.get(bodyStart) ?? code.length : expressionEnd(bodyStart);
-      const copies = new RegExp(`(?<![\\w$.])${name}\\s*\\[\\s*${match[1]}\\s*\\]\\s*=(?!=)`);
+      const copies = new RegExp(`(?<![\\w$.])${quoted}\\s*\\[\\s*${escapeRegex(match[1]!)}\\s*\\]\\s*=(?!=)`);
       if (copies.test(code.slice(bodyStart, bodyEnd + 1)) && whole(entriesCall + 1, entriesEnd, undefined)) return true;
     }
     return false;
@@ -329,8 +429,9 @@ export function wholeEnvTmuxLines(source: string): number[] {
   // Whether a function of this file named `name` returns the whole
   // environment, or an object whose property `member` is one.
   function callWhole(name: string, member: string | undefined): boolean {
+    const quoted = escapeRegex(name);
     const definition = new RegExp(
-      `\\bfunction\\s*${name}\\s*(?:<[^>]*>)?\\s*\\(|\\b(?:const|let|var)\\s+${name}\\s*(?::[^=]+)?=\\s*(?:async\\s*)?(?:\\(|[A-Za-z_$][\\w$]*\\s*=>)`,
+      `\\bfunction\\s*${quoted}(?![\\w$])\\s*(?:<[^>]*>)?\\s*\\(|\\b(?:const|let|var)\\s+${quoted}(?![\\w$])\\s*(?::[^=]+)?=\\s*(?:async\\s*)?(?:\\(|[A-Za-z_$][\\w$]*\\s*=>)`,
       "g",
     );
     for (const match of code.matchAll(definition)) {

@@ -325,7 +325,7 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
             \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
             \\       {s} add [--global | --project] [--no-login] slack
-            \\  --global    write ~/.fx/mcp.json, the default
+            \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
             \\  --project   write ./.mcp.json
             \\  --no-login  don't sign in to an HTTP server that needs a login
             \\
@@ -1749,6 +1749,14 @@ test "status words: an idle server says a saved login only when it holds one, he
     try testing.expectEqualStrings("needs $TOKEN", try statusText(a, s));
     s.state = .waiting_for_approval;
     try testing.expectEqualStrings("waiting for approval", try statusText(a, s));
+}
+
+test "fx mcp add help names the profile folder that FX_HOME can move" {
+    const alloc = std.testing.allocator;
+    var out: Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeUsage(&out.writer, .cli, .add);
+    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
 }
 
 test "every verb that uses ~/.fx needs an absolute home" {

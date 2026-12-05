@@ -6802,7 +6802,7 @@ test "hook trust, untrust, and state render text and JSON" {
     const one_text = try one.render(alloc, .text);
     defer alloc.free(one_text);
     try std.testing.expectEqualStrings(
-        "Trusted this folder: /work/app\n  .fx/hooks.json\n    PreToolUse shell: ./check.sh\nTrusted the servers in .mcp.json.\nSaved to /home/visitor/.fx/hooks-trust.json.\n",
+        "Trusted this folder: /work/app\n  .fx/hooks.json\n    lint  PreToolUse shell: ./check.sh\nTrusted the servers in .mcp.json.\nSaved to /home/visitor/.fx/hooks-trust.json.\n",
         one_text,
     );
     const one_json = try one.render(alloc, .json);

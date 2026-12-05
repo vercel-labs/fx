@@ -9,6 +9,7 @@ const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 /// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
@@ -51,7 +52,7 @@ pub fn run(
             else => return .{ .spawn_failed = try alloc.dupe(u8, "fx could not read its environment") },
         };
     defer env.deinit();
-    try env.put("AI_AGENT", "fx");
+    try child_env.apply(&env);
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
     var child = std.process.spawn(io, .{

@@ -118,6 +118,13 @@ fn escapedAt(input: []const u8, i: usize) bool {
     return backslashes % 2 == 1;
 }
 
+/// Whether the byte at `i` ends a word: a blank, a newline, or an operator
+/// (`word_delimiters`) that no `\` quotes. A quoted one is a byte of the
+/// word, as the space of `x\ #y` and the `;` of `x\;(#qN)`.
+pub fn delimitsWordAt(input: []const u8, i: usize) bool {
+    return std.mem.findScalar(u8, word_delimiters, input[i]) != null and !escapedAt(input, i);
+}
+
 /// Whether the byte before `i` is a ksh pattern's operator that no `\`
 /// quotes, so a `(` at `i` opens a pattern even when only blanks or nothing
 /// come before its `)`, as bash with extglob reads `@( )` and `*()`. bash
@@ -128,10 +135,11 @@ pub fn followsPatternOperator(input: []const u8, i: usize) bool {
 
 /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
 /// a ksh pattern does, and is no function's empty `()`. The words before
-/// the `(` end at `before`, and `after` is the byte after it.
+/// the `(` end at `before`, and `after` is the byte after it. A blank or an
+/// operator that a `\` quotes is the word's last byte, as in `x\ (#qN)`.
 pub fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
     if (before == 0) return false;
-    if (std.mem.findScalar(u8, word_delimiters, command[before - 1]) != null) return false;
+    if (delimitsWordAt(command, before - 1)) return false;
     return patternAfterWord(command, before, after);
 }
 
@@ -772,6 +780,26 @@ test "a ( right after a word opens a pattern, but an array's or a function's emp
     }) |case| {
         const open = std.mem.findScalarLast(u8, case.command, '(').?;
         std.testing.expectEqual(case.pattern, opensPatternAfterWordAt(case.command, open)) catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
+            return err;
+        };
+    }
+}
+
+test "the look-back finds no word before a ( after a blank or an operator that no \\ quotes" {
+    for ([_]struct { command: []const u8, follows: bool }{
+        .{ .command = "(cd x)", .follows = false },
+        .{ .command = "echo x;(cd x)", .follows = false },
+        .{ .command = "echo x (cd x)", .follows = false },
+        // A blank or an operator that a `\` quotes is the word's last byte,
+        // so zsh reads `(#qN)` as its glob qualifier. After `\\` the blank
+        // ends the word again.
+        .{ .command = "echo x\\ (#qN)", .follows = true },
+        .{ .command = "echo x\\;(#qN)", .follows = true },
+        .{ .command = "echo x\\\\ (cd x)", .follows = false },
+    }) |case| {
+        const open = std.mem.findScalarLast(u8, case.command, '(').?;
+        std.testing.expectEqual(case.follows, qualifiesWordAt(case.command, endBeforeContinuations(case.command, open), open + 1)) catch |err| {
             std.debug.print("command: {s}\n", .{case.command});
             return err;
         };

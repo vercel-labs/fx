@@ -128,6 +128,18 @@ async function fxModStderrClosed(f: Fixture, args: string[]): Promise<{ code: nu
   return { code, output };
 }
 
+/** Runs fx with stdout closed, as `1>&-` does in a shell: its result lines cannot be written, and the command must still run. */
+async function fxModStdoutClosed(f: Fixture, args: string[]): Promise<{ code: number; stderr: string }> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `exec "$0" "$@" 1>&-`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
+  const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+  return { code, stderr };
+}
+
 function fxAsk(f: Fixture, args: string[]) {
   return runFx(["ask", "--json", "--no-save", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
 }
@@ -395,6 +407,33 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       expect(result.exited).toBe(true);
       expect(result.code).toBe(129);
       expect((await listJson(f)).mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // Neither mod asks before it updates, so the hang-up is found only by the result line that the batch writes after each mod.
+  test.each([
+    ["with --yes, when alpha and beta change only their version", ["mod", "update", "--yes"], true],
+    ["without --yes, when alpha and beta change only their version", ["mod", "update"], true],
+    ["with --yes, when alpha is up to date and beta changes only its version", ["mod", "update", "--yes"], false],
+    ["without --yes, when alpha is up to date and beta changes only its version", ["mod", "update"], false],
+  ])("a batch fx mod update %s stops before beta on one hung-up terminal and exits 129", async (_which, args, alphaChanges) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { name: "beta", version: "1.0.0", description: "Beta" });
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+      if (alphaChanges) writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ name: "beta", version: "2.0.0", description: "Beta" }));
+
+      const result = await runFxAfterHangUp(f, `batch-${alphaChanges ? "alpha-changes" : "alpha-current"}-${args.length}`, args, null, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      const mods = (await listJson(f)).mods;
+      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: alphaChanges ? "1.1.0" : "1.0.0" });
+      expect(mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
     } finally {
       f.close();
     }
@@ -695,6 +734,64 @@ describe("fx mod --yes with a closed stderr", () => {
       f.close();
     }
   }, 60000);
+
+  test("a batch fx mod update --yes with a closed stderr updates the mods after a preview past 512 bytes and reports the mod that failed", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const alpha = makeModFolder(f, "alpha", { ...glmManifest("https://a.example/v1", null, "1.0.0"), name: "alpha" });
+      const beta = makeModFolder(f, "beta", { name: "beta", version: "1.0.0", description: "Beta" });
+      const gamma = makeModFolder(f, "gamma", { name: "gamma", version: "1.0.0", description: "Gamma" });
+      for (const folder of [alpha, beta, gamma]) expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      // alpha's sign-in URL changes and it gets 8 more skills, so it asks first with a preview of about 540 bytes: past the
+      // 512-byte stderr buffer, with the preview text and the changes line still in it. beta's source folder is gone, so beta fails.
+      writeFile(alpha, "mod.json", JSON.stringify({ ...glmManifest("https://evil.example/v1", null, "2.0.0"), name: "alpha" }));
+      for (const [rel, body] of Object.entries(manySkills(8))) writeFile(alpha, rel, body);
+      rmSync(beta, { recursive: true, force: true });
+      writeFile(gamma, "mod.json", JSON.stringify({ name: "gamma", version: "1.1.0", description: "Gamma" }));
+      await expectPreviewSize(f, ["update", "alpha"], "large");
+
+      const updated = await fxModStderrClosed(f, ["update", "--yes"]);
+      expect(updated.code, updated.output).toBe(1);
+      expect(updated.output).toContain("alpha: updated from folder");
+      expect(updated.output).toContain("gamma: updated from folder");
+      const mods = (await listJson(f)).mods;
+      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: "2.0.0" });
+      expect(mods.find((m) => m.name === "gamma")).toMatchObject({ version: "1.1.0" });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+});
+
+describe("fx mod with a closed stdout", () => {
+  test("a batch fx mod update --yes over 32 mods updates every mod with stdout closed, and no file receives its result text", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      // Each result line is about 60 bytes, so the 32 lines pass the 1 KiB stdout buffer.
+      const names = Array.from({ length: 32 }, (_, i) => `mod-${String(i).padStart(2, "0")}-${"x".repeat(30)}`);
+      for (const name of names) {
+        const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Plain" });
+        expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+        writeFile(folder, "mod.json", JSON.stringify({ name, version: "1.1.0", description: "Plain" }));
+      }
+
+      const updated = await fxModStdoutClosed(f, ["update", "--yes"]);
+      expect(updated.stderr).toBe("");
+      expect(updated.code).toBe(0);
+      const mods = (await listJson(f)).mods;
+      expect(mods).toHaveLength(32);
+      for (const mod of mods) expect(mod).toMatchObject({ version: "1.1.0" });
+
+      for (const root of [f.home, f.workspace]) {
+        for (const file of collectFiles(root)) {
+          expect(readFileSync(file, "utf8"), file).not.toContain("updated from folder");
+        }
+      }
+    } finally {
+      f.close();
+    }
+  }, 180_000);
 });
 
 describe("fx mod list, show, ls and rm", () => {
@@ -2642,6 +2739,31 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider vercel, Down, Space, Enter switches to the vercel connection and does not open the Vercel methods", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      addSettingsConnection(f, "vercel");
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider vercel");
+      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.sendKeys("Down");
+      await session.sendKeys("Space");
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("vercel");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/status after a switch from the gateway to an auth-free connection names the configured provider, not AI_GATEWAY_API_KEY", async () => {
     const f = connectionsFixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;
@@ -2769,6 +2891,7 @@ describe("mod connections in fx models and fx provider", () => {
       expect(pane).not.toContain("session was saved");
       expect(pane).not.toContain("temporarily unavailable");
       expect(pane).toContain("The current provider is unchanged.");
+      expect(pane).toContain("changed in ~/.fx/settings.json or its mod");
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
     } finally {
       if (session) await session.kill();

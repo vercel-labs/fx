@@ -197,6 +197,23 @@ class UnitTestShardTests(unittest.TestCase):
             path.write_text('test "abc\nconst x = 1;\ntest "real" {}\ntest "a\\\ntest "b" {}\n', encoding="utf-8")
             self.assertEqual(["real", "b"], shards._named_tests(path))
 
+    def test_a_named_test_counts_only_at_a_line_start(self) -> None:
+        # The reader jumps from line feed to line feed, so the first line,
+        # a test right after another on the next line, and a name on the line
+        # after `test` each need their own case.
+        cases = {
+            'test "a" {}\n': ["a"],
+            '  test b {}\n\ttest "c" {}\n': ["b", "c"],
+            'test "a"\ntest "b"\n': ["a", "b"],
+            'test\n"c" {}\n': ["c"],
+            'test\ntest "y"': ["test"],
+            '// test "no"\nx; test "no" {}\nattest "no"\ntesting "no"\ntest {}\n': [],
+            "": [],
+        }
+        for text, names in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(names, shards._named_tests_in(text))
+
     def test_finding_named_tests_is_linear_on_blank_lines(self) -> None:
         # An indent pattern that may cross lines scans every blank line after
         # each line start, which is quadratic: seconds at this size.
@@ -548,6 +565,81 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertNotIn("\udcff", stderr.getvalue())
         self.assertIn("imports src/missing\\xff.zig, which is gone", stderr.getvalue())
+
+    def test_each_character_python_takes_as_a_line_break_and_zig_does_not_is_refused_on_its_line(self) -> None:
+        # The deep review of #4221: with one of these in a comment or string,
+        # the scripts that read src/ line by line count lines unlike Zig.
+        names = {
+            "\u0085": "a next line character (U+0085)",
+            "\u2028": "a line separator (U+2028)",
+            "\u2029": "a paragraph separator (U+2029)",
+            "\r": "a carriage return that no line feed follows",
+        }
+        for odd, name in names.items():
+            with self.subTest(odd=repr(odd)), tempfile.TemporaryDirectory() as tmp:
+                src = pathlib.Path(tmp)
+                (src / "core").mkdir()
+                (src / "core" / "a.zig").write_bytes(f'const a = 1;\n// a note{odd}here\ntest "x" {{}}\nconst s = "\u00e9{odd}";\n'.encode())
+                (src / "b.zig").write_bytes('// caf\u00e9\r\ntest "y" {}\r\n'.encode())
+                found: list[str] = []
+                names_found = shards.test_names(src, found)
+                self.assertEqual({"core/a": ["x"], "b": ["y"]}, names_found)
+                tail = "which Python takes as a line break and Zig does not, so the checks that read src/ line by line would misnumber the lines after it; remove it"
+                self.assertEqual([f"src/core/a.zig:2: holds {name}, {tail}", f"src/core/a.zig:4: holds {name}, {tail}"], found)
+
+    def test_a_carriage_return_between_tokens_is_refused_where_zig_reads_white_space(self) -> None:
+        # The test review of #4337: Zig reads a lone carriage return between
+        # tokens as white space, so this file holds a test that a reader of
+        # lines starts in the middle of its line.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_bytes(b'const a = 1;\rtest "x" {}\n')
+            found: list[str] = []
+            shards.test_names(src, found)
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].startswith("src/a.zig:1: holds a carriage return that no line feed follows, "), found[0])
+
+    def test_many_places_in_one_file_are_named_in_one_pass(self) -> None:
+        # The test review of #4337: each line was counted from the start of
+        # the file, so 160,000 places in one file took 31 s.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_bytes(("// a\u2028b\n" * 100_000).encode())
+            found: list[str] = []
+            start = time.perf_counter()
+            shards.test_names(src, found)
+            elapsed = time.perf_counter() - start
+        self.assertEqual(100_000, len(found))
+        self.assertTrue(found[-1].startswith("src/a.zig:100000: holds a line separator (U+2028), "), found[-1])
+        self.assertLess(elapsed, 5.0, f"took {elapsed:.2f} s")
+
+    def test_zig_itself_refuses_the_other_characters_python_takes_as_a_line_break(self) -> None:
+        # So `check` leaves them to Zig: a vertical tab, a form feed, and
+        # \x1c to \x1e anywhere, and a carriage return in a comment or a
+        # string, fail the build.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / "a.zig"
+            for odd in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"):
+                for text in (f"// a{odd}b\nconst x = 1;\n", f'const s = "a{odd}b";\n', f"const s =\n    \\\\a{odd}b\n;\n"):
+                    with self.subTest(odd=repr(odd), text=text):
+                        source.write_bytes(text.encode())
+                        self.assertNotEqual(0, subprocess.run(["zig", "ast-check", str(source)], capture_output=True).returncode)
+            for odd in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+                with self.subTest(odd=repr(odd), between_tokens=True):
+                    source.write_bytes(f"const x ={odd}1;\n".encode())
+                    self.assertNotEqual(0, subprocess.run(["zig", "ast-check", str(source)], capture_output=True).returncode)
+
+    def test_check_fails_on_a_byte_python_takes_as_a_line_break(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_text('// one\u2028line\ntest "x" {}\n', encoding="utf-8")
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"a": 1}), encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "1"])
+        self.assertEqual(1, status, stderr.getvalue())
+        self.assertIn("src/a.zig:1: holds a line separator (U+2028), which Python takes as a line break and Zig does not", stderr.getvalue())
 
     def test_a_usage_error_prints_its_arguments_safely(self) -> None:
         stderr = io.StringIO()

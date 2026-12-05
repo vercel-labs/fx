@@ -127,6 +127,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
             "An agent reaches no screen through the files it imports:",
         ),
     ),
+    "child-env": (
+        FrontDoor("src/core/child_env", "child_env.zig", "Only src/core/child_env/child_env.zig may be imported from outside the child_env module:"),
+        OwnImports("src/core/child_env", "The child_env module may import only std and its own files:"),
+    ),
     "compactor": (
         FrontDoor("src/core/compactor", "compactor.zig", "Only src/core/compactor/compactor.zig may be imported from outside the compactor:"),
         OwnImports(
