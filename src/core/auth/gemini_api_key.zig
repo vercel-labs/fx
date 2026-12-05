@@ -1,11 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const io_mod = @import("shared").io;
 const native_keychain = @import("../hosts/native_keychain.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 

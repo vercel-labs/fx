@@ -36,7 +36,7 @@ const NO_SAVE_TOOLS = [
   "vision",
 ];
 const REPLACED_TOOLS = ["capability_search", "mcp_select_tool", "skill", "install_skill"];
-// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
+// How a toolbox change note opens (src/libfx/tools/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 type Root = { root: string; home: string; workspace: string; wireLogPath: string };

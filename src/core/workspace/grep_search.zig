@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const glob_pattern = @import("glob_pattern.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const pathing = @import("pathing.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const tool_files = @import("tool_files.zig");
 
 const Allocator = std.mem.Allocator;

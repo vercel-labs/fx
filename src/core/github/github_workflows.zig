@@ -1,6 +1,6 @@
 const std = @import("std");
 const git_context = @import("git_context.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 const ConversationLanguage = types.ConversationLanguage;

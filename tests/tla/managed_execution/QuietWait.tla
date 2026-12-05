@@ -1,7 +1,7 @@
 ------------------------------ MODULE QuietWait ------------------------------
 (***************************************************************************)
 (* A wait on a running shell command and the quiet notice                  *)
-(* (src/core/execution/quiet_notice.zig, driven by Runtime.run and         *)
+(* (src/core/shared/quiet_notice.zig, driven by Runtime.run and         *)
 (* Runtime.waitOrYield in src/core/execution/managed_execution.zig, and    *)
 (* written by formatSnapshotRaw in src/tools/shell/shell.zig).             *)
 (*                                                                         *)

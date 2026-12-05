@@ -1,5 +1,5 @@
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const render_engine = @import("../render_engine.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const footer_paint_plan = @import("paint_plan.zig");

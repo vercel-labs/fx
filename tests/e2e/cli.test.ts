@@ -5097,7 +5097,7 @@ describe("cli: sessions", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-sizes-"));
       try {
         // 40 sessions is past sessions_before_helper_threads in
-        // src/core/session/session_catalog_cache.zig, so it takes the helper threads.
+        // src/libfx/session/session_catalog_cache.zig, so it takes the helper threads.
         for (const sessions of [8, 40]) {
           const home = join(root, `home-${sessions}`);
           const workspace = join(root, `workspace-${sessions}`);

@@ -6,7 +6,7 @@
 \*
 \* A row has two parts that come from two threads. Its label, working or not,
 \* comes from the subagent's worker, whose flag clears when its turn ends
-\* (`finishProcessing`, src/core/agent/worker_runtime.zig). Its place comes
+\* (`finishProcessing`, src/libfx/agent/worker_runtime.zig). Its place comes
 \* from the history, where the reply is saved only when the main loop applies
 \* the turn's finish event (src/core/app/app_worker_runtime.zig, `finish_prompt`),
 \* which the assistant pacer can hold longer while the reply is shown. Working

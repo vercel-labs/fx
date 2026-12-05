@@ -5,10 +5,10 @@
 
 const std = @import("std");
 const configured_provider = @import("../config/configured_provider.zig");
-const io_mod = @import("../shared/io.zig");
-const bounded_process = @import("../shared/bounded_process.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const bounded_process = @import("shared").bounded_process;
+const debug_trace = @import("shared").debug_trace;
+const text_utils = @import("shared").text_utils;
 
 pub const manifest = @import("manifest.zig");
 pub const mcp_config = @import("mcp_config.zig");

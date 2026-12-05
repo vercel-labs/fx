@@ -2,7 +2,7 @@
 //! every fx process shares. The keychain is off, so nothing reaches the
 //! developer's own login.
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

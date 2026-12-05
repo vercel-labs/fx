@@ -1,7 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const acp_server = @import("acp/server.zig");
-const transport = @import("acp/transport.zig");
+const frame_reader = @import("protocol/libfx/reader.zig");
 const frame_writer = @import("protocol/libfx/writer.zig");
 const libfx = @import("libfx/lib.zig");
 const gateway_provider = libfx.gateway_provider;
@@ -27,8 +27,8 @@ const configured_provider = libfx.configured_provider;
 const provider_catalog = libfx.provider_catalog;
 const model_provider = libfx.model_provider;
 const oauth_transport = libfx.oauth_transport;
-const builtin_gateway = libfx.builtin_gateway;
-const builtin_modes = libfx.builtin_modes;
+const builtin_gateway = @import("builtins/gateway.zig");
+const builtin_modes = @import("builtins/modes.zig");
 
 const c = @import("node_api");
 
@@ -795,7 +795,7 @@ const Runtime = struct {
                 .workspace_root_override = self.workspace_root,
                 .host_attachments = self.attachments.store(),
             },
-            transport.Reader.initCallback(self, Runtime.readInput),
+            frame_reader.Reader.initCallback(self, Runtime.readInput),
             frame_writer.Writer.initCallback(self, Runtime.writeOutput),
         ) catch {
             self.exit_code.store(1, .seq_cst);
@@ -1129,7 +1129,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         };
         errdefer context.deinit(alloc);
         // Saved sessions record the provider together with its binding.
-        runtime.provider = provider.?.bind(context.registry) catch return error.InvalidConfiguredProvider;
+        runtime.provider = model_provider.bind(provider.?, context.registry) catch return error.InvalidConfiguredProvider;
         runtime.custom_context = context;
     }
     errdefer if (runtime.custom_context) |*context| context.deinit(alloc);

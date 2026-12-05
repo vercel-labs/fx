@@ -1,16 +1,16 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
-const entity_spans = @import("../shared/entity_spans.zig");
-const types = @import("../shared/types.zig");
+const entity_spans = @import("shared").entity_spans;
+const types = @import("shared").types;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const compaction_activity = @import("../output/compaction_activity.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
@@ -1416,7 +1416,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             app: *App,
             images: []types.ImageAttachment,
         ) !image_attachments.CaptureAdmissionResult {
-            return image_attachments.captureImageAttachmentsForAdmission(App, app, images);
+            return image_attachments.captureImageAttachmentsForAdmission(App, app, agents.screenAgentOf(app), images);
         }
 
         fn stagePendingImages(

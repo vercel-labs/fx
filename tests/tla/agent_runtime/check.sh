@@ -1,10 +1,10 @@
 #!/bin/sh
 # Model-check the empty-reply nudge, the malformed tool call feedback, the
 # recovery after a reply cut off at its output limit, and the response language
-# guard in the agent step loop (src/core/agent/runtime/orchestrator.zig and
+# guard in the agent step loop (src/libfx/agent/runtime/orchestrator.zig and
 # response_language.zig) with TLC and require each config's expected verdict.
 #
-# EmptyReply.tla is the empty-reply nudge (src/core/agent/runtime/orchestrator.zig).
+# EmptyReply.tla is the empty-reply nudge (src/libfx/agent/runtime/orchestrator.zig).
 # empty-reply.cfg and empty-reply-deep.cfg are the design and must pass.
 # empty-reply-today.cfg is fx before it, which ended an empty reply that
 # stopped for `other` with "Done." (EverySeparateEmptyNudged). Each
@@ -19,7 +19,7 @@
 #   summarize-first   "Summarize what you just did." sent instead           EverySeparateEmptyNudged
 #
 # ResponseLanguage.tla is the response language guard
-# (src/core/agent/runtime/response_language.zig). response-language.cfg is the
+# (src/libfx/agent/runtime/response_language.zig). response-language.cfg is the
 # design and must pass. response-language-today.cfg is fx before the fix of
 # #809, which rejected the reply to a non-English request that quoted English
 # (RequestedLanguageAccepted). response-language-first-cut.cfg is the first fix

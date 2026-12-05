@@ -29,7 +29,7 @@ const leftOut = [
   "core.subagent.managed_owner.Owner.interruptApprovalWaits",
   // The toolbox tool is one of fx's own tools, so libfx lists no toolbox
   // menu and none of the skills it would hold (toolboxMenu in
-  // src/core/agent/runtime/orchestrator.zig).
+  // src/libfx/agent/runtime/orchestrator.zig).
   "core.skills.skill_runtime.writeDescriptionsShortened",
   "core.skills.skill_runtime.discoveryWarningMarker",
   "core.skills.skill_runtime.skillListBudget",

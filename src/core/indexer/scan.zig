@@ -13,8 +13,8 @@
 
 const std = @import("std");
 
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const git_config = @import("git_config.zig");
 const git_index = @import("git_index.zig");
 const ignore = @import("ignore.zig");

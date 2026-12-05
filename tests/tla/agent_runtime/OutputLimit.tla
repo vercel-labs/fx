@@ -1,8 +1,8 @@
 ---------------------------- MODULE OutputLimit ----------------------------
 (***************************************************************************)
 (* What one fx turn does after a model reply cut off at its output limit,  *)
-(* in src/core/agent/runtime/orchestrator.zig, with the decision in        *)
-(* src/core/agent/runtime/output_limit.zig.                                *)
+(* in src/libfx/agent/runtime/orchestrator.zig, with the decision in        *)
+(* src/libfx/agent/runtime/output_limit.zig.                                *)
 (*                                                                         *)
 (* A provider stops a reply at the output limit, mid-call or after it. fx  *)
 (* used to drop every call in such a reply and end the turn as failed, so  *)

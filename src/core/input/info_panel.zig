@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const output_contracts = @import("../output/output_contracts.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 pub const Row = output_contracts.PanelRow;
 

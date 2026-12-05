@@ -286,6 +286,15 @@ pub fn openJournal(
             .message = "Invalid journal params",
         } },
     } else false;
+    // A host that runs the inputs a turn ends with unplaced, as the durable layer does, gets them
+    // withdrawn at the turn's end to run next. Otherwise the turn keeps them for its next turn.
+    const host_runs_withdrawn = if (params.object.get("hostRunsWithdrawnInputs")) |value| switch (value) {
+        .bool => |runs| runs,
+        else => return .{ .failed = .{
+            .code = ErrorCode.invalid_params,
+            .message = "Invalid journal params",
+        } },
+    } else false;
     // A host with an image store stores each prompt image before it sends
     // it, so the journal names stored images instead of holding their bytes.
     const image_store = if (params.object.get("imageStore")) |value| switch (value) {
@@ -309,6 +318,7 @@ pub fn openJournal(
         events orelse "[]",
         snapshot_bytes,
         inputs_durable,
+        host_runs_withdrawn,
         &images,
         image_store,
         window,

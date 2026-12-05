@@ -3,7 +3,7 @@
 //! modules, and `src/protocol/libfx/` imports only `src/libfx/lib.zig` and
 //! `src/protocol/` (`scripts/check-protocol-boundary.sh`).
 const std = @import("std");
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const CommandOutputText = @import("../protocol/libfx/command_output_text.zig").CommandOutputText;
 
 test "command output text is valid UTF-8 and matches the whole output however it is split" {

@@ -1,35 +1,35 @@
 const std = @import("std");
-const toolbox = @import("../../core/tooling/tooling.zig").toolbox;
-const observation = @import("../../core/agent/runtime/observation.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
+const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
+const testing_allocator = @import("shared").testing_allocator;
 const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
-const agent_stream_provider = @import("../../core/agent/stream_provider.zig");
+const agent_stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const oauth_transport = @import("../../core/auth/oauth_transport.zig");
-const host_mod = @import("../../core/hosts/host.zig");
+const host_mod = @import("../../libfx/lib.zig").host;
 const command_contract = @import("../../core/execution/command_contract.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const tool_contracts = @import("../../core/agent/runtime/tool_contracts.zig");
-const result_commit = @import("../../core/tooling/tooling.zig").result_commit;
-const vision_executor = @import("../../core/agent/runtime/vision_executor.zig");
-const image_provider = @import("../../core/agent/runtime/image_provider.zig");
-const token_pass = @import("../../core/gateway/token_pass.zig");
+const io_mod = @import("shared").io;
+const tool_contracts = @import("../../libfx/agent/agent.zig").runtime_tool_contracts;
+const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
+const vision_executor = @import("../../libfx/agent/agent.zig").runtime_vision_executor;
+const image_provider = @import("../../libfx/agent/agent.zig").runtime_image_provider;
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const change_tracker = @import("../../core/workspace/change_tracker.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../../libfx/hooks/hooks.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const model_context_encoding = @import("shared").model_context_encoding;
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
@@ -40,47 +40,47 @@ const sandbox_policy = @import("../../core/runner/runner.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const execution_router = @import("../../core/execution/router.zig");
 const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
-const subagent_model_contract = @import("../../core/subagent/model_contract.zig");
-const subagent_refusal = @import("../../core/subagent/refusal.zig");
-const subagent_tool_host = @import("../../core/subagent/tool_host.zig");
-const subagent_tool_provider = @import("../../core/subagent/tool_provider.zig");
-const session_runtime = @import("../../core/session/session.zig");
+const subagent_model_contract = @import("../../libfx/subagent/subagent.zig").model_contract;
+const subagent_refusal = @import("../../libfx/subagent/subagent.zig").refusal;
+const subagent_tool_host = @import("../subagent/tool_host.zig");
+const subagent_tool_provider = @import("../../libfx/subagent/subagent.zig").tool_provider;
+const session_runtime = @import("../../libfx/session/session.zig");
 const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const command_replay_store = @import("../../core/session/command_replay_store.zig");
-const session_store = @import("../../core/session/session_store.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
+const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
+const session_store = @import("../../libfx/session/session.zig").session_store;
+const text_utils = @import("shared").text_utils;
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const mcp_access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 const tool_admission = @import("tool_admission.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const command_result_mapping = @import("../../core/tooling/tooling.zig").command_result_mapping;
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_specs = @import("../../core/tooling/tooling.zig").tool_specs;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
-const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const command_result_mapping = @import("../../libfx/tools/tools.zig").command_result_mapping;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_specs = @import("../../libfx/tools/tools.zig").tool_specs;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const compactor = @import("../../libfx/compactor/compactor.zig");
 const file_mutation_execution = @import("file_mutation_execution.zig");
-const tool_mcp_registry = @import("../../core/tooling/tooling.zig").tool_mcp_registry;
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
-const mcp_call_capability = @import("../../core/tooling/tooling.zig").mcp_call_capability;
-const model_tool_schema = @import("../../core/tooling/tooling.zig").model_tool_schema;
+const tool_mcp_registry = @import("../../libfx/tools/tools.zig").tool_mcp_registry;
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
+const mcp_call_capability = @import("../../libfx/tools/tools.zig").mcp_call_capability;
+const model_tool_schema = @import("../../libfx/tools/tools.zig").model_tool_schema;
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const capability_retrieval = @import("../../core/tooling/tooling.zig").capability_retrieval;
-const sort_utils = @import("../../core/shared/sort_utils.zig");
-const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
+const capability_retrieval = @import("../../libfx/tools/tools.zig").capability_retrieval;
+const sort_utils = @import("shared").sort_utils;
+const lexical_relevance = @import("shared").lexical_relevance;
 const mcp_tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
-const tool_presentation = @import("../../core/tooling/tooling.zig").tool_presentation;
+const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 const shell_impl = @import("../../tools/shell/shell.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
-const web_fetch_artifacts = @import("../../core/session/web_fetch_artifacts.zig");
-const types = @import("../../core/shared/types.zig");
+const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
+const types = @import("shared").types;
 const model_provider = @import("../../core/config/model_provider.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const credential_authority = @import("../../core/auth/credential_authority.zig");
-const worker_runtime = @import("../../core/agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const context_contract = @import("../../core/workspace/context_contract.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
@@ -115,15 +115,15 @@ const helpers = struct {
 const parseToolArgsObject = helpers.parseToolArgsObject;
 const context_limits = @import("../../core/config/context_limits.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
-const host_capabilities = @import("../../core/hosts/host.zig");
+const host_capabilities = @import("../../libfx/lib.zig").host;
 const terminal_client_runtime = @import("../../core/terminal/client.zig");
 const terminal_managed_observer = @import("../../core/terminal/managed_observer.zig");
 
 test {
     _ = tool_admission;
     _ = command_result_mapping;
-    _ = @import("../../core/session/command_replay_store.zig");
-    _ = @import("../../core/session/result_store.zig");
+    _ = @import("../../libfx/session/session.zig").command_replay_store;
+    _ = @import("../../libfx/session/session.zig").result_store;
     _ = file_mutation_execution;
     _ = tool_presentation;
 }
@@ -4519,8 +4519,7 @@ const FullQuestionBatchExecution = struct {
 };
 
 test "ask_user_question carries a full batch from model arguments through the worker prompt to the model result" {
-    const question_answer = @import("../../core/agent/question_answer.zig");
-    const question_prompt = @import("../../core/agent/question_prompt.zig");
+    const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
     const alloc = std.testing.allocator;
     const batch_len = question_answer.max_questions;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -4558,32 +4557,22 @@ test "ask_user_question carries a full batch from model arguments through the wo
         thread.join();
     };
 
-    // The interactive side receives the whole batch as one prompt.
+    // The interactive side receives the whole batch as one prompt. Even
+    // questions keep their first option and odd ones take the second; the
+    // question prompt's own tests pin how a person picks them.
     var snapshot = try waitForQuestionBridgeSnapshot(&rt.worker);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, batch_len), snapshot.entries.len);
-    var prompt: question_prompt.QuestionPrompt = .{};
-    defer prompt.deinit(alloc);
-    try prompt.syncFrom(alloc, snapshot.entries);
-
-    // Even pages keep their first option and odd pages take the second.
-    for (0..batch_len) |page| {
-        const projection = prompt.projection().?;
-        try std.testing.expectEqual(page, projection.current_index);
+    var labels: [batch_len][]const u8 = undefined;
+    for (&labels, snapshot.entries, 0..) |*label, entry, page| {
         var question_buf: [32]u8 = undefined;
         try std.testing.expectEqualStrings(
             try std.mem.print(&question_buf, "Batch question {d}?", .{page + 1}),
-            projection.current_entry.?.question,
+            entry.question,
         );
-        const event = try prompt.apply(alloc, .{ .select_ordinal = @intCast(page % 2) });
-        if (page + 1 < batch_len) {
-            try std.testing.expectEqual(question_prompt.QuestionInputEvent{ .decision = @intCast(page) }, event);
-        } else {
-            try std.testing.expectEqual(question_prompt.QuestionInputEvent.all_decided, event);
-        }
+        try std.testing.expectEqual(@as(usize, 2), entry.options.len);
+        label.* = entry.options[page % 2].label;
     }
-    var labels: [batch_len][]const u8 = undefined;
-    for (&labels, prompt.entries.items) |*label, entry| label.* = entry.answer.?;
     try rt.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &labels, null);
     thread.join();
     thread_joined = true;
@@ -6610,7 +6599,7 @@ test "saved noninteractive terminal exec captures replay by capability" {
 }
 
 test "registered read_tool_result restores an omitted stored-result suffix" {
-    const result_store = @import("../../core/session/result_store.zig");
+    const result_store = @import("../../libfx/session/session.zig").result_store;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6714,7 +6703,7 @@ test "typedDispatchContext copies the remote setup values: the flag, the session
 test "no-save terminal exec publishes one readable ephemeral replay" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
-    const runtime_execution_memory = @import("../../core/agent/runtime/execution_memory.zig");
+    const runtime_execution_memory = @import("../../libfx/agent/agent.zig").runtime_execution_memory;
     const read_tool_result = @import("../../tools/session/read_tool_result.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6919,10 +6908,10 @@ test "run_command timeout returns model-visible failure" {
     try std.testing.expect(saw_stdout);
     try std.testing.expect(saw_stderr);
 
-    const runtime_execution_memory = @import("../../core/agent/runtime/execution_memory.zig");
-    const runtime_config = @import("../../core/agent/runtime/config.zig");
-    const execution_memory = @import("../../core/agent/execution_memory.zig");
-    const session_codec = @import("../../core/session/session_codec.zig");
+    const runtime_execution_memory = @import("../../libfx/agent/agent.zig").runtime_execution_memory;
+    const runtime_config = @import("../../libfx/agent/agent.zig").runtime_config;
+    const execution_memory = @import("../../libfx/agent/agent.zig").execution_memory;
+    const session_codec = @import("../../libfx/session/session.zig").session_codec;
 
     var cancel = std.atomic.Value(bool).init(false);
     const config = runtime_config.Config{
@@ -9200,7 +9189,7 @@ test "vision runtime resolves historical authorized images and batches twenty as
     };
     var fixture = VisionGatewayFixture{ .alloc = alloc, .responses = &responses };
     defer fixture.deinit();
-    var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{};
+    var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{};
     var observer = capture.observer();
     var rt = TestRuntime{
         .observer = &observer,
@@ -9810,7 +9799,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
             resp_alloc: Allocator,
             _: permission_request.PermissionRequest,
             _: ToolCall,
-            _: ?*const @import("../../core/output/diff.zig").FileReview,
+            _: ?*const @import("shared").diff.FileReview,
             _: ?[]const PermissionGrant,
         ) anyerror!permission_request.OwnedPermissionResponse {
             return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
