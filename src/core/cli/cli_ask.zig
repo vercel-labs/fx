@@ -565,9 +565,9 @@ fn postAskReport(
     const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
-        .report => |report| try subagent_reports.message(alloc, report, ctx.max_tool_result_bytes),
+        .report => |report| try subagent_reports.message(alloc, report, ctx.turn_settings.max_tool_result_bytes),
         // Its children share this host, so their parent is the ask's own agent.
-        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.max_tool_result_bytes, null, message.user_typed),
+        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed),
     };
     ctx.worker.postMail(alloc, .{
         .prompt = text,
@@ -783,32 +783,23 @@ const AskContext = struct {
     provider: model_provider.ProviderId = .gateway,
     model_catalog_access: credentials.CatalogAccess = .{ .public_only = .no_credential },
     model: []const u8 = "",
-    /// Resolved review-model override borrowed from the startup state for the
-    /// duration of the run. Empty keeps the reviewer's compiled default.
-    reviewer_model: []const u8 = "",
+    /// The run's turn settings: the startup's, then the run's flags and a
+    /// resumed session's preferences. Their lists are borrowed from the
+    /// startup state for the duration of the run.
+    turn_settings: worker_runtime.AgentTurnSettings = .{},
     agent_step_limit: usize = 0,
-    max_tool_result_bytes: usize = 64 * 1024,
-    auto_compact_percent: u8 = compactor.default_percent,
     context_limits: config_runtime.context_limits.Values = .{},
     /// The built-in tools offered through toolbox, fixed for the run.
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
-    fast_mode: bool = false,
     /// Profile preference used only when creating a new durable session.
     /// Process and CLI overrides remain per-run and never rewrite this value.
     persisted_ultrafast_mode: bool = false,
-    ultrafast_mode: bool = false,
-    effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing for this run; startup state owns the
-    /// backing memory.
-    provider_order: []const []const u8 = &.{},
-    provider_strict: bool = false,
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
     /// Owned name of the model that answered in place of the requested one,
     /// from the latest model call that had one.
     served_model: ?[]u8 = null,
-    first_call_tool_choice: types.ToolChoice = .auto,
     permission_mode: PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
     mode_id: []const u8,
@@ -1145,8 +1136,8 @@ const AskContext = struct {
         const seed_preferences = session_codec.DurableSessionPreferences{
             .provider = self.provider,
             .model = @constCast(self.seed_model),
-            .effort = self.effort,
-            .fast_mode = self.fast_mode,
+            .effort = self.turn_settings.effort,
+            .fast_mode = self.turn_settings.fast_mode,
             .ultrafast_mode = self.persisted_ultrafast_mode,
         };
         // Converting a v1 session can be slow; stderr says why (D61).
@@ -1190,9 +1181,9 @@ const AskContext = struct {
                 restored.preferences = null;
                 self.provider = preferences.provider;
                 self.model = preferences.model;
-                self.effort = preferences.effort;
-                self.fast_mode = preferences.fast_mode;
-                self.ultrafast_mode = preferences.ultrafast_mode;
+                self.turn_settings.effort = preferences.effort;
+                self.turn_settings.fast_mode = preferences.fast_mode;
+                self.turn_settings.ultrafast_mode = preferences.ultrafast_mode;
             }
         }
         self.session.configureWebFetchArtifactBlobs(self.alloc, try v2.childCapability(), v2.id());
@@ -1252,8 +1243,8 @@ const AskContext = struct {
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = self.max_tool_result_bytes,
-            .auto_compact_percent = self.auto_compact_percent,
+            .max_tool_result_bytes = self.turn_settings.max_tool_result_bytes,
+            .auto_compact_percent = self.turn_settings.auto_compact_percent,
             .api_key = self.api_key,
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
@@ -1264,17 +1255,17 @@ const AskContext = struct {
             .oauth_transport = self.cfg.gateway_provider.oauth_transport,
             .secret_store = self.cfg.secret_store,
             .model = self.model,
-            .reviewer_model = self.reviewer_model,
+            .reviewer_model = self.turn_settings.review_model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
             .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
-            .fast_mode = self.fast_mode,
-            .ultrafast_mode = self.ultrafast_mode,
-            .effort = self.effort,
-            .provider_order = if (self.provider == .gateway) self.provider_order else &.{},
-            .provider_strict = self.provider == .gateway and self.provider_strict,
-            .first_call_tool_choice = self.first_call_tool_choice,
+            .fast_mode = self.turn_settings.fast_mode,
+            .ultrafast_mode = self.turn_settings.ultrafast_mode,
+            .effort = self.turn_settings.effort,
+            .provider_order = if (self.provider == .gateway) self.turn_settings.provider_order else &.{},
+            .provider_strict = self.provider == .gateway and self.turn_settings.provider_strict,
+            .first_call_tool_choice = self.turn_settings.first_call_tool_choice,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
@@ -1346,7 +1337,7 @@ const AskContext = struct {
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.cfg.gateway_chat_url,
-            .reviewer_model = self.reviewer_model,
+            .reviewer_model = self.turn_settings.review_model,
             .cancel_flag = self.cancelFlag(),
         });
     }
@@ -2051,20 +2042,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.seed_model = startup.configured_model;
     ctx.requested_resume = options.resume_target;
     ctx.agent_step_limit = startup.agent_step_limit;
-    ctx.max_tool_result_bytes = startup.max_tool_result_bytes;
-    ctx.auto_compact_percent = startup.auto_compact_percent;
     ctx.context_limits = startup.context_limits;
     ctx.context_limits.applyCommandLine(cfg.context_limit_overrides);
     ctx.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, cfg.tool_placement_overrides);
-    ctx.fast_mode = startup.fast_mode;
+    ctx.turn_settings = worker_runtime.AgentTurnSettings.fromStartup(&startup);
     ctx.persisted_ultrafast_mode = startup.configured_ultrafast_mode;
-    ctx.ultrafast_mode = startup.ultrafast_mode;
-    ctx.provider_order = startup.provider_order;
-    ctx.provider_strict = startup.provider_strict;
-    ctx.effort = toCoreReasoningEffort(startup.effort);
-    ctx.first_call_tool_choice = startup.first_call_tool_choice;
     ctx.permission_mode = permission_mode;
-    ctx.reviewer_model = startup.review_model;
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
@@ -2099,7 +2082,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         }
         // Environment precedence survives resume without rewriting the saved
         // profile preference. CLI flags below remain the final per-run layer.
-        if (startup.ultrafast_process_override) |ultrafast| ctx.ultrafast_mode = ultrafast;
+        if (startup.ultrafast_process_override) |ultrafast| ctx.turn_settings.ultrafast_mode = ultrafast;
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
@@ -2109,40 +2092,40 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.model = model;
     }
     if (options.effort_override) |effort| {
-        ctx.effort = effort;
+        ctx.turn_settings.effort = effort;
     }
     if (options.fast_override) |fast| {
-        ctx.fast_mode = fast;
-        if (fast) ctx.ultrafast_mode = false;
+        ctx.turn_settings.fast_mode = fast;
+        if (fast) ctx.turn_settings.ultrafast_mode = false;
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
         // Default fast mode applies to the compiled default model only; an
         // explicit model override drops it unless --fast restores it.
-        ctx.fast_mode = false;
+        ctx.turn_settings.fast_mode = false;
     }
     if (options.ultrafast_override) |ultrafast| {
-        ctx.ultrafast_mode = ultrafast;
-        if (ultrafast) ctx.fast_mode = false;
+        ctx.turn_settings.ultrafast_mode = ultrafast;
+        if (ultrafast) ctx.turn_settings.fast_mode = false;
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
         // Ultrafast mode must never follow an explicit model override by default.
-        ctx.ultrafast_mode = false;
+        ctx.turn_settings.ultrafast_mode = false;
     }
     if (options.provider_order_override) |order| {
-        ctx.provider_order = order;
+        ctx.turn_settings.provider_order = order;
     }
     if (options.provider_strict_override) |strict| {
-        ctx.provider_strict = strict;
+        ctx.turn_settings.provider_strict = strict;
     }
 
     if (options.output_mode.isTerminal()) {
         presenter = try ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
-            .effort = if (ctx.effort.isDefault()) "" else ctx.effort.displayLabel(),
-            .fast_mode = ctx.fast_mode,
-            .ultrafast_mode = ctx.ultrafast_mode,
+            .effort = if (ctx.turn_settings.effort.isDefault()) "" else ctx.turn_settings.effort.displayLabel(),
+            .fast_mode = ctx.turn_settings.fast_mode,
+            .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
         presenter.?.command_rows = .{
             .registry = ctx.toolRegistry(),
@@ -2255,8 +2238,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 debug_trace.logf("token_pass", "start model={s}", .{token_pass.default_model});
                 ctx.model = token_pass.default_model;
                 // Token Pass credit pays only for standard speed.
-                if (options.fast_override == null) ctx.fast_mode = false;
-                if (options.ultrafast_override == null) ctx.ultrafast_mode = false;
+                if (options.fast_override == null) ctx.turn_settings.fast_mode = false;
+                if (options.ultrafast_override == null) ctx.turn_settings.ultrafast_mode = false;
             }
         }
     }
@@ -2349,6 +2332,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
+        // The loop reads the turn's settings from the job, as it does for
+        // the terminal's and ACP's turns.
+        .agent_settings = ctx.turn_settings,
     };
 
     const deps = agentRuntimeDeps(&ctx);
@@ -2377,17 +2363,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
-        .max_tool_result_bytes = startup.max_tool_result_bytes,
-        .auto_compact_percent = startup.auto_compact_percent,
+        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
+        .auto_compact_percent = ctx.turn_settings.auto_compact_percent,
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
-        .fast_mode = ctx.fast_mode,
-        .ultrafast_mode = ctx.ultrafast_mode,
-        .effort = ctx.effort,
-        .provider_order = if (ctx.provider == .gateway) ctx.provider_order else &.{},
-        .provider_strict = ctx.provider == .gateway and ctx.provider_strict,
-        .first_call_tool_choice = ctx.first_call_tool_choice,
+        .fast_mode = ctx.turn_settings.fast_mode,
+        .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
+        .effort = ctx.turn_settings.effort,
+        .provider_order = if (ctx.provider == .gateway) ctx.turn_settings.provider_order else &.{},
+        .provider_strict = ctx.provider == .gateway and ctx.turn_settings.provider_strict,
+        .first_call_tool_choice = ctx.turn_settings.first_call_tool_choice,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -5408,10 +5394,6 @@ fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("}");
 }
 
-fn toCoreReasoningEffort(effort: types.ReasoningEffort) types.ReasoningEffort {
-    return effort;
-}
-
 fn toCorePermissionMode(mode: anytype) PermissionMode {
     return switch (mode) {
         .ask => .ask,
@@ -6291,7 +6273,7 @@ test "fx ask's report sink queues a report as its subagent's message" {
     defer stderr_capture.deinit(alloc);
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
-    ctx.max_tool_result_bytes = 1024;
+    ctx.turn_settings.max_tool_result_bytes = 1024;
     var reporting_host: subagent_tool_host.Runtime = undefined;
     try postAskReport(&ctx, &reporting_host, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .outcome = .completed, .output = "looks good" } });
     try std.testing.expectEqual(@as(usize, 1), ctx.worker.queuedPromptCount());
@@ -6443,7 +6425,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
     });
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -8903,6 +8885,72 @@ test "runWithDeps honors no-save by skipping ask session stores" {
 
     try std.testing.expectEqual(@as(u8, 0), exit_code);
     try std.testing.expectEqual(@as(usize, 0), test_initialize_session_store_calls);
+}
+
+fn testTurnSettingsStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
+    var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
+    errdefer state.deinit(alloc);
+    const order = try alloc.alloc([]const u8, 2);
+    @memset(order, "");
+    state.provider_order = order;
+    order[0] = try alloc.dupe(u8, "azure");
+    order[1] = try alloc.dupe(u8, "anthropic");
+    state.provider_strict = true;
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    state.effort = .literal("high");
+    state.fast_mode = true;
+    state.max_tool_result_bytes = 12_345;
+    state.auto_compact_percent = 70;
+    state.first_call_tool_choice = .required;
+    return state;
+}
+
+/// The settings `testTurnSettingsStartup` gives, with `--effort low`.
+fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), settings.effort);
+    try std.testing.expect(settings.fast_mode and !settings.ultrafast_mode and settings.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), settings.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", settings.review_model);
+    try std.testing.expectEqual(@as(usize, 12_345), settings.max_tool_result_bytes);
+    try std.testing.expectEqual(@as(u8, 70), settings.auto_compact_percent);
+    try std.testing.expectEqual(types.ToolChoice.required, settings.first_call_tool_choice);
+}
+
+fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
+    // The job carries the run's settings, which the loop reads for its
+    // recovery checkpoint, and the turn's config is built from the same value.
+    try expectRunTurnSettings(job.agent_settings);
+    try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
+    try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
+    try std.testing.expectEqual(job.agent_settings.ultrafast_mode, cfg.ultrafast_mode);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.provider_order);
+    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.provider_strict);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, cfg.max_tool_result_bytes);
+    try std.testing.expectEqual(job.agent_settings.auto_compact_percent, cfg.auto_compact_percent);
+    try std.testing.expectEqual(job.agent_settings.first_call_tool_choice, cfg.first_call_tool_choice);
+    // So is the context its tools and its safety review get.
+    const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+    const tools = ctx.toolContext();
+    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.reviewer_model);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.provider_order);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.max_tool_result_bytes);
+    try testPushAssistantText(deps, "assistant text");
+}
+
+test "an fx ask turn takes the startup's settings and the run's flags from one value" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, testProcessQueuedPromptChecksTurnSettings);
+    var with_startup = deps;
+    with_startup.load_startup_state = testTurnSettingsStartup;
+
+    const exit_code = try runWithDeps(alloc, &.{ "--no-save", "--effort", "low", "hello" }, testConfig(), with_startup);
+
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    try std.testing.expectEqualStrings("assistant text", stdout_capture.bytes.items);
 }
 
 test "runWithDeps retains full terminal projection with saved capability" {
