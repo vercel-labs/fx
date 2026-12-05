@@ -1356,7 +1356,7 @@ fn setObserverHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_
     const main_record = server.holdMain(session);
     defer main_record.drop();
     server.lockLine(session);
-    defer session.waiting_prompts.unlock();
+    defer session.turn.waiting_prompts.unlock();
     // The session's subagents read them under the authority lock.
     const state = main_record;
     state.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -2082,8 +2082,8 @@ fn replayHistoryIfIdle(session: *server.ActiveSessionState, alloc: Allocator, so
         return true;
     }
     server.lockLine(session);
-    defer session.waiting_prompts.unlock();
-    if (session.prompt != null) return false;
+    defer session.turn.waiting_prompts.unlock();
+    if (session.turn.prompt != null) return false;
     try sendActiveHistoryUpdates(main, session, alloc, sources);
     return true;
 }
@@ -3209,7 +3209,7 @@ test "execution replay plan interleaves assistant text and orphan results" {
 fn testReplaySession(state: *server.ServerState, session: *server.ActiveSessionState, session_id: []const u8) void {
     session.* = undefined;
     session.client_writer = frame_writer.Writer.initCallback(session, server.forwardToMain);
-    session.waiting_prompts = .{};
+    session.turn.waiting_prompts = .{};
     server.attachOpenerForTest(session, state) catch unreachable;
     session.session_id = @constCast(session_id);
     session.workspace = &state.launch;
@@ -4938,8 +4938,8 @@ test "a joiner of a running turn whose copy dropped part of its output gets the 
         try audience.deliver(alloc, "session/update", .none, oversized, null);
     }
     try deliverOwnerThought(alloc, session, "after the drop");
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
-    try std.testing.expect(session.running_copy.dropped > 0);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(session.turn.running_copy.dropped > 0);
 
     var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
     joiner.connection_id = 2;
@@ -5097,7 +5097,7 @@ test "a follower's set_mode and set_config_option get -32600, and the owner's se
     try std.testing.expect(std.mem.find(u8, refused, "\"id\":12,\"result\":null") != null);
     try std.testing.expectEqual(owner_bytes_before, owner_frames.bytes.items.len);
     try std.testing.expectEqualStrings(mode_before, session.mode);
-    try std.testing.expect(session.prompt == null);
+    try std.testing.expect(session.turn.prompt == null);
     try std.testing.expectEqual(@as(usize, 1), server.followerCountForTest(session));
 }
 
