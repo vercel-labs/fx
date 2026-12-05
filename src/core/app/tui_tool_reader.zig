@@ -154,8 +154,13 @@ pub const Reader = struct {
             .output_complete => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (boolOf(output.get("complete"))) {
                 return draw.command_output_complete(draw.ctx, note.id);
             },
-            // Pinned by tests; drawn in the next change.
-            .preview, .mcp_progress, .web_progress => {},
+            .preview => if (meta) |facts| if (objectOf(facts.get("preview"))) |preview| {
+                return self.subagentPreview(arena, draw, note, call_id, preview);
+            },
+            // The MCP tool's progress is the update's text, as the tool sent it.
+            .mcp_progress => if (meta == null) return draw.mcp_progress(draw.ctx, note.id, try contentText(update)),
+            // A web call's progress is drawn from its facts; the text update beside them is for other clients.
+            .web_progress => if (meta) |facts| if (objectOf(facts.get("progress"))) |progress| return webProgress(draw, note, progress),
         }
     }
 
@@ -278,6 +283,25 @@ pub const Reader = struct {
         }
     }
 
+    /// A finished subagent call's preview: the row core words for it before
+    /// it settles the call's end. A failed result's label comes from its error
+    /// code, which the preview carries as the result would.
+    fn subagentPreview(self: *Reader, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, preview: ObjectMap) !void {
+        const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
+        const kind = std.meta.stringToEnum(types.ToolOutcomeKind, stringOf(preview.get("kind")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        const subagent = if (objectOf(preview.get("subagent"))) |value| try subagentOf(arena, value) else null;
+        var result: std.Io.Writer.Allocating = .init(arena);
+        if (stringOf(preview.get("errorCode"))) |code| try std.json.Stringify.value(.{ .ok = false, .error_code = code }, .{}, &result.writer);
+        const row = try agent_tool_presentation.subagentPreviewRow(draw.words, arena, .{
+            .call = .{ .id = note.id.call_id, .name = card.tool_name, .arguments_json = card.local_arguments_json orelse "{}", .argument_integrity = card.integrity },
+            .activity_kind = card.activity,
+            .kind = kind,
+            .facts = .{ .subagent = subagent, .mcp_tool_available = card.mcp_tool_available },
+            .result_text = result.written(),
+        });
+        try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = row } });
+    }
+
     fn diffStats(self: *Reader, call_id: []const u8, diff: ObjectMap) !void {
         const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
         card.diff_stats = .{
@@ -359,6 +383,20 @@ pub const Reader = struct {
         } });
     }
 };
+
+/// A web fetch's or search's progress, from its facts.
+fn webProgress(draw: Draw, note: Note, progress: ObjectMap) !void {
+    const phase = stringOf(progress.get("phase")) orelse return error.InvalidMessage;
+    if (std.mem.eql(u8, phase, "fetching")) return draw.web_fetch_progress(draw.ctx, note.id, .{ .fetching = stringOf(progress.get("url")) orelse return error.InvalidMessage });
+    if (std.mem.eql(u8, phase, "converting")) return draw.web_fetch_progress(draw.ctx, note.id, .{ .converting = stringOf(progress.get("url")) orelse return error.InvalidMessage });
+    const query = stringOf(progress.get("query")) orelse return error.InvalidMessage;
+    if (std.mem.eql(u8, phase, "searching")) return draw.web_search_progress(draw.ctx, note.id, .{ .query_started = query });
+    if (std.mem.eql(u8, phase, "resultsReceived")) return draw.web_search_progress(draw.ctx, note.id, .{ .results_received = .{
+        .query = query,
+        .result_count = std.math.cast(usize, intOf(progress.get("results")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+    } });
+    return error.UnknownPhase;
+}
 
 /// The command's process result a command's outcome says, as core keeps it
 /// for the compact rows: its exit code, its signal, or how it ended without one.
