@@ -214,7 +214,7 @@ test "host Grok stream refuses a Gateway credential and a header-unsafe model wi
     var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();
     var context = Context{ .transport = fake.transport() };
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key, .route = .public } };
     try std.testing.expectError(
         error.GrokSubscriptionCredentialRequired,
         provider(&context).stream(std.testing.allocator, fake.request(lease)),

@@ -23,9 +23,14 @@
 //! `posixConnect` no longer calls connect(2) after EINTR
 //! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
 //! note failed connects instead.
+//!
+//! The same vtable carries a test-only egress gate (`FX_TEST_EGRESS_ALLOW`),
+//! so an end-to-end test can see every connection fx makes, and the host
+//! lookups that come before them.
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
+const io_mod = @import("io.zig");
 const os_errors = @import("os_errors.zig");
 
 const posix = std.posix;
@@ -45,8 +50,9 @@ pub const cancel_check_ms = 20;
 var wrapped_vtable: std.Io.VTable = undefined;
 var wrapped_inner: ?*const std.Io.VTable = null;
 
-/// `inner` with fx's connect in place of its `netConnectIp`. The vtable is
-/// process storage, so every call must pass the same `inner` vtable.
+/// `inner` with fx's connect in place of its `netConnectIp`, and the egress
+/// gate's lookup in front of its `netLookup`. The vtable is process storage,
+/// so every call must pass the same `inner` vtable.
 pub fn wrap(inner: std.Io) std.Io {
     if (comptime !supported) return inner;
     if (wrapped_inner) |vtable| {
@@ -54,6 +60,7 @@ pub fn wrap(inner: std.Io) std.Io {
     } else {
         wrapped_vtable = inner.vtable.*;
         wrapped_vtable.netConnectIp = netConnectIp;
+        wrapped_vtable.netLookup = netLookup;
         wrapped_inner = inner.vtable;
     }
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
@@ -136,6 +143,91 @@ fn isTunnelAddress(address: *const net.IpAddress) ?u16 {
     };
 }
 
+/// Test only. A comma-separated list of `ip:port`, `[::1]:port` for IPv6:
+/// while it is set, fx connects only to those and answers only IP literals
+/// for lookups, and
+/// writes each decision to the file `FX_TEST_EGRESS_LOG` names. Both are read
+/// at each call, since the `Io` is installed before the environment. It can
+/// only refuse a connection, never redirect one.
+pub const egress_allow_env = "FX_TEST_EGRESS_ALLOW";
+pub const egress_log_env = "FX_TEST_EGRESS_LOG";
+
+/// Refuses a connection to `address` when the egress gate is on and does not
+/// list it. The web fetch tool, which connects on its own, calls it too.
+pub fn checkEgress(address: *const net.IpAddress) error{ConnectionRefused}!void {
+    const allow = io_mod.getenv(egress_allow_env) orelse return;
+    var text_buf: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&text_buf);
+    address.format(&writer) catch return error.ConnectionRefused;
+    const text = writer.buffered();
+    var entries = std.mem.splitScalar(u8, allow, ',');
+    while (entries.next()) |entry| {
+        if (std.mem.eql(u8, std.mem.trim(u8, entry, " "), text)) {
+            logEgress("connect ", text);
+            return;
+        }
+    }
+    logEgress("denied connect ", text);
+    return error.ConnectionRefused;
+}
+
+/// Appends one line to the egress log. A line that cannot be written is
+/// dropped: the gate's decision stands either way, and the test that reads
+/// the log fails on what is missing.
+fn logEgress(comptime what: []const u8, subject: []const u8) void {
+    const path = io_mod.getenv(egress_log_env) orelse return;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (path.len >= path_buf.len) return;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const fd = std.c.open(path_buf[0..path.len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var line_buf: [what.len + 300]u8 = undefined;
+    const line = std.mem.print(&line_buf, what ++ "{s}\n", .{subject[0..@min(subject.len, 255)]}) catch return;
+    _ = std.c.write(fd, line.ptr, line.len);
+}
+
+fn netLookup(
+    userdata: ?*anyopaque,
+    host_name: net.HostName,
+    resolved: *std.Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    return lookupGated(.{ .userdata = userdata, .vtable = wrapped_inner.? }, host_name, resolved, options);
+}
+
+/// `io`'s own lookup while the egress gate is off. While it is on, std still
+/// looks numeric hosts up, so an IPv4 or IPv6 literal is answered from itself
+/// with no DNS, and any other name is refused. The queue is closed on every path, as
+/// std's own lookup closes it, so the caller never waits.
+fn lookupGated(
+    io: std.Io,
+    host_name: net.HostName,
+    resolved: *std.Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    if (io_mod.getenv(egress_allow_env) == null) return io.vtable.netLookup(io.userdata, host_name, resolved, options);
+    defer resolved.close(io);
+    const name = host_name.bytes;
+    const address = net.IpAddress.parse(name, options.port) catch {
+        logEgress("denied lookup ", name);
+        return error.UnknownHostName;
+    };
+    if (options.family) |family| if (family != std.meta.activeTag(address)) return error.UnknownHostName;
+    resolved.putOne(io, .{ .address = address }) catch |err| switch (err) {
+        error.Closed => unreachable, // `resolved` stays open until this returns
+        error.Canceled => return error.Canceled,
+    };
+    if (options.canonical_name_buffer) |buf| {
+        @memcpy(buf[0..name.len], name);
+        resolved.putOne(io, .{ .canonical_name = .{ .bytes = buf[0..name.len] } }) catch |err| switch (err) {
+            error.Closed => unreachable, // `resolved` stays open until this returns
+            error.Canceled => return error.Canceled,
+        };
+    }
+}
+
 fn netConnectIp(
     userdata: ?*anyopaque,
     address: *const net.IpAddress,
@@ -149,6 +241,7 @@ fn netConnectIp(
         debug_trace.logf("proxy", "event=tunnel_connect_refused port={d} reason=no_tunnel", .{port});
         return error.ConnectionRefused;
     }
+    try checkEgress(address);
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
     unexpected_errno = 0;
@@ -378,7 +471,6 @@ fn localAddress(fd: posix.fd_t) error{Unexpected}!net.IpAddress {
 }
 
 const testing = std.testing;
-const io_mod = @import("io.zig");
 
 fn loopback(port: u16) net.IpAddress {
     return .{ .ip4 = .loopback(port) };
@@ -992,4 +1084,123 @@ test "waiting for a connect uses no CPU while it waits" {
     const cpu_us = wait_cpu_us.load(.acquire);
     try testing.expect(cpu_us >= 0);
     try testing.expect(cpu_us < 150 * std.time.us_per_ms);
+}
+
+const EgressEnv = struct {
+    map: std.process.Environ.Map,
+    tmp: testing.TmpDir,
+    log_path: []u8,
+
+    fn install(allow: []const u8) !*EgressEnv {
+        const self = try testing.allocator.create(EgressEnv);
+        errdefer testing.allocator.destroy(self);
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const dir = try self.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(dir);
+        self.log_path = try std.Io.Dir.path.join(testing.allocator, &.{ dir, "egress.log" });
+        errdefer testing.allocator.free(self.log_path);
+        self.map = std.process.Environ.Map.init(testing.allocator);
+        errdefer self.map.deinit();
+        try self.map.put(egress_allow_env, allow);
+        try self.map.put(egress_log_env, self.log_path);
+        io_mod.setEnvironMap(&self.map);
+        return self;
+    }
+
+    fn log(self: *EgressEnv) ![]u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, "egress.log", testing.allocator, .limited(4096)) catch |err| switch (err) {
+            error.FileNotFound => testing.allocator.dupe(u8, ""),
+            else => err,
+        };
+    }
+
+    fn deinit(self: *EgressEnv) void {
+        io_mod.resetEnvironForTest();
+        self.map.deinit();
+        testing.allocator.free(self.log_path);
+        self.tmp.cleanup();
+        testing.allocator.destroy(self);
+    }
+};
+
+test "with the egress gate off, connect and lookup are the inner ones" {
+    const io = testing.io;
+    try checkEgress(&loopback(1));
+    var buffer: [16]net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    try lookupGated(io, try .init("127.0.0.1"), &queue, .{ .port = 80 });
+    const first = try queue.getOne(io);
+    try testing.expectEqual(@as(u16, 80), first.address.getPort());
+}
+
+test "the egress gate connects to what it lists and refuses and logs the rest" {
+    const io = testing.io;
+    var server = try loopback(0).listen(io, .{});
+    defer server.deinit(io);
+    var allow_buf: [32]u8 = undefined;
+    const allow = try std.mem.print(&allow_buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    var env = try EgressEnv.install(allow);
+    defer env.deinit();
+
+    try checkEgress(&server.socket.address);
+    const other = loopback(server.socket.address.getPort() +% 1);
+    try testing.expectError(error.ConnectionRefused, checkEgress(&other));
+    const log = try env.log();
+    defer testing.allocator.free(log);
+    var connect_line: [64]u8 = undefined;
+    try testing.expect(std.mem.find(u8, log, try std.mem.print(&connect_line, "connect 127.0.0.1:{d}\n", .{server.socket.address.getPort()})) != null);
+    try testing.expect(std.mem.find(u8, log, "denied connect 127.0.0.1:") != null);
+}
+
+test "the egress gate answers an IPv4 literal itself and refuses a name, closing the queue" {
+    const io = testing.io;
+    var env = try EgressEnv.install("127.0.0.1:1");
+    defer env.deinit();
+
+    var buffer: [16]net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    var canonical: [net.HostName.max_len]u8 = undefined;
+    try lookupGated(io, try .init("127.0.0.1"), &queue, .{ .port = 8787, .canonical_name_buffer = &canonical });
+    try testing.expectEqual(@as(u16, 8787), (try queue.getOne(io)).address.getPort());
+    try testing.expectEqualStrings("127.0.0.1", (try queue.getOne(io)).canonical_name.bytes);
+    try testing.expectError(error.Closed, queue.getOne(io));
+
+    var named_buffer: [16]net.HostName.LookupResult = undefined;
+    var named: std.Io.Queue(net.HostName.LookupResult) = .init(&named_buffer);
+    try testing.expectError(error.UnknownHostName, lookupGated(io, try .init("ai-gateway.vercel.sh"), &named, .{ .port = 443 }));
+    try testing.expectError(error.Closed, named.getOne(io));
+    const log = try env.log();
+    defer testing.allocator.free(log);
+    try testing.expect(std.mem.find(u8, log, "denied lookup ai-gateway.vercel.sh\n") != null);
+}
+
+test "the egress gate answers an IPv6 literal itself, keeps to the asked family, and connects to a listed [::1] port" {
+    const io = testing.io;
+    var env = try EgressEnv.install("[::1]:8787");
+    defer env.deinit();
+
+    // `ipv6_loopback` names the address this way; `HostName.init` takes no `:`.
+    const ipv6_loopback: net.HostName = .{ .bytes = "::1" };
+    var buffer: [16]net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    try lookupGated(io, ipv6_loopback, &queue, .{ .port = 8787 });
+    const found = (try queue.getOne(io)).address;
+    try testing.expect(found == .ip6);
+    try testing.expectEqual(@as(u16, 8787), found.getPort());
+    try testing.expectError(error.Closed, queue.getOne(io));
+
+    var ip4_buffer: [16]net.HostName.LookupResult = undefined;
+    var ip4_only: std.Io.Queue(net.HostName.LookupResult) = .init(&ip4_buffer);
+    try testing.expectError(error.UnknownHostName, lookupGated(io, ipv6_loopback, &ip4_only, .{ .port = 8787, .family = .ip4 }));
+    try testing.expectError(error.Closed, ip4_only.getOne(io));
+
+    try checkEgress(&(try net.IpAddress.parse("::1", 8787)));
+    try testing.expectError(error.ConnectionRefused, checkEgress(&(try net.IpAddress.parse("::1", 8788))));
+    try testing.expectError(error.ConnectionRefused, checkEgress(&loopback(8787)));
+    const log = try env.log();
+    defer testing.allocator.free(log);
+    try testing.expect(std.mem.find(u8, log, "connect [::1]:8787\n") != null);
+    try testing.expect(std.mem.find(u8, log, "denied connect [::1]:8788\n") != null);
+    try testing.expect(std.mem.find(u8, log, "denied connect 127.0.0.1:8787\n") != null);
 }

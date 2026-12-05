@@ -404,6 +404,7 @@ test "a Codex catalog fetch stops at once when cancelled during a lookup that ha
 }
 
 const codex_test_access: credentials.CatalogAccess = .{ .authenticated = .{
+    .route = .public,
     .source = .chatgpt_subscription,
     .credential = "codex-token",
     .team_context = null,

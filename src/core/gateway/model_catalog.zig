@@ -880,7 +880,7 @@ const RenewProbe = struct {
 };
 
 test "catalog renews a rejected token once before the public list" {
-    const access = credentials.catalogAccessForCredential(.fx_login, "stale-key", "team_123");
+    const access = credentials.catalogAccessForCredential(.fx_login, "stale-key", "team_123", .public);
 
     // The renewed token works: no public fallback.
     var probe = TokenProbe{ .accepted = "fresh-key" };
@@ -956,7 +956,7 @@ test "catalog authentication fallback is anonymous and bounded" {
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "catalog");
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123");
+    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public);
     const rejection = Failure{ .category = .authentication, .http_status = .unauthorized };
     var accepted = FallbackProbe{ .failures = .{ rejection, null } };
     var loaded = fetchWithPublicFallback(accepted.provider(), std.testing.allocator, .{
@@ -1027,6 +1027,7 @@ test "strict authenticated catalog requests never retry anonymously" {
         .fx_login,
         "test-token",
         "team_123",
+        .public,
     ).withExplicitAuthority();
     const rejection = Failure{ .category = .authentication, .http_status = .unauthorized };
     var probe = FallbackProbe{ .failures = .{ rejection, null } };
@@ -1045,6 +1046,7 @@ test "catalog fallback classification stays bounded across repeated cycles" {
         .ai_gateway_api_key,
         "repeated-test-key",
         "repeated-team",
+        .public,
     );
     const terminal_failures = [_]Failure{
         .{ .category = .authentication },

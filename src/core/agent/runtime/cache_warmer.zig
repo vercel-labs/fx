@@ -32,6 +32,7 @@ pub const ArmInput = struct {
     body: []const u8,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
+    route: types.GatewayRoute,
     account_id: ?[]const u8,
     gateway_team: ?[]const u8,
     /// When the request started; the provider keeps the entry for its
@@ -49,6 +50,7 @@ const Snapshot = struct {
     ping_body: []u8,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
+    route: types.GatewayRoute,
     account_id: ?[]u8,
     gateway_team: ?[]u8,
 
@@ -80,6 +82,7 @@ const Snapshot = struct {
             .ping_body = ping_body,
             .api_key = api_key,
             .credential_source = input.credential_source,
+            .route = input.route,
             .account_id = account_id,
             .gateway_team = gateway_team,
         };
@@ -349,6 +352,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
         .credential = .{ .direct = .{
             .secret_bytes = snapshot.api_key,
             .source = snapshot.credential_source,
+            .route = snapshot.route,
             .account_id = snapshot.account_id,
             .tenant_context = snapshot.gateway_team,
         } },
@@ -651,6 +655,7 @@ fn armedForTestAs(fake: *FakeProvider, session_id: []const u8, agent_trace: agen
         .body = test_body,
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
+        .route = .public,
         .account_id = null,
         .gateway_team = null,
         .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
@@ -779,6 +784,7 @@ test "closing while waiting for the next ping does not wait for it" {
         .body = test_body,
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
+        .route = .public,
         .account_id = null,
         .gateway_team = null,
         .started_ms = io_mod.milliTimestamp(),
@@ -804,6 +810,7 @@ test "a request whose body is not a JSON object is not armed" {
         .body = "[{\"maxOutputTokens\":10}]",
         .api_key = "key",
         .credential_source = .ai_gateway_api_key,
+        .route = .public,
         .account_id = null,
         .gateway_team = null,
         .started_ms = io_mod.milliTimestamp(),

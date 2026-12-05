@@ -9,6 +9,7 @@ const host = @import("../hosts/host.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
@@ -1167,6 +1168,14 @@ pub fn Runtime(comptime App: type) type {
                     .topic = "auth",
                     .tone = .warning,
                     .body = login_flow.remote_revocation_warning,
+                });
+            }
+            // /logout signs out of the fx login only.
+            if (app.auth.gatewayEndpointMode()) {
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = "The gateway endpoint is still selected. Use /provider to change it, or fx logout to remove it.",
                 });
             }
         }
@@ -2374,7 +2383,7 @@ pub fn Runtime(comptime App: type) type {
             var credential = task.credential;
             task.credential = null;
             defer if (credential) |*value| value.deinit(app.alloc);
-            const access: credentials.CatalogAccess = if (hostManagesAuth(app)) .host_managed else credentials.catalogAccessForCredentialAndAccount(credential.?.source, credential.?.token, credential.?.gatewayTeam(), credential.?.accountId());
+            const access: credentials.CatalogAccess = if (hostManagesAuth(app)) .host_managed else credentials.catalogAccessForCredentialAndAccount(credential.?.source, credential.?.token, credential.?.gatewayTeam(), credential.?.accountId(), credential.?.gatewayRoute());
             const owned_model = try app.alloc.dupe(u8, selected_model);
             defer app.alloc.free(owned_model);
 
@@ -3208,6 +3217,8 @@ pub fn Runtime(comptime App: type) type {
                 .gemini_api_key,
                 .host_managed,
                 .configured,
+                // No sign-in to open: its text names the fix.
+                .gateway_endpoint,
                 => {},
             }
         }
@@ -3268,7 +3279,7 @@ pub fn Runtime(comptime App: type) type {
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
-                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .gateway_endpoint => {},
             }
         }
 
@@ -3360,6 +3371,11 @@ pub fn Runtime(comptime App: type) type {
             if (failure.source == .google_subscription and failure.damaged_google_session) {
                 return alloc.dupe(u8, credentials.google_session_damaged_message);
             }
+            // A gateway endpoint says what is wrong with its own settings or
+            // key file, not that storage is unavailable.
+            if (failure.cause) |cause| if (gateway_endpoint.failureText(cause)) |text| {
+                return alloc.print("{s}\nFix it, then press enter to retry. Your prompt is saved.", .{text});
+            };
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {
                 .invalid_credential => alloc.print(
@@ -3887,6 +3903,10 @@ const TestAuth = struct {
         return null;
     }
 
+    fn gatewayEndpointMode(self: *const TestAuth) bool {
+        return self.active_source == .gateway_endpoint;
+    }
+
     fn credentialSource(self: *const TestAuth) ?credentials.Source {
         return self.active_source;
     }
@@ -4067,7 +4087,7 @@ const TestAuth = struct {
 
     fn modelCatalogAccess(self: *const TestAuth) credentials.CatalogAccess {
         return if (self.catalog_ready)
-            credentials.catalogAccessForCredential(.fx_login, "refreshed-key", "team_123")
+            credentials.catalogAccessForCredential(.fx_login, "refreshed-key", "team_123", .public)
         else
             .{ .public_only = .fx_login_team_required };
     }

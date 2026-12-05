@@ -1027,6 +1027,10 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             closeFooterMenus(app);
+            if (app.auth.gatewayEndpointUnavailableText()) |text| {
+                try app.writeDomainNotice(.{ .topic = "usage", .tone = .@"error", .body = text }, true);
+                return;
+            }
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
                 app.input_runtime.stashUsageDraft();
             }
@@ -1732,6 +1736,11 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowCredits(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
+            // The cause is read where it was recorded and never carried in
+            // the lookup, so nothing is started.
+            if (app.auth.gatewayEndpointUnavailableText()) |text| {
+                return app.writeDomainNotice(.{ .topic = "credits", .tone = .@"error", .body = text }, true);
+            }
             // The lookup runs in a `std.Io` task so a slow Gateway or issuer
             // never holds the input loop; `collectCreditsFacts` writes its result.
             if (comptime @hasField(App, "credits_lookup") and !@import("builtin").single_threaded) {
@@ -1743,6 +1752,7 @@ pub fn Handlers(comptime App: type) type {
                     app.auth.credentialSource()
                 else
                     null,
+                .route = app.auth.gatewayRoute(),
                 .tenant = app.auth.gatewayTeam(),
             };
             var snapshot = app.creditsProvider().fetch(app.alloc, input);
@@ -1771,6 +1781,7 @@ pub fn Handlers(comptime App: type) type {
                 .input = .{
                     .credential = if (queued) |credential| credential.api_key else null,
                     .credential_source = source,
+                    .route = if (queued) |credential| credential.route else app.auth.gatewayRoute(),
                     .tenant = if (queued) |credential| credential.gateway_team else null,
                 },
                 .renewal = renewal,
@@ -2000,6 +2011,7 @@ test "workspace mutation admission rejects queue-zero processing gap" {
 
     try app.agent().worker.enqueuePrompt(alloc, .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -2053,6 +2065,7 @@ test "workspace list refresh waits for an idle turn" {
     app.agent().stream.active = false;
     try app.agent().worker.enqueuePrompt(alloc, .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -2804,12 +2817,22 @@ const SurfaceOnlyApp = struct {};
 
 const CreditsCommandFakeApp = struct {
     const FakeAuth = struct {
+        unavailable_text: ?[]const u8 = null,
+
         fn apiKey(_: *const FakeAuth) ?[]const u8 {
             return "credential";
         }
 
         fn gatewayTeam(_: *const FakeAuth) ?[]const u8 {
             return "tenant";
+        }
+
+        fn gatewayRoute(_: *const FakeAuth) types.GatewayRoute {
+            return .public;
+        }
+
+        fn gatewayEndpointUnavailableText(self: *const FakeAuth) ?[]const u8 {
+            return self.unavailable_text;
         }
     };
 
@@ -3186,6 +3209,17 @@ test "credits command renders through the composed provider" {
     try std.testing.expectEqualStrings("balance=10", app.notice_body.items);
 }
 
+test "credits in gateway endpoint mode with no credential says why and looks nothing up" {
+    var app = CreditsCommandFakeApp{ .alloc = std.testing.allocator, .auth = .{ .unavailable_text = "the key file is missing" } };
+    defer app.deinit();
+
+    try Handlers(CreditsCommandFakeApp).commandShowCredits(@ptrCast(&app));
+
+    try std.testing.expectEqual(@as(usize, 0), app.calls);
+    try std.testing.expectEqual(types.NoticeTone.@"error", app.notice_tone.?);
+    try std.testing.expectEqualStrings("the key file is missing", app.notice_body.items);
+}
+
 /// An app whose `/credits` lookup answers that the team has Token Pass, for
 /// the credential epoch in `collectCreditsFacts`.
 const TokenPassReplyFakeApp = struct {
@@ -3239,7 +3273,7 @@ const TokenPassReplyFakeApp = struct {
     fn startLookup(self: *TokenPassReplyFakeApp) !void {
         try std.testing.expectEqual(credits_lookup.Start.started, try self.credits_lookup.start(
             self.creditsProvider(),
-            .{ .credential = null, .tenant = null },
+            .{ .route = .public, .credential = null, .tenant = null },
             null,
             self.model_cache.token_pass_epoch,
         ));

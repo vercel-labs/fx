@@ -430,7 +430,7 @@ test "chat completions review request sends only the instruction and the user co
         \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
     );
     defer registry.deinit(alloc);
-    var state = Review{ .definition = registry.get("local").?, .input = .{} };
+    var state = Review{ .definition = registry.get("local").?, .input = .{ .route = .public } };
     var cancel = std.atomic.Value(bool).init(false);
     const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
     const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action.\ntarget_tool_call_id: \"call_ds_1\"" }};
@@ -471,7 +471,7 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     var review_stream = bundle(state.definition).agent_stream.?;
     review_stream.trace_name = state.definition.id;
     const sent = gateway_step.streamModelCompletion(review_stream, alloc, .{
-        .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
+        .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source, .route = state.input.route } },
         .model = model,
         .retry_count = 1,
         .messages = &.{},

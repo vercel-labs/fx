@@ -945,7 +945,7 @@ fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
 test "the Gemini API key route lists models with x-goog-api-key and no Authorization" {
     var server = try ListServer.init(&.{okAnswer(live_list_fixture)});
     defer server.deinit();
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
     try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash", flash_lite_alias, "gemma-4-31b-it" });
     try std.testing.expect(std.mem.startsWith(u8, server.head(0), "GET /v1beta/models?pageSize=1000 HTTP/1.1\r\n"));
@@ -956,7 +956,7 @@ test "the Gemini API key route lists models with x-goog-api-key and no Authoriza
 test "a plan sign-in uses the fixed table and sends no list request" {
     var server = try ListServer.init(&.{okAnswer(live_list_fixture)});
     defer server.deinit();
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.google_subscription, "ya29.plan-token", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.google_subscription, "ya29.plan-token", null, .public)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
     try expectIds(catalog.items, &fixed_table_ids);
     try std.testing.expectEqual(@as(usize, 0), server.served);
@@ -971,7 +971,7 @@ test "the live list reads every page and percent-encodes the page token" {
     ;
     var server = try ListServer.init(&.{ okAnswer(first), okAnswer(second) });
     defer server.deinit();
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
     try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash" });
     try std.testing.expectEqualStrings("test-gemini-key", headerValue(server.head(1), "x-goog-api-key").?);
@@ -988,7 +988,7 @@ test "a refused or unreadable live list falls back to the fixed table" {
     for (answers) |answer| {
         var server = try ListServer.init(&.{answer});
         defer server.deinit();
-        var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+        var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
         defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
         try expectIds(catalog.items, &fixed_table_ids);
     }
@@ -1005,7 +1005,7 @@ fn okAnswerAlloc(alloc: Allocator, body: []const u8) ![]u8 {
 fn expectFixedTableFrom(answers: []const []const u8, want_served: usize) !void {
     var server = try ListServer.init(answers);
     defer server.deinit();
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
     try expectIds(catalog.items, &fixed_table_ids);
     server.deinit();
@@ -1031,7 +1031,7 @@ test "a list of max_list_pages pages is read whole" {
     comptime std.debug.assert(answers.len == max_list_pages);
     var server = try ListServer.init(&answers);
     defer server.deinit();
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
     try expectIds(catalog.items, &.{ "gemini-3.8-flash", "gemma-4-31b-it" });
 }
@@ -1063,7 +1063,7 @@ fn paddedList(alloc: Allocator, size: usize) ![]u8 {
 fn fetchApiKeyCatalogFrom(answer: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
     var server = try ListServer.init(&.{answer});
     defer server.deinit();
-    return expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    return expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
 }
 
 test "a list of 512 models is kept and a list of 513 falls back to the fixed table" {
@@ -1121,7 +1121,7 @@ test "a redirected list is not followed and falls back to the fixed table" {
     // runs on every exit path. `deinit` is safe to call again.
     defer server.deinit();
     answers[0] = redirect;
-    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
+    var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public)));
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     try expectIds(catalog.items, &fixed_table_ids);
     server.deinit();
@@ -1146,7 +1146,7 @@ test "a cancelled live list fetch reports a cancellation" {
     defer env.deinit();
     var cancel = std.atomic.Value(bool).init(true);
     const result = try model_catalog_provider.fetch(std.testing.allocator, .{
-        .access = credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null),
+        .access = credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null, .public),
         .endpoint = "",
         .cancel_flag = &cancel,
     });

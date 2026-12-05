@@ -20,6 +20,7 @@ pub const Request = struct {
     stream_provider: agent_stream_provider.Provider,
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     gateway_team: ?[]const u8,
     session_id: ?[]const u8 = null,
     agent_trace: ?agent_stream_provider.AgentTrace = null,
@@ -70,6 +71,7 @@ pub fn inspect(
                 .{ .direct = .{
                     .secret_bytes = request.api_key,
                     .source = request.credential_source orelse .ai_gateway_api_key,
+                    .route = request.route,
                     .tenant_context = request.gateway_team,
                 } },
             .session_id = request.session_id,

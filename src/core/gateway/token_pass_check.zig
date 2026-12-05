@@ -65,7 +65,8 @@ pub fn name(alloc: Allocator, source: credentials.Source, api_key: ?[]const u8, 
                 _ = token_pass.identity(&named.asked, .session_token, "", team);
             }
         },
-        .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => return null,
+        // fx does not know whose account the local gateway uses.
+        .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured, .gateway_endpoint => return null,
     }
     return named;
 }
@@ -562,7 +563,7 @@ test "token pass check: a run that saves nothing starts from the saved answer an
 
         var credits: HeldCredits = .{ .has_pass = true };
         var check: Check = .{ .named = named, .home = home, .use = use };
-        check.begin(alloc, credits.provider(), .{ .credential = "credential", .tenant = "tenant" });
+        check.begin(alloc, credits.provider(), .{ .route = .public, .credential = "credential", .tenant = "tenant" });
         // A failed check below must not leave the lookup reading `credits`
         // after this scope; a second `finish` does nothing.
         errdefer {

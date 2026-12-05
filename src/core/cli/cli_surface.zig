@@ -27,6 +27,7 @@ const command_specs = @import("../slash_commands/command_specs.zig");
 const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -1444,6 +1445,7 @@ const CliTeamCreditsTask = struct {
     provider: gateway_provider.CreditsProvider,
     credential: ?[]const u8,
     credential_source: credentials.Source,
+    route: types.GatewayRoute,
     tenant: ?[]const u8,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
@@ -1453,6 +1455,7 @@ const CliTeamCreditsTask = struct {
         self.snapshot = self.provider.fetch(self.alloc, .{
             .credential = self.credential,
             .credential_source = self.credential_source,
+            .route = self.route,
             .tenant = self.tenant,
             .cancel_flag = &self.cancel,
         });
@@ -1505,7 +1508,7 @@ fn activateProviderSelection(
             error.GoogleSignInRequired,
             error.GoogleSessionDamaged,
             => {},
-            else => return err,
+            else => if (gateway_endpoint.asLoadError(err) == null) return err,
         }
         const detail = try auth_runtime.preparationFailureText(alloc, target, err);
         defer alloc.free(detail);
@@ -1694,6 +1697,7 @@ fn activateProviderSelectionFallible(
                     .provider = credits_provider,
                     .credential = credential.?.token,
                     .credential_source = credential.?.source,
+                    .route = credential.?.gatewayRoute(),
                     .tenant = credential.?.gatewayTeam(),
                 };
                 credits_future = io_mod.getIo().concurrent(CliTeamCreditsTask.run, .{&credits_task}) catch null;
@@ -2179,14 +2183,20 @@ fn runNonInteractiveWithDeps(
                     return .handled_failure;
                 },
             };
+            // The same commit removes a saved gateway endpoint, selected or not.
+            // Its key file stays: fx never deletes one.
+            var endpoint_removed = false;
             if (!result.local_durability_failed) {
                 var preference = config_runtime.attemptUserPreferences(
                     alloc,
-                    .{ .clear_credential_source = true },
+                    .{ .clear_credential_source = true, .clear_gateway_endpoint = true },
                 );
                 defer preference.deinit(alloc);
                 switch (preference) {
-                    .outcome => {},
+                    .outcome => |outcome| switch (outcome) {
+                        .unchanged => {},
+                        .committed => |committed| endpoint_removed = committed.gateway_endpoint_removed,
+                    },
                     .failure => |failure| {
                         debug_trace.logf(
                             "auth",
@@ -2205,6 +2215,7 @@ fn runNonInteractiveWithDeps(
                     deps,
                     if (result.session_deleted) "Signed out of fx.\n" else "No fx login session found.\n",
                 );
+                if (endpoint_removed) try writeStdout(deps, profile_paths.displayText("Removed the saved gateway endpoint. Its key file is still in ~/.fx; delete it if nothing else uses it.\n"));
             }
             if (result.remote_revocation_failed) {
                 try writeStderr(deps, if (result.retry_kept) login_flow.remote_revocation_retry_warning else login_flow.remote_revocation_warning);
@@ -2224,6 +2235,11 @@ fn runNonInteractiveWithDeps(
                 return .handled_success;
             }
             configureCommandTrace(alloc);
+            // It would end by saving fx_login over the endpoint.
+            if (savedSourceIsGatewayEndpoint(alloc)) {
+                try writeStderr(deps, "fx teams: the gateway endpoint chooses the team; fx teams applies to the fx login\n");
+                return .handled_failure;
+            }
             var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg, .gateway_ready = gatewayReadyForTeams(alloc, cfg) };
             defer validation_context.deinit();
             const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
@@ -2355,6 +2371,7 @@ fn runNonInteractiveWithDeps(
             }, mcp_inspection.profile_diagnostic);
             snapshot.mcp = localMcpView(&mcp_inspection);
             snapshot.provider_endpoint = startup.provider_endpoint;
+            snapshot.auth_note = startup.auth_note;
             snapshot.modes = statusModes(cfg.mode_registry, snapshot.permission_mode);
             snapshot.commands = &output_contracts.StatusSnapshot.native_acp_commands;
             const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
@@ -2455,6 +2472,7 @@ fn runNonInteractiveWithDeps(
                 );
             defer startup.deinit(alloc);
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            if (try refuseUnavailableGatewayEndpoint(alloc, deps, &startup, "models", opts.format)) return .handled_failure;
 
             const catalog_access = startup.modelCatalogAccess();
             var available_providers = cfg.provider_set;
@@ -2686,6 +2704,7 @@ fn runNonInteractiveWithDeps(
                 );
             defer startup.deinit(alloc);
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            if (try refuseUnavailableGatewayEndpoint(alloc, deps, &startup, "credits", opts.format)) return .handled_failure;
 
             const credits = cfg.provider_set.select(startup.provider).credits orelse
                 gateway_provider.unavailable_credits_provider;
@@ -2697,6 +2716,14 @@ fn runNonInteractiveWithDeps(
                     credential.source
                 else
                     null,
+                .route = if (startup.auth_mode == .host_managed)
+                    .public
+                else if (startup.credential) |credential|
+                    credential.gatewayRoute()
+                else if (startup.gatewayEndpointMode())
+                    .unavailable
+                else
+                    .public,
                 .tenant = startup.gatewayTeam(),
             });
             defer snapshot.deinit(alloc);
@@ -2743,6 +2770,7 @@ fn runNonInteractiveWithDeps(
                 return .handled_failure;
             };
             defer startup.deinit(alloc);
+            if (try refuseUnavailableGatewayEndpoint(alloc, deps, &startup, "usage", opts.format)) return .handled_failure;
 
             var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
             defer dashboard.deinit();
@@ -3061,6 +3089,15 @@ fn runPasteSetup(
     defer alloc.free(message);
     try writeStdout(deps, message);
     return true;
+}
+
+/// The saved settings select the gateway endpoint. A folder entry cannot
+/// select it, so the merged value says what the top level says. False when
+/// the settings cannot be read, which leaves the command as it was.
+fn savedSourceIsGatewayEndpoint(alloc: Allocator) bool {
+    var settings = config_runtime.loadMergedSettings(alloc, ".") catch return false;
+    defer settings.deinit(alloc);
+    return settings.credential_source == .gateway_endpoint;
 }
 
 fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, problem: []const u8) !void {
@@ -4373,6 +4410,28 @@ fn writeCommandFailure(
     if (format != .json) return err;
     const message = commandFailureMessage(err) orelse return err;
     return writeJsonCommandFailure(alloc, deps, kind, err, message);
+}
+
+/// The one check `fx models`, `fx credits` and `fx usage` make after loading
+/// the startup state: with the gateway endpoint selected and no credential,
+/// they say why and send nothing. True when it refused.
+fn refuseUnavailableGatewayEndpoint(
+    alloc: Allocator,
+    deps: RunDeps,
+    startup: *const startup_state.StartupState,
+    command: []const u8,
+    format: output_contracts.OutputFormat,
+) !bool {
+    const text = startup.gatewayEndpointUnavailableText() orelse return false;
+    if (format == .json) {
+        const code = if (startup.credential_load_failure) |failure| @errorName(failure.err) else "GatewayEndpointUnavailable";
+        try writeJsonCommandFailureCode(alloc, deps, command, code, text);
+        return true;
+    }
+    const line = try alloc.print("fx {s}: {s}\n", .{ command, text });
+    defer alloc.free(line);
+    try writeStderr(deps, line);
+    return true;
 }
 
 fn writeJsonCommandFailure(
@@ -9805,4 +9864,110 @@ test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
     try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
+}
+
+fn stubLoadStartupStateEndpointUnavailable(
+    alloc: Allocator,
+    _: oauth_transport.Provider,
+    _: host.SecretStore,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+) !startup_state.StartupState {
+    var state = startup_state.StartupState{ .agent_step_limit = default_agent_step_limit };
+    errdefer state.deinit(alloc);
+    state.workspace_root = try alloc.dupe(u8, "/tmp/fx");
+    state.selected_model = try alloc.dupe(u8, default_model);
+    state.credential_load_failure = .{ .source = .gateway_endpoint, .err = error.GatewayEndpointKeyFileInsecure };
+    return state;
+}
+
+// `fx usage` makes the same call, after a HOME check this runner cannot pass.
+test "fx models and credits refuse a selected gateway endpoint with no credential and send nothing" {
+    const insecure = gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?;
+    for ([_][:0]const u8{ "models", "credits" }) |command| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        var probe = ModelFetchProbe{};
+        var cfg = testConfig();
+        cfg.provider_set.gateway.cli_model_catalog = probe.provider();
+        var deps = capture.deps();
+        deps.load_startup_state = stubLoadStartupStateEndpointUnavailable;
+
+        const result = try runIfRequestedWithDeps(std.testing.allocator, &.{@constCast(command)}, cfg, deps);
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expect(!probe.called);
+        const want = try std.testing.allocator.print("fx {s}: {s}\n", .{ command, insecure });
+        defer std.testing.allocator.free(want);
+        try std.testing.expectEqualStrings(want, capture.stderr.written());
+    }
+
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    var deps = capture.deps();
+    deps.load_startup_state = stubLoadStartupStateEndpointUnavailable;
+    const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("credits"), @constCast("--json") }, testConfig(), deps);
+    try std.testing.expectEqual(RunResult.handled_failure, result);
+    try std.testing.expect(std.mem.startsWith(u8, capture.stdout.written(), "{\"kind\":\"credits\",\"error\":\""));
+    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "\"code\":\"GatewayEndpointKeyFileInsecure\"") != null);
+}
+
+/// A temporary HOME holding a saved gateway endpoint, installed as the
+/// environment.
+const EndpointHome = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    map: std.process.Environ.Map,
+
+    fn init(settings: []const u8) !EndpointHome {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = settings });
+        const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+        errdefer std.testing.allocator.free(home);
+        var map = std.process.Environ.Map.init(std.testing.allocator);
+        errdefer map.deinit();
+        try map.put("HOME", home);
+        try map.put("FX_DISABLE_KEYCHAIN", "1");
+        return .{ .tmp = tmp, .home = home, .map = map };
+    }
+    fn install(self: *EndpointHome) void {
+        io_mod.setEnvironMap(&self.map);
+    }
+    fn deinit(self: *EndpointHome) void {
+        io_mod.resetEnvironForTest();
+        self.map.deinit();
+        std.testing.allocator.free(self.home);
+        self.tmp.cleanup();
+    }
+};
+
+const saved_endpoint_settings = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}}";
+
+test "fx teams is refused while the gateway endpoint is the saved source" {
+    var home = try EndpointHome.init(saved_endpoint_settings);
+    defer home.deinit();
+    home.install();
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    try std.testing.expectEqual(RunResult.handled_failure, try runIfRequestedWithDeps(std.testing.allocator, &.{"teams"}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx teams: the gateway endpoint chooses the team; fx teams applies to the fx login\n", capture.stderr.written());
+}
+
+test "fx logout removes the saved gateway endpoint and leaves its key file" {
+    var home = try EndpointHome.init(saved_endpoint_settings);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/a.key", .data = "vck_kept" });
+    home.install();
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    try std.testing.expectEqual(RunResult.handled_success, try runIfRequestedWithDeps(std.testing.allocator, &.{"logout"}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings(
+        "No fx login session found.\nRemoved the saved gateway endpoint. Its key file is still in ~/.fx; delete it if nothing else uses it.\n",
+        capture.stdout.written(),
+    );
+    _ = try home.tmp.dir.statFile(io_mod.getIo(), ".fx/a.key", .{});
+    const after = try home.tmp.dir.readFileAlloc(io_mod.getIo(), ".fx/settings.json", std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(after);
+    try std.testing.expect(std.mem.find(u8, after, "gateway_endpoint") == null);
 }

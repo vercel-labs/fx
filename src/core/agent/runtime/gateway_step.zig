@@ -375,7 +375,7 @@ test "gateway request scratch is released across success failure cancellation an
         var evidence: AttemptEvidence = .{};
         const result = streamModelCompletion(.{ .context = &fake, .stream_fn = Fake.stream }, turn.allocator(), .{
             .observer = &observer,
-            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .ai_gateway_api_key } },
+            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .ai_gateway_api_key, .route = .public } },
             .model = "fixture-model",
             .retry_count = 1,
             .messages = &.{},
@@ -428,7 +428,7 @@ test "the trace's error message masks the credential a provider quotes back" {
     var evidence: AttemptEvidence = .{};
     var context: u8 = 0;
     var result = try streamModelCompletion(.{ .context = &context, .stream_fn = Fake.stream }, turn.allocator(), .{
-        .credential = .{ .direct = .{ .secret_bytes = "fixture-secret-key", .source = .chatgpt_subscription } },
+        .credential = .{ .direct = .{ .secret_bytes = "fixture-secret-key", .source = .chatgpt_subscription, .route = .public } },
         .model = "fixture-model",
         .retry_count = 1,
         .messages = &.{},
@@ -476,7 +476,7 @@ test "the trace names the provider of a finished and a failed call" {
         var delivery = DeliveryCertainty.init();
         var evidence: AttemptEvidence = .{};
         const request: agent_stream_provider.ModelRequest = .{
-            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .gemini_api_key } },
+            .credential = .{ .direct = .{ .route = .public, .secret_bytes = "fixture-key", .source = .gemini_api_key } },
             .model = "gemini-4-hydrogen",
             .retry_count = 1,
             .messages = &.{},
@@ -801,7 +801,7 @@ test "an unavailable provider fails before admission" {
         agent_stream_provider.unavailable_provider,
         alloc,
         .{
-            .credential = .{ .direct = .{ .secret_bytes = "test-key" } },
+            .credential = .{ .direct = .{ .secret_bytes = "test-key", .route = .public } },
             .model = "test/model",
             .retry_count = 1,
             .messages = &.{},
@@ -860,7 +860,7 @@ test "caller admission publishes before provider attempt is admitted" {
         .{ .context = &provider, .stream_fn = Provider.stream },
         alloc,
         .{
-            .credential = .{ .direct = .{ .secret_bytes = "test-key" } },
+            .credential = .{ .direct = .{ .secret_bytes = "test-key", .route = .public } },
             .model = "test/model",
             .retry_count = 1,
             .messages = &.{},
@@ -924,7 +924,7 @@ test "caller admission failure prevents request open" {
             .{ .context = &provider, .stream_fn = Provider.stream },
             alloc,
             .{
-                .credential = .{ .direct = .{ .secret_bytes = "test-key" } },
+                .credential = .{ .direct = .{ .secret_bytes = "test-key", .route = .public } },
                 .model = "test/model",
                 .retry_count = 1,
                 .messages = &.{},

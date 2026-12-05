@@ -28,6 +28,7 @@ const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -131,6 +132,8 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// Why the gateway endpoint could not load, which names its own fix.
+    cause: ?gateway_endpoint.LoadError = null,
 
     pub fn retryable(self: CredentialFailure) bool {
         return self.reason == .temporary_unavailable;
@@ -145,6 +148,11 @@ pub fn classifyCredentialFailure(
     source: credentials.Source,
     err: anyerror,
 ) CredentialFailure {
+    if (gateway_endpoint.asLoadError(err)) |cause| return .{
+        .source = source,
+        .reason = .invalid_storage,
+        .cause = cause,
+    };
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
@@ -462,7 +470,7 @@ fn loadCredentialForRefresh(
     };
 }
 
-pub const CredentialPreparationError = Allocator.Error || error{
+pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
     CredentialRefreshPersistenceUncertain,
@@ -608,6 +616,7 @@ test "requested credential source follows provider authority" {
 }
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
+    if (failure.cause) |cause| return cause;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -618,6 +627,7 @@ pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError 
 }
 
 pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
+    if (gateway_endpoint.failureText(err)) |text| return text;
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
@@ -639,6 +649,7 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
+    if (gateway_endpoint.failureText(err)) |text| return alloc.print("{s}: {s}", .{ label, text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
@@ -1608,6 +1619,7 @@ pub const ProviderPreparation = struct {
         provider: gateway_provider.CreditsProvider,
         credential: ?[]const u8,
         credential_source: credentials.Source,
+        route: types.GatewayRoute,
         tenant: ?[]const u8,
         cancel_flag: *std.atomic.Value(bool),
         done: std.atomic.Value(bool) = .init(false),
@@ -1617,6 +1629,7 @@ pub const ProviderPreparation = struct {
             task.snapshot = task.provider.fetch(task.alloc, .{
                 .credential = task.credential,
                 .credential_source = task.credential_source,
+                .route = task.route,
                 .tenant = task.tenant,
                 .cancel_flag = task.cancel_flag,
             });
@@ -1653,6 +1666,7 @@ pub const ProviderPreparation = struct {
                 self.credential.?.token,
                 self.credential.?.gatewayTeam(),
                 self.credential.?.accountId(),
+                self.credential.?.gatewayRoute(),
             );
 
         var credits_task: TeamCreditsTask = undefined;
@@ -1666,6 +1680,7 @@ pub const ProviderPreparation = struct {
                             .provider = credits_provider,
                             .credential = credential.token,
                             .credential_source = credential.source,
+                            .route = credential.gatewayRoute(),
                             .tenant = credential.gatewayTeam(),
                             .cancel_flag = &self.credits_cancel,
                         };
@@ -2059,7 +2074,7 @@ pub const GatewayTeamCheck = struct {
         cancel_flag: *std.atomic.Value(bool),
     ) Allocator.Error!team_readiness.Answer {
         const self: *const GatewayTeamCheck = @ptrCast(@alignCast(raw.?));
-        const access = credentials.catalogAccessForCredentialAndAccount(credential.source, credential.token, credential.gatewayTeam(), null);
+        const access = credentials.catalogAccessForCredentialAndAccount(credential.source, credential.token, credential.gatewayTeam(), null, credential.gatewayRoute());
         var result = try self.catalog_provider.fetch(alloc, .{
             .access = access,
             .endpoint = self.models_path,
@@ -2628,6 +2643,7 @@ pub const StatusSnapshot = struct {
             .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
             .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
+            .gateway_endpoint => gateway_endpoint.unavailableText(),
         };
     }
 
@@ -2793,6 +2809,7 @@ pub const GatewayCredential = struct {
     api_key: ?[]const u8,
     gateway_team: ?[]const u8,
     source: credentials.Source,
+    route: types.GatewayRoute,
     /// The fx login account, when the credential carries one.
     account: ?[]const u8 = null,
     /// The fx login team's slug, for display.
@@ -3059,6 +3076,7 @@ pub const Runtime = struct {
             .api_key = null,
             .gateway_team = null,
             .source = .host_managed,
+            .route = .public,
         };
         const credential = self.selected_credential orelse return null;
         if (credential.needsRefreshAt(now_ms)) {
@@ -3072,6 +3090,7 @@ pub const Runtime = struct {
             .api_key = credential.token,
             .gateway_team = credential.gatewayTeam(),
             .source = credential.source,
+            .route = credential.gatewayRoute(),
             .account = credential.account_id,
             .team_slug = credential.team_slug,
         };
@@ -3106,6 +3125,9 @@ pub const Runtime = struct {
 
     pub fn modelCatalogAccess(self: *const Self) credentials.CatalogAccess {
         if (self.auth_mode == .host_managed) return .host_managed;
+        if (self.selected_credential == null and self.gatewayEndpointMode()) {
+            return .{ .public_only = .gateway_endpoint_unavailable };
+        }
         if (self.credentialFailure()) |failure| {
             return credentials.catalogAccessAfterRefreshFailure(failure.source);
         }
@@ -3143,6 +3165,32 @@ pub const Runtime = struct {
         if (self.auth_mode == .host_managed) return .host_managed;
         const credential = self.selected_credential orelse return null;
         return credential.source;
+    }
+
+    /// The selected credential is the gateway endpoint, or none is selected
+    /// and the gateway endpoint is the source that failed to load. Nothing
+    /// in this mode goes to the public gateway.
+    pub fn gatewayEndpointMode(self: *const Self) bool {
+        if (self.auth_mode == .host_managed) return false;
+        if (self.selected_credential) |credential| return credential.source == .gateway_endpoint;
+        const episode = self.credential_failure orelse return false;
+        return episode.failure.source == .gateway_endpoint;
+    }
+
+    /// The recorded reason the gateway endpoint did not load, as text, when
+    /// it is the mode and no credential is selected.
+    pub fn gatewayEndpointUnavailableText(self: *const Self) ?[]const u8 {
+        if (self.selected_credential != null or !self.gatewayEndpointMode()) return null;
+        const episode = self.credential_failure orelse return gateway_endpoint.unavailableText();
+        const cause = episode.failure.cause orelse return gateway_endpoint.unavailableText();
+        return gateway_endpoint.failureText(cause) orelse gateway_endpoint.unavailableText();
+    }
+
+    pub fn gatewayRoute(self: *const Self) types.GatewayRoute {
+        if (self.auth_mode == .host_managed) return .public;
+        const credential = self.selected_credential orelse
+            return if (self.gatewayEndpointMode()) .unavailable else .public;
+        return credential.gatewayRoute();
     }
 
     pub fn accountId(self: *const Self) ?[]const u8 {
@@ -3493,6 +3541,11 @@ pub const Runtime = struct {
             if (source != .host_managed and !inventory.unavailable.contains(source)) self.source_inventory.insert(source);
         } else if (self.credential_failure) |episode| {
             const failure = episode.failure;
+            // A gateway endpoint failure exists only because that source was
+            // saved or chosen. Keeping it keeps the session failing locally
+            // with its own text, where dropping it would let the public route
+            // and the anonymous catalog back in.
+            if (failure.source == .gateway_endpoint) return;
             if (!inventory.available.contains(failure.source) and !inventory.unavailable.contains(failure.source)) {
                 debug_trace.logf("auth", "credential load failure cleared source={t} reason=source_absent", .{failure.source});
                 self.credential_failure = null;
@@ -4886,6 +4939,7 @@ fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.
         .source = credential.source,
         .account_id = credential.accountId(),
         .team = credential.gatewayTeam(),
+        .route = credential.gatewayRoute(),
     };
 }
 
@@ -7569,4 +7623,49 @@ test "auth provider stage lists Vercel, Google, Codex, then Grok" {
     for (expected, 0..) |id, index| {
         try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
     }
+}
+
+test "a gateway endpoint failure keeps its cause and says its own fix" {
+    const failure = classifyCredentialFailure(.gateway_endpoint, error.GatewayEndpointKeyFileInsecure);
+    try std.testing.expectEqual(@as(?gateway_endpoint.LoadError, error.GatewayEndpointKeyFileInsecure), failure.cause);
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!failure.requiresSignIn());
+    const err = preparationError(failure).?;
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?, preparationFailureNotice(err).?);
+    const snapshot: StatusSnapshot = .{ .required_source = .gateway_endpoint, .failure = failure };
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?, snapshot.missingHelp(.cli).?);
+    const none: StatusSnapshot = .{ .required_source = .gateway_endpoint };
+    try std.testing.expectEqualStrings(gateway_endpoint.unavailableText(), none.missingHelp(.cli).?);
+}
+
+test "a session whose gateway endpoint failed to load stays in endpoint mode through an inventory refresh with the real probe" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("HOME", home);
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.recordStartupStatus(.not_attempted, .not_attempted, .{
+        .source = .gateway_endpoint,
+        .err = error.GatewayEndpointKeyFileMissing,
+    }, true);
+    try std.testing.expect(runtime.gatewayEndpointMode());
+
+    // The inventory does not list the source; the recorded failure stays,
+    // and with it endpoint mode and its own text.
+    try runtime.refreshSourceInventory(alloc);
+    try std.testing.expect(!runtime.source_inventory.contains(.gateway_endpoint));
+    try std.testing.expect(runtime.gatewayEndpointMode());
+    try std.testing.expectEqual(credentials.CatalogPublicOnlyReason.gateway_endpoint_unavailable, runtime.modelCatalogAccess().publicOnlyReason().?);
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointKeyFileMissing).?, runtime.gatewayEndpointUnavailableText().?);
 }

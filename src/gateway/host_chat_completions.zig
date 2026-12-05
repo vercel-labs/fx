@@ -186,7 +186,7 @@ test "host chat completions refuses a credential held by the engine without send
     defer fake.deinit();
     var context = try Context.init(alloc, fake.transport(), test_provider);
     defer context.deinit(alloc);
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "provider-key", .source = .configured } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "provider-key", .source = .configured, .route = .public } };
     try std.testing.expectError(
         error.ConfiguredProviderCredentialRequired,
         bundle(&context, context.definition()).agent_stream.?.stream(alloc, fake.request(lease)),

@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const types = @import("../shared/types.zig");
 const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const secret = @import("../auth/secret.zig");
@@ -70,6 +71,7 @@ pub const CliModelCatalogProvider = struct {
 pub const CreditsLookupInput = struct {
     credential: ?[]const u8,
     credential_source: ?credentials.Source = null,
+    route: types.GatewayRoute,
     tenant: ?[]const u8,
     /// Setting it ends an in-flight lookup early with an error snapshot.
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -143,6 +145,7 @@ test "credits lookup dispatches through the injected provider" {
         .fetch_fn = Fake.fetch,
     };
     var snapshot = provider.fetch(std.testing.allocator, .{
+        .route = .public,
         .credential = "credential",
         .tenant = "tenant",
     });
@@ -1003,7 +1006,7 @@ test "capability resolver uses provider catalog metadata" {
         std.testing.allocator,
         fake.provider(),
         .{
-            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public),
             .endpoint = "/v1/models",
             .cancel_flag = &cancel_flag,
         },
@@ -1041,7 +1044,7 @@ test "capability resolver retries rejected authenticated catalog access anonymou
         std.testing.allocator,
         fake.provider(),
         .{
-            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public),
             .endpoint = "/v1/models",
         },
         "provider/model",
@@ -1162,7 +1165,7 @@ test "a first catalog load that never connects answers from the fallback after i
     var resolver_freed = false;
     errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{
-        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public),
         .endpoint = "/v1/models",
     };
 
@@ -1380,7 +1383,7 @@ test "a first catalog load keeps the public retry after a rejected credential" {
     defer resolver.deinit(alloc);
 
     const capabilities = try resolver.resolveWithin(alloc, reportingProvider(&fake), .{
-        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public),
         .endpoint = "/v1/models",
     }, "provider/model", .{}, 60_000);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);

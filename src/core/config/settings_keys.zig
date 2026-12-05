@@ -98,6 +98,11 @@ const Extra = struct {
     max_items: ?usize = null,
     /// The key that replaced an older form fx still reads but no longer writes.
     superseded_by: ?[]const u8 = null,
+    /// Fixed members of an `.object` setting whose values are bounded strings,
+    /// such as `gateway_endpoint.base_url`.
+    fields: []const Field = &.{},
+    /// The names of `fields`, in the same order, for a "did you mean".
+    field_names: []const []const u8 = &.{},
 };
 
 pub const Key = struct {
@@ -114,6 +119,21 @@ pub const Key = struct {
     workspace_only: bool = false,
     /// Read only at the top of the profile, never inside a `workspaces` entry.
     top_level_only: bool = false,
+
+    pub fn fields(self: Key) []const Field {
+        return if (self.extra) |e| e.fields else &.{};
+    }
+
+    pub fn fieldNames(self: Key) []const []const u8 {
+        return if (self.extra) |e| e.field_names else &.{};
+    }
+
+    pub fn hasField(self: Key, name: []const u8) bool {
+        for (self.fieldNames()) |field| {
+            if (std.mem.eql(u8, field, name)) return true;
+        }
+        return false;
+    }
 
     pub fn children(self: Key) []const []const u8 {
         return if (self.extra) |e| e.children else &.{};
@@ -164,6 +184,22 @@ pub const Key = struct {
     }
 };
 
+/// One member of an object setting: a string matching `pattern`, at most
+/// `max_length` bytes.
+pub const Field = struct {
+    name: []const u8,
+    description: []const u8,
+    pattern: []const u8,
+    max_length: usize,
+    required: bool,
+};
+
+const gateway_endpoint_fields = [_]Field{
+    .{ .name = "base_url", .description = "The gateway's address, http://127.0.0.1:<port> or http://[::1]:<port>", .pattern = "^http://(127\\.0\\.0\\.1|\\[::1\\]):(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3})/?$", .max_length = 23, .required = true },
+    .{ .name = "key_file", .description = "The file in fx's folder that holds the gateway's key", .pattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,59}\\.key$", .max_length = 64, .required = true },
+};
+const gateway_endpoint_field_names = [_][]const u8{ "base_url", "key_file" };
+
 const sound_children = [_][]const u8{ "attention_required", "max", "turn_end" };
 const sound_child_descriptions = [_][]const u8{
     "Play a sound when fx needs your attention",
@@ -195,7 +231,7 @@ pub const keys = [_]Key{
     .{ .name = "collapse_tool_calls", .where = .profile, .kind = .boolean, .description = "Show a summary for each group of tool calls" },
     .{ .name = "context", .where = .project_safe, .kind = .boolean, .description = "Load project instructions such as AGENTS.md" },
     .{ .name = "context_limits", .where = .profile, .kind = .object, .map = true, .description = "Context limits by name, in bytes or off, as --context-limit takes them" },
-    .{ .name = "credential_source", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "vercel_oidc_token", "ai_gateway_api_key", "fx_login", "stored_key", "chatgpt_subscription", "grok_subscription", "gemini_api_key", "google_subscription" } }, .description = "The saved credential fx uses; fx login sets it" },
+    .{ .name = "credential_source", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "vercel_oidc_token", "ai_gateway_api_key", "fx_login", "stored_key", "chatgpt_subscription", "grok_subscription", "gemini_api_key", "google_subscription", "gateway_endpoint" } }, .description = "The saved credential fx uses; fx login sets it" },
     .{ .name = "disabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers rejected in this workspace; manage them with fx mcp approve and reject" },
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
@@ -204,6 +240,7 @@ pub const keys = [_]Key{
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
+    .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "An AI Gateway on this machine: its address and key file, written by hand or by a setup tool" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },
     .{ .name = "input_appearance", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "max_agent_steps", .where = .project_safe, .kind = .integer, .extra = &.{ .minimum = 0 }, .description = "Most agent steps per turn; 0 means no limit" },
@@ -316,6 +353,19 @@ fn appendUnknown(
             try found.append(alloc, .{ .name = name, .workspace = workspace, .known = &names });
             continue;
         };
+        if (key.fields().len > 0 and entry.value_ptr.* == .object) {
+            var members = entry.value_ptr.object.iterator();
+            while (members.next()) |member| {
+                if (key.hasField(member.key_ptr.*)) continue;
+                try found.append(alloc, .{
+                    .name = member.key_ptr.*,
+                    .parent = key.name,
+                    .workspace = workspace,
+                    .known = key.fieldNames(),
+                });
+            }
+            continue;
+        }
         if (key.children().len == 0 or entry.value_ptr.* != .object) continue;
         var children = entry.value_ptr.object.iterator();
         while (children.next()) |child| {
@@ -368,6 +418,9 @@ test "every key says what it holds and what it does" {
         if (key.values().len > 0) try std.testing.expect(key.kind == .string or key.kind == .string_map);
         if (key.minimum() != null or key.maximum() != null) try std.testing.expectEqual(Kind.integer, key.kind);
         if (key.maxItems() != null) try std.testing.expectEqual(Kind.strings, key.kind);
+        if (key.fields().len > 0) try std.testing.expectEqual(Kind.object, key.kind);
+        try std.testing.expectEqual(key.fields().len, key.fieldNames().len);
+        for (key.fields(), key.fieldNames()) |field, name| try std.testing.expectEqualStrings(field.name, name);
         if (key.supersededBy()) |path| {
             const dot = std.mem.findScalar(u8, path, '.') orelse path.len;
             try std.testing.expect(find(path[0..dot]) != null);
@@ -559,4 +612,28 @@ test "the provider description names the providers in catalog order" {
         return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a mistyped gateway_endpoint member is reported like an unknown key" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787","keyfile":"a.key"}}
+    , .{});
+    defer parsed.deinit();
+    const unknown = try findUnknown(alloc, parsed.value, .profile);
+    defer alloc.free(unknown);
+    try std.testing.expectEqual(@as(usize, 1), unknown.len);
+    try std.testing.expectEqualStrings("keyfile", unknown[0].name);
+    try std.testing.expectEqualStrings("gateway_endpoint", unknown[0].parent.?);
+    try std.testing.expectEqual(@as(usize, 2), unknown[0].known.len);
+}
+
+// This file imports only std, so the gateway_endpoint members spell out the
+// patterns and bounds; the test keeps them equal to the parser's.
+test "the gateway_endpoint members publish the parser's patterns and bounds" {
+    const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
+    try std.testing.expectEqualStrings(gateway_endpoint.base_url_pattern, gateway_endpoint_fields[0].pattern);
+    try std.testing.expectEqual(@as(usize, gateway_endpoint.max_base_url_bytes), gateway_endpoint_fields[0].max_length);
+    try std.testing.expectEqualStrings(gateway_endpoint.key_file_pattern, gateway_endpoint_fields[1].pattern);
+    try std.testing.expectEqual(@as(usize, gateway_endpoint.max_key_file_name_bytes), gateway_endpoint_fields[1].max_length);
 }

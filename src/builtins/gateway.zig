@@ -38,7 +38,8 @@ const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const FetchGatewayGetResultFn = *const fn (Allocator, ?[]const u8, []const u8, *std.atomic.Value(bool)) anyerror!gateway_client.GetResult;
+const FetchGatewayGetResultFn = *const fn (Allocator, ?[]const u8, []const u8, []const u8, bool, *std.atomic.Value(bool)) anyerror!gateway_client.GetResult;
+const gateway_route = shared_types.gateway_route;
 
 const Request = web_search_contract.ProviderRequest;
 const Response = web_search_contract.ProviderResponse;
@@ -420,7 +421,7 @@ test "configured credentials cannot authorize the Gateway transport" {
         fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
     };
     try std.testing.expectError(error.ConfiguredCredentialCannotAuthorizeGateway, streamAgentCompletion(null, std.testing.allocator, .{
-        .credential = .{ .direct = .{ .secret_bytes = "configured-token", .source = .configured } },
+        .credential = .{ .direct = .{ .secret_bytes = "configured-token", .source = .configured, .route = .public } },
         .model = "local-model",
         .retry_count = 1,
         .messages = &.{},
@@ -753,6 +754,10 @@ fn streamAgentCompletion(
             error.SubscriptionCredentialCannotAuthorizeGateway,
         );
     }
+    const route = gateway_route.agreed(request.credential.gatewayRoute(), credential_source == .gateway_endpoint);
+    var chat_url_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    const chat_url = gateway_route.url(&route, .chat, agentChatUrl(), &chat_url_buf) catch |err|
+        return agent_stream_provider_contract.failResult(err);
     const payload = request.prepared_request_body orelse
         try buildAgentRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
@@ -764,7 +769,8 @@ fn streamAgentCompletion(
         .agent_trace = request.agent_trace,
         .model = request.model,
         .retry_count = request.retry_count,
-        .chat_url = agentChatUrl(),
+        .chat_url = chat_url,
+        .url_is_final = route == .endpoint,
         .payload = payload,
         .trace_ctx = request.trace_ctx,
         .content_capture_limit = request.content_capture_limit,
@@ -877,11 +883,17 @@ fn fetchCredits(
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
     }
+    var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    const route = gateway_route.agreed(input.route, input.credential_source == .gateway_endpoint);
+    const base = gateway_route.url(&route, .base, gateway_client.gatewayBaseUrl(), &base_buf) catch {
+        return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+    };
     var local_cancel = std.atomic.Value(bool).init(false);
     return fetchCreditsWithFetch(
         alloc,
         input.credential,
         input.tenant,
+        .{ .url = base, .url_is_final = route == .endpoint },
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
         gateway_client.sleepGatewayRetry,
@@ -897,6 +909,7 @@ const CreditsRetryWaitFn = *const fn (delay_ns: u64, cancel_flag: *std.atomic.Va
 fn fetchCreditsAnswer(
     alloc: Allocator,
     api_key: ?[]const u8,
+    base: CreditsBase,
     path: []const u8,
     cancel_flag: *std.atomic.Value(bool),
     fetch_fn: FetchGatewayGetResultFn,
@@ -906,7 +919,7 @@ fn fetchCreditsAnswer(
     var tries_made: u32 = 0;
     while (true) {
         tries_made += 1;
-        const err = if (fetch_fn(alloc, api_key, path, cancel_flag)) |result| return result else |fetch_err| fetch_err;
+        const err = if (fetch_fn(alloc, api_key, base.url, path, base.url_is_final, cancel_flag)) |result| return result else |fetch_err| fetch_err;
         const wait_ns = catalog_fetch_failure.retryWaitNs(err, tries_made) orelse return err;
         if (cancel_flag.load(.seq_cst)) return err;
         debug_trace.logf("credits", "retrying cut-off answer err={s}", .{@errorName(err)});
@@ -914,6 +927,12 @@ fn fetchCreditsAnswer(
         try wait_fn(wait_ns, cancel_flag);
     }
 }
+/// The base a credits request goes to, and whether a test URL hook may
+/// replace it.
+const CreditsBase = struct {
+    url: []const u8,
+    url_is_final: bool = false,
+};
 
 /// An fx login can reach several teams, so `/v1/credits` rejects it outright
 /// unless the request names one. The endpoint reads the team from a `teamId`
@@ -924,6 +943,7 @@ fn fetchCreditsWithFetch(
     alloc: Allocator,
     api_key: ?[]const u8,
     gateway_team: ?[]const u8,
+    base: CreditsBase,
     cancel_flag: *std.atomic.Value(bool),
     fetch_fn: FetchGatewayGetResultFn,
     wait_fn: CreditsRetryWaitFn,
@@ -941,7 +961,7 @@ fn fetchCreditsWithFetch(
     }
 
     var retried = false;
-    var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
+    var result = fetchCreditsAnswer(alloc, api_key, base, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
         const malformed = catalog_fetch_failure.classify(err).category == .malformed_response;
         debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
         return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
@@ -1232,7 +1252,7 @@ fn validateApiKey(
     alloc: Allocator,
     api_key: []const u8,
 ) api_key_validator_contract.Result {
-    var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
+    var result = gateway_client.fetchGatewayGetResult(alloc, api_key, gateway_client.gatewayBaseUrl(), models_path, false) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
         return .unavailable;
     };
@@ -1286,6 +1306,7 @@ fn executeWebSearchProvider(
     return executeGatewayWorker(alloc, .{
         .api_key = if (inputs.credential_source == .host_managed) null else inputs.api_key,
         .credential_source = inputs.credential_source,
+        .route = inputs.route,
         .team = inputs.gateway_team,
         .model = inputs.worker_model,
         .retry_count = inputs.gateway_retry_count,
@@ -1345,6 +1366,8 @@ pub fn resolveChatUrl(fallback: []const u8, override: ?[]const u8) []const u8 {
     return candidate;
 }
 
+/// The chat URL, then whether it is final: a test URL hook may replace it
+/// only when it is not.
 pub const StreamFn = *const fn (
     *anyopaque,
     Allocator,
@@ -1353,6 +1376,7 @@ pub const StreamFn = *const fn (
     []const u8,
     usize,
     []const u8,
+    bool,
     []const u8,
     []const u8,
     std.Io.Clock.Timestamp,
@@ -1365,6 +1389,7 @@ var default_stream_ctx: u8 = 0;
 pub const GatewayWorkerConfig = struct {
     api_key: ?[]const u8,
     credential_source: ?shared_types.CredentialSource = null,
+    route: shared_types.GatewayRoute,
     team: ?[]const u8 = null,
     model: []const u8,
     retry_count: usize,
@@ -1415,6 +1440,9 @@ pub fn executeGatewayWorker(
     const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, tools_json, &messages, request.max_output_tokens);
     defer alloc.free(payload);
 
+    var chat_url_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    const route = gateway_route.agreed(config.route, config.credential_source == .gateway_endpoint);
+    const chat_url = try gateway_route.url(&route, .chat, config.chat_url, &chat_url_buf);
     var delivery = gateway_client.DeliveryCertainty.init();
     const provider_tool_name = try selectedToolName(request.backend);
     var stream = try config.stream_fn(
@@ -1424,7 +1452,8 @@ pub fn executeGatewayWorker(
         config.team,
         config.model,
         @max(config.retry_count, 1),
-        config.chat_url,
+        chat_url,
+        route == .endpoint,
         payload,
         provider_tool_name,
         deadline,
@@ -1497,6 +1526,7 @@ fn streamGatewayWorker(
     model: []const u8,
     request_retry_count: usize,
     chat_url: []const u8,
+    url_is_final: bool,
     payload: []const u8,
     expected_provider_tool_name: []const u8,
     deadline: std.Io.Clock.Timestamp,
@@ -1511,6 +1541,7 @@ fn streamGatewayWorker(
             .model = model,
             .retry_count = request_retry_count,
             .chat_url = chat_url,
+            .url_is_final = url_is_final,
             .payload = payload,
             .delivery = delivery,
         },
@@ -1917,6 +1948,7 @@ fn expectGatewayWorkerAdapterExecutes(backend: web_search_contract.SearchBackend
     var cancel_flag = std.atomic.Value(bool).init(false);
     var fake = FakeStream{};
     var response = try executeGatewayWorker(alloc, .{
+        .route = .public,
         .api_key = "key",
         .team = "team_123",
         .model = "provider/model",
@@ -2142,6 +2174,7 @@ test "cancelled gateway worker performs zero stream requests" {
     var fake = FakeStream{};
 
     try std.testing.expectError(error.Cancelled, executeGatewayWorker(std.testing.allocator, .{
+        .route = .public,
         .api_key = "key",
         .model = "provider/model",
         .retry_count = 1,
@@ -2199,6 +2232,7 @@ const FakeStream = struct {
         _: []const u8,
         _: usize,
         _: []const u8,
+        _: bool,
         payload: []const u8,
         expected_provider_tool_name: []const u8,
         deadline: std.Io.Clock.Timestamp,
@@ -2256,6 +2290,7 @@ test "a web search that fails before sending returns its error" {
     var fake = FakeStream{ .fail_before_send = true };
 
     try std.testing.expectError(error.AccessDenied, executeGatewayWorker(alloc, .{
+        .route = .public,
         .api_key = "key",
         .model = "provider/model",
         .retry_count = 1,
@@ -2275,6 +2310,7 @@ test "a web search that fails after sending returns its error" {
     var fake = FakeStream{ .fail_after_send = true };
 
     try std.testing.expectError(error.ConnectionResetByPeer, executeGatewayWorker(alloc, .{
+        .route = .public,
         .api_key = "key",
         .model = "provider/model",
         .retry_count = 1,
@@ -2302,6 +2338,8 @@ fn stubFetchCreditsError(
     _: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     return error.StubFetchFailed;
@@ -2311,6 +2349,8 @@ fn stubFetchInvalidCreditsJson(
     alloc: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     return .{
@@ -2323,6 +2363,8 @@ fn stubFetchCreditsObject(
     alloc: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     return .{
@@ -2337,7 +2379,9 @@ var captured_credits_path_len: usize = 0;
 fn stubCaptureCreditsPath(
     alloc: Allocator,
     _: ?[]const u8,
+    _: []const u8,
     path: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     captured_credits_path_len = @min(path.len, captured_credits_path.len);
@@ -2355,6 +2399,8 @@ fn stubFetchForbiddenCredits(
     alloc: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     return .{
@@ -2365,6 +2411,7 @@ fn stubFetchForbiddenCredits(
 
 test "built-in credits provider rejects ChatGPT credentials before Gateway I/O" {
     var snapshot = fetchCredits(null, std.testing.allocator, .{
+        .route = .public,
         .credential = "chatgpt-secret",
         .credential_source = .chatgpt_subscription,
         .tenant = null,
@@ -2390,6 +2437,7 @@ test "built-in credits provider names the team query only when valid" {
             std.testing.allocator,
             null,
             case.team,
+            .{ .url = default_model_catalog_base_url },
             &test_credits_never_cancelled,
             stubCaptureCreditsPath,
             stubRecordCreditsWait,
@@ -2407,6 +2455,7 @@ test "built-in credits provider maps fetch failure" {
         std.testing.allocator,
         null,
         null,
+        .{ .url = default_model_catalog_base_url },
         &test_credits_never_cancelled,
         stubFetchCreditsError,
         stubRecordCreditsWait,
@@ -2435,6 +2484,8 @@ fn stubFetchCutOffOnceThenCredits(
     alloc: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     test_credits_calls += 1;
@@ -2449,6 +2500,8 @@ fn stubFetchAlwaysCutOff(
     _: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     test_credits_calls += 1;
@@ -2459,6 +2512,8 @@ fn stubFetchBrokenAnswer(
     _: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     test_credits_calls += 1;
@@ -2469,6 +2524,8 @@ fn stubFetchRefusedConnection(
     _: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     _: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     test_credits_calls += 1;
@@ -2479,6 +2536,8 @@ fn stubFetchCutOffThenCancel(
     _: Allocator,
     _: ?[]const u8,
     _: []const u8,
+    _: []const u8,
+    _: bool,
     cancel_flag: *std.atomic.Value(bool),
 ) anyerror!gateway_client.GetResult {
     test_credits_calls += 1;
@@ -2490,7 +2549,7 @@ test "built-in credits provider retries a cut-off answer once and shows the whol
     test_credits_calls = 0;
     test_credits_waits = 0;
     var cancel = std.atomic.Value(bool).init(false);
-    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchCutOffOnceThenCredits, stubRecordCreditsWait);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, .{ .url = gateway_client.gatewayBaseUrl() }, &cancel, stubFetchCutOffOnceThenCredits, stubRecordCreditsWait);
     defer snapshot.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 2), test_credits_calls);
@@ -2505,7 +2564,7 @@ test "built-in credits provider reports a cut-off answer that fails again as an 
     test_credits_calls = 0;
     test_credits_waits = 0;
     var cancel = std.atomic.Value(bool).init(false);
-    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchAlwaysCutOff, stubRecordCreditsWait);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, .{ .url = gateway_client.gatewayBaseUrl() }, &cancel, stubFetchAlwaysCutOff, stubRecordCreditsWait);
     defer snapshot.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 2), test_credits_calls);
@@ -2518,7 +2577,7 @@ test "built-in credits provider reports a broken answer as an unexpected respons
     test_credits_calls = 0;
     test_credits_waits = 0;
     var cancel = std.atomic.Value(bool).init(false);
-    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchBrokenAnswer, stubRecordCreditsWait);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, .{ .url = gateway_client.gatewayBaseUrl() }, &cancel, stubFetchBrokenAnswer, stubRecordCreditsWait);
     defer snapshot.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
@@ -2530,7 +2589,7 @@ test "built-in credits provider does not retry a refused connection" {
     test_credits_calls = 0;
     test_credits_waits = 0;
     var cancel = std.atomic.Value(bool).init(false);
-    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchRefusedConnection, stubRecordCreditsWait);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, .{ .url = gateway_client.gatewayBaseUrl() }, &cancel, stubFetchRefusedConnection, stubRecordCreditsWait);
     defer snapshot.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
@@ -2542,7 +2601,7 @@ test "built-in credits provider does not retry a cut-off answer after cancellati
     test_credits_calls = 0;
     test_credits_waits = 0;
     var cancel = std.atomic.Value(bool).init(false);
-    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, &cancel, stubFetchCutOffThenCancel, stubRecordCreditsWait);
+    var snapshot = fetchCreditsWithFetch(std.testing.allocator, null, null, .{ .url = gateway_client.gatewayBaseUrl() }, &cancel, stubFetchCutOffThenCancel, stubRecordCreditsWait);
     defer snapshot.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), test_credits_calls);
@@ -2554,6 +2613,7 @@ test "built-in credits provider maps Gateway HTTP denial" {
         std.testing.allocator,
         null,
         null,
+        .{ .url = default_model_catalog_base_url },
         &test_credits_never_cancelled,
         stubFetchForbiddenCredits,
         stubRecordCreditsWait,
@@ -2574,6 +2634,7 @@ test "built-in credits provider rejects malformed JSON" {
         std.testing.allocator,
         null,
         null,
+        .{ .url = default_model_catalog_base_url },
         &test_credits_never_cancelled,
         stubFetchInvalidCreditsJson,
         stubRecordCreditsWait,
@@ -2606,6 +2667,7 @@ test "built-in credits provider returns owned string fields" {
         std.testing.allocator,
         null,
         null,
+        .{ .url = default_model_catalog_base_url },
         &test_credits_never_cancelled,
         stubFetchCreditsObject,
         stubRecordCreditsWait,
@@ -2698,6 +2760,7 @@ test "built-in web search provider preserves missing worker configuration error"
     try std.testing.expectError(error.MissingGatewaySearchConfiguration, default_web_search_provider.execute(
         std.testing.allocator,
         .{
+            .route = .public,
             .api_key = "",
             .worker_model = "",
             .gateway_retry_count = retry_count,
@@ -2872,14 +2935,14 @@ fn fetchModelCatalogResponse(
         return .{ .http_status = .unauthorized };
     }
 
+    const route = gateway_route.agreed(access.gatewayRoute(), access.credentialSource() == .gateway_endpoint);
+    var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    const base = try gateway_route.url(&route, .base, modelCatalogBaseUrl(io_mod.getenv(gateway_base_url.env_name)), &base_buf);
+
     const team_path = try modelCatalogTeamPath(alloc, path, access);
     defer if (team_path) |owned| alloc.free(owned);
 
-    const model_catalog_url = try modelCatalogUrl(
-        alloc,
-        team_path orelse path,
-        io_mod.getenv(gateway_base_url.env_name),
-    );
+    const model_catalog_url = try alloc.print("{s}{s}", .{ base, team_path orelse path });
     defer alloc.free(model_catalog_url);
 
     const api_key = access.authorizationCredential();
@@ -2891,6 +2954,7 @@ fn fetchModelCatalogResponse(
         api_key,
         gateway_team,
         model_catalog_url,
+        route == .endpoint,
         cancel_flag orelse &never_cancelled,
         connected,
     );
@@ -2927,11 +2991,11 @@ test "model catalog names an fx login team in the query and other teams in the h
         path: ?[]const u8,
         header: ?[]const u8,
     }{
-        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123"), .path = models_path ++ "?teamId=team_123", .header = null },
-        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team a/../b"), .path = null, .header = null },
-        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", null), .path = null, .header = null },
-        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", "team_123"), .path = null, .header = "team_123" },
-        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", null), .path = null, .header = null },
+        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123", .public), .path = models_path ++ "?teamId=team_123", .header = null },
+        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team a/../b", .public), .path = null, .header = null },
+        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", null, .public), .path = null, .header = null },
+        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", "team_123", .public), .path = null, .header = "team_123" },
+        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", null, .public), .path = null, .header = null },
     };
     for (cases) |case| {
         const path = try modelCatalogTeamPath(alloc, models_path, case.access);
@@ -3103,7 +3167,13 @@ test "AI Gateway catalog keeps a refused connection transport and not retryable"
 }
 
 fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]const u8) ![]u8 {
-    const base_url = switch (gateway_base_url.decide(base_url_override)) {
+    return alloc.print("{s}{s}", .{ modelCatalogBaseUrl(base_url_override), path });
+}
+
+/// The public catalog base: `FX_GATEWAY_BASE_URL` when `gateway_base_url`
+/// accepts it, otherwise the default.
+fn modelCatalogBaseUrl(base_url_override: ?[]const u8) []const u8 {
+    return switch (gateway_base_url.decide(base_url_override)) {
         .accepted => |url| url,
         .unset => default_model_catalog_base_url,
         .refused => |refusal| blk: {
@@ -3111,8 +3181,6 @@ fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]con
             break :blk default_model_catalog_base_url;
         },
     };
-
-    return alloc.print("{s}{s}", .{ base_url, path });
 }
 
 fn installLoopbackModelsEnv(alloc: std.mem.Allocator, port: u16) !*raw_answer_testing.Env {
@@ -3135,7 +3203,7 @@ test "Gateway catalog provider rejects subscription credentials before HTTP" {
         defer env.deinit();
 
         var result = try model_catalog_provider.fetch(alloc, .{
-            .access = credentials.catalogAccessForCredentialAndAccount(source, "subscription-token", null, "account"),
+            .access = credentials.catalogAccessForCredentialAndAccount(source, "subscription-token", null, "account", .public),
             .endpoint = models_path,
         });
         defer if (result == .catalog) freeModelCatalog(alloc, &result.catalog);
@@ -3163,7 +3231,7 @@ test "Gateway catalog ID wrappers reject subscription credentials before HTTP" {
         var cancel_flag = std.atomic.Value(bool).init(false);
         var ids = fetchModelIdsCancellable(
             alloc,
-            credentials.catalogAccessForCredentialAndAccount(source, "subscription-token", null, "account"),
+            credentials.catalogAccessForCredentialAndAccount(source, "subscription-token", null, "account", .public),
             models_path,
             &cancel_flag,
         ) catch |err| {
@@ -3209,7 +3277,7 @@ test "model catalog GET includes selected team header" {
     const env = try installLoopbackModelsEnv(std.testing.allocator, fixture.port());
     defer env.deinit();
 
-    var ids = try fetchModelIds(std.testing.allocator, credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"), models_path);
+    var ids = try fetchModelIds(std.testing.allocator, credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public), models_path);
     defer collections.freeStringList(std.testing.allocator, &ids);
 
     try std.testing.expectEqualStrings("Bearer test-key", fixture.capturedHeaderValue("authorization").?);
@@ -3229,7 +3297,7 @@ test "cancellable model catalog GET includes selected team header" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     var ids = try fetchModelIdsCancellable(
         std.testing.allocator,
-        credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+        credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123", .public),
         models_path,
         &cancel_flag,
     );
@@ -3249,7 +3317,7 @@ fn expectModelCatalogTeamHeaderOmitted(gateway_team: ?[]const u8) !void {
     const env = try installLoopbackModelsEnv(std.testing.allocator, fixture.port());
     defer env.deinit();
 
-    var ids = try fetchModelIds(std.testing.allocator, credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", gateway_team), models_path);
+    var ids = try fetchModelIds(std.testing.allocator, credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", gateway_team, .public), models_path);
     defer collections.freeStringList(std.testing.allocator, &ids);
 
     try std.testing.expectEqualStrings("Bearer test-key", fixture.capturedHeaderValue("authorization").?);
@@ -3271,7 +3339,7 @@ test "model catalog GET sends fx user agent without attribution headers" {
     const env = try installLoopbackModelsEnv(std.testing.allocator, fixture.port());
     defer env.deinit();
 
-    var ids = try fetchModelIds(std.testing.allocator, credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null), models_path);
+    var ids = try fetchModelIds(std.testing.allocator, credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null, .public), models_path);
     defer collections.freeStringList(std.testing.allocator, &ids);
 
     try std.testing.expectEqualStrings(gateway_client.user_agent, fixture.capturedHeaderValue("user-agent").?);
@@ -4070,7 +4138,7 @@ test "Gateway stream and credits refuse Google subscription and Gemini API key c
 
     for ([_]credentials.Source{ .google_subscription, .gemini_api_key }) |source| {
         try std.testing.expectError(error.SubscriptionCredentialCannotAuthorizeGateway, streamAgentCompletion(null, std.testing.allocator, .{
-            .credential = .{ .direct = .{ .secret_bytes = "google-secret", .source = source } },
+            .credential = .{ .direct = .{ .secret_bytes = "google-secret", .source = source, .route = .public } },
             .model = "google/gemini-2.5-pro",
             .retry_count = 1,
             .messages = &.{},
@@ -4087,10 +4155,189 @@ test "Gateway stream and credits refuse Google subscription and Gemini API key c
         var snapshot = fetchCredits(null, std.testing.allocator, .{
             .credential = "google-secret",
             .credential_source = source,
+            .route = .public,
             .tenant = null,
         });
         defer snapshot.deinit(std.testing.allocator);
         try std.testing.expect(snapshot.err_message != null);
         try std.testing.expect(std.mem.startsWith(u8, snapshot.err_message.?, "AI Gateway credits are unavailable for a "));
     }
+}
+
+/// Points every gateway test URL hook at a port nothing listens on, so a
+/// request a hook rewrote fails instead of reaching the fixture.
+fn installUnreachableTestHooks(map: *std.process.Environ.Map) !void {
+    try map.put("FX_TEST_GATEWAY_CHAT_URL", "http://127.0.0.1:9/chat");
+    try map.put(e2e_gateway_models_url_env, "http://127.0.0.1:9/models");
+    try map.put("FX_TEST_GATEWAY_CREDITS_URL", "http://127.0.0.1:9/credits");
+    io_mod.setEnvironMap(map);
+}
+
+fn fixtureRoute(fixture: *gateway_client.TestModelCatalogFixture) !shared_types.GatewayRoute {
+    var buf: [gateway_route.max_url_bytes]u8 = undefined;
+    return .{ .endpoint = try gateway_route.resolve(try fixture.baseUrl(&buf), .{}) };
+}
+
+fn expectFixtureRequest(fixture: *gateway_client.TestModelCatalogFixture, method_and_path: []const u8) !void {
+    const line = fixture.requestLine() orelse return error.TestExpectedRequest;
+    try std.testing.expectEqualStrings(method_and_path, line[0..@min(line.len, method_and_path.len)]);
+    try std.testing.expectEqualStrings("Bearer endpoint-key", fixture.capturedHeaderValue("authorization").?);
+}
+
+test "the catalog goes to an endpoint route past the test hook, and nowhere for an unavailable one" {
+    const alloc = std.testing.allocator;
+    var fixture = try gateway_client.TestModelCatalogFixture.init();
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try installUnreachableTestHooks(&map);
+    defer io_mod.resetEnvironForTest();
+
+    // The same key bytes on the public route follow today's rules: the hook.
+    try std.testing.expectError(error.ConnectionRefused, fetchModelCatalogResponse(
+        alloc,
+        credentials.catalogAccessForCredential(.ai_gateway_api_key, "endpoint-key", null, .public),
+        models_path,
+        null,
+        null,
+    ));
+    try std.testing.expectError(error.GatewayRouteUnavailable, fetchModelCatalogResponse(
+        alloc,
+        credentials.catalogAccessForCredential(.gateway_endpoint, "endpoint-key", null, .unavailable),
+        models_path,
+        null,
+        null,
+    ));
+    try std.testing.expect(fixture.requestLine() == null);
+
+    const result = try fetchModelCatalogResponse(
+        alloc,
+        credentials.catalogAccessForCredential(.gateway_endpoint, "endpoint-key", null, try fixtureRoute(&fixture)),
+        models_path,
+        null,
+        null,
+    );
+    defer if (result == .success) alloc.free(result.success);
+    try std.testing.expect(result == .success);
+    try expectFixtureRequest(&fixture, "GET " ++ models_path ++ " ");
+}
+
+test "credits go to an endpoint route past the test hook, and nowhere for an unavailable one" {
+    const alloc = std.testing.allocator;
+    var fixture = try gateway_client.TestModelCatalogFixture.init();
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try installUnreachableTestHooks(&map);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_]shared_types.GatewayRoute{ .public, .unavailable }) |route| {
+        var snapshot = fetchCredits(null, alloc, .{ .credential = "endpoint-key", .route = route, .tenant = null });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqualStrings("failed to fetch credits from gateway", snapshot.err_message.?);
+    }
+    // An endpoint route on a credential that is not the gateway endpoint
+    // disagrees with its source and goes nowhere either.
+    var disagreeing = fetchCredits(null, alloc, .{ .credential = "endpoint-key", .credential_source = .ai_gateway_api_key, .route = try fixtureRoute(&fixture), .tenant = null });
+    defer disagreeing.deinit(alloc);
+    try std.testing.expectEqualStrings("failed to fetch credits from gateway", disagreeing.err_message.?);
+    try std.testing.expect(fixture.requestLine() == null);
+
+    var snapshot = fetchCredits(null, alloc, .{ .credential = "endpoint-key", .credential_source = .gateway_endpoint, .route = try fixtureRoute(&fixture), .tenant = null });
+    defer snapshot.deinit(alloc);
+    try expectFixtureRequest(&fixture, "GET " ++ credits_path ++ " ");
+}
+
+test "chat goes to an endpoint route past the test hook, and nowhere for an unavailable one" {
+    const alloc = std.testing.allocator;
+    var fixture = try gateway_client.TestModelCatalogFixture.init();
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try installUnreachableTestHooks(&map);
+    defer io_mod.resetEnvironForTest();
+
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const ChatRequest = struct {
+        fn of(route: shared_types.GatewayRoute, cancel: *std.atomic.Value(bool), d: *agent_stream_provider_contract.DeliveryCertainty, e: *agent_stream_provider_contract.AttemptEvidence) agent_stream_provider_contract.ModelRequest {
+            return .{
+                .credential = .{ .direct = .{ .secret_bytes = "endpoint-key", .source = .gateway_endpoint, .route = route } },
+                .model = "provider/model",
+                .retry_count = 1,
+                .prepared_request_body = "{}",
+                .messages = &.{},
+                .tool_choice = .auto,
+                .provider_options = .{},
+                .trace_ctx = .{},
+                .content_capture_limit = null,
+                .delivery = d,
+                .attempt_evidence = e,
+                .events = .{ .context = cancel, .emit_fn = Ignore.event },
+                .admission = .{ .context = cancel, .admit_fn = Ignore.admit },
+                .cancel_flag = cancel,
+            };
+        }
+    };
+    try std.testing.expectError(
+        error.GatewayRouteUnavailable,
+        streamAgentCompletion(null, alloc, ChatRequest.of(.unavailable, &cancelled, &delivery, &evidence)),
+    );
+    try std.testing.expect(fixture.requestLine() == null);
+
+    // The fixture answers with JSON, not a stream: only where it went matters.
+    if (streamAgentCompletion(null, alloc, ChatRequest.of(try fixtureRoute(&fixture), &cancelled, &delivery, &evidence))) |result| {
+        var owned = result;
+        owned.deinit(alloc);
+    } else |_| {}
+    try expectFixtureRequest(&fixture, "POST " ++ shared_types.gateway_route.chat_path ++ " ");
+}
+
+test "web search goes to an endpoint route past the test hook, and nowhere for an unavailable one" {
+    const alloc = std.testing.allocator;
+    var fixture = try gateway_client.TestModelCatalogFixture.init();
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try installUnreachableTestHooks(&map);
+    defer io_mod.resetEnvironForTest();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const request: Request = .{ .backend = exa_search_backend_id, .query = "zig", .max_results = 1, .cancel_flag = &cancel_flag };
+    try std.testing.expectError(error.GatewayRouteUnavailable, executeGatewayWorker(alloc, .{
+        .api_key = "endpoint-key",
+        .credential_source = .gateway_endpoint,
+        .route = .unavailable,
+        .model = "provider/model",
+        .retry_count = 1,
+        .chat_url = default_chat_url,
+    }, request, null, null));
+    try std.testing.expect(fixture.requestLine() == null);
+
+    if (executeGatewayWorker(alloc, .{
+        .api_key = "endpoint-key",
+        .credential_source = .gateway_endpoint,
+        .route = try fixtureRoute(&fixture),
+        .model = "provider/model",
+        .retry_count = 1,
+        .chat_url = default_chat_url,
+    }, request, null, null)) |response| {
+        // The fixture answers with JSON, not a stream: only where it went matters.
+        var owned = response;
+        owned.deinit(alloc);
+    } else |_| {}
+    try expectFixtureRequest(&fixture, "POST " ++ shared_types.gateway_route.chat_path ++ " ");
 }

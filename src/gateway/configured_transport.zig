@@ -758,7 +758,7 @@ fn sendTestCommandRequest(
     var admission = TestAdmission{};
     var ctx: u8 = 0;
     const request: streams.ModelRequest = .{
-        .credential = .{ .direct = .{ .secret_bytes = "", .source = .configured } },
+        .credential = .{ .direct = .{ .route = .public, .secret_bytes = "", .source = .configured } },
         .model = "m",
         .retry_count = 1,
         .messages = &.{},

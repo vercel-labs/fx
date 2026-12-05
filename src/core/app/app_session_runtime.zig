@@ -4251,6 +4251,7 @@ pub fn Runtime(comptime App: type) type {
                 .gateway_team = credential.gateway_team,
                 .account_id = app.auth.accountId(),
                 .credential_source = credential.source,
+                .route = credential.route,
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
             }) catch |err| {
@@ -7436,6 +7437,7 @@ test "session transition retires queued and running compaction only after worker
         var app: App = .{};
         defer app.agent().worker.deinit(app.alloc);
         try app.agent().worker.enqueueContextCompaction(.{
+            .route = .public,
             .turn_id = 41,
             .model = try app.alloc.dupe(u8, "provider/model"),
             .api_key = try app.alloc.dupe(u8, "key"),
@@ -7468,6 +7470,7 @@ test "session transition retires queued and running compaction only after worker
         try std.testing.expectEqualDeep(retired, app.agent().worker.compactionActivitySnapshot());
 
         try app.agent().worker.enqueueContextCompaction(.{
+            .route = .public,
             .turn_id = 42,
             .model = try app.alloc.dupe(u8, "provider/model"),
             .api_key = try app.alloc.dupe(u8, "key"),
@@ -13069,6 +13072,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     // the capture keeps running.
     try worker.admitInteractivePrompt(alloc, .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, "follow-up"),
         .images = &.{},
         .model = try alloc.dupe(u8, "model"),
@@ -14163,7 +14167,7 @@ const TitleGenerationFakeApp = struct {
 
     const TitleTestAuth = struct {
         fn gatewayCredential(_: *const TitleTestAuth) ?@import("../auth/auth_runtime.zig").GatewayCredential {
-            return .{ .api_key = "test-key", .gateway_team = null, .source = .ai_gateway_api_key };
+            return .{ .route = .public, .api_key = "test-key", .gateway_team = null, .source = .ai_gateway_api_key };
         }
 
         pub fn accountId(_: *const TitleTestAuth) ?[]const u8 {
@@ -14716,6 +14720,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     try worker.postMail(alloc, .{
         .author = .child,
+        .route = .public,
         .prompt = try alloc.dupe(u8, "a report"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -14866,6 +14871,7 @@ fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
 
 fn eb03MakeQueuedPrompt(alloc: Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .route = .public,
         .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},

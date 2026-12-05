@@ -256,6 +256,7 @@ pub fn Runtime(comptime App: type) type {
 test "compaction activity error routing requires exact operation and turn provenance" {
     const id: compaction_activity.OperationId = @fromBackingInt(@intCast(1));
     const task: worker_runtime.WorkItem = .{ .compact_context = .{
+        .route = .public,
         .operation_id = id,
         .turn_id = 7,
         .model = @constCast("model"),
@@ -274,6 +275,7 @@ test "compaction activity error routing requires exact operation and turn proven
     try std.testing.expect(!compactionErrorHandled(task, stale, provenance.err));
     const prompt: worker_runtime.WorkItem = .{ .prompt = .{
         .author = .user,
+        .route = .public,
         .turn_id = 7,
         .prompt = @constCast("next"),
         .images = &.{},
@@ -454,6 +456,7 @@ const TestWorkerApp = struct {
 fn makeQueuedPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),

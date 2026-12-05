@@ -6679,6 +6679,7 @@ const FlushApp = struct {
     fn queuedRequest(gpa: std.mem.Allocator, prompt: []const u8) !worker_runtime.QueuedPrompt {
         return .{
             .author = .user,
+            .route = .public,
             .prompt = try gpa.dupe(u8, prompt),
             .images = &.{},
             .model = try gpa.dupe(u8, "test-model"),

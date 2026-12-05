@@ -116,12 +116,18 @@ pub fn review(
     input: permission_auto_classifier.ProviderInput,
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
+    var chat_url_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    const route_checked = types.gateway_route.agreed(input.route, input.credential_source == .gateway_endpoint);
+    const gateway_chat_url = types.gateway_route.url(&route_checked, .chat, input.endpoint, &chat_url_buf) catch {
+        debug_trace.logf("permission", "event=auto_review_typesafe result=permanent_failure reason=gateway_route_unavailable", .{});
+        return .{ .invalid = .transport_unconfigured };
+    };
     var eval_endpoint_buf: [4096]u8 = undefined;
     const route = resolveRoute(
         io_mod.getenv("TYPESAFE_API_KEY"),
         io_mod.getenv("TYPESAFE_BASE_URL"),
         input.credential,
-        input.endpoint,
+        gateway_chat_url,
         &eval_endpoint_buf,
     ) orelse {
         debug_trace.logf("permission", "event=auto_review_typesafe result=permanent_failure reason=missing_reviewer_credential", .{});
@@ -768,4 +774,23 @@ test "gateway transport posts to the evaluation-model endpoint with protocol hea
     try std.testing.expect(std.mem.find(u8, head, "ai-gateway-protocol-version: 0.0.1") != null);
     try std.testing.expect(std.mem.find(u8, head, "ai-language-model-id: typesafe-ai/jev") != null);
     try std.testing.expect(std.mem.find(u8, head, "x-vercel-ai-gateway-team: test-team") != null);
+}
+
+test "an endpoint route reaches the evaluation model only through a chat URL with the language-model suffix" {
+    var chat_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    var eval_buf: [4096]u8 = undefined;
+    const today = "https://ai-gateway.vercel.sh" ++ gateway_chat_suffix;
+
+    const saved: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const via_saved = resolveRoute(null, null, "endpoint-key", try types.gateway_route.url(&saved, .chat, today, &chat_buf), &eval_buf).?;
+    try std.testing.expect(via_saved.via_gateway);
+    try std.testing.expect(std.mem.startsWith(u8, via_saved.endpoint, "http://127.0.0.1:8787/"));
+
+    const base_override: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{ .base_url = "http://127.0.0.1:9001" }) };
+    const via_base = resolveRoute(null, null, "endpoint-key", try types.gateway_route.url(&base_override, .chat, today, &chat_buf), &eval_buf).?;
+    try std.testing.expect(std.mem.startsWith(u8, via_base.endpoint, "http://127.0.0.1:9001/"));
+
+    // A chat override without the suffix leaves this reviewer no gateway route.
+    const chat_override: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{ .chat_url = "http://127.0.0.1:9002/chat" }) };
+    try std.testing.expect(resolveRoute(null, null, "endpoint-key", try types.gateway_route.url(&chat_override, .chat, today, &chat_buf), &eval_buf) == null);
 }

@@ -926,18 +926,18 @@ test "a key quoted in a gateway error never reaches the failure detail" {
     }{
         .{
             .body = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
-            .credential = .{ .direct = .{ .secret_bytes = key } },
+            .credential = .{ .direct = .{ .secret_bytes = key, .route = .public } },
             .expected = "{\"detail\":\"bad credential Bearer *****************\"}",
         },
         // An escaped copy decodes to the key, so it is masked once decoded.
         .{
             .body = "{\"detail\":\"\\u0067w-key-0123456789\"}",
-            .credential = .{ .direct = .{ .secret_bytes = key } },
+            .credential = .{ .direct = .{ .secret_bytes = key, .route = .public } },
             .expected = "{\"detail\":\"*****************\"}",
         },
         .{
             .body = "rejected " ++ key,
-            .credential = .{ .direct = .{ .secret_bytes = key } },
+            .credential = .{ .direct = .{ .secret_bytes = key, .route = .public } },
             .expected = "rejected *****************",
         },
         // A host-managed request carries no key here; the host masks its own.

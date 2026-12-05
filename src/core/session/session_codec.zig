@@ -6905,6 +6905,7 @@ test "recovery checkpoint round trips while legacy state stays absent" {
             .credential_identity = credential_authority.derive(
                 .chatgpt_subscription,
                 "acct_1",
+                .public,
             ),
         },
         .requested_fast_mode = true,
