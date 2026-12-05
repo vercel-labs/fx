@@ -1233,6 +1233,17 @@ const OwnOutput = struct {
     }
 };
 
+test "the catalog hang-up watch ends as soon as its request returns, and leaves a live request alone" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var watch: CatalogHangupWatch = .{};
+    var future = try io_mod.getIo().concurrent(CatalogHangupWatch.run, .{&watch});
+    watch.done.set(io_mod.getIo());
+    future.await(io_mod.getIo());
+    try std.testing.expect(!watch.hung_up.load(.seq_cst));
+    try std.testing.expect(!watch.cancel.load(.seq_cst));
+}
+
 test "a command that ends because fx couldn't write its output reports that write" {
     var output: OwnOutput = .{};
     // A failed write elsewhere, such as to the network, keeps its name.
@@ -1553,6 +1564,40 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
     });
 }
 
+/// Watches the terminal while `fx login` or `fx provider` waits for the
+/// target's model list, and stops that request when the terminal hangs up, so
+/// the command exits 129 quietly instead of waiting out a request that hangs
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). It checks stdout, as
+/// a sign-in wait does: a stdin that hung up while the output still works
+/// keeps the command going, as before. `done` ends it as soon as the request
+/// returns.
+const CatalogHangupWatch = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    hung_up: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+
+    const check_interval_ms = 50;
+
+    fn run(self: *CatalogHangupWatch) void {
+        const io = io_mod.getIo();
+        while (true) {
+            login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
+                self.hung_up.store(true, .seq_cst);
+                self.cancel.store(true, .seq_cst);
+                return;
+            };
+            self.done.waitTimeout(io, .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(check_interval_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return,
+            };
+            return;
+        }
+    }
+};
+
 fn activateProviderSelectionFallible(
     alloc: Allocator,
     cfg: Config,
@@ -1706,6 +1751,11 @@ fn activateProviderSelectionFallible(
         credits_task.snapshot.deinit(alloc);
     };
 
+    var hangup_watch: CatalogHangupWatch = .{};
+    var hangup_future: ?std.Io.Future(void) = null;
+    if (comptime !builtin.single_threaded) {
+        hangup_future = io_mod.getIo().concurrent(CatalogHangupWatch.run, .{&hangup_watch}) catch null;
+    }
     const fetch_result = model_catalog.fetchWithPublicFallback(catalog_provider, alloc, .{
         .access = if (cfg.auth_mode == .host_managed)
             .host_managed
@@ -1715,8 +1765,13 @@ fn activateProviderSelectionFallible(
                 io_mod.milliTimestamp(),
             ).withExplicitAuthority(),
         .endpoint = cfg.models_path,
+        .cancel_flag = &hangup_watch.cancel,
         .view = .picker,
     });
+    if (hangup_future) |*future| {
+        hangup_watch.done.set(io_mod.getIo());
+        future.await(io_mod.getIo());
+    }
     var loaded = switch (fetch_result) {
         .loaded => |loaded| blk: {
             if (loaded.provenance.access.level != .authenticated or
@@ -1737,6 +1792,9 @@ fn activateProviderSelectionFallible(
         .failed => |failure| {
             const http_status: u16 = if (failure.failure.http_status) |code| @backingInt(code) else 0;
             debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s} http_status={d}", .{ @tagName(target), @tagName(failure.failure.category), http_status });
+            // The terminal hung up while the list loaded: the login stays
+            // saved, the provider stays unchanged, and fx exits quietly.
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             // A lost connection keeps its own words, which scripts may match.
             const detail = if (failure.failure.category == .transport)
                 try alloc.print(
