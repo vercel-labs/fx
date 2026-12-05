@@ -31,6 +31,7 @@ import {
   writeFxLogin as writeSharedFxLogin,
 } from "./fx-login-fakes";
 import { endedLogLines, savedSessionIds } from "./saved-sessions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   authPath,
   barrier,
@@ -92,10 +93,12 @@ function startFakeOAuth(
     body: string;
     authorization: string | null;
   }> = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const body = await request.text();
       requests.push({
@@ -134,13 +137,14 @@ function startFakeOAuth(
         return Response.json({ revoked: true });
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake OAuth issuer stopped"),
   });
   return {
     issuerUrl: `http://127.0.0.1:${server.port}${issuerPath}`,
     requests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -264,10 +268,12 @@ function startFakeSubscription(
   const userinfoRequests: string[] = [];
   /** Each model request's headers. */
   const modelRequests: string[] = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const path = new URL(request.url).pathname;
       if (path === "/models") {
         return Response.json(provider === "codex"
@@ -296,7 +302,7 @@ function startFakeSubscription(
           'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}\n\n',
         { headers: { "content-type": "text/event-stream" } },
       );
-    },
+    })(), "fake subscription server stopped"),
   });
   const base = `http://127.0.0.1:${server.port}`;
   const env: Record<string, string> = provider === "codex"
@@ -316,7 +322,16 @@ function startFakeSubscription(
       FX_TEST_GROK_TOKEN_URL: `${base}/token`,
       FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
     };
-  return { tokenRequests, userinfoRequests, modelRequests, env, stop() { server.stop(true); } };
+  return {
+    tokenRequests,
+    userinfoRequests,
+    modelRequests,
+    env,
+    stop() {
+      server.stop(true);
+      endPending(pending);
+    },
+  };
 }
 
 // The Codex and Grok subscriptions refresh under a lock of their own, and a
