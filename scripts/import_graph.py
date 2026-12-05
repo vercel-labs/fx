@@ -47,16 +47,24 @@ LIBFX_ROOTS = tuple(sorted(ROOTS))
 CLI_DIRECTORIES = BANNED
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards. It is a generated, test-only list that only src/main.zig imports, so
-# it is no dependency, and the boundary scripts skip it too.
-NOT_READ = (f"src/{IMPORTS_FILE}",)
+# it is no dependency, and the boundary scripts skip it too. src/fuzz_targets.zig
+# is the same kind of list for the fuzz binary: it imports each fuzz target's
+# own file, which a front door does not stand for (X147).
+NOT_READ = (f"src/{IMPORTS_FILE}", "src/fuzz_targets.zig")
 # Each module folder and its front door: outside code imports only the door.
 DOORS = {
+    "src/libfx/agent": "src/libfx/agent/agent.zig",
     "src/core/agents": "src/core/agents/agents.zig",
+    "src/libfx/session": "src/libfx/session/session.zig",
+    "src/libfx/host": "src/libfx/host/host.zig",
     "src/libfx/hooks": "src/libfx/hooks/hooks.zig",
     "src/libfx/permissions": "src/libfx/permissions/permissions.zig",
     "src/libfx/compactor": "src/libfx/compactor/compactor.zig",
     "src/libfx/continuation": "src/libfx/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
+    "src/libfx/subagent": "src/libfx/subagent/subagent.zig",
+    "src/libfx/modes": "src/libfx/modes/modes.zig",
+    "src/libfx/tools": "src/libfx/tools/tools.zig",
     "src/libfx/mcp": "src/libfx/mcp/mcp.zig",
     "src/libfx/mcp/core": "src/libfx/mcp/core/core.zig",
     "src/libfx/mcp/protocol": "src/libfx/mcp/protocol/protocol.zig",

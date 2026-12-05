@@ -7,7 +7,7 @@ const mcp = @import("../../mcp/mcp.zig");
 
 const wire = mcp.wire;
 const core_mrtr = @import("../../libfx/mcp/mcp.zig").mrtr;
-const url_authority = @import("../shared/url_authority.zig");
+const url_authority = @import("shared").url_authority;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 

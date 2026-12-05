@@ -1,7 +1,7 @@
 //! Reads the answer of a doctor check child, `fx mcp show NAME --json`, as
 //! it arrives on the pipe, in fixed memory.
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const ChildStatus = struct {
     status: []const u8,

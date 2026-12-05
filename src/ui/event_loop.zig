@@ -1,6 +1,6 @@
 const std = @import("std");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
+const debug_trace = @import("shared").debug_trace;
+const input_loop_guard = @import("shared").input_loop_guard;
 const record_tape = @import("../core/workspace/record_tape.zig");
 const shell_runtime = @import("shell_runtime.zig");
 

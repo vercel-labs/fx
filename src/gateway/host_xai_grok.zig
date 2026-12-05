@@ -3,10 +3,10 @@
 //! request and its parsing are the CLI's own; only the HTTP client differs.
 //! The host adds the account's token and id; everything else is sent here.
 const std = @import("std");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const responses_protocol = @import("responses_protocol.zig");
 const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");

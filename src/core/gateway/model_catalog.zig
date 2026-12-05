@@ -2,12 +2,12 @@ const std = @import("std");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
-const collections = @import("../shared/collections.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
-const types = @import("../shared/types.zig");
+const collections = @import("shared").collections;
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const sort_utils = @import("shared").sort_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

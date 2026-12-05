@@ -1,24 +1,24 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const testing_listener = @import("../shared/testing_listener.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const testing_listener = @import("shared").testing_listener;
 const builtin = @import("builtin");
 const credentials = @import("credentials.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
 const google_session = @import("google_session.zig");
 const grok_session = @import("grok_session.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const io_mod = @import("shared").io;
 const js_host_auth = @import("js_host_auth.zig");
 const oauth = @import("oauth.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
+const terminal_hangup = @import("shared").terminal_hangup;
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -3140,7 +3140,7 @@ test "FXC-2595: a login poll reads process stdin for Enter only when the CLI ask
 }
 
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -3535,7 +3535,7 @@ test "team picker on a pipe whose last choice has no newline reads that choice" 
 }
 
 test "the browser open prompt ends with TerminalHungUp when stdin hung up, and not before" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -3562,7 +3562,7 @@ const HangUpOnRefusedTeam = struct {
 };
 
 test "team picker on a terminal that hangs up after an invalid answer writes no new prompt" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
 
@@ -3583,7 +3583,7 @@ test "team picker on a terminal that hangs up after an invalid answer writes no 
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();

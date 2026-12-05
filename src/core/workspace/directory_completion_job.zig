@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const completion = @import("../input/file_completion_state.zig");
 const file_index = @import("file_index.zig");
 const path_completion = @import("path_completion.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 
 const Request = struct {
     id: u64,
@@ -224,7 +224,7 @@ pub const Job = struct {
     }
 };
 
-const picker_path = @import("../input/file_picker_path.zig");
+const picker_path = @import("shared").file_picker_path;
 
 fn bindTest(state: *completion.State, text: []const u8, epoch: u64) void {
     _ = state.reconcile(picker_path.query_at(text, text.len), epoch, false);
@@ -421,7 +421,7 @@ test "directory completion output OOM closes operation resources and partial own
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "chosen.txt", .data = "chosen" });
-    const root = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const root = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkLookupFailures, .{root});
 }

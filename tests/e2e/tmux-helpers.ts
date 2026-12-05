@@ -205,7 +205,7 @@ const LIVE_CAUSE_ROW_ENDINGS = [
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
   /· retrying \(try \d+\)/,
 ];
-// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/libfx/agent/stream_provider.zig).
 const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
 // Rows that end the turn: the expired-wait diagnostic and the stopped row.
 const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;

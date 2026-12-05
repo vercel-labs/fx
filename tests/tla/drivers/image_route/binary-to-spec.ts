@@ -35,7 +35,7 @@ const UNKNOWN_NOTE = "was not sent with this request: fx could not confirm image
 const DEAD_END_NOTE = "was not sent with this request: this model does not accept inline images";
 // Both catalog-down notices say it: the one for a catalog that answered with a
 // failure, and the one for a catalog fx could not connect to, which the "down"
-// view below is (`catalogDownNotice` in src/core/agent/runtime/orchestrator.zig).
+// view below is (`catalogDownNotice` in src/libfx/agent/runtime/orchestrator.zig).
 const CATALOG_DOWN_NOTICE = "aren't reaching the model";
 
 export type ViewName = "vision" | "no_vision" | "missing" | "down";

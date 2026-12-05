@@ -10,15 +10,15 @@ const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
 const model_provider = @import("../config/model_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const settings_messages = @import("settings_messages.zig");
 const settings_store = @import("../config/settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const theme = @import("../shared/theme.zig");
-const types = @import("../shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const theme = @import("shared").theme;
+const types = @import("shared").types;
 const update_target = @import("../upgrade/update_target.zig");
 const compactor = @import("../../libfx/lib.zig").compactor;
 const tool_result_limits = @import("../../libfx/lib.zig").tool_result_limits;
@@ -1058,7 +1058,7 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
     for (cases) |case| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = case.text });
         var paths: config_runtime.Paths = .{
-            .user_settings = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
+            .user_settings = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
             .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
             .workspace_root = try alloc.dupe(u8, "/w"),
         };
@@ -1162,8 +1162,8 @@ test "load reads both files and keeps unknown keys for the scope" {
         .data = "{\"fast_mode\":true,\"fast_mdoe\":1,\"workspaces\":{\"/w\":{\"efort\":\"x\",\"effort\":\"high\"},\"/other\":{\"nope\":1}}}",
     });
     try tmp.dir.writeFile(io, .{ .sub_path = ".fx.json", .data = "{\"max_agent_steps\":3,\"max_agent_step\":4}" });
-    const settings_path = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "settings.json");
-    const project_path = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".fx.json");
+    const settings_path = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, "settings.json");
+    const project_path = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".fx.json");
     var paths: config_runtime.Paths = .{
         .user_settings = settings_path,
         .workspace_settings = project_path,
@@ -1189,7 +1189,7 @@ test "load reads both files and keeps unknown keys for the scope" {
 
 test "load ends with the FX_* overrides fx applies, only without a scope" {
     const alloc = std.testing.allocator;
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("shared").io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = "{\"provider\":\"codex\",\"max_agent_steps\":3}" });
@@ -1234,7 +1234,7 @@ test "load names the file it can't parse" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = "{\"fast_mode\":" });
     var paths: config_runtime.Paths = .{
-        .user_settings = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
+        .user_settings = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, "settings.json"),
         .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
         .workspace_root = try alloc.dupe(u8, "/w"),
     };
@@ -1321,7 +1321,7 @@ test "sandbox names round trip through settings.json: set, list, get, unset" {
     const io = std.testing.io;
     try tmp.dir.createDirPath(io, "home/.fx");
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}\n" });
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("shared").io;
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
     const settings_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");

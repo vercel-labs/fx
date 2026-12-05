@@ -1,7 +1,7 @@
 ------------------------------ MODULE SessionWrite ------------------------------
 (***************************************************************************)
 (* How the writes of one session list the compactor's records (D50;       *)
-(* `src/core/session/session_adapter.zig`: `Session.write`, `recordsDue`,  *)
+(* `src/libfx/session/session_adapter.zig`: `Session.write`, `recordsDue`,  *)
 (* `recordsWritten`, `BlobHost.putRecord`).                                *)
 (*                                                                         *)
 (* The compactor keeps each record as a blob and adds its hash to the      *)

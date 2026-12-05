@@ -22,8 +22,8 @@
 //! fx as keys.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 
@@ -1249,7 +1249,7 @@ fn traceStatus(status: []const u8) []const u8 {
 }
 
 const testing = std.testing;
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const test_png = "\x89PNG\r\n\x1a\n" ++ "clipboard image bytes";
 
 /// Classifies `bytes` the way the theme monitor does: one byte at a time,

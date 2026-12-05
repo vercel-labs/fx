@@ -27,8 +27,8 @@ const configured_provider = libfx.configured_provider;
 const provider_catalog = libfx.provider_catalog;
 const model_provider = libfx.model_provider;
 const oauth_transport = libfx.oauth_transport;
-const builtin_gateway = libfx.builtin_gateway;
-const builtin_modes = libfx.builtin_modes;
+const builtin_gateway = @import("builtins/gateway.zig");
+const builtin_modes = @import("builtins/modes.zig");
 
 const c = @import("node_api");
 
@@ -1129,7 +1129,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         };
         errdefer context.deinit(alloc);
         // Saved sessions record the provider together with its binding.
-        runtime.provider = provider.?.bind(context.registry) catch return error.InvalidConfiguredProvider;
+        runtime.provider = model_provider.bind(provider.?, context.registry) catch return error.InvalidConfiguredProvider;
         runtime.custom_context = context;
     }
     errdefer if (runtime.custom_context) |*context| context.deinit(alloc);

@@ -8,8 +8,8 @@
 //! records here, so one mutex guards the ring.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 pub const ring_capacity: usize = 128;
 pub const max_session_id_len: usize = 64;

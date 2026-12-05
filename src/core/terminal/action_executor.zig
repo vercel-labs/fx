@@ -2,7 +2,7 @@ const std = @import("std");
 const client = @import("client.zig");
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const managed_execution = @import("../execution/managed_execution.zig");
 
 const Allocator = std.mem.Allocator;

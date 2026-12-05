@@ -3,13 +3,13 @@
 //! thing. Output goes to the writers the caller passes in; nothing here reads a terminal.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const json_depth = @import("../shared/json_depth.zig");
-const types = @import("../shared/types.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const profile_paths = @import("shared").profile_paths;
+const text_utils = @import("shared").text_utils;
+const json_depth = @import("shared").json_depth;
+const types = @import("shared").types;
+const fuzzy_match = @import("shared").fuzzy_match;
 const cli_flags = @import("../slash_commands/cli_flags.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");

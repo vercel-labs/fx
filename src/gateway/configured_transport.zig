@@ -9,15 +9,15 @@ const build_options = @import("build_options");
 const client_mod = @import("client.zig");
 const chat_codec = @import("chat_completions_protocol.zig");
 const definitions = @import("../core/config/configured_provider.zig");
-const streams = @import("../core/agent/stream_provider.zig");
-const io = @import("../core/shared/io.zig");
+const streams = @import("../libfx/agent/agent.zig").stream_provider;
+const io = @import("shared").io;
 const secret = @import("../core/auth/secret.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const request_deadlines = @import("request_deadlines.zig");
 const sse = @import("sse.zig");
 const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
-const testing_listener = @import("../core/shared/testing_listener.zig");
+const testing_listener = @import("shared").testing_listener;
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const ExtraHeader = if (build_options.libfx) struct { name: []const u8, value: []u8 } else @import("../core/auth/command_helper.zig").Header;
 const Allocator = std.mem.Allocator;
@@ -558,7 +558,7 @@ fn testParseAllocations(alloc: Allocator) !void {
 }
 
 test "model list parsing releases its ids on any allocation failure" {
-    try std.testing.checkAllAllocationFailures(@import("../core/shared/testing_allocator.zig").no_resize, testParseAllocations, .{});
+    try std.testing.checkAllAllocationFailures(@import("shared").testing_allocator.no_resize, testParseAllocations, .{});
 }
 
 /// Asks a custom connection for its model list through a loopback server that

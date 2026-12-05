@@ -2,7 +2,7 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const libfx = @import("../../libfx/lib.zig");
 const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
@@ -25,22 +25,23 @@ const turn_capture = @import("../workspace/turn_capture.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../workspace/diagnostics.zig");
-const diff_mod = @import("../output/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("../../host/tools/file_mutation.zig");
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tool_admission = @import("../../host/tools/tool_admission.zig");
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
-const gateway_error_format = @import("../shared/gateway_error_format.zig");
+const gateway_error_format = @import("shared").gateway_error_format;
 const execution_memory = @import("../../libfx/lib.zig").execution_memory;
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const session_runtime = @import("../../libfx/lib.zig").session;
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
-const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -1662,7 +1663,7 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             try app_session_runtime.Runtime(App).saveModelRecovery(agent, status);

@@ -1,6 +1,6 @@
 const std = @import("std");
 const config_runtime = @import("../config/config_runtime.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const workspace_access = @import("workspace_access.zig");
 
 const Allocator = std.mem.Allocator;

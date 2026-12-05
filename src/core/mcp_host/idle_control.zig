@@ -5,7 +5,7 @@
 //! (`tests/e2e/mcp-stdio.test.ts`, "an idle stdio server stops and the next
 //! call starts it again").
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 /// Ten minutes: long enough that a person who comes back to a terminal finds
 /// its servers running, short enough that a forgotten one stops.

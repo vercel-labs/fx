@@ -1,7 +1,7 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const net_proxy = @import("../shared/net_proxy.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const net_proxy = @import("shared").net_proxy;
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 

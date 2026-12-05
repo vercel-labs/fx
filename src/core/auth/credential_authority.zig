@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 

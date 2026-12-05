@@ -67,14 +67,14 @@
 (* (`PickerCloses`, `ModelChosen`, `OldestFirst`).                          *)
 (*                                                                         *)
 (* A pick is the model the person chose for one wait (`setContinueSelection`,*)
-(* src/core/agent/worker_runtime.zig:2984-2999). One continue takes it, under *)
+(* src/libfx/agent/worker_runtime.zig:2984-2999). One continue takes it, under *)
 (* the worker mutex, and the worker forgets it, so no later request uses it   *)
 (* (`takeContinueSelection`, :3001-3009); a pick no continue took is dropped  *)
 (* when the next turn starts (`dropContinueSelectionLocked` in                *)
 (* `takeNextPromptLocked`, :2591, :3013-3018). A request reads the person's   *)
 (* latest choice at the time it is sent: the wait continues on its pick only  *)
 (* while no own-screen choice came after it, else the child's model as it is  *)
-(* then (`applyContinuedSelection`, src/core/agent/runtime/orchestrator.zig:  *)
+(* then (`applyContinuedSelection`, src/libfx/agent/runtime/orchestrator.zig:  *)
 (* 5123-5135). `pick` is the pick a request can still take, so it goes when   *)
 (* its wait ends (`PickForItsWaitOnly`); `used` records what the last         *)
 (* continue ran on (`OnceForTheWait`, `LatestChoiceWins`).                    *)
@@ -359,7 +359,7 @@ ChildEnds(k) ==
      this wait's continue (`takeContinueSelection`), and the worker drops a
      pick it never took when the next turn starts
      (`dropContinueSelectionLocked` in `takeNextPromptLocked`,
-     src/core/agent/worker_runtime.zig:2591, :3013-3018). The model holds the
+     src/libfx/agent/worker_runtime.zig:2591, :3013-3018). The model holds the
      pick as "a pick a request can still take", so it goes here. *)
   /\ pick' = [pick EXCEPT ![k] = 0]
   /\ clock' = clock + 1
@@ -370,7 +370,7 @@ ChildEnds(k) ==
 Deadline(k) == ChildEnds(k)
 
 \* A refused request is sent again with no new prompt: the parent's follow-up
-\* takes it as one (`parent_may_continue`, src/core/subagent/managed_owner.zig:
+\* takes it as one (`parent_may_continue`, src/libfx/subagent/managed_owner.zig:
 \* 371-373). The request is on the wire, nothing waits, and the row clears:
 \* the probe on b205b3bfd4 shows `event=responding ... status=clear` on the
 \* resend's first byte (P1), so this action clears the row too.
@@ -568,7 +568,7 @@ ModelChosen(v) ==
 \* src/core/app/provider_runtime.zig). Their latest choice wins, so a pick
 \* still waiting for an older wait goes with it: the next request reads the
 \* child's model as it is then (`applyContinuedSelection` keeps `job.model`
-\* when the wait holds no pick, src/core/agent/runtime/orchestrator.zig:
+\* when the wait holds no pick, src/libfx/agent/runtime/orchestrator.zig:
 \* 5123-5135). `stale-pick` keeps the pick, as the code did before a continue
 \* took it and a new turn dropped the rest; `own-model-keeps-pick` is the
 \* defect where the own-screen choice does not beat the older pick.
@@ -712,7 +712,7 @@ OwnScreenActable == \A k \in Kids : (screen = k /\ Live(k)) => ~own_blocked
 \* an own-screen choice clears it (`stale-pick` breaks both). The pick a wait
 \* holds is one a request can still take, so it goes when the wait ends, as the
 \* worker drops it at the next turn start (`takeNextPromptLocked`,
-\* src/core/agent/worker_runtime.zig:2591, :3013-3018).
+\* src/libfx/agent/worker_runtime.zig:2591, :3013-3018).
 PickForItsWaitOnly ==
   \A k \in Kids : pick[k] = 0 \/ pick[k] = asked[k]
 
@@ -724,7 +724,7 @@ OnceForTheWait ==
 \* The person's latest choice wins: a request reads the latest choice at the
 \* time it is sent (`Continue`), the pick only while no own-screen choice came
 \* after it, else the child's own model as it is then
-\* (`applyContinuedSelection`, src/core/agent/runtime/orchestrator.zig:
+\* (`applyContinuedSelection`, src/libfx/agent/runtime/orchestrator.zig:
 \* 5123-5135). A continue that ran on a beaten pick records `"beaten"`, and no
 \* state may hold one: `own-model-keeps-pick` is the defect that produces it.
 LatestChoiceWins ==

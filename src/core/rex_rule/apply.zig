@@ -3,8 +3,8 @@
 //! reached only through `Rex`, so tests run with a fake and no process.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const plan = @import("plan.zig");
 const records = @import("records.zig");
 

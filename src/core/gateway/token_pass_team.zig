@@ -5,10 +5,10 @@
 //! catalog publish each change; any thread reads, such as the permission
 //! reviewer and the vision tool, which run off the main thread.
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const model_catalog = @import("model_catalog.zig");
-const token_pass = @import("token_pass.zig");
+const token_pass = @import("shared").token_pass;
 
 /// The source an owner names for an answer it reads from the catalog's
 /// marks, which is fx's reading rather than AI Gateway answering.
