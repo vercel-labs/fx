@@ -127,14 +127,20 @@ pub fn followsPatternOperator(input: []const u8, i: usize) bool {
 }
 
 /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
-/// a ksh pattern does, and is no function's empty `()`, which may hold
-/// blanks and line continuations, as in `f( )`. After a ksh pattern's
-/// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
-/// `( )` and `()` as a pattern too. The words before the `(` end at
-/// `before`, and `after` is the byte after it.
+/// a ksh pattern does, and is no function's empty `()`. The words before
+/// the `(` end at `before`, and `after` is the byte after it.
 pub fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
     if (before == 0) return false;
     if (std.mem.findScalar(u8, word_delimiters, command[before - 1]) != null) return false;
+    return patternAfterWord(command, before, after);
+}
+
+/// Whether a `(` right after a word's last byte opens a pattern: it is no
+/// function's empty `()`, which may hold blanks and line continuations, as
+/// in `f( )`. After a ksh pattern's `@`, `?`, `*`, `+`, or `!` that no `\`
+/// quotes, bash with extglob reads `( )` and `()` as a pattern too. The
+/// word ends at `before`, and `after` is the byte after the `(`.
+fn patternAfterWord(command: []const u8, before: usize, after: usize) bool {
     if (followsPatternOperator(command, before)) return true;
     var next = after;
     while (true) {
@@ -148,12 +154,17 @@ pub fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
 
 /// Whether the `(` at `open` opens a ksh pattern or a zsh glob qualifier,
 /// as in `@(a|b)`, `*( )`, `test(N)`, or `'a'(N)`, whose `)` the word goes
-/// on after, so a `#` in it or right after it starts no comment. A line
-/// continuation may come before the `(`. An array's `(`, as in `a=(`, and
-/// a function's empty `()` open none.
-pub fn opensPatternAt(command: []const u8, open: usize) bool {
+/// on after, so a `#` in it or right after it starts no comment. The
+/// caller's own scan knows that the byte before the `(`, past line
+/// continuations, is a word's: a blank or an operator that a `\` quotes,
+/// as in `/tmp\ (N)`, and the `)` of a `$( )` or of a pattern, as in
+/// `$(echo /tmp)(N)` or `/tmp(N)(.)`, are. An array's `(`, as in `a=(`,
+/// and a function's empty `()` open none. When a comment ends the line
+/// before, `command` starts at that comment's newline: a `\` at the end of
+/// a comment joins no line, so the look-back for an array's name stops there.
+pub fn opensPatternAfterWordAt(command: []const u8, open: usize) bool {
     const before = endBeforeContinuations(command, open);
-    return !opensArrayAt(command, before) and qualifiesWordAt(command, before, open + 1);
+    return !opensArrayAt(command, before) and patternAfterWord(command, before, open + 1);
 }
 
 /// Whether the `|` or `&` at `i` joins the `>` before it, past line
@@ -735,6 +746,8 @@ test "a ksh pattern's operator that a \\ quotes is a plain byte" {
 }
 
 test "a ( right after a word opens a pattern, but an array's or a function's empty () opens none" {
+    // Each `(` here follows a word's byte, as the caller's scan knows; the
+    // last `(` of each command is the one asked about.
     for ([_]struct { command: []const u8, pattern: bool }{
         .{ .command = "echo @(a|b)", .pattern = true },
         .{ .command = "echo test(N)", .pattern = true },
@@ -742,18 +755,23 @@ test "a ( right after a word opens a pattern, but an array's or a function's emp
         .{ .command = "echo @( )", .pattern = true },
         .{ .command = "echo *()", .pattern = true },
         .{ .command = "echo @\\\n(a|b)", .pattern = true },
+        // zsh reads a glob qualifier after a quoted blank, after a `$( )`,
+        // and after another qualifier.
+        .{ .command = "echo /tmp\\ (N)", .pattern = true },
+        .{ .command = "echo $(echo /tmp)(N)", .pattern = true },
+        .{ .command = "echo /tmp(N)(.)", .pattern = true },
         .{ .command = "f()", .pattern = false },
         .{ .command = "f( )", .pattern = false },
         .{ .command = "f\\@()", .pattern = false },
         .{ .command = "a=(1 2)", .pattern = false },
         .{ .command = "a+=(1)", .pattern = false },
         .{ .command = "a\\\n=(1)", .pattern = false },
-        .{ .command = "(cd x)", .pattern = false },
-        .{ .command = "echo x;(cd x)", .pattern = false },
-        .{ .command = "echo x (cd x)", .pattern = false },
+        // An array's name may start the slice, which starts at the newline
+        // of the comment before.
+        .{ .command = "\na=(1 # )", .pattern = false },
     }) |case| {
-        const open = std.mem.findScalar(u8, case.command, '(').?;
-        std.testing.expectEqual(case.pattern, opensPatternAt(case.command, open)) catch |err| {
+        const open = std.mem.findScalarLast(u8, case.command, '(').?;
+        std.testing.expectEqual(case.pattern, opensPatternAfterWordAt(case.command, open)) catch |err| {
             std.debug.print("command: {s}\n", .{case.command});
             return err;
         };

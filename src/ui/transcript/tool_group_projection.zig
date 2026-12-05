@@ -9341,7 +9341,7 @@ const ShortTextScan = struct {
                             // the words before it end at the comment's newline.
                             const line = self.wordsSinceLineStart();
                             const open = (self.index - 1) -| self.line_start;
-                            const pattern = !word_start and command_lex.opensPatternAt(line, open);
+                            const pattern = !word_start and command_lex.opensPatternAfterWordAt(line, open);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
                         '"' => try parts.append(self.scratch, .double),
@@ -9474,9 +9474,15 @@ const ShortTextScan = struct {
 
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
-    /// A line continuation may come before or after the `(`.
+    /// A line continuation may come before or after the `(`. Right after a
+    /// part that closes in the word, as the `)` of `$(echo /tmp)` or of a
+    /// glob qualifier in `/tmp(N)(.)`, the `(` follows the word.
     fn qualifiesWord(self: *const ShortTextScan) bool {
-        return command_lex.qualifiesWordAt(self.command, self.joinedAt(), self.index + 1);
+        const at = self.joinedAt();
+        if (at > 0 and at == self.word_part_end) {
+            return command_lex.opensPatternAfterWordAt(self.wordsSinceLineStart(), self.index -| self.line_start);
+        }
+        return command_lex.qualifiesWordAt(self.command, at, self.index + 1);
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
@@ -17500,6 +17506,29 @@ test "a # in a glob qualifier or pattern starts no comment outside arithmetic" {
         "shopt -s extglob\necho @(a|#b)#2; ls -la",
         "shopt -s extglob\necho +(#a)x; ls -la",
         "echo test(#qN); ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a glob qualifier after a $( ) or another qualifier hides no step after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // zsh with extendedglob reads `$(echo /tmp)(N)` and `/tmp(N)(.)`
+        // with each `(N)` and `(.)` as a glob qualifier, so the `#` after it
+        // is part of the word, outside arithmetic and in its `$( )`.
+        "echo $(echo /tmp)(N)#2; ls -la",
+        "echo /tmp(N)(.)#2; ls -la",
+        "echo $(( $(printf %s /tmp(N)(.)#2 | wc -c) ))\nls -la",
+        "echo $(( $(printf %s $(echo /tmp)(N)#2 | wc -c) ))\nls -la",
+        "echo $(( $(printf %s /tmp\\ (N)#2 | wc -c) ))\nls -la",
+        // A `(` that starts the command opens a subshell.
+        "(echo # don't\n)\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
             std.debug.print("command: {s}\n", .{command});
