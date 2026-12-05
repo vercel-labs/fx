@@ -166,6 +166,15 @@
 #                       the close's save                                   LateCancelLoses
 # headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
 # after a cancel saves the turn as closed (CloseKeepsCancel).
+#   close-kills-launcher  the close's stop kills a terminal's launcher
+#                       before the terminal's own stop, so its command can
+#                       run on after fx ended                              StopsByKind
+#   cancel-stops-process-entry  fx ask's Ctrl+C stops fx's own children,
+#                       a terminal's launcher among them                   CancelScope
+#   reserve-then-check  a start checks, then takes its slot later, so a
+#                       child starts after the close's save                NoStepAfterClose
+#   wait-skips-reserved  the close's wait skips a start that took its slot,
+#                       so fx ends while it spawns                         ChildrenStopped
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -296,4 +305,8 @@ HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
 HeadlessClose headless-close-mutation-ack-before-durable CancelKept
 HeadlessClose headless-close-mutation-mark-not-synced CancelKept
 HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
+HeadlessClose headless-close-mutation-close-kills-launcher StopsByKind
+HeadlessClose headless-close-mutation-cancel-stops-process-entry CancelScope
+HeadlessClose headless-close-mutation-reserve-then-check NoStepAfterClose
+HeadlessClose headless-close-mutation-wait-skips-reserved ChildrenStopped
 EOF

@@ -10,7 +10,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
@@ -69,16 +68,17 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Kills the process groups of fx's runs in flight, restores terminal state,
-/// stops the hook groups, installs the default disposition, and re-raises.
-/// The closer reaches this too, so the TUI's close path stops hook groups
-/// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
-/// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
-/// and `raise(3)`.
+/// Kills every child a signal stops, fx's runs in flight and the hook groups
+/// among them, restores terminal state, installs the default disposition,
+/// and re-raises. A terminal is left to its launcher's watchdog, which ends
+/// the shell's group once fx's end closes its pipe. The closer reaches this
+/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
+/// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
     // A sign-in helper or git runs in a group of its own, so the terminal's
     // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
-    // `NoGroupAfterEnd`). The closer has already stopped them with `stopAll`.
+    // `NoGroupAfterEnd`). The closer has already stopped them in its pass.
     process_group.killLive();
     restoreFoundTty(std.posix.STDIN_FILENO);
     // Signal context cannot recover from a failed async-signal-safe write.
@@ -93,7 +93,6 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    hooks_host.killLiveGroups();
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
@@ -123,10 +122,13 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
         // The terminal's hang-up never reached a sign-in helper or git in a
-        // group of its own, and releasing the terminal next puts SIGHUP's
-        // default back, so stop them first
-        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`).
-        process_group.stopAll();
+        // group of its own, nor a terminal's command, and releasing the
+        // terminal next puts SIGHUP's default back, so stop every child
+        // first, each by how it stops, as a close does
+        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`,
+        // `tests/tla/recovery/HeadlessClose.tla` StopsByKind). Starts stay
+        // open: the SessionEnd hooks still run.
+        _ = process_group.stopEvery(process_group.stop_every_wait_ms);
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
