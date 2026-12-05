@@ -11103,6 +11103,66 @@ test "three clients of a session get the same bytes for an edit's completion, an
     ++ "\n" ++ completed ++ "\n", owner);
 }
 
+// fx's terminal words a new empty file's change as "empty file" and an
+// unchanged file's as "no content changes", so a file change says when the
+// file did not exist before (R-S14c2-draw D-a).
+test "a file change says created only for a file that did not exist before" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const Case = struct { call: []const u8, file: []const u8, old_text: ?[]const u8, new_text: []const u8 };
+    const cases = [_]Case{
+        .{ .call = "new_empty", .file = "empty.txt", .old_text = null, .new_text = "" },
+        .{ .call = "new_file", .file = "new.txt", .old_text = null, .new_text = "x\n" },
+        .{ .call = "emptied", .file = "was.txt", .old_text = "", .new_text = "" },
+        .{ .call = "edited", .file = "main.ts", .old_text = "a\n", .new_text = "b\n" },
+    };
+    for (cases) |case| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = case.call },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "write_file",
+            .activity_kind = .edit,
+            .arguments_json = "{}",
+            .target = case.file,
+        } } } });
+        const path = try std.fmt.allocPrint(alloc, "/tmp/workspace/{s}", .{case.file});
+        defer alloc.free(path);
+        _ = turn_messages.keepCommittedDiff(&ctx.updates, case.call, .{ .path = path, .old_text = case.old_text, .new_text = case.new_text }, case.file);
+    }
+
+    var diffs: std.ArrayList(u8) = .empty;
+    defer diffs.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    while (lines.next()) |line| {
+        const start = std.mem.find(u8, line, "\"diff\":") orelse continue;
+        try diffs.appendSlice(alloc, line[start..]);
+        try diffs.append(alloc, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        \\"diff":{"path":"/tmp/workspace/empty.txt","displayPath":"empty.txt","created":true,"additions":0,"deletions":0,"truncated":false,"preview":[],"review":[]}}}}}}
+        \\"diff":{"path":"/tmp/workspace/new.txt","displayPath":"new.txt","created":true,"additions":1,"deletions":0,"truncated":false,"preview":[{"op":"add","newLine":1,"text":"x"}],"review":[{"op":"add","newLine":1,"text":"x"}]}}}}}}
+        \\"diff":{"path":"/tmp/workspace/was.txt","displayPath":"was.txt","additions":0,"deletions":0,"truncated":false,"preview":[],"review":[]}}}}}}
+        \\"diff":{"path":"/tmp/workspace/main.ts","displayPath":"main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"remove","oldLine":1,"text":"a"},{"op":"add","newLine":1,"text":"b"}],"review":[{"op":"remove","oldLine":1,"text":"a"},{"op":"add","newLine":1,"text":"b"}]}}}}}}
+        \\
+    , diffs.items);
+}
+
 // ACP's own `diff` content takes each side of an edit up to 1 MiB, but JSON
 // writes a control byte six times longer, so two such sides would make the
 // completed update about 12 MiB, past the 8 MiB of fx's own reader
