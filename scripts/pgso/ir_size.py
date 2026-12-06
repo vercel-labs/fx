@@ -149,6 +149,7 @@ import pathlib
 import re
 import sys
 import zlib
+from collections.abc import Callable
 
 OUT_OF_LINE_HELPERS = (
     r"mem\.Allocator\.free(?:__func_\d+)?",
@@ -2597,6 +2598,20 @@ def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -
     }
 
 
+def _display_rule() -> Callable[[str], str]:
+    """The pgso rule for showing outside text, `runner.display_text`. The
+    error names outside text, such as the --libllvm path, and the pipeline
+    copies this script's stderr to the terminal as it comes. The script runs
+    by its path, so it finds the `scripts` package from its own place, and
+    only on the error path, which keeps a normal run's imports as they are."""
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso.runner import display_text
+
+    return display_text
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -2661,7 +2676,8 @@ def main(argv: list[str] | None = None) -> int:
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:
-        sys.stderr.write(f"ir_size: {error}\n")
+        display_text = _display_rule()
+        sys.stderr.write(f"ir_size: {display_text(str(error))}\n")
         return 1
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
     return 0
