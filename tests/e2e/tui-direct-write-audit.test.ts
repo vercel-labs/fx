@@ -6,11 +6,13 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, expect, test } from "bun:test";
+import { allowlist, type AllowRule, ruleNames, unusedRuleFindings } from "./render-lab/direct-write-rules";
 
 const repoRoot = join(import.meta.dir, "..", "..");
 const auditScript = join(import.meta.dir, "render-lab", "audit-direct-writes.ts");
@@ -303,4 +305,72 @@ describe("tui: direct-write audit", () => {
       productionCoordinator.match(/attemptRequestedFrame\(app, agent, snapshot\)/g) ?? [],
     ).toHaveLength(1);
   });
+
+  test("reads the names a rule lists, with a shared prefix or suffix, each once", () => {
+    expect(ruleNames("(?:enableBracketedPaste|disablePasteEvents)")).toEqual(["enableBracketedPaste", "disablePasteEvents"]);
+    expect(ruleNames("(?:query|requestResize)CursorPosition")).toEqual(["queryCursorPosition", "requestResizeCursorPosition"]);
+    expect(ruleNames("requestTheme(?:ColorScheme|Background)")).toEqual(["requestThemeColorScheme", "requestThemeBackground"]);
+    expect(ruleNames("(?:finish|holdForTest|finish)")).toEqual(["finish", "holdForTest"]);
+    // One name, any function, or a pattern that is not a list of names.
+    for (const pattern of ["writeFrameBytes", "<top-level>", ".+", "(?:finish)", "(?:finish|hold.*)", "(?:finish|hold)+"]) {
+      expect(ruleNames(pattern)).toBeNull();
+    }
+  });
+
+  test("checks each name of every rule that lists names", () => {
+    const lists = allowlist.filter((entry) => entry.functionName.source.includes("|"));
+    expect(lists.length).toBeGreaterThan(0);
+    expect(lists.filter((entry) => entry.names === null).map((entry) => `${entry.path} ${entry.functionName.source}`)).toEqual([]);
+  });
+
+  test("reports a listed name that classifies no site, and a rule with no site only as a rule", () => {
+    const entry = (path: string, names: string[] | null): AllowRule => ({
+      path,
+      functionName: new RegExp(`^${names ? `(?:${names.join("|")})` : "write"}$`),
+      names,
+      primitive: /stdio_write/,
+      category: "tests",
+      reason: "test",
+    });
+    const listed = entry("src/a.zig", ["a", "b", "c"]);
+    const unused = entry("src/b.zig", ["d", "e"]);
+    const single = entry("src/c.zig", null);
+    const findings = unusedRuleFindings([listed, unused, single], new Set([listed, single]), new Map([[listed, new Set(["a", "c"])]]));
+    expect(findings.rules).toEqual([unused]);
+    expect(findings.names.map(({ entry, name }) => `${entry.path} ${name}`)).toEqual(["src/a.zig b"]);
+    // Each name used and each rule used: nothing to report.
+    expect(unusedRuleFindings([listed, single], new Set([listed, single]), new Map([[listed, new Set(["a", "b", "c"])]]))).toEqual({ rules: [], names: [] });
+  });
+
+  test("fails the repository audit on a stale name in a rule's list, and on no other finding", () => {
+    // The repository's own sources and rules, in a folder of their own whose
+    // rules a test can change; the audit checks unused rules and names only
+    // against its own repository.
+    const root = mkdtempSync(join(tmpdir(), "fx-direct-write-stale-name-"));
+    try {
+      symlinkSync(join(repoRoot, "src"), join(root, "src"));
+      const lab = join(root, "tests", "e2e", "render-lab");
+      mkdirSync(lab, { recursive: true });
+      writeFileSync(join(lab, "audit-direct-writes.ts"), readFileSync(auditScript));
+      const rules = readFileSync(join(import.meta.dir, "render-lab", "direct-write-rules.ts"), "utf8");
+      const audit = () => spawnSync("bun", [join(lab, "audit-direct-writes.ts"), "--repo-root", root], { cwd: root, encoding: "utf8" });
+
+      writeFileSync(join(lab, "direct-write-rules.ts"), rules);
+      const kept = audit();
+      expect(kept.stderr).toBe("");
+      expect(kept.status).toBe(0);
+
+      const stale = rules.replace('"(?:query|requestResize)CursorPosition"', '"(?:query|requestResize|requestStale)CursorPosition"');
+      expect(stale).not.toBe(rules);
+      writeFileSync(join(lab, "direct-write-rules.ts"), stale);
+      const failed = audit();
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain("unused_direct_write_rule_name src/ui/shell_runtime.zig function=requestStaleCursorPosition\n");
+      expect(failed.stderr).toContain("direct-write audit found 1 rule name(s) that classify no site");
+      expect(failed.stderr).not.toContain("unused_direct_write_rule ");
+      expect(failed.stderr).not.toContain("unclassified_direct_write");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
