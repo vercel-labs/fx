@@ -105,6 +105,9 @@ class SignedMacosComparisonTests(unittest.TestCase):
 
 
 class ToolFailureTests(unittest.TestCase):
+    """A tool that fails or cannot start is a ValueError with its reason, and
+    the script prints it without a traceback (the review of #4540)."""
+
     def test_a_reason_that_comes_as_bytes_is_kept(self) -> None:
         # The review of #4567: a call without text=True lost its reason.
         with self.assertRaisesRegex(ValueError, r"^sh failed with status 7: bytes-reason$"):
@@ -115,8 +118,6 @@ class ToolFailureTests(unittest.TestCase):
                 run(["codesign", "--display"], 30)
         self.assertEqual("codesign failed with status 1: bad \udcff reason", str(raised.exception))
 
-    """A tool that fails or cannot start is a ValueError with its reason, and
-    the script prints it without a traceback (the review of #4540)."""
 
     def test_a_tool_that_exits_with_an_error_gives_its_status_and_reason(self) -> None:
         failed = subprocess.CalledProcessError(1, ["codesign"], output="", stderr="code object is not signed at all\n")
