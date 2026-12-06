@@ -134,7 +134,7 @@ test "a cut reply whose output never arrived dropped a tool call" {
         .{ .output = 2_023, .reasoning = 0, .text_bytes = 1_000, .expected = false },
         .{ .output = 1_024, .reasoning = 0, .text_bytes = 0, .expected = true },
         .{ .output = 1_023, .reasoning = 0, .text_bytes = 0, .expected = false },
-        .{ .output = std.math.maxInt(u64), .reasoning = 0, .text_bytes = std.math.maxInt(usize), .expected = false },
+        .{ .output = std.math.maxInt(usize), .reasoning = 0, .text_bytes = std.math.maxInt(usize), .expected = false },
         .{ .output = std.math.maxInt(u64), .reasoning = 0, .text_bytes = 0, .expected = true },
     };
     for (cases) |case| try std.testing.expectEqual(case.expected, droppedToolCall(case.output, case.reasoning, case.text_bytes));
