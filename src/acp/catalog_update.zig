@@ -1,0 +1,272 @@
+//! Sends a session's config options again once the model catalog that was on
+//! its way when the session opened lands, as one ACP v1 `session/update` with
+//! `sessionUpdate: "config_option_update"` and the complete `configOptions`.
+//!
+//! `session/new`, `session/load` and `session/resume` answer at once with
+//! what fx holds, and never wait for the catalog (RULES R2.1). Only the
+//! reader's thread takes a landed catalog into the server's resolver, as for
+//! every reply that lists models, and only while no prompt runs and no
+//! subagent works: a prompt's turn reads the server's resolver itself. The
+//! reader waits for input and for the load together (`waitForInputOrLoad`),
+//! so the update goes out as soon as the load ends, after the reply it
+//! changes, and only when it changes what the client last got
+//! (`tests/tla/acp_eof/CatalogUpdate.tla`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const host_target = @import("../core/hosts/target.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
+const jsonrpc = @import("jsonrpc.zig");
+const server = @import("server.zig");
+const sessions = @import("sessions.zig");
+
+const Allocator = std.mem.Allocator;
+const writeJsonStr = jsonrpc.writeJsonStr;
+
+/// A setup reply whose session waits for the catalog's load.
+pub const FollowUp = struct {
+    /// Owned by the server's allocator.
+    session_id: []u8,
+    /// The `configOptions` array the client last got for the session, owned
+    /// by the server's allocator.
+    sent: []u8,
+
+    fn deinit(self: *FollowUp, alloc: Allocator) void {
+        alloc.free(self.session_id);
+        alloc.free(self.sent);
+    }
+};
+
+/// The pipe each catalog load writes to when it ends
+/// (`CapabilityResolver.load_ended_fd`), so the reader wakes for it while it
+/// waits for input. Closed only when the resolver has joined every load.
+pub const Wake = struct {
+    fds: [2]std.posix.fd_t = .{ -1, -1 },
+
+    pub fn isOpen(self: *const Wake) bool {
+        return self.fds[0] >= 0;
+    }
+
+    pub fn close(self: *Wake) void {
+        if (comptime host_target.is_wasm) return;
+        if (!self.isOpen()) return;
+        _ = std.c.close(self.fds[0]);
+        _ = std.c.close(self.fds[1]);
+        self.fds = .{ -1, -1 };
+    }
+
+    /// Reads every byte the loads wrote. The pipe does not block, so this
+    /// ends once it is empty.
+    fn drain(self: *const Wake) void {
+        var bytes: [64]u8 = undefined;
+        while (true) {
+            const count = std.c.read(self.fds[0], &bytes, bytes.len);
+            if (count <= 0) return;
+        }
+    }
+};
+
+/// Opens the wake pipe for a reader that reads a file it can wait on. A
+/// reader with no file, such as libfx's callback, gets none: its session
+/// loads the catalog right after the reply instead (`afterSetupReply`).
+pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void {
+    if (comptime host_target.is_wasm or builtin.single_threaded) return;
+    const input = reader.fd orelse return;
+    // macOS does not poll some devices; such an input is read as a callback's.
+    var probe = [_]std.posix.pollfd{.{ .fd = input, .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = std.posix.poll(&probe, 0) catch |err| {
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
+        return;
+    };
+    if (probe[0].revents & std.posix.POLL.NVAL != 0) {
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable reason=input_not_pollable", .{});
+        return;
+    }
+    const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
+        return;
+    };
+    state.catalog_wake = .{ .fds = fds };
+}
+
+/// The file catalog loads write to when they end, for a client that applies
+/// `config_option_update` (`ServerState.client_config_option_updates`).
+pub fn loadEndedFd(state: *const server.ServerState, client_applies_updates: bool) ?std.posix.fd_t {
+    if (!client_applies_updates or !state.catalog_wake.isOpen()) return null;
+    return state.catalog_wake.fds[1];
+}
+
+/// Frees the follow-up, if one waits.
+pub fn clear(state: *server.ServerState) void {
+    if (state.catalog_follow_up) |*follow_up| follow_up.deinit(state.alloc);
+    state.catalog_follow_up = null;
+}
+
+/// Before a setup reply: takes a catalog load that already ended, without
+/// waiting, so the reply lists what has arrived.
+pub fn takeLanded(state: *server.ServerState) void {
+    const request = server.sessionCatalogRequest(state, null) orelse return;
+    if (!server.mayRefreshCatalog(state)) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{request.session_id});
+        return;
+    }
+    _ = state.capability_resolver.adoptEndedLoad(state.alloc, request.provider, request.input.access);
+}
+
+/// Before a prompt's turn starts, while a follow-up waits: the turn reads
+/// the server's catalog, so the reader takes the load first, with the wait
+/// and the EOF and cancel watch `refreshModelCatalogForOptions` has, and
+/// sends the update before the turn's first line.
+pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) void {
+    if (state.catalog_follow_up == null) return;
+    server.refreshModelCatalogForOptions(state) catch |err| {
+        debug_trace.logf("acp", "event=catalog_update outcome=dropped reason={s}", .{@errorName(err)});
+        clear(state);
+        return;
+    };
+    sendLanded(state, alloc);
+}
+
+/// After a setup reply that listed `sent` as the session's `configOptions`.
+/// When the catalog needs a load that runs on its own thread, the reader
+/// waits for it beside the input and sends the update once it ends
+/// (`sendLanded`). A provider that loads only on the caller's thread, or a
+/// reader with no file to wait on, loads now, after the reply, with the wait
+/// `refreshModelCatalogForOptions` has, then sends the update. Nothing it does
+/// fails the request: the reply is out.
+pub fn afterSetupReply(state: *server.ServerState, alloc: Allocator, sent: []const u8) void {
+    clear(state);
+    const request = server.sessionCatalogRequest(state, null) orelse return;
+    if (!state.capability_resolver.refreshDue(request.provider, request.input.access)) return;
+    if (state.catalog_wake.isOpen() and request.provider.reports_connection) {
+        state.capability_resolver.startLoad(state.alloc, request.provider, request.input);
+        if (state.capability_resolver.loadRunning()) {
+            remember(state, request.session_id, sent) catch |err| {
+                debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
+            };
+            return;
+        }
+    }
+    server.refreshModelCatalogForOptions(state) catch |err| {
+        debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
+        return;
+    };
+    sendIfChanged(state, alloc, sent);
+}
+
+fn remember(state: *server.ServerState, session_id: []const u8, sent: []const u8) Allocator.Error!void {
+    const id_copy = try state.alloc.dupe(u8, session_id);
+    errdefer state.alloc.free(id_copy);
+    const sent_copy = try state.alloc.dupe(u8, sent);
+    state.catalog_follow_up = .{ .session_id = id_copy, .sent = sent_copy };
+    debug_trace.logf("acp", "event=catalog_update outcome=waiting session={s}", .{session_id});
+}
+
+/// A later reply that listed the session's `configOptions`, such as
+/// `session/set_config_option`'s, is what the client last got.
+pub fn noteSent(state: *server.ServerState, sent: []const u8) void {
+    const follow_up = if (state.catalog_follow_up) |*value| value else return;
+    const copy = state.alloc.dupe(u8, sent) catch {
+        // The update then compares against the older reply, and may repeat
+        // what this one listed; it never drops a change.
+        debug_trace.logf("acp", "event=catalog_update baseline_kept reason=OutOfMemory", .{});
+        return;
+    };
+    state.alloc.free(follow_up.sent);
+    follow_up.sent = copy;
+}
+
+/// Whether the reader waits for the load, or for the turn that holds the
+/// follow-up, as well as for input. While a turn runs only its thread reads
+/// the resolver, so the reader waits for the turn's end (`wakeReader`).
+fn waitsForLoad(state: *const server.ServerState) bool {
+    if (state.catalog_follow_up == null) return false;
+    if (!state.catalog_wake.isOpen()) return false;
+    if (state.active_prompt != null) return true;
+    return state.capability_resolver.loadRunning();
+}
+
+/// From a prompt's thread once its turn is answered: wakes a reader that
+/// waits for the turn to end, so a follow-up the turn held goes out with no
+/// more input. The reader opens the pipe before any prompt and closes it
+/// after it joined the last one.
+pub fn wakeReader(state: *const server.ServerState) void {
+    if (comptime host_target.is_wasm) return;
+    // Set at `initialize`, before any prompt's thread starts.
+    if (!state.client_config_option_updates or !state.catalog_wake.isOpen()) return;
+    // A write that fails finds the pipe full, which already holds a wake.
+    _ = std.c.write(state.catalog_wake.fds[1], &[1]u8{0}, 1);
+}
+
+/// Waits until the client's input can be read, or the load a follow-up
+/// waits for or the turn that holds it ends. Returns true when the pipe woke
+/// it, so the reader sends the update before it reads on. It returns false
+/// at once when nothing waits or a whole line is already buffered.
+pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Reader) bool {
+    if (comptime host_target.is_wasm or builtin.single_threaded) return false;
+    if (!waitsForLoad(state)) return false;
+    const fd = reader.fd orelse return false;
+    if (reader.ended or std.mem.findScalar(u8, reader.unread(), '\n') != null) return false;
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    _ = std.posix.poll(&fds, -1) catch |err| {
+        // The read that follows blocks as before; the update goes out at the
+        // next line instead.
+        debug_trace.logf("acp", "event=catalog_update poll_failed err={s}", .{@errorName(err)});
+        return false;
+    };
+    if (fds[1].revents == 0) return false;
+    state.catalog_wake.drain();
+    return true;
+}
+
+/// Sends the update once the load a follow-up waits for has ended, if no
+/// prompt runs and no subagent works; otherwise the follow-up keeps waiting.
+pub fn sendLanded(state: *server.ServerState, alloc: Allocator) void {
+    const follow_up = state.catalog_follow_up orelse return;
+    if (state.active_prompt != null or !server.mayRefreshCatalog(state)) return;
+    if (state.capability_resolver.loadRunning()) return;
+    defer clear(state);
+    const request = server.sessionCatalogRequest(state, null) orelse return;
+    // A later setup reply replaces the follow-up; any other change of the
+    // active session ends it.
+    if (!std.mem.eql(u8, request.session_id, follow_up.session_id)) return;
+    _ = state.capability_resolver.adoptEndedLoad(state.alloc, request.provider, request.input.access);
+    sendIfChanged(state, alloc, follow_up.sent);
+}
+
+/// Sends the active session's `configOptions` when the catalog is the
+/// session's and they differ from `sent`. A catalog that failed sends
+/// nothing: the options stay as the client got them.
+fn sendIfChanged(state: *server.ServerState, alloc: Allocator, sent: []const u8) void {
+    const active = if (state.active_session) |*session| session else return;
+    if (state.capability_resolver.catalogEntriesFor(active.provider) == null) {
+        debug_trace.logf("acp", "event=catalog_update outcome=no_catalog session={s}", .{active.session_id});
+        return;
+    }
+    send(state, alloc, sent) catch |err| {
+        debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ active.session_id, @errorName(err) });
+    };
+}
+
+fn send(state: *server.ServerState, alloc: Allocator, sent: []const u8) !void {
+    const active = &state.active_session.?;
+    var options: std.Io.Writer.Allocating = .init(alloc);
+    defer options.deinit();
+    try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    if (std.mem.eql(u8, options.writer.buffered(), sent)) {
+        debug_trace.logf("acp", "event=catalog_update outcome=unchanged session={s}", .{active.session_id});
+        return;
+    }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(active.session_id, &out.writer);
+    try out.writer.writeAll(",\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":");
+    try out.writer.writeAll(options.writer.buffered());
+    try out.writer.writeAll("}}");
+    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    debug_trace.logf("acp", "event=catalog_update outcome=sent session={s}", .{active.session_id});
+}
