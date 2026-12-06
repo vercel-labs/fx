@@ -893,14 +893,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--list", action="store_true")
     arguments = parser.parse_args(argv)
-    corpus = load_corpus(arguments.manifest)
     if not arguments.list:
         parser.error("only --list is supported by this module")
-    lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
-    lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
-    lines.append("intentional exclusions:")
-    lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
     try:
+        # A manifest that is missing or wrong is an error that names
+        # outside text, such as its path, not a traceback (the gate of #4639).
+        corpus = load_corpus(arguments.manifest)
+        lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+        lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        lines.append("intentional exclusions:")
+        lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
     except PgsoError as error:
         show(sys.stderr, f"{display_text(str(error))}\n")
