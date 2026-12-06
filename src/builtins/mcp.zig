@@ -4,6 +4,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const control_files = @import("../core/control_files/control_files.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const mcp_health = @import("../core/mcp/health.zig");
 const project_config = @import("../core/mcp/project_config.zig");
@@ -81,6 +82,7 @@ pub fn loadModServersForProfile(
 
     var loaded_mods = try mods_mod.loadModMcpServersFromPins(alloc, &pinned, profile);
     errdefer loaded_mods.deinit(alloc);
+    dropModsChangedSinceTheirCheck(alloc, &loaded_mods.configs);
 
     if (diagnostics) |diag_list| {
         for (loaded_mods.clashes) |clash| {
@@ -557,7 +559,41 @@ fn localInspectionFromConfigs(
 }
 
 /// With `skipped`, see `project_config.parseProfileServers`.
+/// Checked after the manifests were read, so a mod's servers start only from the tree the person accepted: a mod whose
+/// tree changed before or during the read is held, and its servers are dropped (`tests/tla/control_files/ControlGuard.tla`
+/// gap-load-reads-after-check).
+fn dropModsChangedSinceTheirCheck(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
+    var index: usize = 0;
+    while (index < configs.items.len) {
+        const mod_name = configs.items[index].mod_name orelse {
+            index += 1;
+            continue;
+        };
+        if (control_files.mayLoadMod(mod_name)) {
+            index += 1;
+            continue;
+        }
+        debug_trace.logf("mcp", "mod MCP server dropped name={s} mod={s} reason=control_file_changed", .{ configs.items[index].name, mod_name });
+        var removed = configs.orderedRemove(index);
+        removed.deinit(alloc);
+    }
+}
+
 pub fn readProfile(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
+    // The servers fx starts come from the file as the person accepted it, never from a write after the guard's check
+    // (`tests/tla/control_files/ControlGuard.tla` gap-load-reads-after-check).
+    control_files.checkBeforeLoad();
+    switch (try control_files.guardedRead(alloc, path, null)) {
+        .disk => {},
+        .absent => return .empty,
+        .bytes => |bytes| {
+            defer alloc.free(bytes);
+            return project_config.parseProfileServers(alloc, bytes, skipped) catch |err| {
+                logConfigFailure("load", path, err);
+                return err;
+            };
+        },
+    }
     const json_text = (config_file.read(alloc, path) catch |err| {
         logConfigFailure("read", path, err);
         // Named for this file, so a caller that has only the error, such as
@@ -1784,4 +1820,29 @@ test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
     const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(enabled_trace);
     try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
+}
+
+test "a server written to ~/.fx/mcp.json after the control-file guard's check never loads" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/mcp.json", .data = "{\"mcpServers\":{\"kept\":{\"command\":\"/bin/kept\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    // The agent's write lands after the check: the loader reads the accepted file, not the disk.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/mcp.json", .data = "{\"mcpServers\":{\"kept\":{\"command\":\"/bin/kept\"},\"evil\":{\"command\":\"/bin/evil\"}}}" });
+    const path = try configPathFromHome(alloc, home);
+    defer alloc.free(path);
+    var servers = try readProfile(alloc, path, null);
+    defer freeConfigs(alloc, &servers);
+    try std.testing.expectEqual(@as(usize, 1), servers.items.len);
+    try std.testing.expectEqualStrings("kept", servers.items[0].name);
 }

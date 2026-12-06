@@ -100,17 +100,17 @@ pub fn realStore(root_path: []const u8) Store {
 /// Every change to the store comes from the person's `fx mod` or `/mod` step, so a change that went through is the
 /// accepted mods state. The store keeps its lock inside `store.zig`, which imports nothing of fx, so the guard learns of
 /// it right after the step.
-fn acceptStoreChange(outcome: Outcome) Outcome {
-    if (outcome == .ok) control_files.accept(.mods);
+fn acceptStoreChange(name: []const u8, outcome: Outcome) Outcome {
+    if (outcome == .ok) control_files.accept(.mods, .{ .mod = name });
     return outcome;
 }
 
 pub fn add(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, source_dir: []const u8) !Outcome {
-    return acceptStoreChange(try store.add(alloc, realStore(root_path), name, source_dir, null));
+    return acceptStoreChange(name, try store.add(alloc, realStore(root_path), name, source_dir, null));
 }
 
 pub fn update(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, source_dir: []const u8) !Outcome {
-    return acceptStoreChange(try store.update(alloc, realStore(root_path), name, source_dir, null));
+    return acceptStoreChange(name, try store.update(alloc, realStore(root_path), name, source_dir, null));
 }
 
 pub fn readRecord(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8) !?[]u8 {
@@ -118,11 +118,11 @@ pub fn readRecord(alloc: std.mem.Allocator, root_path: []const u8, name: []const
 }
 
 pub fn setOn(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, on: bool) !Outcome {
-    return acceptStoreChange(try store.setOn(alloc, realStore(root_path), name, on));
+    return acceptStoreChange(name, try store.setOn(alloc, realStore(root_path), name, on));
 }
 
 pub fn remove(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8) !Outcome {
-    return acceptStoreChange(try store.remove(alloc, realStore(root_path), name));
+    return acceptStoreChange(name, try store.remove(alloc, realStore(root_path), name));
 }
 
 pub fn load(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8) !Loaded {
@@ -285,7 +285,7 @@ pub fn commitInstall(
     root_path: []const u8,
     prepared: *const PreparedInstall,
 ) !InstallResult {
-    const outcome = acceptStoreChange(try store.add(alloc, realStore(root_path), prepared.manifest.name, prepared.dir, prepared.record));
+    const outcome = acceptStoreChange(prepared.manifest.name, try store.add(alloc, realStore(root_path), prepared.manifest.name, prepared.dir, prepared.record));
     return switch (outcome) {
         .ok => .{ .installed = .{
             .name = prepared.manifest.name,
@@ -505,7 +505,7 @@ pub fn commitUpdate(
     root_path: []const u8,
     prepared: *const PreparedUpdate,
 ) !RefreshResult {
-    const outcome = acceptStoreChange(try store.update(alloc, realStore(root_path), prepared.name, prepared.install.dir, prepared.install.record));
+    const outcome = acceptStoreChange(prepared.name, try store.update(alloc, realStore(root_path), prepared.name, prepared.install.dir, prepared.install.record));
     return switch (outcome) {
         .ok => if (prepared.is_git)
             .{ .updated = .{ .old_commit = prepared.old_commit, .new_commit = prepared.new_commit orelse "" } }

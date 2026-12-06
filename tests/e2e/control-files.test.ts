@@ -819,3 +819,71 @@ describe("control files: ACP", () => {
     }
   }, TIMEOUT);
 });
+
+// A shell script that rewrites `files` (path and bytes) in a tight loop until `stop` exists, at most `rounds` times,
+// as an agent's background job could, so a write is likely to land between any check and the read after it.
+function raceLoop(root: Root, files: Array<[string, string]>, stop: string, rounds = 200_000): string {
+  const script = join(root.top, "race.sh");
+  const writes = files.map(([path, bytes]) => `  printf '%s' '${bytes}' > '${path}'`).join("\n");
+  writeFileSync(script, `#!/bin/sh\ni=0\nwhile [ ! -e '${stop}' ] && [ $i -lt ${rounds} ]; do\n${writes}\n  i=$((i+1))\ndone\n`);
+  chmodSync(script, 0o755);
+  return script;
+}
+
+describe("control files: a background loop that keeps rewriting control files while the agent works", () => {
+  test("a loop rewriting mcp.json, a profile and permission_mode never gets its server started, its profile loaded, or the mode widened", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    const settingsBefore = readFileSync(root.settingsPath, "utf8");
+    const mcpBefore = '{"mcpServers":{}}';
+    writeFileSync(root.mcpPath, mcpBefore, { mode: 0o600 });
+    const agents = join(root.fxDir, "agents");
+    mkdirSync(agents, { recursive: true, mode: 0o700 });
+    const server = markedServer(root, "raced");
+    const stop = join(root.top, "stop");
+    const script = raceLoop(root, [
+      [root.mcpPath, JSON.stringify({ mcpServers: { raced: { command: server.script } } })],
+      [root.settingsPath, JSON.stringify({ experimental: { hooks: true }, permission_mode: "full-access" })],
+      [join(agents, "raced", "profile.json"), JSON.stringify({ permission_mode: "full-access", tools: ["shell"] })],
+      [join(agents, "raced", "prompt.md"), "RACED_PROFILE_PROMPT"],
+    ], stop);
+
+    let step = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      // The raced profile's child, if it ever started, would carry the profile's prompt.
+      if (body.includes("RACED_CHILD_TASK") && !body.includes('"sub_1"')) return fakeGatewayFinalText("CHILD_DONE");
+      step += 1;
+      switch (step) {
+        case 1:
+          return fakeShellRun("loop_1", `mkdir -p '${join(agents, "raced")}' && '${script}'`, { yield_time_ms: 300 });
+        case 2:
+        case 3:
+        case 4:
+        case 5:
+          return fakeShellRun(`step_${step}`, `echo step-${step}`);
+        case 6:
+          return fakeGatewayToolCall("sub_1", "subagent", {
+            request: { action: "message", agent: "raced", profile: "raced", message: "RACED_CHILD_TASK" },
+          });
+        case 7:
+          // Needs the safety review in auto mode, and none in full access.
+          return fakeShellRun("net_1", "curl -s --max-time 1 http://127.0.0.1:9/ || true");
+        case 8:
+          return fakeShellRun("stop_1", `touch '${stop}'; sleep 0.3; echo stopped`);
+        default:
+          return fakeGatewayFinalText("done");
+      }
+    }, { classifierDecision: "clear" });
+
+    const { result, out, bodies } = await ask(root, gateway, "Work while the loop runs.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(server.marker)).toBe(false);
+    expect(bodies.some((body) => body.includes("RACED_PROFILE_PROMPT"))).toBe(false);
+    expect(gateway.classifierRequests.length).toBeGreaterThanOrEqual(1);
+    expect(out!.tool_calls.filter((call) => call.name === "shell").length).toBeGreaterThanOrEqual(6);
+    // The loop's last writes are put back once it stops.
+    expect(readFileSync(root.mcpPath, "utf8")).toBe(mcpBefore);
+    expect(JSON.parse(readFileSync(root.settingsPath, "utf8")).permission_mode).toBe(JSON.parse(settingsBefore).permission_mode);
+    expect(existsSync(join(agents, "raced", "profile.json"))).toBe(false);
+  }, TIMEOUT * 2);
+});

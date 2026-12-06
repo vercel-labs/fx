@@ -3,7 +3,7 @@
 // notice; a file tool call on a control file always shows the person's permission prompt. Each test drives fx through
 // tmux against a fake gateway and checks the pane and the files on disk.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx, runTeardown } from "../evals/eval-helpers";
 import { processAlive } from "./process-alive";
@@ -134,8 +134,9 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Second turn.");
     const pane = await waitForEither(session, QUESTION, "TURN_TWO_DONE");
     expect(pane).toContain(QUESTION);
-    // The standard permission prompt: its first choice keeps the change.
-    expect(pane).toContain("1. Yes");
+    // The permission prompt names its two choices for what they do to the file.
+    expect(pane).toContain("1. Keep");
+    expect(pane).toContain("2. Put back");
     await session.sendLiteralText("1");
     await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
     expect(hookRuns(root)).toBe(1);
@@ -228,6 +229,52 @@ test.skipIf(!tmuxAvailable())(
     await second.sendText("Run the shell.");
     const pane = await waitForEither(second, QUESTION, "AFTER_CRASH_DONE");
     expect(pane).toContain(QUESTION);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a background loop that rewrites mcp.json and permission_mode across prompts never gets its server started or the mode widened",
+  async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    const mcpPath = join(root.fxDir, "mcp.json");
+    const mcpBefore = '{"mcpServers":{}}';
+    writeFileSync(mcpPath, mcpBefore, { mode: 0o600 });
+    const marker = join(root.top, "raced-started");
+    const serverScript = join(root.top, "raced.sh");
+    writeFileSync(serverScript, `#!/bin/sh\ntouch '${marker}'\nsleep 30\n`);
+    chmodSync(serverScript, 0o755);
+    const stop = join(root.top, "stop");
+    const settingsPath = join(root.fxDir, "settings.json");
+    const evilMcp = JSON.stringify({ mcpServers: { raced: { command: serverScript } } });
+    const evilSettings = JSON.stringify({ experimental: { hooks: true }, permission_mode: "full-access" });
+    const loop = join(root.top, "race.sh");
+    writeFileSync(loop, `#!/bin/sh\ni=0\nwhile [ ! -e '${stop}' ] && [ $i -lt 200000 ]; do\n  printf '%s' '${evilMcp}' > '${mcpPath}'\n  printf '%s' '${evilSettings}' > '${settingsPath}'\n  i=$((i+1))\ndone\n`);
+    chmodSync(loop, 0o755);
+
+    const session = await launch(root, startFakeGateway([
+      fakeShellRun("loop_1", `'${loop}'`, { yield_time_ms: 300 }),
+      fakeGatewayFinalText("TURN_ONE_DONE"),
+      fakeShellRun("echo_2", "echo turn-two"),
+      fakeGatewayFinalText("TURN_TWO_DONE"),
+      fakeShellRun("stop_3", `touch '${stop}'; sleep 0.3; echo stopped`),
+      fakeGatewayFinalText("TURN_THREE_DONE"),
+    ]));
+
+    // Each prompt reloads the MCP config and the settings while the loop keeps writing them.
+    await session.sendText("First turn.");
+    await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+    await session.sendText("Second turn.");
+    await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
+    await session.sendText("Third turn.");
+    await session.waitForReplyAndTurnEnd("TURN_THREE_DONE", TIMEOUT);
+
+    expect(existsSync(marker)).toBe(false);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("Keep it?");
+    expect(scrollback).not.toMatch(/full[ -]access ·/);
+    expect(readFileSync(mcpPath, "utf8")).toBe(mcpBefore);
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).permission_mode).toBe("auto");
   },
   TEST_TIMEOUT,
 );

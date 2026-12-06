@@ -25,12 +25,23 @@
 #                              is taken unasked                          NoAgentGuardOff
 #   link-step-retakes-tree     a person's step on the mod links takes
 #                              the store trees as they are now           NoAgentGrantHonored
+#   accept-rereads             the take of a person's step accepts the
+#                              disk as it is then, so an agent's write
+#                              right after the step is accepted          NoAgentGrantHonored
+#                              (run with -continue: the person's bytes are
+#                              lost first, PersonChangeNeverLost, and the
+#                              agent's grant loads one step later)
+#   mod-verify-before-read-only a mod's tree digest is checked only
+#                              before its loader reads the tree          NoAgentGrantHonored
+#   putback-rereads            the put-back takes its read after the
+#                              write as the accepted state, so a write
+#                              in between is accepted                    NoAgentGrantHonored
 #
 # gap-escape-after-exit lets an escaped process write while no fx runs: the
 # gap that only an OS sandbox closes. gap-load-reads-after-check drops the
-# read-checked rule, as the code is now: a loader reads the files after
-# checkBeforeLoad and mayLoad, so a write between them is loaded. Both must
-# break NoAgentGrantHonored.
+# read-checked rule: a loader reads the files after checkBeforeLoad and
+# mayLoad, instead of the guard's accepted state, so a write between them is
+# loaded. Both must break NoAgentGrantHonored.
 # simulate-ideal (no crash, no escaped process) and simulate-nonideal run
 # random behaviors with bigger bounds; SIM_RUNS sets how many (default 20000).
 #
@@ -75,6 +86,9 @@ ControlGuard mutant-no-reap-check NarrowingTakesEffect
 ControlGuard mutant-no-step-counter NoAgentGuardOff
 ControlGuard mutant-unclean-narrowing-accepted NoAgentGuardOff
 ControlGuard mutant-link-step-retakes-tree NoAgentGrantHonored
+ControlGuard mutant-accept-rereads NoAgentGrantHonored -continue
+ControlGuard mutant-mod-verify-before-read-only NoAgentGrantHonored
+ControlGuard mutant-putback-rereads NoAgentGrantHonored
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
 ControlGuard gap-load-reads-after-check NoAgentGrantHonored
 ControlGuard simulate-ideal simulate $sim

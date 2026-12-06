@@ -26,6 +26,13 @@ pub const RequestOrigin = union(enum) {
     subagent: []const u8,
 };
 
+/// The two choices of a `confirmation_only` prompt: the first allows, the second refuses.
+pub const ChoiceWords = enum {
+    confirm_or_cancel,
+    /// A control file that changed outside the session: keep the change, or put the file back.
+    keep_or_put_back,
+};
+
 pub const PermissionRequest = struct {
     id: u64 = 0,
     label: []const u8,
@@ -40,6 +47,8 @@ pub const PermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    /// The words of a two-choice prompt's choices.
+    choice_words: ChoiceWords = .confirm_or_cancel,
 
     pub fn eql(a: PermissionRequest, b: PermissionRequest) bool {
         if (a.id != b.id) return false;
@@ -53,6 +62,7 @@ pub const PermissionRequest = struct {
         if (a.command) |command| if (!std.mem.eql(u8, command, b.command.?)) return false;
         if (a.amendment_allowed != b.amendment_allowed) return false;
         if (a.confirmation_only != b.confirmation_only) return false;
+        if (a.choice_words != b.choice_words) return false;
         if (a.file) |a_file| {
             const b_file = b.file orelse return false;
             return fileApprovalRequestEql(a_file, b_file);
@@ -189,6 +199,7 @@ pub const OwnedPermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    choice_words: ChoiceWords = .confirm_or_cancel,
 
     pub fn dupe(
         alloc: Allocator,
@@ -224,6 +235,7 @@ pub const OwnedPermissionRequest = struct {
             .file = file,
             .amendment_allowed = request.amendment_allowed,
             .confirmation_only = request.confirmation_only,
+            .choice_words = request.choice_words,
         };
     }
 
@@ -238,6 +250,7 @@ pub const OwnedPermissionRequest = struct {
             .file = self.file,
             .amendment_allowed = self.amendment_allowed,
             .confirmation_only = self.confirmation_only,
+            .choice_words = self.choice_words,
         };
     }
 

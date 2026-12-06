@@ -216,6 +216,15 @@ fn treeDigest(arena: std.mem.Allocator, tree: []const u8) std.mem.Allocator.Erro
     return hasher.finalResult();
 }
 
+/// Sorts entries by their path, the order `read` gives them in.
+pub fn sortEntries(entries: []Entry) void {
+    std.mem.sort(Entry, entries, {}, entryLessThan);
+}
+
+fn entryLessThan(_: void, a: Entry, b: Entry) bool {
+    return lessThan({}, a.rel, b.rel);
+}
+
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }

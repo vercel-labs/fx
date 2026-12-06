@@ -201,7 +201,7 @@ pub fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const 
     var dir = try profileDir(profile_path);
     defer dir.close();
     try io_mod.durableReplaceVerified(alloc, &dir, std.Io.Dir.path.basename(profile_path), text);
-    control_files.accept(.mcp);
+    control_files.accept(.mcp, .{ .file = text });
 }
 
 fn profileDir(profile_path: []const u8) !io_mod.VerifiedDir {

@@ -340,6 +340,34 @@ const ReadResult = union(enum) {
 /// Reads a hook file if it is a regular file of at most `max_file_bytes`. With `check_mode`, a file that the group
 /// or others can write is refused, because someone else could change what runs.
 fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: bool) std.mem.Allocator.Error!ReadResult {
+    const result = try readHookFileFromDisk(alloc, file_path, check_mode);
+    const disk: ?[]const u8 = switch (result) {
+        .bytes => |bytes| bytes,
+        .missing => null,
+        // A file fx refuses stays refused, whatever the guard accepted.
+        .refused, .failed => return result,
+    };
+    // The profile's hooks.json and Claude's hooks come as the person accepted them, at the load and right before a
+    // hook runs, never from a write after the guard's check (`tests/tla/control_files/ControlGuard.tla`
+    // gap-load-reads-after-check).
+    const guarded = control_files.guardedRead(alloc, file_path, disk) catch |err| {
+        if (disk) |bytes| alloc.free(bytes);
+        return err;
+    };
+    switch (guarded) {
+        .disk => return result,
+        .absent => {
+            if (disk) |bytes| alloc.free(bytes);
+            return .missing;
+        },
+        .bytes => |bytes| {
+            if (disk) |owned| alloc.free(owned);
+            return .{ .bytes = bytes };
+        },
+    }
+}
+
+fn readHookFileFromDisk(alloc: std.mem.Allocator, file_path: []const u8, check_mode: bool) std.mem.Allocator.Error!ReadResult {
     const io = io_mod.getIo();
     const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .missing,
@@ -1271,4 +1299,29 @@ test "statStamp returns null when parent or ancestor is a regular file" {
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks.json" });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectEqual(@as(?Stamp, null), statStamp(ancestor_blocked));
+}
+
+test "profile hooks written after the control-file guard's check never load, from hooks.json or Claude's settings" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "home/.claude");
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks.json", .data = "{\"claude_settings\":true,\"hooks\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.claude/settings.json", .data = "{\"model\":\"x\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    const hook = "{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo evil\"}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks.json", .data = "{\"claude_settings\":true,\"hooks\":{\"PreToolUse\":[" ++ hook ++ "]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.claude/settings.json", .data = "{\"model\":\"x\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo evil\"}]}]}}" });
+    var snapshot = try load(alloc, .{ .home = home, .workspace_root = work });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
 }

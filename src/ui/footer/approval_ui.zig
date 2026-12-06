@@ -1799,10 +1799,17 @@ fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
 
 /// The numbered label of `choice` before the person types an amendment.
 fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8) []const u8 {
-    if (request.confirmation_only) return switch (choice) {
-        0 => "1. Confirm",
-        1 => "2. Cancel",
-        else => "",
+    if (request.confirmation_only) return switch (request.choice_words) {
+        .confirm_or_cancel => switch (choice) {
+            0 => "1. Confirm",
+            1 => "2. Cancel",
+            else => "",
+        },
+        .keep_or_put_back => switch (choice) {
+            0 => "1. Keep",
+            1 => "2. Put back",
+            else => "",
+        },
     };
     if (request.tool_arguments_preview != null) {
         return switch (choice) {

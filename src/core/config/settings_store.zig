@@ -519,8 +519,10 @@ pub const Store = struct {
         self.* = undefined;
     }
 
+    /// The settings as fx uses them: the file with the control-file guard's accepted values of the trust and limit
+    /// keys laid over it, so a write after the guard's check never reaches a reader. Writers read the file itself.
     pub fn loadPrimary(self: *Store, alloc: Allocator) !PrimaryLoad {
-        var raw = try self.loadRawPrimary(alloc);
+        var raw = try self.loadGuardedPrimary(alloc);
         switch (raw) {
             .absent => return .absent,
             .oversized => return .oversized,
@@ -747,7 +749,7 @@ pub const Store = struct {
             };
             // Only fx's own steps commit through here; the guard's put-back has its own writer, so this never runs
             // inside a guard check.
-            control_files.accept(.settings);
+            control_files.accept(.settings, .{ .file = candidate });
             self.commit_count += 1;
             debug_trace.logf(
                 "config",
@@ -863,6 +865,32 @@ pub const Store = struct {
             return try std.Io.Dir.path.join(alloc, &.{ self.display_root, profile_paths.backups_dir_name, name });
         }
         return null;
+    }
+
+    fn loadGuardedPrimary(self: *Store, alloc: Allocator) !RawPrimary {
+        var raw = try self.loadRawPrimary(alloc);
+        if (raw == .oversized) return raw;
+        const disk: ?[]const u8 = switch (raw) {
+            .bytes => |bytes| bytes,
+            else => null,
+        };
+        const path = try std.Io.Dir.path.join(alloc, &.{ self.display_root, "settings.json" });
+        defer alloc.free(path);
+        const guarded = control_files.guardedRead(alloc, path, disk) catch |err| {
+            raw.deinit(alloc);
+            return err;
+        };
+        switch (guarded) {
+            .disk => return raw,
+            .absent => {
+                raw.deinit(alloc);
+                return .absent;
+            },
+            .bytes => |bytes| {
+                raw.deinit(alloc);
+                return .{ .bytes = bytes };
+            },
+        }
     }
 
     fn loadRawPrimary(self: *Store, alloc: Allocator) !RawPrimary {

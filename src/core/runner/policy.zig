@@ -1302,3 +1302,25 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     try testing.expectEqual(command_environment.Placement.isolated, isolated.placement);
     try testing.expect(isolated.launch != null);
 }
+
+test "a sandbox config written after the control-file guard's check is not the one the policy loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    try tmp.dir.createDirPath(testing.io, "home/.fx/sandbox");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"grace_ms\":2000}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(fx_home);
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"grace_ms\":9000}" });
+    const loaded = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer loaded.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const expected = try config.fingerprintWithoutRemote(arena_state.allocator(), "{\"grace_ms\":2000}");
+    try testing.expectEqualSlices(u8, &expected, &loaded.config_fingerprint);
+}

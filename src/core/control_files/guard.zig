@@ -53,6 +53,8 @@ const State = enum { accepted, held, asking };
 
 const Slot = struct {
     path: []u8,
+    /// `path` with its folder resolved, as a loader that resolved its own folder names it.
+    real_path: []u8,
     accepted: ?observe.Observation = null,
     state: State = .accepted,
     /// What fx found while the item is held or asked about, so the same change is reported once.
@@ -61,17 +63,30 @@ const Slot = struct {
     /// A load's check saw the file move since the last full check: loaders use the accepted state until a full check
     /// plans the change.
     stale: bool = false,
-    /// The `person_writes` count this slot's accepted state already holds.
-    seen_person_writes: u64 = 0,
     /// For mods: the names held until the person keeps them. Owned.
     held_mods: std.ArrayList([]u8) = .empty,
+    /// What the person's last step wrote, until a check takes it. Guarded by `Guard.person_mutex`, not the guard's.
+    person_write: ?PersonWrite = null,
 
     fn deinit(self: *Slot, gpa: Allocator) void {
+        if (self.person_write) |*written| written.deinit();
+        gpa.free(self.real_path);
         gpa.free(self.path);
         if (self.accepted) |*value| value.deinit();
         if (self.pending) |*value| value.deinit();
         for (self.held_mods.items) |name| gpa.free(name);
         self.held_mods.deinit(gpa);
+    }
+
+    fn names(self: *const Slot, path: []const u8) bool {
+        return std.mem.eql(u8, path, self.path) or std.mem.eql(u8, path, self.real_path);
+    }
+
+    /// The form of this tree item's folder that `path` lies in, or null.
+    fn rootOf(self: *const Slot, path: []const u8) ?[]const u8 {
+        if (isInside(self.path, path)) return self.path;
+        if (isInside(self.real_path, path)) return self.real_path;
+        return null;
     }
 
     fn replaceAccepted(self: *Slot, value: observe.Observation) void {
@@ -103,15 +118,24 @@ var agent_steps = std.atomic.Value(u64).init(0);
 /// agent's (`tests/tla/control_files/ControlGuard.tla` mutant-no-step-counter).
 var agent_steps_running = std.atomic.Value(u32).init(0);
 
-/// Writes by a person's step, per item. `accept` bumps it inside the file's writer lock and takes no lock of the
-/// guard's, so a person's step (writer lock, then this) and a put-back (guard mutex, then writer lock) never wait on
-/// each other. The guard reads it before it plans and again under the writer lock, so a person's write is accepted,
-/// never put back.
-var person_writes: [item_count]std.atomic.Value(u64) = @splat(.init(0));
+/// What a person's step wrote, handed over by the writer that wrote it (`accept`).
+pub const Written = union(enum) {
+    /// The whole file as the step wrote it, or null when the step removed it.
+    file: ?[]const u8,
+    /// The mod whose links the step changed. fx reads its two links right after the step, on the step's thread.
+    mod: []const u8,
+};
 
-pub fn notePersonWrite(item: Item) void {
-    _ = person_writes[@backingInt(item)].fetchAdd(1, .seq_cst);
-}
+/// What one person's step wrote, waiting for the guard to take it. Owns its memory.
+const PersonWrite = struct {
+    observation: observe.Observation,
+    /// For mods: the link names the step covered, present or not. Owned by the observation's arena.
+    rels: []const []const u8 = &.{},
+
+    fn deinit(self: *PersonWrite) void {
+        self.observation.deinit();
+    }
+};
 
 pub fn noteAgentStep() void {
     _ = agent_steps_running.fetchAdd(1, .seq_cst);
@@ -126,6 +150,9 @@ pub fn noteAgentStepEnd() void {
 pub const Guard = struct {
     gpa: Allocator,
     mutex: std.Io.Mutex = .init,
+    /// Guards each slot's `person_write`. A person's step takes it under its file's writer lock and takes nothing
+    /// else, so it never waits on a check, and a check (guard mutex, then this) never waits on a writer lock here.
+    person_mutex: std.Io.Mutex = .init,
     config: Config,
     profile_root: []u8,
     home: []u8,
@@ -167,7 +194,9 @@ pub const Guard = struct {
         var made: usize = 0;
         errdefer for (slots[0..made]) |*slot| slot.deinit(gpa);
         for (items.all, 0..) |item, index| {
-            slots[index] = .{ .path = try items.path(gpa, item, profile_root, home) };
+            const path = try items.path(gpa, item, profile_root, home);
+            errdefer gpa.free(path);
+            slots[index] = .{ .path = path, .real_path = try resolvedFolder(gpa, path) };
             made += 1;
         }
         self.* = .{
@@ -244,7 +273,7 @@ pub const Guard = struct {
         for (items.all, 0..) |item, index| {
             const slot = &self.slots[index];
             if (slot.state != .accepted or slot.stale) continue;
-            if (person_writes[index].load(.seq_cst) != slot.seen_person_writes) continue;
+            if (self.personWritePending(index)) continue;
             if (observe.unchangedSince(item, slot.path, &slot.accepted.?)) continue;
             self.takeNarrowingNow(arena, item, window) catch {
                 slot.stale = true;
@@ -384,7 +413,6 @@ pub const Guard = struct {
         const window: plan.Window = if (past.unclean or past.peers) .after_unclean_exit else .after_clean_exit;
         for (items.all, 0..) |item, index| {
             const slot = &self.slots[index];
-            slot.seen_person_writes = person_writes[index].load(.seq_cst);
             var now = try observe.read(self.gpa, item, slot.path);
             const recorded = if (saved) |value| value[index] else null;
             const entries = recorded orelse {
@@ -406,7 +434,7 @@ pub const Guard = struct {
     fn checkItem(self: *Guard, arena: Allocator, out: *Collector, item: Item, window: plan.Window) !void {
         const slot = &self.slots[@backingInt(item)];
         slot.stale = false;
-        if (try self.takePersonWrite(item)) return;
+        if (try self.takePersonWrite(item) == .matched) return;
         const accepted = &slot.accepted.?;
         if (slot.state == .accepted and observe.unchangedSince(item, slot.path, accepted)) return;
         var now = try observe.read(self.gpa, item, slot.path);
@@ -463,7 +491,11 @@ pub const Guard = struct {
                     // agent's newer write is not taken for an outside change (`tests/tla/control_files/ControlGuard.tla` PersonChangeNeverLost).
                     .changed_again => {
                         if (tries + 1 >= max_put_back_tries) {
-                            try self.hold(arena, out, item, try copyObservation(self.gpa, now), result);
+                            // Still racing a writer: loads keep the accepted state, and the next check plans the
+                            // item again, so the last write is put back once the writer stops.
+                            debug_trace.logf("control_files", "put back raced a writer item={s} tries={d}: held until the next check", .{ @tagName(item), tries + 1 });
+                            slot.clearPending(self.gpa);
+                            slot.state = .held;
                             return;
                         }
                         var again = try observe.read(self.gpa, item, slot.path);
@@ -522,7 +554,7 @@ pub const Guard = struct {
         const writer_lock = if (self.config.writers.lock_fn) |lock_fn| try lock_fn(self.config.writers.context, self.gpa, item, slot.path) else null;
         defer if (writer_lock) |held| held.release();
         // A person's step that wrote the file before this lock was taken wins: its write is accepted.
-        if (try self.takePersonWrite(item)) return .person_wrote;
+        if (try self.takePersonWrite(item) == .matched) return .person_wrote;
         var again = try observe.read(self.gpa, item, slot.path);
         defer again.deinit();
         if (!observe.sameContent(again.entries, now.entries)) return .changed_again;
@@ -534,7 +566,14 @@ pub const Guard = struct {
             .mods => unreachable,
         };
         slot.clearPending(self.gpa);
-        slot.replaceAccepted(try observe.read(self.gpa, item, slot.path));
+        // The read after the write takes only the new stats: a writer that wrote again in between must not make its
+        // bytes the accepted ones. Then the stats stay old, and the next check sees the change.
+        var after = try observe.read(self.gpa, item, slot.path);
+        const settled = compare.change(arena, item, accepted.entries, after.entries) catch |err| {
+            after.deinit();
+            return err;
+        };
+        if (settled.change == .none) slot.replaceAccepted(after) else after.deinit();
         self.saveRecord();
         return .{ .put_back = held_copy };
     }
@@ -620,21 +659,101 @@ pub const Guard = struct {
         return out.outcome();
     }
 
-    /// When a person's step wrote `item` since this slot last looked, its state on disk becomes the accepted one and
-    /// nothing of it stays held. Returns whether it did.
-    fn takePersonWrite(self: *Guard, item: Item) !bool {
+    /// Records what a person's step wrote to `item`. The writer calls it under the file's writer lock, right after
+    /// the write; it takes only `person_mutex`.
+    pub fn recordPersonWrite(self: *Guard, item: Item, written: Written) !void {
+        var observation: observe.Observation = .{ .arena = .init(self.gpa) };
+        errdefer observation.deinit();
+        const arena = observation.arena.allocator();
+        var rels: []const []const u8 = &.{};
+        switch (written) {
+            .file => |maybe_bytes| {
+                if (maybe_bytes) |bytes| {
+                    const entries = try arena.alloc(observe.Entry, 1);
+                    entries[0] = .{ .rel = "", .kind = .file, .bytes = try arena.dupe(u8, bytes), .stat = zero_stat };
+                    observation.entries = entries;
+                }
+            },
+            .mod => |name| {
+                const path = self.slots[@backingInt(Item.mods)].path;
+                const names = try arena.alloc([]const u8, 2);
+                names[0] = try arena.dupe(u8, name);
+                names[1] = try arena.print("{s}.off", .{name});
+                var entries: std.ArrayList(observe.Entry) = .empty;
+                for (names) |rel| if (try observe.readModLink(arena, path, rel)) |entry| try entries.append(arena, entry);
+                observation.entries = entries.items;
+                rels = names;
+            },
+        }
         const slot = &self.slots[@backingInt(item)];
-        const writes = person_writes[@backingInt(item)].load(.seq_cst);
-        if (writes == slot.seen_person_writes) return false;
-        slot.seen_person_writes = writes;
+        self.person_mutex.lockUncancelable(io_mod.getIo());
+        defer self.person_mutex.unlock(io_mod.getIo());
+        if (slot.person_write) |*old| old.deinit();
+        slot.person_write = .{ .observation = observation, .rels = rels };
+    }
+
+    fn personWritePending(self: *Guard, index: usize) bool {
+        self.person_mutex.lockUncancelable(io_mod.getIo());
+        defer self.person_mutex.unlock(io_mod.getIo());
+        return self.slots[index].person_write != null;
+    }
+
+    const PersonWriteTaken = enum {
+        /// No person's step wrote it since the last look.
+        none,
+        /// The disk holds exactly what the step wrote: that is the accepted state now.
+        matched,
+        /// The disk holds something else: what the step wrote is the accepted state, and the rest is someone else's,
+        /// for the normal check to plan (`tests/tla/control_files/ControlGuard.tla` mutant-accept-rereads).
+        differs,
+    };
+
+    /// Takes the person's last step on `item`, if any: it is accepted only as written, never as the disk is now.
+    fn takePersonWrite(self: *Guard, item: Item) !PersonWriteTaken {
+        const slot = &self.slots[@backingInt(item)];
+        var written = blk: {
+            self.person_mutex.lockUncancelable(io_mod.getIo());
+            defer self.person_mutex.unlock(io_mod.getIo());
+            const taken = slot.person_write orelse return .none;
+            slot.person_write = null;
+            break :blk taken;
+        };
+        defer written.deinit();
         slot.stale = false;
         slot.clearPending(self.gpa);
         var now = try observe.read(self.gpa, item, slot.path);
         errdefer now.deinit();
-        if (item == .mods) if (slot.accepted) |*accepted| try keepAcceptedTrees(&now, accepted);
-        slot.replaceAccepted(now);
+        var person = try self.personState(item, &written);
+        errdefer person.deinit();
+        if (observe.sameContent(person.entries, now.entries)) {
+            person.deinit();
+            slot.replaceAccepted(now);
+            self.saveRecord();
+            return .matched;
+        }
+        now.deinit();
+        slot.replaceAccepted(person);
         self.saveRecord();
-        return true;
+        return .differs;
+    }
+
+    /// The whole item as the person's step left it: what it wrote, and for mods the accepted links it did not touch.
+    fn personState(self: *Guard, item: Item, written: *const PersonWrite) !observe.Observation {
+        if (item != .mods) return copyObservation(self.gpa, &written.observation);
+        var state: observe.Observation = .{ .arena = .init(self.gpa) };
+        errdefer state.deinit();
+        const arena = state.arena.allocator();
+        var entries: std.ArrayList(observe.Entry) = .empty;
+        if (self.slots[@backingInt(item)].accepted) |*accepted| {
+            for (accepted.entries) |entry| {
+                if (containsRel(written.rels, entry.rel)) continue;
+                try entries.append(arena, try copyEntry(arena, entry));
+            }
+        }
+        for (written.observation.entries) |entry| try entries.append(arena, try copyEntry(arena, entry));
+        observe.sortEntries(entries.items);
+        state.entries = entries.items;
+        return state;
     }
 
     /// Whether loaders may use `item` from disk now: false while a change of it is held or waits for the person.
@@ -702,6 +821,62 @@ pub const Guard = struct {
         return .{ .bytes = try alloc.dupe(u8, entry.bytes) };
     }
 
+    /// See `control_files.guardedRead`.
+    pub fn guardedRead(self: *Guard, alloc: Allocator, path: []const u8, disk: ?[]const u8) !AcceptedBytes {
+        self.lock();
+        defer self.unlock();
+        if (!self.started) return .disk;
+        for (items.all) |item| {
+            const slot = &self.slots[@backingInt(item)];
+            switch (items.spec(item).kind) {
+                .whole_file => if (slot.names(path)) {
+                    _ = try self.takePersonWrite(item);
+                    return self.acceptedEntry(alloc, item, "");
+                },
+                .keys => if (slot.names(path)) {
+                    _ = try self.takePersonWrite(item);
+                    return self.overlayKeys(alloc, item, disk);
+                },
+                .agents => if (slot.rootOf(path)) |root| {
+                    _ = try self.takePersonWrite(item);
+                    return self.acceptedEntry(alloc, item, path[root.len + 1 ..]);
+                },
+                // A mod's tree is not kept in memory: its loads check its digest after they read (`mayLoadMod`).
+                .mods => {},
+            }
+        }
+        return .disk;
+    }
+
+    /// The accepted bytes of file `rel` of `item`. A file fx keeps no bytes of (too big, not a regular file) is read
+    /// from disk only while nothing of the item is held.
+    fn acceptedEntry(self: *Guard, alloc: Allocator, item: Item, rel: []const u8) !AcceptedBytes {
+        const entry = findEntry(self.slots[@backingInt(item)].accepted.?.entries, rel) orelse return .absent;
+        if (entry.kind != .file) return if (self.loadable(item)) .disk else .absent;
+        return .{ .bytes = try alloc.dupe(u8, entry.bytes) };
+    }
+
+    /// `disk` with the accepted value of each guarded key, so only the person's other keys come from disk.
+    fn overlayKeys(self: *Guard, alloc: Allocator, item: Item, disk: ?[]const u8) !AcceptedBytes {
+        const slot = &self.slots[@backingInt(item)];
+        const accepted = slot.accepted.?.single();
+        if (accepted) |entry| if (entry.kind != .file) return if (self.loadable(item)) .disk else .absent;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const accepted_bytes = if (accepted) |entry| entry.bytes else null;
+        if (try sameGuardedKeys(arena, item, accepted_bytes, disk)) return .disk;
+        const values = try put_back.keyValues(arena, item, accepted_bytes, disk);
+        // A file that is not JSON gives the loader its own parse error, and holds no key fx could use.
+        const merged = put_back.applyKeyValues(arena, disk, values) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .disk,
+        };
+        if (disk) |bytes| if (std.mem.eql(u8, bytes, merged)) return .disk;
+        if (disk == null and values.len == 0) return .absent;
+        return .{ .bytes = try alloc.dupe(u8, merged) };
+    }
+
     fn forgetPastIfAnswered(self: *Guard) void {
         if (!self.unclean_past) return;
         for (self.slots) |slot| if (slot.state != .accepted) return;
@@ -756,23 +931,50 @@ fn copyNotice(arena: Allocator, notice: Notice) !Notice {
     };
 }
 
-/// A person's step that changed some mod links accepts those links, not a tree the agent changed behind a link the step
-/// left alone: that link keeps its accepted digest, so the tree is still held before it loads.
-fn keepAcceptedTrees(now: *observe.Observation, accepted: *const observe.Observation) !void {
-    const arena = now.arena.allocator();
-    const copies = try arena.dupe(observe.Entry, now.entries);
-    for (copies) |*entry| {
-        const before = findEntry(accepted.entries, entry.rel) orelse continue;
-        if (before.kind != .link or entry.kind != .link) continue;
-        if (std.mem.eql(u8, linkTarget(before.bytes), linkTarget(entry.bytes))) entry.bytes = try arena.dupe(u8, before.bytes);
-    }
-    now.entries = copies;
+const zero_stat: observe.StatKey = .{ .inode = 0, .size = 0, .mtime = .{ .nanoseconds = 0 }, .ctime = .{ .nanoseconds = 0 }, .kind = .unknown };
+
+fn containsRel(rels: []const []const u8, rel: []const u8) bool {
+    for (rels) |candidate| if (std.mem.eql(u8, candidate, rel)) return true;
+    return false;
 }
 
-/// A mod entry's link target, without the tree digest `observe.readModLink` adds after a newline.
-fn linkTarget(bytes: []const u8) []const u8 {
-    const end = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
-    return bytes[0..end];
+fn copyEntry(arena: Allocator, entry: observe.Entry) !observe.Entry {
+    var copy = entry;
+    copy.rel = try arena.dupe(u8, entry.rel);
+    copy.bytes = try arena.dupe(u8, entry.bytes);
+    return copy;
+}
+
+/// Whether two settings files hold the same guarded keys with the same values.
+fn sameGuardedKeys(arena: Allocator, item: Item, a: ?[]const u8, b: ?[]const u8) !bool {
+    const left = switch (try keys.extract(arena, item, a)) {
+        .entries => |entries| entries,
+        .absent => &.{},
+        .unreadable => return false,
+    };
+    const right = switch (try keys.extract(arena, item, b)) {
+        .entries => |entries| entries,
+        .absent => &.{},
+        .unreadable => return false,
+    };
+    if (left.len != right.len) return false;
+    for (left) |entry| {
+        const other = keys.find(right, entry.workspace, entry.key) orelse return false;
+        if (!std.mem.eql(u8, entry.value, other.value)) return false;
+    }
+    return true;
+}
+
+/// `path` with its folder resolved; `path` itself when the folder cannot be resolved. The caller owns the result.
+fn resolvedFolder(gpa: Allocator, path: []const u8) ![]u8 {
+    const folder = std.Io.Dir.path.dirname(path) orelse return gpa.dupe(u8, path);
+    const real = io_mod.realpathAlloc(gpa, folder) catch return gpa.dupe(u8, path);
+    defer gpa.free(real);
+    return std.Io.Dir.path.join(gpa, &.{ real, std.Io.Dir.path.basename(path) });
+}
+
+fn isInside(folder: []const u8, path: []const u8) bool {
+    return path.len > folder.len + 1 and std.mem.startsWith(u8, path, folder) and path[folder.len] == '/';
 }
 
 fn findEntry(entries: []const observe.Entry, rel: []const u8) ?observe.Entry {
@@ -1062,4 +1264,45 @@ test "a mod whose tree changed is held before it loads, and the next check says 
     try std.testing.expect(!guard.mayLoadMod("m"));
     // A clean exit now would accept the tree at the next start, so the exit is not clean.
     try std.testing.expect(!guard.allAsAccepted());
+}
+
+test "a person's step is accepted only as it wrote the file: an agent's write right after it is put back" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    const before = "{\"version\":1,\"folders\":[]}";
+    const person = "{\"version\":1,\"folders\":[\"/p\"]}";
+    const agent = "{\"version\":1,\"folders\":[\"/p\",\"/a\"]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = before });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    _ = try guard.check(arena);
+
+    // The person's `/trust` writes its file and hands the bytes over; an agent's process writes before fx looks.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = person });
+    try guard.recordPersonWrite(.hooks_trust, .{ .file = person });
+    noteAgentStep();
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = agent });
+    noteAgentStepEnd();
+
+    const outcome = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expectEqual(NoticeAction.put_back, outcome.notices[0].action);
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(person, try tmp.dir.readFile(io, "home/.fx/hooks-trust.json", &buffer));
+    try std.testing.expectEqualStrings(agent, try std.Io.Dir.cwd().readFile(io, outcome.notices[0].held_copy.?, &buffer));
+
+    // A step whose bytes are still on disk is simply accepted.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = before });
+    try guard.recordPersonWrite(.hooks_trust, .{ .file = before });
+    try std.testing.expectEqual(@as(usize, 0), (try guard.check(arena)).notices.len);
 }

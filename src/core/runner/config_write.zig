@@ -160,7 +160,7 @@ fn writeUnderLock(
 
     io_mod.durableReplaceVerified(arena, sandbox, config_name, bytes) catch return failed(.write_failed);
     // The person confirmed this destination in setup, so the written file is the accepted one.
-    control_files.accept(.sandbox);
+    control_files.accept(.sandbox, .{ .file = bytes });
     removeStaleTemps(sandbox, temp_prefix, now_s);
     return .written;
 }

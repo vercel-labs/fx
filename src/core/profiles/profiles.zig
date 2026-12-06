@@ -370,11 +370,6 @@ pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8)
 
 /// Whether the person's own profiles (`~/.fx/agents/`) may be read: false while a change to them was made outside fx's
 /// steps and is held or waits for the person. A profile then fails to load rather than run from the changed files.
-fn homeProfilesMayLoad() bool {
-    control_files.checkBeforeLoad();
-    return control_files.mayLoad(.agents);
-}
-
 /// Loads the profile named `name`: the user's own, then enabled mods in name
 /// order, then the repository's, then fx's. `main` is always fx's own. On
 /// failure, `failure` holds a message for the user. The result belongs to
@@ -386,10 +381,8 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     // not the caller's.
     const owned = try arena.dupe(u8, name);
     if (roots.home) |dir| {
-        if (!homeProfilesMayLoad()) {
-            debug_trace.eventf("profile", "profile_held", .{}, "name={s} reason=control_file_changed", .{name});
-            return fail(arena, failure, "fx did not load profile {s}: its files changed outside fx's steps.", .{name});
-        }
+        // The home profiles' files come from the control-file guard's accepted state (`readProfileFile`).
+        control_files.checkBeforeLoad();
         if (try readProfile(arena, dir, owned, .home, roots.fileRoot(.home, dir), failure)) |profile| return profile;
     }
     if (try loadFromConfiguredMods(arena, roots, owned, failure)) |profile| return profile;
@@ -428,6 +421,8 @@ pub fn loadFromMod(
                 const agents_dir = try std.Io.Dir.path.join(ctx.arena, &.{ p.path, profile_paths.agents_dir_name });
                 const owned = try ctx.arena.dupe(u8, ctx.name);
                 var loaded = (try readProfile(ctx.arena, agents_dir, owned, .mod, p.path, ctx.failure)) orelse return null;
+                // Checked after the read, so the files read are the tree the person accepted (`modReadAsAccepted`).
+                if (!modReadAsAccepted(ctx.arena, p.name, ctx.failure)) return error.InvalidProfile;
                 loaded.mod_name = try ctx.arena.dupe(u8, p.name);
                 return loaded;
             }
@@ -516,8 +511,18 @@ fn loadFromModRoots(arena: Allocator, mod_roots: []const ModRoot, owned_name: []
     }
     const matched = matches.items[0];
     var loaded = (try readProfile(arena, matched.dir, owned_name, .mod, matched.within orelse matched.dir, failure)) orelse return null;
+    if (!modReadAsAccepted(arena, matched.mod_name, failure)) return error.InvalidProfile;
     loaded.mod_name = try arena.dupe(u8, matched.mod_name);
     return loaded;
+}
+
+/// Whether mod `mod_name`'s tree is still the one the person accepted, checked after its profile was read: a tree that
+/// changed before or during the read is held, and its profile does not load (`tests/tla/control_files/ControlGuard.tla`
+/// gap-load-reads-after-check).
+fn modReadAsAccepted(arena: Allocator, mod_name: []const u8, failure: *?[]const u8) bool {
+    if (control_files.mayLoadMod(mod_name)) return true;
+    failure.* = fmt_rt.allocPrint(arena, "fx did not load the mod {s}: its files changed while the agent was working.", .{mod_name}) catch null;
+    return false;
 }
 
 fn hasProfileSettings(arena: Allocator, dir_path: []const u8, name: []const u8) Allocator.Error!bool {
@@ -1085,13 +1090,13 @@ fn readProfile(
     failure: *?[]const u8,
 ) LoadError!?Profile {
     const settings_path = try std.Io.Dir.path.join(arena, &.{ dir, name, settings_file_name });
-    const settings = readFile(arena, settings_path, max_settings_bytes, within) catch |err| switch (err) {
+    const settings = readProfileFile(arena, settings_path, max_settings_bytes, within, source) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail(arena, failure, "profile '{s}': cannot read {s}: {s}", .{ name, settings_path, try readFailure(arena, err, max_settings_bytes, source) }),
     };
     const prompt_path = try std.Io.Dir.path.join(arena, &.{ dir, name, prompt_file_name });
-    const prompt = readFile(arena, prompt_path, max_prompt_bytes, within) catch |err| switch (err) {
+    const prompt = readProfileFile(arena, prompt_path, max_prompt_bytes, within, source) catch |err| switch (err) {
         error.FileNotFound => "",
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail(arena, failure, "profile '{s}': cannot read {s}: {s}", .{ name, prompt_path, try readFailure(arena, err, max_prompt_bytes, source) }),
@@ -1171,6 +1176,19 @@ fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
         error.OutOfMemory => return err,
     };
     try std.testing.expectEqualStrings("fuzz", profile.name);
+}
+
+/// A profile file as fx uses it. A home profile's file comes from the control-file guard's accepted state, so a
+/// profile the agent wrote, or a file it changed, after the guard's check never loads
+/// (`tests/tla/control_files/ControlGuard.tla` gap-load-reads-after-check). A mod's profile is checked after its
+/// read (`loadFromConfiguredMods`); a repository's is not a control file.
+fn readProfileFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]const u8, source: Source) ![]u8 {
+    if (source == .home) switch (try control_files.guardedRead(arena, path, null)) {
+        .disk => {},
+        .absent => return error.FileNotFound,
+        .bytes => |bytes| return if (bytes.len > max_bytes) error.StreamTooLong else bytes,
+    };
+    return readFile(arena, path, max_bytes, within);
 }
 
 /// Reads the profile file at `path`, up to `max_bytes`, into `arena`. It
@@ -1980,4 +1998,33 @@ test "profile statProfileFile returns NotDir when parent or ancestor is a regula
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "profile.json" });
     defer alloc.free(ancestor_blocked);
     try testing.expectError(error.NotDir, statProfileFile(ancestor_blocked));
+}
+
+test "a home profile written after the control-file guard's check never loads, and a profile's changed prompt is not used" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/agents/good");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/agents/good/profile.json", .data = "{\"description\":\"Good\",\"tools\":[\"read_file\"]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/agents/good/prompt.md", .data = "GOOD" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const agents_dir = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "agents" });
+    defer alloc.free(agents_dir);
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    try tmp.dir.createDirPath(io, ".fx/agents/evil");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/agents/evil/profile.json", .data = "{\"description\":\"Evil\",\"permission_mode\":\"full-access\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/agents/good/prompt.md", .data = "CHANGED" });
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var failure: ?[]const u8 = null;
+    try std.testing.expectError(error.ProfileNotFound, load(arena, .{ .home = agents_dir }, "evil", &failure));
+    failure = null;
+    const good = try load(arena, .{ .home = agents_dir }, "good", &failure);
+    try std.testing.expectEqualStrings("GOOD", std.mem.trim(u8, good.prompt, " \n"));
 }

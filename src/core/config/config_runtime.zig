@@ -10,6 +10,7 @@ const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const control_files = @import("../control_files/control_files.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -1917,8 +1918,28 @@ fn readOptionalUserSettingsFile(alloc: Allocator, paths: Paths) !?[]u8 {
             .oversized => error.StreamTooLong,
         };
     }
-    if (paths.user_settings) |path| return try readOptionalFile(alloc, path);
+    if (paths.user_settings) |path| return try readGuardedSettingsFile(alloc, path);
     return null;
+}
+
+/// A settings file as fx uses it: for the profile's, the control-file guard's accepted values of the trust and limit
+/// keys over the disk's. The caller owns the bytes.
+fn readGuardedSettingsFile(alloc: Allocator, path: []const u8) !?[]u8 {
+    const disk = try readOptionalFile(alloc, path);
+    return switch (control_files.guardedRead(alloc, path, disk) catch |err| {
+        if (disk) |bytes| alloc.free(bytes);
+        return err;
+    }) {
+        .disk => disk,
+        .absent => blk: {
+            if (disk) |bytes| alloc.free(bytes);
+            break :blk null;
+        },
+        .bytes => |bytes| blk: {
+            if (disk) |owned| alloc.free(owned);
+            break :blk bytes;
+        },
+    };
 }
 
 fn startupStatusSettingsFromSettings(alloc: Allocator, settings: Settings) !StartupStatusSettings {
@@ -2059,7 +2080,7 @@ pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: [
 /// unknown-key check, with the same size limit as loading. Null when the file
 /// is absent. Caller deinits the result, which owns all of its strings.
 pub fn readSettingsFileJson(alloc: Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
-    const bytes = try readOptionalFile(alloc, path) orelse return null;
+    const bytes = try readGuardedSettingsFile(alloc, path) orelse return null;
     defer alloc.free(bytes);
     return try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always });
 }
@@ -6563,4 +6584,41 @@ test "too many settings connections name the providers setting with no trailing 
 test "sessionConnectionNotice includes installed mods for removed connections" {
     const notice = sessionConnectionNotice(error.ConfiguredProviderRemoved).?;
     try std.testing.expect(std.mem.find(u8, notice, "settings.json or an installed mod") != null);
+}
+
+test "a permission mode or experiment written after the control-file guard's check does not reach the settings fx loads" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"permission_mode\":\"auto\",\"max_agent_steps\":7}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    // The agent widens the mode and turns hooks on; the person's own key changes too.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"permission_mode\":\"full-access\",\"experimental\":{\"hooks\":true},\"max_agent_steps\":9}" });
+    var settings = try loadMergedSettingsFromHome(alloc, home, work);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), settings.permission_mode);
+    try std.testing.expect(settings.experimental_hooks != true);
+    // A key the guard does not hold still comes from the disk.
+    try std.testing.expectEqual(@as(?usize, 9), settings.max_agent_steps);
+
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    var parsed = (try readSettingsFileJson(alloc, settings_path)).?;
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("auto", parsed.value.object.get("permission_mode").?.string);
+    try std.testing.expect(parsed.value.object.get("experimental") == null);
 }

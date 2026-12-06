@@ -1,11 +1,15 @@
 %% ControlGuard.tla, for one control file, as the person sees it. Drawn from the
 %% design config's state graph (TLC -dump dot,actionlabels on a reduced config:
 %% one surface, one write, no crash).
-%% Left out: the person's own step in this fx (/trust, /mod: accepted at once,
-%% under the writer lock, and a step on the mod links keeps the store trees'
-%% digests), slow storage, the put-back's retries (planned again in the same
+%% Left out: the person's own step in this fx (/trust, /mod: it hands the bytes
+%% it wrote to the guard, which accepts exactly those at its next look, even
+%% when an agent's write landed on disk in between; that write is then put back
+%% like any other; a step on the mod links keeps the store trees' digests),
+%% slow storage, the put-back's retries (planned again in the same
 %% window, at most 3 times, then held), and the writer claim of the record,
-%% which RecordWriter.tla models.
+%% which RecordWriter.tla models. A load uses the accepted state (the accepted
+%% bytes, or the accepted guarded keys laid over the disk), never the disk; a
+%% mod's load reads its tree and drops it when the digest moved during the read.
 %% Rule break of today's fx (current-today.cfg), shortest path from the start:
 %%   AsYouAccepted -> (a turn starts, a tool step runs and writes the file)
 %%   ChangedByAgent -> (a load reads it) AgentGrantHonored.

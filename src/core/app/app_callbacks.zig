@@ -1491,7 +1491,7 @@ pub fn Bindings(comptime App: type) type {
             const call_id = try alloc.print("control-file-{d}", .{question.id});
             var response = try tool_admission.workerPrompter(&agent.worker).request(
                 alloc,
-                .{ .label = question.label, .amendment_allowed = false },
+                .{ .label = question.label, .amendment_allowed = false, .confirmation_only = true, .choice_words = .keep_or_put_back },
                 .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
                 null,
                 null,

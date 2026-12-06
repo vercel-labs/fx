@@ -26,6 +26,7 @@ pub const NoticeAction = guard_mod.NoticeAction;
 pub const Question = guard_mod.Question;
 pub const Outcome = guard_mod.Outcome;
 pub const AcceptedBytes = guard_mod.AcceptedBytes;
+pub const Written = guard_mod.Written;
 pub const Writers = put_back.Writers;
 pub const Lock = put_back.Lock;
 pub const KeyValue = put_back.KeyValue;
@@ -60,6 +61,16 @@ pub fn start(gpa: std.mem.Allocator, surface: Surface, writers: Writers, home_ov
     };
     current.store(guard, .release);
     process_group.setAgentChildrenGone(checkAtReap);
+}
+
+/// For a loader's unit test: starts a guard on `home`, as `fx ask` does, and takes its first look, as a turn's start
+/// does, so a later write to a control file is one the guard did not accept. `stop` ends it.
+pub fn startLookingForTest(gpa: std.mem.Allocator, home: []const u8) void {
+    if (!@import("builtin").is_test) @compileError("startLookingForTest is for unit tests");
+    start(gpa, .ask, .{}, home);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    _ = check(arena_state.allocator(), .turn_start);
 }
 
 /// Ends this process's guard at fx's exit: a run whose agent processes are gone is recorded as a clean exit.
@@ -133,11 +144,28 @@ pub fn answer(arena: std.mem.Allocator, id: u32, keep: bool) Outcome {
 }
 
 /// A person's step in this process wrote `item` (`/trust`, `/permissions`, `/mcp approve`, `/allowlist`, the person's
-/// `/hook`): its new state is the accepted one. Called under the file's writer lock, right after the write. It takes
-/// no lock of the guard's, so it never waits on a check.
-pub fn accept(item: Item) void {
+/// `fx hook`, `fx mod`): `written` is what it wrote. Called under the file's writer lock, right after the write. The
+/// guard accepts exactly that, and only while the disk still holds it; anything else on disk is someone else's change
+/// and goes through the normal check. It takes no lock of the guard's, so it never waits on a check.
+pub fn accept(item: Item, written: Written) void {
     if (comptime is_wasm) return;
-    guard_mod.notePersonWrite(item);
+    const guard = current.load(.acquire) orelse return;
+    guard.recordPersonWrite(item, written) catch |err| {
+        debug_trace.logf("control_files", "dropped a person's write item={s} err={s}: the next check plans it as a change", .{ @tagName(item), @errorName(err) });
+    };
+}
+
+/// What a loader uses for the control file at `path`, as fx names it (`~/.fx/...`, `~/.claude/settings.json`):
+/// - `.disk`: not a control file, or the guard has not taken its first look; use `disk`.
+/// - `.absent`: the accepted state has no such file.
+/// - `.bytes`: the accepted bytes (whole files, profile files), or `disk` with the accepted values of the guarded keys
+///   laid over it (settings files). The caller owns them.
+/// No write after the guard's check can reach the load (`tests/tla/control_files/ControlGuard.tla`
+/// gap-load-reads-after-check). `disk` is the loader's own read, or null when it found no file.
+pub fn guardedRead(alloc: std.mem.Allocator, path: []const u8, disk: ?[]const u8) !AcceptedBytes {
+    if (comptime is_wasm) return .disk;
+    const guard = current.load(.acquire) orelse return .disk;
+    return guard.guardedRead(alloc, path, disk);
 }
 
 /// Whether loaders may read `item` from disk now.

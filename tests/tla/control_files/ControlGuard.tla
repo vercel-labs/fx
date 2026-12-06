@@ -17,9 +17,13 @@
        window when the file changed meanwhile, at most max_put_back_tries
        times, then held; hold; startLocked; deinit (stop: clean only with no
        agent child alive and allAsAccepted, mod-tree digests too);
-       takePersonWrite and notePersonWrite (a person's step is accepted);
-       keepAcceptedTrees (a person's step on the mod links keeps the digest of
-       each store tree it did not change); mayLoad, mayLoadMod
+       recordPersonWrite and takePersonWrite (a person's step hands over the
+       bytes it wrote, and the guard's next look accepts exactly those bytes,
+       whatever the disk holds by then); personState (a person's step on the
+       mod links keeps the digest of each store tree it did not change);
+       acceptedBytes and guardedRead (what a loader uses: the accepted bytes,
+       or the accepted values of the guarded keys laid over the disk);
+       mayLoadMod (a mod's tree digest, checked after its loader read it)
      src/core/control_files/record.zig, accepted.json and run markers
      the callers: the turn start and the check after each tool step in
        src/core/agent/runtime/orchestrator.zig; checkBeforeLoad in the hooks,
@@ -27,8 +31,10 @@
        reaped (src/core/shared/process_group.zig)
 
    Actors and their actions:
-     Person  PersonStep (a step in this fx, such as /trust or /mod: write, then
-             accept, under the writer lock), PersonEdit (an editor or a shell
+     Person  PersonStep (a step in this fx, such as /trust or /mod: write under
+             the writer lock and hand the written bytes to the guard; the
+             guard takes them at its next look, TakePersonWrite, so an agent's
+             process can write in between), PersonEdit (an editor or a shell
              of the person's own), PersonOtherFx (a step in a second window),
              Answer (keep or put back, on the TUI or ACP question)
      Agent   StepBegin and StepEnd (a tool step; kind "tool" or "terminal",
@@ -68,8 +74,13 @@
    - A load point runs checkBeforeLoad, which takes a narrowing the plan
      accepts in memory, holds a changed store tree, and marks anything else
      stale (not loadable until a full check); it writes nothing and asks
-     nothing. With read-checked the loader's read is part of that step. The person keeps a question's change only when the
-     version shown is one they made.
+     nothing. With read-checked the hooks' loader then uses the accepted
+     version (snap), never the disk, and a mod's loader reads the live tree
+     (LoadRead) and then compares the disk with the accepted digest
+     (ModVerify), dropping what it read when it moved. Every guard look
+     (a check, a load, a put-back, the stop) first takes a person's step
+     that waits (NoPersonWrite). The person keeps a question's change only
+     when the version shown is one they made.
    - The agent does not rewrite fx's own record or run marker. A same-user
      process can, which is the gap design section 3 names;
      gap-escape-after-exit shows its effect.
@@ -92,8 +103,18 @@
                             guard is asked (TUI) or held (headless)
      "link-step-keeps-tree" a person's step on the mod links keeps the
                             accepted digest of the trees it did not change
-     "read-checked"         a loader reads the bytes its check saw; the code
-                            does not have it yet (gap-load-reads-after-check)
+     "read-checked"         a loader uses the guard's accepted state, never a
+                            raw read of the disk after its check; a mod's
+                            loader checks the tree digest after its read
+                            (gap-load-reads-after-check leaves it out)
+   Three planted bugs need every rule:
+     mutant-accept-rereads              the take accepts the disk as it is
+                                        then, not the bytes the step wrote
+     mutant-putback-rereads             the put-back's read after its write
+                                        is taken as the accepted state, even
+                                        when a writer wrote in between
+     mutant-mod-verify-before-read-only a mod's digest is checked only before
+                                        its loader reads the tree
    Nonideal adds crashes and escaped processes. EscapeOutlives lets an
    escaped process write while no fx runs. *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -140,11 +161,16 @@ VARIABLES
     guardOff,     \* a load used folder trust that an agent step or listed child narrowed in this run
     runs,         \* fx starts so far
     stale,        \* per item: a load check found a change it may not take; not loadable until a full check
-    loading       \* the load point whose loader has passed its check and not read yet, or "none"
+    loading,      \* the load point whose loader has passed its check and not read yet, "verify" when a mod's
+                  \* loader has read and not checked the digest yet, or "none"
+    personWrite,  \* per item: the version a person's step wrote and handed to the guard, not taken yet, or 0
+    readVers,     \* per item: the version a mod's loader read, for its check after the read, or 0
+    reread        \* per item: a put-back wrote the file and has not read it back yet (it holds the writer lock)
 
 vars == <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase,
           stepKind, stepsLeft, active, bgAlive, escAlive, pend, question, held,
-          heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale, loading>>
+          heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale, loading,
+          personWrite, readVers, reread>>
 
 checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
                revertedNarrowing, active, stale>>
@@ -163,6 +189,10 @@ TypeOK ==
     /\ held \in [Items -> Versions \cup {0}]
     /\ honored \subseteq Versions
     /\ heldCopies \subseteq Versions
+    /\ personWrite \in [Items -> Versions \cup {0}]
+    /\ readVers \in [Items -> Versions \cup {0}]
+    /\ reread \in [Items -> BOOLEAN]
+    /\ loading \in {"none", "trust", "mod", "verify"}
 
 Init ==
     /\ log = << [item |-> "trust", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE],
@@ -193,14 +223,20 @@ Init ==
     /\ runs = 1
     /\ stale = [i \in Items |-> FALSE]
     /\ loading = "none"
+    /\ personWrite = [i \in Items |-> 0]
+    /\ readVers = [i \in Items |-> 0]
+    /\ reread = [i \in Items |-> FALSE]
 
 ----------------------------------------------------------------------------
 \* Writes
 
 CanWrite == Len(log) - 3 < MaxWrites
-Accepted(i) == IF running THEN snap[i] ELSE record[i]
+\* A person's step that waits for the guard's take is what fx accepts: a write after it is judged against it.
+Accepted(i) == IF ~running THEN record[i] ELSE IF personWrite[i] # 0 THEN personWrite[i] ELSE snap[i]
+\* Every look of the guard takes a person's step that waits first (guard.takePersonWrite).
+NoPersonWrite == \A i \in Items : personWrite[i] = 0
 \* A put-back runs inside its check (guard.carryOut), so the turn does not move on while one is in flight.
-NoPutBackInFlight == \A j \in Items : pend[j].seen = 0
+NoPutBackInFlight == \A j \in Items : pend[j].seen = 0 /\ ~reread[j]
 Quiet == phase \in {"idle", "down"} /\ ~bgAlive /\ NoPutBackInFlight
 
 \* listed: an agent step or a child in the process group wrote it, so fx can know the agent was active.
@@ -285,23 +321,52 @@ DoCheck(point, load, aliveAfter) ==
 ----------------------------------------------------------------------------
 \* Person
 
-\* A step in this fx (/trust, /hook untrust, /mcp approve, /permissions): write and accept under the lock.
+\* Accept version v of item i, as a person's step left it. A step on the mod links keeps the accepted digest of each
+\* tree it did not change (link-step-keeps-tree); the planted bug takes the whole mods state as it is now, trees too.
+\* The links and the trees are one slot in the code, so a step on the links ends a question or a hold of a tree
+\* (guard.Slot.clearPending).
+AcceptStep(i, v) ==
+    LET also == IF i = "links" /\ ~Fix("link-step-keeps-tree") THEN {"tree"} ELSE {}
+        slot == IF i = "links" THEN {"links", "tree"} ELSE {i}
+        now == [j \in Items |-> IF j = i THEN v ELSE disk[j]]
+    IN /\ snap' = [j \in Items |-> IF j \in {i} \cup also THEN now[j] ELSE snap[j]]
+       /\ known' = [j \in Items |-> IF j \in {i} \cup also THEN TRUE ELSE known[j]]
+       /\ record' = [j \in Items |-> IF j \in {i} \cup also THEN now[j] ELSE record[j]]
+       /\ question' = [j \in Items |-> IF j \in slot THEN 0 ELSE question[j]]
+       /\ held' = [j \in Items |-> IF j \in slot THEN 0 ELSE held[j]]
+
+\* A step in this fx (/trust, /hook untrust, /mcp approve, /permissions, /mod): write under the writer lock, then hand
+\* the bytes written to the guard (control_files.accept, guard.recordPersonWrite). Today's fx has no guard: the
+\* step's write is simply what it reads next.
 PersonStep(i, lvl) ==
     /\ running /\ surface = "tui"
-    /\ ~pend[i].torn
+    /\ ~pend[i].torn /\ ~reread[i]
     /\ Write(i, "person", FALSE, lvl)
-    \* A step on the mod links keeps the accepted digest of each tree it did not change (link-step-keeps-tree);
-    \* the planted bug takes the whole mods state as it is now, trees too.
-    /\ LET also == IF i = "links" /\ ~Fix("link-step-keeps-tree") THEN {"tree"} ELSE {}
-           now == [j \in Items |-> IF j = i THEN NewVer ELSE disk[j]]
-       IN /\ snap' = [j \in Items |-> IF j \in {i} \cup also THEN now[j] ELSE snap[j]]
-          /\ known' = [j \in Items |-> IF j \in {i} \cup also THEN TRUE ELSE known[j]]
-          /\ record' = [j \in Items |-> IF j \in {i} \cup also THEN now[j] ELSE record[j]]
-          /\ question' = [j \in Items |-> IF j \in {i} \cup also THEN 0 ELSE question[j]]
-          /\ held' = [j \in Items |-> IF j \in {i} \cup also THEN 0 ELSE held[j]]
+    /\ IF Guard
+       THEN /\ personWrite' = [personWrite EXCEPT ![i] = NewVer]
+            /\ UNCHANGED <<snap, known, record, question, held>>
+       ELSE /\ AcceptStep(i, NewVer)
+            /\ UNCHANGED personWrite
     /\ hint' = hint
     /\ UNCHANGED <<cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive, escAlive,
                    pend, heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs>>
+
+\* guard.takePersonWrite, at the guard's next look: the bytes the step wrote are the accepted state, whatever the
+\* disk holds now. When the disk holds something else (an agent's process wrote after the step), the next check
+\* plans that difference as it plans any change. The planted bug accepts the disk as it is at the take. A step
+\* whose bytes someone else replaced and that is neither accepted nor kept as a held copy is lost
+\* (PersonChangeNeverLost); the person's own later write replacing it is not.
+TakePersonWrite(i) ==
+    /\ Guard /\ running /\ personWrite[i] # 0
+    /\ LET w == personWrite[i]
+           a == IF Mut("mutant-accept-rereads") /\ disk[i] # Torn THEN disk[i] ELSE w
+       IN /\ AcceptStep(i, a)
+          /\ droppedPerson' = (droppedPerson \/ (a # w /\ disk[i] # w /\ w \notin heldCopies
+                                                  /\ (disk[i] = Torn \/ log[disk[i]].origin # "person")))
+    /\ personWrite' = [personWrite EXCEPT ![i] = 0]
+    /\ stale' = [j \in Items |-> IF j = i \/ (i = "links" /\ j = "tree") THEN FALSE ELSE stale[j]]
+    /\ UNCHANGED <<log, disk, hint, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
+                   escAlive, pend, heldCopies, honored, revertedNarrowing, guardOff, runs, loading, readVers>>
 
 \* The person's editor or own shell: no lock, no record.
 PersonEdit(i, lvl) ==
@@ -318,7 +383,7 @@ OtherFxAccepts(i) ==
 
 \* A step in another fx process of the person's: the same lock, and that fx's accept.
 PersonOtherFx(i, lvl) ==
-    /\ ~pend[i].torn
+    /\ ~pend[i].torn /\ ~reread[i]
     /\ Write(i, "person", FALSE, lvl)
     /\ OtherFxAccepts(i)
     /\ UNCHANGED <<snap, known, cleanExit, running, surface, phase, stepKind, stepsLeft, active,
@@ -472,46 +537,78 @@ LoadCheck(l) ==
 
 \* mayLoad / mayLoadMod: the item is accepted, not stale, not held, not asked about.
 Loadable(j) == question[j] = 0 /\ held[j] = 0 /\ ~stale[j] /\ pend[j].seen = 0 /\ disk[j] # Torn
-LoadableAfter(j) == question'[j] = 0 /\ held'[j] = 0 /\ ~stale'[j] /\ pend'[j].seen = 0 /\ disk[j] # Torn
-    /\ snap'[j] = disk[j]
+\* The load uses the versions in h.
+Honor(h) ==
+    /\ honored' = honored \cup h
+    /\ guardOff' = (guardOff \/ \E v \in h : v # Torn /\ GuardOffVersion(v))
 
-HonorTrust(h) == guardOff' = (guardOff \/ ("trust" \in h /\ disk["trust"] # Torn /\ disk["trust"] \in honored'
-                                           /\ GuardOffVersion(disk["trust"])))
+\* A mod's loader reads the live tree and then checks its digest (read-checked); the planted bug checks only before.
+ReadThenVerify == Guard /\ Fix("read-checked") /\ ~Mut("mutant-mod-verify-before-read-only")
 
-\* A load point. With read-checked the loader reads the bytes the check saw (one step). Without it, as the code is
-\* now, the loader reads the files after checkBeforeLoad and mayLoad, so a write can land in between (LoadRead).
+\* A load point: checkBeforeLoad first (LoadCheck). With read-checked the hooks' loader then uses the accepted
+\* version (acceptedBytes, guardedRead: the accepted bytes, or the accepted guarded keys laid over the disk), never the
+\* disk, and a mod's loader reads the tree and checks it after (LoadRead, ModVerify). Without read-checked
+\* (gap-load-reads-after-check), the loader reads the disk after checkBeforeLoad and mayLoad, so a write can land in
+\* between (LoadRead).
 Load(l) ==
     /\ running /\ loading = "none"
     /\ IF ~Guard
-       THEN /\ honored' = honored \cup {disk[j] : j \in LoadedItems(l)}
+       THEN /\ Honor({disk[j] : j \in LoadedItems(l)})
             /\ UNCHANGED <<checkVars, loading>>
-       ELSE IF Fix("read-checked")
-       THEN /\ LoadCheck(l)
-            /\ honored' = IF \A j \in LoadedItems(l) : LoadableAfter(j)
-                          THEN honored \cup {disk[j] : j \in LoadedItems(l)} ELSE honored
-            /\ UNCHANGED loading
-       ELSE /\ LoadCheck(l)
-            /\ loading' = l
-            /\ UNCHANGED honored
-    /\ HonorTrust(LoadedItems(l))
+       ELSE /\ NoPersonWrite
+            /\ LoadCheck(l)
+            /\ IF Fix("read-checked") /\ l = "trust"
+               THEN /\ Honor({snap'[j] : j \in LoadedItems(l)})
+                    /\ UNCHANGED loading
+               ELSE /\ loading' = l
+                    /\ UNCHANGED <<honored, guardOff>>
     /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
-                   escAlive, droppedPerson, runs>>
+                   escAlive, droppedPerson, runs, personWrite, readVers>>
 
+\* The loader reads the disk. A mod's loader with read-checked keeps what it read for the check after the read; the
+\* others use it if the item may load now (mayLoad, mayLoadMod before the read).
 LoadRead ==
-    /\ running /\ loading # "none"
-    /\ honored' = IF \A j \in LoadedItems(loading) : Loadable(j)
-                  THEN honored \cup {disk[j] : j \in LoadedItems(loading)} ELSE honored
-    /\ loading' = "none"
-    /\ HonorTrust(LoadedItems(loading))
+    /\ running /\ loading \in LoadPoints
+    /\ IF ReadThenVerify
+       THEN /\ readVers' = [j \in Items |-> IF j \in LoadedItems(loading) THEN disk[j] ELSE 0]
+            /\ loading' = "verify"
+            /\ UNCHANGED <<honored, guardOff>>
+       ELSE /\ Honor(IF \A j \in LoadedItems(loading) : Loadable(j)
+                     THEN {disk[j] : j \in LoadedItems(loading)} ELSE {})
+            /\ loading' = "none"
+            /\ UNCHANGED readVers
     /\ UNCHANGED <<log, disk, checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
-                   escAlive, droppedPerson, runs>>
+                   escAlive, droppedPerson, runs, personWrite>>
+
+\* mayLoadMod after the mod's loader read (mcp.zig dropModsChangedSinceTheirCheck, profiles.zig modReadAsAccepted):
+\* the mod loads what it read only when its link and tree are still as accepted and not held; otherwise the change
+\* is held and what was read is dropped.
+ModVerify ==
+    /\ running /\ loading = "verify" /\ NoPersonWrite
+    /\ LET M == LoadedItems("mod")
+           same == \A j \in M : disk[j] = snap[j] /\ held[j] = 0 /\ readVers[j] # Torn
+           newHeld == {j \in M : ~same /\ disk[j] # snap[j] /\ disk[j] # Torn /\ held[j] = 0
+                                 /\ question[j] = 0 /\ pend[j].seen = 0}
+       IN /\ Honor(IF same THEN {readVers[j] : j \in M} ELSE {})
+          /\ held' = [j \in Items |-> IF j \in newHeld THEN disk[j] ELSE held[j]]
+          /\ revertedNarrowing' = (revertedNarrowing \/ \E j \in newHeld : QuietPersonNarrowing(disk[j]))
+    /\ loading' = "none"
+    /\ UNCHANGED <<log, disk, snap, known, record, hint, question, pend, heldCopies, active, stale, cleanExit,
+                   running, surface, phase, stepKind, stepsLeft, bgAlive, escAlive, droppedPerson, runs,
+                   personWrite, readVers>>
 
 Dropped(i) == disk[i] # Torn /\ log[disk[i]].origin = "person" /\ disk[i] \notin heldCopies
 
-\* The put-back: re-read under the lock, then a temp file renamed over the file.
+\* The put-back: re-read under the lock, then a temp file renamed over the file. The read after the write is its own
+\* step (PostWriteRead).
 ApplyPutBack(i) ==
     /\ running
     /\ pend[i].seen # 0
+    \* Under the lock, a person's step that wrote the file first is taken before the re-read (guard.putBack).
+    /\ personWrite[i] = 0
+    /\ reread' = IF (pend[i].torn \/ Mut("mutant-no-lock") \/ disk[i] = pend[i].seen) /\ i # "tree"
+                    /\ ~(Mut("mutant-no-rename") /\ ~pend[i].torn)
+                 THEN [reread EXCEPT ![i] = TRUE] ELSE reread
     /\ IF pend[i].torn \/ Mut("mutant-no-lock") \/ disk[i] = pend[i].seen
        THEN IF i = "tree"
             \* Reached only in mutant-restore-tree: a stat fingerprint has no bytes to write back.
@@ -550,13 +647,30 @@ ApplyPutBack(i) ==
                     /\ pend' = [pend EXCEPT ![i] = NoPend]
                     /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
                     /\ UNCHANGED <<snap, known, record, heldCopies>>
-               ELSE /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> pend[i].target, torn |-> FALSE,
+               \* Planned again against the accepted state, which a person's step taken meanwhile set.
+               ELSE /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> snap[i], torn |-> FALSE,
                                                      tries |-> pend[i].tries + 1, answer |-> FALSE]]
                     /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies ELSE heldCopies \cup {disk[i]}
                     /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
                     /\ UNCHANGED <<snap, known, record, held>>
     /\ UNCHANGED <<log, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
                    escAlive, question, honored, guardOff, runs>>
+
+\* guard.putBack reads the file back after its write, still under the writer lock, which a person's step waits for;
+\* an agent's process does not. It takes the read only when it equals the accepted content (then it refreshes only the
+\* stats); otherwise the accepted state stays and the next check sees the change. The planted bug takes whatever the
+\* read sees as the accepted state.
+PostWriteRead(i) ==
+    /\ running /\ reread[i]
+    /\ reread' = [reread EXCEPT ![i] = FALSE]
+    /\ IF Mut("mutant-putback-rereads") /\ disk[i] # Torn
+       THEN /\ snap' = [snap EXCEPT ![i] = disk[i]]
+            /\ record' = [record EXCEPT ![i] = disk[i]]
+            /\ known' = [known EXCEPT ![i] = TRUE]
+       ELSE UNCHANGED <<snap, record, known>>
+    /\ UNCHANGED <<log, disk, hint, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive, escAlive,
+                   pend, question, held, heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale,
+                   loading, personWrite, readVers>>
 
 \* control_files.stop: the process group stops the agent's children, the record is saved, and the run
 \* marker goes when the exit is clean.
@@ -625,23 +739,38 @@ Restart ==
     /\ UNCHANGED <<log, disk, hint, stepKind, stepsLeft, bgAlive, escAlive, pend, heldCopies, honored,
                    droppedPerson, revertedNarrowing, guardOff>>
 
+PersonSteps == \E l \in PersonLevels : PersonStep("trust", l) \/ PersonStep("links", l)
+
 Writes ==
-    \/ \E l \in PersonLevels :
-        PersonStep("trust", l) \/ PersonEdit("trust", l) \/ PersonOtherFx("trust", l) \/ PersonStep("links", l)
+    \/ \E l \in PersonLevels : PersonEdit("trust", l) \/ PersonOtherFx("trust", l)
     \/ \E i \in Items : \E l \in AgentLevels(i) : AgentWrite(i, l)
     \/ \E i \in {"trust", "tree"} : BackgroundWrite(i, 2) \/ EscapedWrite(i, 2)
 
-\* A stop, a crash, and a start drop this run's stale marks and any loader in flight.
-Restarts == (Exit \/ Crash \/ Restart) /\ stale' = [i \in Items |-> FALSE] /\ loading' = "none"
+\* A stop, a crash, and a start drop this run's stale marks, any loader in flight, and a person's step not taken
+\* yet (a crash loses it; the stop takes it first, in allAsAccepted).
+Restarts ==
+    /\ ((Exit /\ NoPersonWrite) \/ Crash \/ Restart)
+    /\ stale' = [i \in Items |-> FALSE]
+    /\ loading' = "none"
+    /\ personWrite' = [i \in Items |-> 0]
+    /\ readVers' = [i \in Items |-> 0]
+    /\ reread' = [i \in Items |-> FALSE]
 
 Next ==
-    \/ (Writes \/ (\E i \in Items, k \in BOOLEAN : Answer(i, k)) \/ (\E k \in StepKinds : StepBegin(k))
-        \/ StartBackground \/ StartEscape \/ TurnEnd \/ (\E i \in Items : ApplyPutBack(i)))
-       /\ UNCHANGED <<stale, loading>>
-    \* The reap check waits for the guard lock (checkAndKeep), so it is a full check like the others.
-    \/ (TurnStart \/ StepEnd \/ IdleTick \/ BackgroundEnd) /\ UNCHANGED loading
-    \/ \E l \in LoadPoints : Load(l)
-    \/ LoadRead
+    \/ /\ \/ PersonSteps /\ UNCHANGED <<stale, loading, readVers>>
+          \/ (Writes \/ (\E i \in Items, k \in BOOLEAN : Answer(i, k)) \/ (\E k \in StepKinds : StepBegin(k))
+              \/ StartBackground \/ StartEscape \/ TurnEnd)
+             /\ UNCHANGED <<stale, loading, personWrite, readVers>>
+          \* The reap check waits for the guard lock (checkAndKeep), so it is a full check like the others.
+          \/ (TurnStart \/ StepEnd \/ IdleTick \/ BackgroundEnd) /\ NoPersonWrite
+             /\ UNCHANGED <<loading, personWrite, readVers>>
+          \/ \E i \in Items : TakePersonWrite(i)
+          \/ \E l \in LoadPoints : Load(l)
+          \/ LoadRead
+          \/ ModVerify
+       /\ UNCHANGED reread
+    \/ (\E i \in Items : ApplyPutBack(i)) /\ UNCHANGED <<stale, loading, personWrite, readVers>>
+    \/ \E i \in Items : PostWriteRead(i)
     \/ Restarts
 
 Spec == Init /\ [][Next]_vars
@@ -653,7 +782,8 @@ Spec == Init /\ [][Next]_vars
 NoAgentGrantHonored == \A v \in honored : ~(log[v].origin = "agent" /\ log[v].grant)
 
 \* R3.8: fx never overwrites a person's version without first keeping it as a held copy with a notice;
-\* otherwise it is honored, asked about, held, or left on disk.
+\* otherwise it is honored, asked about, held, or left on disk. A person's step in this fx is accepted as written, even
+\* when an agent's write lands before the guard takes it (TakePersonWrite).
 PersonChangeNeverLost == ~droppedPerson
 
 \* R5.2: fx ask never asks.
