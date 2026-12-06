@@ -559,6 +559,16 @@ def opened_issue(result: dict) -> tuple[str, list[list[str]]]:
     return report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh), calls
 
 
+class SetupBodyTests(unittest.TestCase):
+    def test_a_run_that_wrote_no_result_points_at_the_workflow_log(self) -> None:
+        # The review of #4567: such a run stopped before it wrote fuzz.log.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        body = issue_body(result, "https://example.invalid/run/1", "abc123")
+        self.assertNotIn("`fuzz.log` in the artifact", body)
+        self.assertTrue(body.endswith("the workflow run's log has the output.\n"), body)
+
+
 class UnreadableResultTests(unittest.TestCase):
     """A result.json that `issue_body` cannot read is reported as a run that
     did not start, as a missing one is, never a traceback that opens no issue

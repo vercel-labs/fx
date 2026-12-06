@@ -105,6 +105,16 @@ class SignedMacosComparisonTests(unittest.TestCase):
 
 
 class ToolFailureTests(unittest.TestCase):
+    def test_a_reason_that_comes_as_bytes_is_kept(self) -> None:
+        # The review of #4567: a call without text=True lost its reason.
+        with self.assertRaisesRegex(ValueError, r"^sh failed with status 7: bytes-reason$"):
+            run(["sh", "-c", "echo bytes-reason >&2; exit 7"], 5)
+        failed = subprocess.CalledProcessError(1, ["codesign"], output=b"", stderr=b"bad \xff reason\n")
+        with mock.patch("scripts.compare_signed_macos.child_process.run", side_effect=failed):
+            with self.assertRaises(ValueError) as raised:
+                run(["codesign", "--display"], 30)
+        self.assertEqual("codesign failed with status 1: bad \udcff reason", str(raised.exception))
+
     """A tool that fails or cannot start is a ValueError with its reason, and
     the script prints it without a traceback (the review of #4540)."""
 

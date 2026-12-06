@@ -382,6 +382,9 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         lines += [
             "- Reproducer: none of the recovered inputs reproduced it on replay. `fuzz.log` in the artifact has the failure.",
         ]
+    elif status == "setup" and not result.get("unreadable"):
+        # The run stopped before it wrote result.json and fuzz.log.
+        lines += ["", "The run stopped before it wrote `fuzz.log`; the workflow run's log has the output."]
     else:
         lines += ["", "`fuzz.log` in the artifact has the output."]
     return "\n".join(lines) + "\n"
