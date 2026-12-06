@@ -157,7 +157,7 @@ pub fn inlineApprovalPanelRowsForCommand(
     terminal_rows: u16,
 ) !u16 {
     const generic_rows = approvalPanelRowsForTerminalRows(terminal_rows);
-    var projection = (try projectInlineCommand(alloc, label, command, width)) orelse
+    var projection = (try projectInlineCommand(alloc, label, command, width, &.{})) orelse
         return generic_rows - 1;
     defer projection.deinit(alloc);
     return generic_rows - 2 + projection.rows;
@@ -172,7 +172,13 @@ pub fn composeInlineApprovalPanelRow(
 ) !std.ArrayList(u8) {
     const generic_rows = approvalPanelRowsForTerminalRows(terminal_rows);
     const request = approval.request;
-    var projection = (try projectInlineCommand(alloc, request.label, request.command, width)) orelse
+    var projection = (try projectInlineCommand(
+        alloc,
+        request.label,
+        request.command,
+        width,
+        request.segment_annotations,
+    )) orelse
         return composeApprovalPanelRow(
             alloc,
             approval,
@@ -190,6 +196,7 @@ pub fn composeInlineApprovalPanelRow(
         return composeInlineCommandRow(
             alloc,
             projection.encoded.bytes,
+            projection.marks,
             width,
             row_index - action_row,
         );
@@ -219,9 +226,12 @@ fn approvalActionRowStart(row_count: u16) u16 {
 /// entry points derive from this single encoding and segmentation.
 const InlineCommandProjection = struct {
     encoded: ProjectedCommandText,
+    /// Styled runs over `encoded.bytes`; empty when nothing is marked.
+    marks: []const CommandSegmentMark = &.{},
     rows: u16,
 
     fn deinit(self: *InlineCommandProjection, alloc: Allocator) void {
+        if (self.marks.len != 0) alloc.free(self.marks);
         self.encoded.deinit(alloc);
     }
 };
@@ -236,6 +246,134 @@ pub const ProjectedCommandText = struct {
         alloc.free(self.bytes);
     }
 };
+
+/// A styled run over an encoded command, in the encoded text's byte space.
+/// Painters write each run with its own style; measurement never sees them,
+/// so wrapping cannot split an escape (the escape lives only in the painted
+/// row, after the wrap is decided).
+pub const CommandSegmentMark = struct {
+    start: usize,
+    end: usize,
+    style: []const u8,
+};
+
+/// Maps source-byte segment marks onto the encoded command text they are
+/// painted over. Encoding is chunked on source boundaries the way
+/// `projectCommandText` encodes the same text, and boundaries snap forward
+/// to a character start, so no chunk splits a token and every boundary
+/// length is exact in the encoded text too. Marks that fall outside the
+/// source text or overlap are dropped.
+pub fn encodeSegmentMarks(
+    alloc: Allocator,
+    command: []const u8,
+    annotations: []const permission_request.SegmentAnnotation,
+) ![]CommandSegmentMark {
+    if (annotations.len == 0) return &.{};
+    // Refuse the whole set on a span outside the text or an overlap, so no
+    // partial styling can paint.
+    var checked_end: usize = 0;
+    for (annotations) |annotation| {
+        if (annotation.end < annotation.start or annotation.end > command.len) return &.{};
+        if (annotation.start < checked_end) return &.{};
+        checked_end = annotation.end;
+    }
+    var marks: std.ArrayList(CommandSegmentMark) = .empty;
+    errdefer marks.deinit(alloc);
+    var encoder = text_utils.IncrementalTerminalSafeEncoder{};
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    var cursor: usize = 0;
+    for (annotations) |annotation| {
+        const start = snapToCharStart(command, annotation.start);
+        const end = snapToCharStart(command, annotation.end);
+        // Snapping can push one mark's end into the next mark's start when a
+        // span boundary fell inside a character; keep the run monotone.
+        const from = @max(start, cursor);
+        if (from >= end) continue;
+        try appendEncodedSpan(w, &encoder, command, cursor, from);
+        const mark_start = w.buffered().len;
+        try appendEncodedSpan(w, &encoder, command, from, end);
+        const mark_end = w.buffered().len;
+        cursor = end;
+        const style = switch (annotation.state) {
+            .approved => ui_render.approval_segment_approved_style,
+            .mutating => ui_render.approval_segment_mutating_style,
+        };
+        const previous = marks.items.len;
+        // Adjacent marks with one style paint as a single run.
+        if (previous != 0 and marks.items[previous - 1].end == mark_start and
+            std.mem.eql(u8, marks.items[previous - 1].style, style))
+        {
+            marks.items[previous - 1].end = mark_end;
+            continue;
+        }
+        try marks.append(alloc, .{ .start = mark_start, .end = mark_end, .style = style });
+    }
+    return marks.toOwnedSlice(alloc);
+}
+
+/// Encodes `source[from..to]` exactly as `projectCommandText` would encode
+/// the matching slice: every LF stays a raw structural boundary and the
+/// shared encoder sees one chunk per line. A span boundary never lands
+/// inside a UTF-8 sequence, so the encoder holds nothing between calls.
+fn appendEncodedSpan(
+    w: *std.Io.Writer,
+    encoder: *text_utils.IncrementalTerminalSafeEncoder,
+    source: []const u8,
+    from: usize,
+    to: usize,
+) !void {
+    var line_start = from;
+    while (line_start < to) {
+        // Only newlines inside [from, to) may be written; one just past the
+        // span must not leak into the mark's encoded range.
+        const newline = std.mem.findScalarPos(u8, source[line_start..to], 0, '\n') orelse break;
+        if (newline > 0) try encoder.append(w, source[line_start .. line_start + newline]);
+        try encoder.finish(w);
+        try w.writeByte('\n');
+        line_start = line_start + newline + 1;
+    }
+    if (line_start < to) try encoder.append(w, source[line_start..to]);
+}
+
+/// Moves `index` forward past any continuation bytes, so a chunk boundary
+/// never lands inside a multi-byte sequence and encoding stays chunk-stable.
+fn snapToCharStart(command: []const u8, index: usize) usize {
+    var position = index;
+    while (position < command.len and position > 0 and
+        command[position] & 0xC0 == 0x80) : (position += 1)
+    {}
+    return position;
+}
+
+/// Writes one already-wrapped row of encoded command text, opening each
+/// marked run with its style and closing it with the style's reset. Called
+/// after the wrap is decided, so no escape can affect wrapping or width.
+pub fn writeSegmentMarkedText(
+    writer: *std.Io.Writer,
+    segment: []const u8,
+    segment_start: usize,
+    marks: []const CommandSegmentMark,
+) !void {
+    const segment_end = segment_start + segment.len;
+    var cursor: usize = 0;
+    for (marks) |mark| {
+        if (mark.end <= segment_start or mark.start >= segment_end) continue;
+        const chunk_end = @min(mark.end, segment_end) - segment_start;
+        if (mark.start > segment_start) {
+            try writer.writeAll(segment[cursor .. mark.start - segment_start]);
+            cursor = mark.start - segment_start;
+        }
+        try writer.writeAll(mark.style);
+        if (chunk_end > cursor) {
+            try writer.writeAll(segment[cursor..chunk_end]);
+            cursor = chunk_end;
+        }
+        try writer.writeAll(shared_theme.closingFor(mark.style));
+    }
+    if (cursor < segment.len) try writer.writeAll(segment[cursor..]);
+}
 
 pub fn projectCommandText(
     alloc: Allocator,
@@ -264,12 +402,16 @@ fn projectInlineCommand(
     label: []const u8,
     command: ?[]const u8,
     width: u16,
+    annotations: []const permission_request.SegmentAnnotation,
 ) !?InlineCommandProjection {
     const target = commandTargetForApproval(label, command) orelse return null;
     var encoded = try projectCommandText(alloc, target);
     errdefer encoded.deinit(alloc);
+    const marks = try encodeSegmentMarks(alloc, target, annotations);
+    errdefer if (marks.len != 0) alloc.free(marks);
     return .{
         .encoded = encoded,
+        .marks = marks,
         .rows = try inlineCommandRows(encoded.bytes, width),
     };
 }
@@ -369,6 +511,7 @@ fn inlineCommandRows(encoded: []const u8, width: u16) !u16 {
 fn composeInlineCommandRow(
     alloc: Allocator,
     encoded: []const u8,
+    marks: []const CommandSegmentMark,
     width: u16,
     command_row: u16,
 ) !std.ArrayList(u8) {
@@ -379,7 +522,20 @@ fn composeInlineCommandRow(
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.tag_style);
     try row.appendSlice(alloc, if (command_row == 0) "  $ " else "    ");
-    try row.appendSlice(alloc, segment);
+    if (marks.len == 0) {
+        try row.appendSlice(alloc, segment);
+    } else {
+        // The segment is a slice of `encoded`, so the offset is exact.
+        var text: std.Io.Writer.Allocating = .init(alloc);
+        defer text.deinit();
+        try writeSegmentMarkedText(
+            &text.writer,
+            segment,
+            @intFromPtr(segment.ptr) - @intFromPtr(encoded.ptr),
+            marks,
+        );
+        try row.appendSlice(alloc, text.writer.buffered());
+    }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -2766,6 +2922,7 @@ test "inline command panel preserves hard newlines from the raw command" {
         "shell.run cat <<'EOF'...",
         command,
         120,
+        &.{},
     )).?;
     defer projection.deinit(alloc);
 
@@ -3432,4 +3589,139 @@ test "file approval preview rows fill the row when the diff style has a backgrou
     var plain = try composeFileApprovalPreviewRow(alloc, &word_preview_lines, 0, 1, 80);
     defer plain.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 20), display_width.visibleWidthIgnoringAnsi(plain.items));
+}
+
+test "segment marks map onto the encoded command at exact offsets" {
+    const alloc = std.testing.allocator;
+    const command = "ls a | wc -l > out.txt";
+    const annotations = [_]permission_request.SegmentAnnotation{
+        .{ .start = 0, .end = 4, .state = .approved },
+        .{ .start = 13, .end = 22, .state = .mutating },
+    };
+    const marks = try encodeSegmentMarks(alloc, command, &annotations);
+    defer if (marks.len != 0) alloc.free(marks);
+
+    try std.testing.expectEqual(@as(usize, 2), marks.len);
+    try std.testing.expectEqualStrings("ls a", command[marks[0].start..marks[0].end]);
+    try std.testing.expectEqualStrings("> out.txt", command[marks[1].start..marks[1].end]);
+    try std.testing.expectEqualStrings(
+        ui_render.approval_segment_approved_style,
+        marks[0].style,
+    );
+    try std.testing.expectEqualStrings(
+        ui_render.approval_segment_mutating_style,
+        marks[1].style,
+    );
+}
+
+test "segment marks stay byte-exact over multi-byte and encoded characters" {
+    const alloc = std.testing.allocator;
+    // The first mark ends at a two-byte character, and the second starts at
+    // a control byte whose encoding grows the text from one byte to four.
+    const command = "echo a\xc3\xa9b\x01grep b";
+    const annotations = [_]permission_request.SegmentAnnotation{
+        .{ .start = 0, .end = 8, .state = .approved },
+        .{ .start = 8, .end = 16, .state = .mutating },
+    };
+    var encoded = try projectCommandText(alloc, command);
+    defer encoded.deinit(alloc);
+    const marks = try encodeSegmentMarks(alloc, command, &annotations);
+    defer if (marks.len != 0) alloc.free(marks);
+
+    try std.testing.expectEqual(@as(usize, 2), marks.len);
+    // The control byte grew the encoded text, so the second mark is wider
+    // than its eight source bytes.
+    try std.testing.expectEqual(@as(usize, 8), marks[0].end);
+    try std.testing.expectEqual(@as(usize, 8), marks[1].start);
+    try std.testing.expectEqual(@as(usize, 11), marks[1].end - marks[1].start);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeSegmentMarkedText(&out.writer, encoded.bytes, 0, marks);
+
+    const approved = ui_render.approval_segment_approved_style;
+    const mutating = ui_render.approval_segment_mutating_style;
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+    // The marked row carries exactly the shared encoder's bytes, wrapped in
+    // one style per mark.
+    try expected.writer.writeAll(approved);
+    try expected.writer.writeAll(encoded.bytes[0..marks[0].end]);
+    try expected.writer.writeAll(shared_theme.closingFor(approved));
+    try expected.writer.writeAll(mutating);
+    try expected.writer.writeAll(encoded.bytes[marks[1].start..marks[1].end]);
+    try expected.writer.writeAll(shared_theme.closingFor(mutating));
+    try expected.writer.writeAll(encoded.bytes[marks[1].end..]);
+    try std.testing.expectEqualStrings(expected.writer.buffered(), out.writer.buffered());
+}
+
+test "segment marks map across hard newlines without drifting" {
+    const alloc = std.testing.allocator;
+    // A hard newline stays one raw byte in the encoded text, so marks on
+    // later lines must keep the same offset as their source bytes.
+    const command = "echo hi\ngrep -c a file | wc -l\n";
+    const annotations = [_]permission_request.SegmentAnnotation{
+        .{ .start = 0, .end = 7, .state = .approved },
+        .{ .start = 8, .end = 30, .state = .mutating },
+    };
+    var encoded = try projectCommandText(alloc, command);
+    defer encoded.deinit(alloc);
+    const marks = try encodeSegmentMarks(alloc, command, &annotations);
+    defer if (marks.len != 0) alloc.free(marks);
+
+    try std.testing.expectEqual(@as(usize, 2), marks.len);
+    try std.testing.expectEqual(@as(usize, 0), marks[0].start);
+    try std.testing.expectEqualStrings("echo hi", encoded.bytes[marks[0].start..marks[0].end]);
+    try std.testing.expectEqual(@as(usize, 8), marks[1].start);
+    try std.testing.expectEqualStrings(
+        "grep -c a file | wc -l",
+        encoded.bytes[marks[1].start..marks[1].end],
+    );
+}
+
+test "segment marks refuse out-of-range or overlapping spans" {
+    const alloc = std.testing.allocator;
+    const command = "ls a && grep b";
+    const outside = [_]permission_request.SegmentAnnotation{.{ .start = 0, .end = 99, .state = .approved }};
+    try std.testing.expectEqual(@as(usize, 0), (try encodeSegmentMarks(alloc, command, &outside)).len);
+
+    const overlap = [_]permission_request.SegmentAnnotation{
+        .{ .start = 0, .end = 5, .state = .approved },
+        .{ .start = 4, .end = 9, .state = .mutating },
+    };
+    try std.testing.expectEqual(@as(usize, 0), (try encodeSegmentMarks(alloc, command, &overlap)).len);
+}
+
+test "marked command text styles runs and keeps the visible text" {
+    const alloc = std.testing.allocator;
+    const marks = [_]CommandSegmentMark{.{
+        .start = 1,
+        .end = 5,
+        .style = "\x1b[1;31m",
+    }};
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeSegmentMarkedText(&out.writer, "ab cd ef", 0, &marks);
+
+    try std.testing.expectEqualStrings(
+        "a\x1b[1;31mb cd\x1b[39m\x1b[22m ef",
+        out.writer.buffered(),
+    );
+
+    // A wrapped row that starts inside a marked range still carries the
+    // style from its first byte.
+    var row: std.Io.Writer.Allocating = .init(alloc);
+    defer row.deinit();
+    try writeSegmentMarkedText(&row.writer, "cd ef", 3, &marks);
+    try std.testing.expectEqualStrings(
+        "\x1b[1;31mcd\x1b[39m\x1b[22m ef",
+        row.writer.buffered(),
+    );
+
+    // Style escapes never change what a wrap or a width measure would see.
+    var plain: std.Io.Writer.Allocating = .init(alloc);
+    defer plain.deinit();
+    try writeSegmentMarkedText(&plain.writer, "ab cd ef", 0, &.{});
+    try std.testing.expectEqualStrings("ab cd ef", plain.writer.buffered());
 }
