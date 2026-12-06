@@ -3165,6 +3165,94 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "fx acp leaves out an --effort that a loaded session's model does not list, says so, and keeps the session's effort",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-run-choices-effort-");
+      const lowModel = "openai/acp-low-model";
+      const entry = (id: string, efforts: string[]) => ({
+        id,
+        type: "language",
+        owned_by: "openai",
+        tags: ["reasoning", "tool-use"],
+        reasoning_options: [{ type: "effort", values: efforts }],
+      });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_RUN_CHOICES_EFFORT_OK"), {
+        models: [entry(FAKE_GATEWAY_MODEL, ["low", "high"]), entry(lowModel, ["low"])],
+      });
+      writeFileSync(join(root.home, ".fx", "settings.json"), `${JSON.stringify({ model: FAKE_GATEWAY_MODEL })}\n`);
+      const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+      const sent = () => {
+        const request = gateway.requests.at(-1)!;
+        return { model: request.headers.get("ai-language-model-id"), reasoning: JSON.parse(request.body).reasoning ?? null };
+      };
+      const check = (reply: any) => {
+        if (reply.error) throw new Error(JSON.stringify(reply));
+        return reply;
+      };
+      let sessionId = "";
+      try {
+        // The person moves a session to a model that lists only low.
+        const first = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+        try {
+          check(await first.request("initialize", { protocolVersion: 1, clientCapabilities: {} }));
+          sessionId = check(await first.request("session/new", { cwd: root.workspace, mcpServers: [] })).result.sessionId;
+          check(await first.request("session/set_config_option", { sessionId, configId: "model", value: lowModel }));
+          check(await first.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }));
+          check(await first.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] }));
+          expect(sent()).toEqual({ model: lowModel, reasoning: "low" });
+          first.endStdin();
+          expect(await first.waitForExit()).toBe(0);
+        } finally {
+          await first.close();
+        }
+        // The server's model lists high, so initialize takes --effort high,
+        // but the loaded session's model does not.
+        const second = await AcpClient.create({ cwd: root.workspace, env, args: ["acp", "--effort", "high"] });
+        try {
+          check(await second.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }));
+          check(await second.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }));
+          const notices = second.rawLines
+            .flatMap((line) => {
+              try {
+                return [JSON.parse(line)?.params?.update];
+              } catch {
+                return [];
+              }
+            })
+            .filter((update) => update?.sessionUpdate === "notice")
+            .map((update) => update.title as string);
+          expect(notices).toEqual([
+            `Reasoning effort "high" is not available for model "${lowModel}" (available: low). This session keeps its effort, low, and does not save --effort.`,
+          ]);
+          check(await second.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] }));
+          expect(sent()).toEqual({ model: lowModel, reasoning: "low" });
+          second.endStdin();
+          expect(await second.waitForExit()).toBe(0);
+          expect(second.stderr).toBe("");
+        } finally {
+          await second.close();
+        }
+        // Nothing was saved: a load with no flags still runs at low.
+        const third = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+        try {
+          check(await third.request("initialize", { protocolVersion: 1, clientCapabilities: {} }));
+          check(await third.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }));
+          check(await third.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] }));
+          expect(sent()).toEqual({ model: lowModel, reasoning: "low" });
+          third.endStdin();
+          expect(await third.waitForExit()).toBe(0);
+        } finally {
+          await third.close();
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP checks --effort, --fast and ultrafast_mode against the Token Pass model the catalog starts the team on",
     async () => {
       // The start model takes low and high effort and fast mode; the Token
