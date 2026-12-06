@@ -492,5 +492,26 @@ class DebugFuzzCheckTests(unittest.TestCase):
             self.assertIn("error:", stderr.getvalue())
 
 
+class ToolStartTests(unittest.TestCase):
+    """A tool that cannot start fails the run with FuzzNightlyError, which
+    main turns into exit 2, never an OSError traceback (the deep review of
+    #4536)."""
+
+    def test_a_fuzzer_command_that_cannot_start_fails_with_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = pathlib.Path(tmp) / "tool"
+            tool.write_text("#!/no/such/interpreter/for/tool\n")
+            tool.chmod(0o755)
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
+        self.assertIn(f"cannot run {tool}: ", str(raised.exception))
+
+    def test_a_gh_that_cannot_start_fails_with_the_reason(self) -> None:
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("cannot run gh issue: Permission denied", str(raised.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
