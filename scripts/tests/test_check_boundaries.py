@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
@@ -1139,6 +1140,33 @@ class TmuxDoorTests(unittest.TestCase):
         clean_start = 3 + len(found) + 4
         self.assertEqual(found_lines, reported, stderr)
         self.assertFalse(reported & set(range(clean_start, clean_start + len(clean))), stderr)
+
+    def test_the_rule_catches_the_cases_the_test_call_scan_catches(self) -> None:
+        # tests/e2e/tmux-helpers.test.ts runs the same cases through
+        # tests/e2e/tmux-call-scan.ts; the #4557 deep review found the rule
+        # missed "tmux -Ldefault" and "tmux -uS" that the scan caught.
+        cases = json.loads((ROOT / "scripts" / "tmux_scan_cases.json").read_text(encoding="utf-8"))
+
+        def zig_string(text: str) -> str:
+            return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+        lines = ['const std = @import("std");']
+        expected: dict[int, str] = {}
+        for kind in ("shell", "argv"):
+            for verdict in ("catch", "pass"):
+                for case in cases[kind][verdict]:
+                    value = zig_string(case) if kind == "shell" else ".{ " + ", ".join(zig_string(word) for word in case) + " }"
+                    lines.append(f"pub const {kind}_{len(lines)} = {value};")
+                    expected[len(lines)] = verdict
+        repo = Repo(self)
+        repo.write({"src/ui/cases.zig": "\n".join(lines) + "\n"})
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        reported = {int(line.split(":")[1]) for line in stderr.splitlines() if line.startswith("src/ui/cases.zig:")}
+        for number, verdict in expected.items():
+            with self.subTest(line=lines[number - 1]):
+                self.assertEqual(verdict == "catch", number in reported, stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):
