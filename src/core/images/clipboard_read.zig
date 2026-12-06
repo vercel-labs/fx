@@ -556,11 +556,36 @@ const RandomSteps = struct {
 };
 
 test "clipboard reads keep one read at a time on fuzzed step sequences" {
-    try std.testing.fuzz({}, fuzzClipboardRead, .{
-        // Each byte is one step, read with the flag or verdict it needs.
-        .corpus = &(.{ "", "\x00\x01\x01\x00\x02", "\x00\x00\x03\x00\x01\x02\x02", "\x00\x01\x05\x04\x00\x02" } ++
-            @import("fuzz_corpus").clipboard_read.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    const yes: Read = .{ .int = 1 };
+    const no: Read = .{ .int = 0 };
+    const Seed = struct {
+        /// A step: the input goes on, then the step's number. A start then
+        /// reads who asks (yes for agent A) and whether text is pasted when
+        /// there is no image; a finish reads its verdict only while a read
+        /// runs; a forget reads whom (yes for agent A).
+        fn step(comptime number: u8) [2]Read {
+            return .{ .{ .eos = false }, fuzz_seed.value(u8, number) };
+        }
+        fn verdict(comptime index: u8) [1]Read {
+            return .{fuzz_seed.ranged(u8, index)};
+        }
+    };
+    const seeds = [_][]const u8{
+        "",
+        // A starts, the read finds no image, a second finish does nothing,
+        // B's start is refused while the outcome waits, and A takes it.
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(0) ++ Seed.step(1) ++ Seed.step(0) ++ [_]Read{ no, no } ++ Seed.step(2))),
+        // A starts, B's start is refused, B is forgotten, A's second start is
+        // refused, the read times out, A takes it, and nothing is left.
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, no } ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(3) ++ [_]Read{no} ++ Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(1) ++ Seed.step(2) ++ Seed.step(2))),
+        // A starts, the read fails, step 5 is a start and is refused, the
+        // runtime stops, B starts, and nothing is ready to take yet.
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(2) ++ Seed.step(5) ++ [_]Read{ no, no } ++ Seed.step(4) ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(2))),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzClipboardRead, seeds[1..]);
+    try std.testing.fuzz({}, fuzzClipboardRead, .{ .corpus = &(seeds ++ @import("fuzz_corpus").clipboard_read.*) });
 }
 
 fn fuzzClipboardRead(_: void, smith: *std.testing.Smith) !void {
