@@ -153,7 +153,7 @@ CI's `TLA+ shell quiet notice model` job runs the design configs of `managed_exe
 
 ## ACP in CI
 
-CI's `TLA+ ACP models and drivers` job runs `acp/check.sh --ci` on `main` and on pull requests that change `src/acp/`, the ACP models, their drivers, or the code the drivers share. `--ci` runs every config, then every `drivers/acp/*/driver.ts` against the built `fx acp`, so a new driver runs in CI without a workflow change. The planted bugs (`drivers/acp/*/check-spec.ts`) run only by hand: they measure the checks, not the code.
+CI's two `TLA+ ACP models and drivers` jobs run `acp/check.sh --ci --shard 1/2` and `--shard 2/2` side by side on `main` and on pull requests that change `src/acp/`, the ACP models, their drivers, or the code the drivers share. `--ci` runs every config, then every `drivers/acp/*/driver.ts` against the built `fx acp`; `--shard K/2` runs the part of that list which `acp/ci-shards.txt` puts in shard K, balanced by the seconds each spec and driver took in CI. A spec or driver that `ci-shards.txt` does not name runs in its default shard, so a new driver runs in CI without a workflow change. `acp/check.sh --ci --list-shards` prints each config and driver with its shard, and `scripts/tests/test_tla_acp_shards.py` checks that the shards cover `--ci` once. The planted bugs (`drivers/acp/*/check-spec.ts`) run only by hand: they measure the checks, not the code.
 
 ## MCP models without a driver here
 
