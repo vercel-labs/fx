@@ -46,8 +46,9 @@ pub const Summary = struct {
     updated_ms: u64,
     /// Turns that ended, committed or interrupted.
     turns: u64,
-    /// For each host, the session's activity time when that host last
-    /// worked in it (D104); older indexes hold the open time. 0 means never.
+    /// For each host, the session's message time when that host last
+    /// worked in it (D104, D110); older indexes hold the open time. 0 means
+    /// never.
     opened_ms: [host_count]u64 = @splat(0),
     /// The log these facts were read from. A reader re-reads the log only
     /// when its own stamp differs, so an entry that a crash, an older build,
