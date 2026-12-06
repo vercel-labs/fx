@@ -1882,6 +1882,23 @@ test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environ
   }
 });
 
+test("TmuxSession's refusal advises the test's own names first, and an fx-spawn door's advises fxChildEnv first", () => {
+  const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+  const message = (refuse: () => unknown) => {
+    try {
+      refuse();
+    } catch (err) {
+      return String(err);
+    }
+    throw new Error("expected a refusal");
+  };
+  const tmux = message(() => launchWith({ ...inherited }, inherited));
+  expect(tmux).toContain("Set only the names the test needs: the pane's launch script in the temp directory");
+  expect(tmux.indexOf("Set only the names")).toBeLessThan(tmux.indexOf("fxChildEnv(...)"));
+  const door = message(() => fxProcessEnv("spawnFx", { env: { ...inherited } }, inherited));
+  expect(door).toContain("Build it with fxChildEnv(...), or set only the names the test needs.");
+});
+
 test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
   const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
   const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };

@@ -739,18 +739,17 @@ process.env[RUNNER_CANARY_ENV_KEY] = "1";
 /// since no test sets it. A door does not unset a name the test sets, so the
 /// copy would hand fx every name on `DEFAULT_UNSET_ENV_KEYS` that the
 /// developer's or the runner's shell holds. A test's own value of such a name
-/// passes, even when the shell holds the same value.
+/// passes, even when the shell holds the same value. `advice` ends the error:
+/// what the caller of `door` should pass instead.
 export function refuseCopiedEnv(
   door: string,
   env: Record<string, string | undefined>,
   inherited: Record<string, string | undefined> = process.env,
+  advice = "Build it with fxChildEnv(...), or set only the names the test needs.",
 ): void {
   const canary = inherited[RUNNER_CANARY_ENV_KEY];
   if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
-  throw new Error(
-    `${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
-      "Build it with fxChildEnv(...), or set only the names the test needs.",
-  );
+  throw new Error(`${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ${advice}`);
 }
 
 /// How a test changes the environment it starts fx with: each name of
@@ -766,6 +765,18 @@ export function fxEnvChanges(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean } = {},
 ): { unset: string[]; set: Record<string, string> } {
+  return envChanges("fxEnvChanges", own, options, process.env);
+}
+
+/// `fxEnvChanges` for `door`, which refuses an `own` that is a copy of
+/// `inherited`: `own` is what the test sets on top of the environment.
+function envChanges(
+  door: string,
+  own: Record<string, string | undefined>,
+  options: { keepCredentials?: boolean },
+  inherited: Record<string, string | undefined>,
+): { unset: string[]; set: Record<string, string> } {
+  refuseCopiedEnv(door, own, inherited, "Pass only the names the test sets on top of the environment that fx inherits.");
   const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
   const set: Record<string, string> = { FX_SOUND: "0" };
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
@@ -786,8 +797,9 @@ export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
-  const changes = fxEnvChanges(own, options);
+  const inherited = options.inherited ?? process.env;
+  const env: Record<string, string | undefined> = { ...inherited };
+  const changes = envChanges("fxChildEnv", own, options, inherited);
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
   return { ...env, ...changes.set };
@@ -799,7 +811,7 @@ export function fxChildEnv(
 /// it, so a server that runs already, such as a developer's with
 /// `FX_SOUND=max`, would give the pane its own values without them.
 export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
-  const changes = fxEnvChanges(own);
+  const changes = envChanges("fxPaneEnvArgs", own, {}, process.env);
   return [
     ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
     ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),

@@ -897,7 +897,14 @@ export function buildTmuxLaunchCommand(opts: {
   tmuxCommand: string;
 } {
   const inherited = opts.inheritedEnv ?? process.env;
-  refuseCopiedEnv("TmuxSession", opts.env, inherited);
+  refuseCopiedEnv(
+    "TmuxSession",
+    opts.env,
+    inherited,
+    "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
+      "env but the credentials, and stays there if the test process dies before kill(). fxChildEnv(...) passes " +
+      "too, but puts the whole shell environment in that file.",
+  );
   const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
   const unsetArgs = Object.entries(env).flatMap(([key, value]) =>

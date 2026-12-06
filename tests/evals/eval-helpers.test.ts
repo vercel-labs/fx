@@ -77,6 +77,23 @@ describe("eval helpers", () => {
     expect(result.stdout.toString()).toBe(`unset|unset|${note}|kept`);
   });
 
+  test("fxChildEnv, fxEnvChanges, and fxPaneEnvArgs refuse an own env that is a copy of process.env", () => {
+    const refused = (name: string) => `${name} env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.`;
+    expect(() => fxChildEnv({ ...process.env })).toThrow(refused("fxChildEnv"));
+    expect(() => fxChildEnv({ ...process.env, HOME: "/tmp/fx-home" }, { keepCredentials: true })).toThrow(refused("fxChildEnv"));
+    expect(() => fxEnvChanges({ ...process.env })).toThrow(refused("fxEnvChanges"));
+    expect(() => fxPaneEnvArgs({ ...process.env })).toThrow(refused("fxPaneEnvArgs"));
+    expect(() => fxPaneEnvArgs(Object.assign({}, process.env))).toThrow(refused("fxPaneEnvArgs"));
+
+    // fxChildEnv checks against the environment it copies, and takes the
+    // test's own names, even ones the shell holds with the same value.
+    const inherited = { PATH: "/usr/bin", FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+    expect(() => fxChildEnv({ ...inherited }, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(fxChildEnv({ FX_MODEL: "runner/model" }, { inherited }).FX_MODEL).toBe("runner/model");
+    expect(fxChildEnv({ FX_TEST_RUNNER_CANARY: undefined }, { inherited }).FX_TEST_RUNNER_CANARY).toBeUndefined();
+    expect(fxPaneEnvArgs({ FX_MODEL: "runner/model" })).toContain("'FX_MODEL=runner/model'");
+  });
+
   test("passes the selected eval model to fx through FX_MODEL", () => {
     const previous = process.env.FX_MODEL;
     process.env.FX_MODEL = "ambient/model";
