@@ -1,5 +1,6 @@
 {
   "targets": [
+    {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 1000000},
     {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 400000},
