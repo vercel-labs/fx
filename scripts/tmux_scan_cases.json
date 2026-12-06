@@ -16,7 +16,13 @@
       "cd /tmp && tmux kill-server; true",
       "TMUX= tmux attach",
       "nohup tmux capturep -p -t %0",
-      "echo $(tmux ls)"
+      "echo $(tmux ls)",
+      "tmux swap-pane -s a",
+      "tmux next-window",
+      "tmux confirm-before kill-server",
+      "tmux if-shell true 'kill-server'",
+      "tmux show-hooks",
+      "tmux lock-session"
     ],
     "pass": [
       "tmux -V",
@@ -37,7 +43,8 @@
       ["timeout", "5", "tmux", "-L", "x", "ls"],
       ["doas", "tmux", "kill-server"],
       ["chrt", "-f", "1", "/usr/bin/tmux", "-uS", "/tmp/s", "ls"],
-      ["ionice", "tmux", "kill-ser"]
+      ["ionice", "tmux", "kill-ser"],
+      ["doas", "tmux", "next-window"]
     ],
     "pass": [
       ["echo", "tmux", "-V"],
