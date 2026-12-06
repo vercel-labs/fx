@@ -185,10 +185,12 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing. Subagent turns inherit it; the
-    /// safety review and the tools' own gateway requests (vision, web search)
-    /// send what `GatewayRouting.apply` gives a side request, which is the
-    /// list only when `provider_strict` is set.
+    /// The session's borrowed AI Gateway routing settings, whatever the
+    /// provider: each request decides on its own provider with
+    /// `GatewayRouting.on`, a subagent's on the child's. The safety review
+    /// and the vision tool send what `GatewayRouting.apply` gives a side
+    /// request (`gatewayRouting`), which is the list only when
+    /// `provider_strict` is set.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,

@@ -551,8 +551,8 @@ pub fn Runtime(comptime App: type) type {
                 .fast_mode = agent_settings.fast_mode,
                 .ultrafast_mode = agent_settings.ultrafast_mode,
                 .effort = agent_settings.effort,
-                .provider_order = if (selected_provider == .gateway) agent_settings.provider_order else &.{},
-                .provider_strict = selected_provider == .gateway and agent_settings.provider_strict,
+                .provider_order = agent_settings.provider_order,
+                .provider_strict = agent_settings.provider_strict,
                 .first_call_tool_choice = agent_settings.first_call_tool_choice,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -1713,10 +1713,9 @@ pub fn Runtime(comptime App: type) type {
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
-            if (job.provider == .gateway) {
-                provider_options.provider_order = settings.provider_order;
-                provider_options.provider_strict = settings.provider_strict;
-            }
+            // The summary carries the whole conversation, so it is routed as
+            // the agent's own requests are.
+            provider_options = model_capabilities.GatewayRouting.on(job.provider, settings.provider_order, settings.provider_strict).apply(provider_options, .agent);
             var summary_model: agent_runtime.CompactorCaller = .{
                 .stream_provider = deps.agent_stream_provider,
                 .cooperative_transport_pulse = deps.cooperative_transport_pulse,
@@ -2160,8 +2159,7 @@ pub fn Runtime(comptime App: type) type {
                 .ultrafast_mode = job.agent_settings.ultrafast_mode,
                 .effort = job.agent_settings.effort,
                 .effort_if_unlisted = job.agent_settings.effort_if_unlisted,
-                .provider_order = if (job.provider == .gateway) job.agent_settings.provider_order else &.{},
-                .provider_strict = job.provider == .gateway and job.agent_settings.provider_strict,
+                .gateway_routing = .on(job.provider, job.agent_settings.provider_order, job.agent_settings.provider_strict),
                 .first_call_tool_choice = job.agent_settings.first_call_tool_choice,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,

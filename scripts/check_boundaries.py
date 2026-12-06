@@ -315,6 +315,28 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),
         Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
+    "gateway-routing": (
+        Scan(
+            "src",
+            (
+                # A hand copy of GatewayRouting.on: the provider_order or
+                # provider_strict a request gets, set when the provider is
+                # AI Gateway, on one line either way round.
+                r"\bprovider_(?:order|strict)\s*=[^=;]*==\s*\.gateway\b",
+                r"\.gateway\b[^;]*\bprovider_(?:order|strict)\s*=[^=]",
+                # A request's options routed by hand rather than by
+                # GatewayRouting.apply.
+                r"\b\w*options\.provider_(?:order|strict)\s*=[^=]",
+            ),
+            "Only GatewayRouting in src/core/config/model_capabilities.zig decides the AI Gateway routing a request "
+            "sends (RULES.md R1.8): take the session's routing for the request's own provider with GatewayRouting.on, "
+            "and give it to the request with GatewayRouting.apply, not by hand:",
+            # Code after a file's first test too: the hand copies in fx ask,
+            # fx acp, and the subagent adapter sat below tests.
+            until_test=False,
+            allowed=("src/core/config/model_capabilities.zig",),
+        ),
+    ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
         OwnImports("src/hooks", "The hooks engine may import only std and its own files:"),

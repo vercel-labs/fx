@@ -4270,8 +4270,7 @@ test "compaction writes the summary with the least reasoning each model accepts"
     config.effort = effort("xhigh");
     // Strict routing is the user's choice, so the fallback keeps it too.
     const only_bedrock = [_][]const u8{"bedrock"};
-    config.provider_order = &only_bedrock;
-    config.provider_strict = true;
+    config.gateway_routing = .on(.gateway, &only_bedrock, true);
     var job = fixture.job();
     job.model = @constCast(model);
     job.history = &history;

@@ -75,13 +75,11 @@ pub const Config = struct {
     /// the turn checks it against the model's levels when it starts, and
     /// runs at this effort when the model does not list it.
     effort_if_unlisted: ?ReasoningEffort = null,
-    /// Borrowed gateway provider slugs in preference order; empty leaves
-    /// routing to the gateway. Backing memory is owned by the caller and must
-    /// outlive every request built from this config.
-    provider_order: []const []const u8 = &.{},
-    /// Sends `provider_order` as the gateway's hard `only` restriction instead
-    /// of its `order` preference.
-    provider_strict: bool = false,
+    /// The session's AI Gateway routing for the turn's provider, from
+    /// `GatewayRouting.on`: none off AI Gateway. Borrows the session's
+    /// provider list, which must outlive every request built from this
+    /// config.
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     first_call_tool_choice: types.ToolChoice = .auto,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
@@ -106,8 +104,7 @@ pub const Config = struct {
     pub fn requestProviderOptions(self: *const Config, resolved: model_capabilities.ResolvedProviderOptions) model_capabilities.ResolvedProviderOptions {
         var options = resolved;
         options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
-        const routing: model_capabilities.GatewayRouting = .{ .order = self.provider_order, .strict = self.provider_strict };
-        return routing.apply(options, .agent);
+        return self.gateway_routing.apply(options, .agent);
     }
 };
 
@@ -121,8 +118,7 @@ test "a request's provider options keep what its model takes and add the provide
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
         .provider_capabilities = .{ .gateway_prompt_caching = false },
-        .provider_order = &order,
-        .provider_strict = true,
+        .gateway_routing = .on(.gateway, &order, true),
     };
     const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true });
     try std.testing.expect(options.fast);
