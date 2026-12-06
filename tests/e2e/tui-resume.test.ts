@@ -15246,6 +15246,84 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "the interrupted-turn hint goes to the first instance when /launch hides it before the first frame",
+  async () => {
+    const fixture = resumeFixture("fx-auto-resume-hint-hidden-");
+    const { gateway, heldAtLeast } = holdingGateway("Survey the coast.");
+    const hint = "Interrupted turn · /resume to continue";
+    const countOf = (text: string) => text.split(hint).length - 1;
+    const sessions: TmuxSession[] = [];
+    try {
+      const first = (await launchFx(fixture, gateway, "", "first")).session;
+      sessions.push(first);
+      await first.sendText("Survey the coast.");
+      await heldAtLeast(1);
+      await endFx(first, "SIGKILL");
+
+      // fx runs the hint's check once its first frame is on screen
+      // (`collectInterruptedTurnHint`). The pane is raw and fx waits at the
+      // gate, so the cursor reply fx asks for at startup and `/launch` wait
+      // for its first tick: fx 2/2 is on screen before the check. A pinned
+      // theme skips the startup color probe, which would read `/launch`.
+      const ready = join(fixture.root, "hidden-ready");
+      const gate = join(fixture.root, "hidden-gate");
+      execFileSync("mkfifo", [gate]);
+      const tracePath = join(fixture.root, "hidden-trace.log");
+      const stderrPath = join(fixture.root, "hidden-stderr.log");
+      writeFileSync(stderrPath, "");
+      const launch = `stty raw -echo; : > ${shellQuote(ready)}; read go < ${shellQuote(gate)}; exec ${shellQuote(FX_BIN)}`;
+      const hidden = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: fixture.workspace,
+        env: { ...gatewayEnv(fixture.home, gateway), FX_THEME: "dark", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+        stderrPath,
+        width: 100,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      sessions.push(hidden);
+      await waitForCondition(() => existsSync(ready), "the raw pane ahead of fx");
+      hidden.sendKeysImmediate(["-H", "1b", "5b", "31", "3b", "31", "52"]);
+      hidden.sendLiteralImmediate("/launch");
+      hidden.sendKeysImmediate(["Enter"]);
+      writeFileSync(gate, "go\n");
+
+      await hidden.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await waitForCondition(
+        () => existsSync(tracePath) && /event=interrupted_turn_hint(\s|$)/m.test(readFileSync(tracePath, "utf8")),
+        "the interrupted-turn hint's check",
+      );
+      await hidden.waitForComposer(TIMEOUT);
+      expect(countOf(await hidden.captureFullScrollback())).toBe(0);
+
+      // The hint waits on fx 1/2, once.
+      await hidden.sendKeys("C-x");
+      await hidden.waitForText(LIST_HINT, TIMEOUT);
+      await hidden.sendKeys("Up");
+      await hidden.sendKeys("Enter");
+      await hidden.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes(LIST_HINT), TIMEOUT);
+      await hidden.waitForText(hint, TIMEOUT);
+      expect(countOf(await hidden.captureFullScrollback())).toBe(1);
+
+      // fx 2/2 never shows it.
+      await hidden.sendKeys("C-x");
+      await hidden.waitForText(LIST_HINT, TIMEOUT);
+      await hidden.sendKeys("Down");
+      await hidden.sendKeys("Enter");
+      await hidden.waitForPane((pane) => pane.includes("fx 2/2") && !pane.includes(LIST_HINT), TIMEOUT);
+      await hidden.waitForComposer(TIMEOUT);
+      expect(countOf(await hidden.captureFullScrollback())).toBe(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const session of sessions) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
+
 /// The notice fx shows when a turn has crashed fx three times
 /// (`src/core/recovery/recovery.zig` crash_loop_notice).
 const LOOP_NOTICE = "This turn crashed fx three times, so fx stopped it. Send a message to go on.";

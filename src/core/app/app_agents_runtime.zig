@@ -4274,6 +4274,7 @@ pub fn Runtime(comptime App: type) type {
             const first = &app.main_agent;
             try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
+            dropInterruptedTurnHintOnClose(first);
             // A close the user chose leaves no monitors to restart, as a quit
             // does; after it no session is left to name the record by. It
             // clears the record only once the close can no longer fail and
@@ -4300,6 +4301,16 @@ pub fn Runtime(comptime App: type) type {
             if (intent == .none) return;
             debug_trace.logf("host", "resume_handoff_dropped reason=instance_closed instance={s} intent={s}", .{ name, @tagName(intent) });
             agent.session_persistence.resume_handoff_intent = .none;
+        }
+
+        /// The close resets the first instance, flag included, so the check
+        /// after the first frame (`collectInterruptedTurnHint`) would never
+        /// see a hint still waiting: the close drops it and says so
+        /// (`RULES.md` R3.8).
+        fn dropInterruptedTurnHintOnClose(first: *AppAgent) void {
+            if (!first.session_persistence.interrupted_turn_hint_pending) return;
+            first.session_persistence.interrupted_turn_hint_pending = false;
+            debug_trace.logf("session", "event=interrupted_turn_hint_dropped reason=first_instance_closed", .{});
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
