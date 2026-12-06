@@ -1028,6 +1028,14 @@ fn recordMode(tmp: *testing.TmpDir, name: []const u8) !?u32 {
     return @intCast(stat.permissions.toMode() & 0o777);
 }
 
+test "a fake fx login Keychain keeps the kept sign-outs out of the macOS Keychain" {
+    var fake: oauth_session.FakeOAuthKeychain = .{ .alloc = std.testing.allocator };
+    defer fake.deinit();
+    fake.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    try std.testing.expect(Place.of(.fx_login).keychain == null);
+}
+
 test "a kept sign-out is a private record that a confirmed retry removes" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

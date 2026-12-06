@@ -7,9 +7,9 @@ variables, std.mem.eql calls, the calls that start a process, top-level
 declarations and the references to their names, and, when asked, every
 call and the file with its comments and strings blanked (see that file
 for the exact facts). The first use builds the tool
-once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
-source and the Zig version, so every checkout shares the build; later uses
-run that binary.
+once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
+global cache, keyed by its source, the Zig version and its build options, so
+every checkout shares the build; later uses run that binary.
 
 Each name, path, and text keeps its exact bytes: a byte that is not UTF-8
 is held as a surrogate, as os.fsdecode holds it.
@@ -94,7 +94,8 @@ class Facts:
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
     # Each top-level declaration: its first and last lines, whether it is a
-    # test, whether it is `pub`, and its name, or None.
+    # test, whether code outside the file can reach it (`pub` or `export`),
+    # and its name, or None.
     decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
     # Each reference to a name that a top-level declaration declares, as its
     # line and the name; a field's name or a name after a dot is not one.
@@ -125,13 +126,23 @@ ZIG_ENV_SECONDS = 60
 BUILD_SECONDS = 900
 READ_SECONDS = 300
 
+# The tool is built for the oldest CPU of its architecture, not the building
+# machine's: CI saves Zig's global cache and restores it on other runners, and
+# a build for one runner's CPU stopped with SIGILL on a runner without its
+# instructions. The options are part of the binary's key, so a build made
+# with other options is never run.
+BUILD_OPTIONS = ("-O", "ReleaseSafe", "-mcpu=baseline")
+
 
 def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
-    """`command` run to its end, or FactsError when it takes more than `seconds`."""
+    """`command` run to its end, or FactsError when it takes more than `seconds`
+    or cannot start, such as a zig whose interpreter is missing."""
     try:
         return child_process.run(command, timeout_s=seconds, **options)
     except subprocess.TimeoutExpired:
         raise FactsError(f"{' '.join(command[:2])} did not finish in {seconds} s") from None
+    except OSError as error:
+        raise FactsError(f"cannot run {' '.join(command[:2])}: {error.strerror or error}") from None
 
 
 def reason(stderr: bytes) -> str:
@@ -139,7 +150,7 @@ def reason(stderr: bytes) -> str:
 
 
 def tool() -> Path:
-    """The built tool, built once for this source and Zig version."""
+    """The built tool, built once for this source, Zig version and build options."""
     global _tool
     if _tool is not None:
         return _tool
@@ -158,7 +169,8 @@ def tool() -> Path:
     # a build run elsewhere would read it from there instead.
     cache = Path(os.path.abspath(named))
     try:
-        key = hashlib.sha256(SOURCE.read_bytes() + b"\0" + version.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        options = " ".join(BUILD_OPTIONS).encode("utf-8")
+        key = hashlib.sha256(SOURCE.read_bytes() + b"\0" + version.encode("utf-8", "surrogateescape") + b"\0" + options).hexdigest()[:16]
     except OSError as error:
         raise FactsError(f"cannot read {SOURCE}: {error.strerror or error}") from None
     binary = cache / "fx-zig-facts" / key / "zig_facts"
@@ -175,8 +187,7 @@ def tool() -> Path:
                 command = [
                     zig,
                     "build-exe",
-                    "-O",
-                    "ReleaseSafe",
+                    *BUILD_OPTIONS,
                     str(SOURCE),
                     f"-femit-bin={built}",
                     "--global-cache-dir",
@@ -211,6 +222,11 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             result = child_process.run(command, timeout_s=READ_SECONDS)
         except subprocess.TimeoutExpired:
             raise FactsError(f"{SOURCE.name} did not finish in {READ_SECONDS} s") from None
+        except OSError as error:
+            # A tool in the cache that cannot start, such as one without its
+            # exec bit or built for another system, fails the check with the
+            # reason, not a traceback.
+            raise FactsError(f"cannot run {SOURCE.name} from {program}: {error.strerror or error}") from None
         if result.returncode != 0:
             raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
         lines = output.read_bytes().splitlines()

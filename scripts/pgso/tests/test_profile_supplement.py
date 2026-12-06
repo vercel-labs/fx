@@ -85,6 +85,20 @@ attributes #4 = { cold minsize nounwind }
             speed_shaped_functions(ir, ("core.output.diff.",)),
         )
 
+    def test_speed_shaped_functions_decodes_escaped_llvm_function_names(self) -> None:
+        expected = r'core.output.Blob("a","\x8d' + "\u0347" + '")'
+        ir = (
+            'define internal void @"core.output.Blob(\\22a\\22,\\22\\\\x8d\\CD\\87\\22)"() #3 {\n'
+            "  ret void\n"
+            "}\n"
+            'attributes #3 = { nounwind }\n'
+        )
+        self.assertEqual((expected,), speed_shaped_functions(ir, ("core.output.",)))
+
+        bad_ir = 'define internal void @"core.output.bad\\ZZ"() #3 {\n  ret void\n}\nattributes #3 = { nounwind }\n'
+        with self.assertRaises(PgsoError):
+            speed_shaped_functions(bad_ir, ("core.output.",))
+
     def test_includes_hot_inlined_benchmark_functions_and_still_rejects_hash_mismatch(
         self,
     ) -> None:

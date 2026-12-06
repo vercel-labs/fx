@@ -81,17 +81,20 @@ test "command output text holds at most the bytes of an unfinished sequence" {
 }
 
 test "command output text is valid UTF-8 and matches the whole output however it is split" {
-    try std.testing.fuzz({}, fuzzCommandOutputText, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "a\xd0\xafb",
-            "\xf0\x9f\x98\x80\xe2\x82\xac",
-            "\xe2\x82",
-            "\xff\xd0",
-            "\x80\x80\x80\xf0\x90\x80",
-            "\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80",
-        }) ++ @import("fuzz_corpus").acp_command_output_utf8.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each output fed a byte at a time, and with a first piece of 2 and of 3 bytes, which cut a letter.
+    // The empty output is fed in no pieces, so it takes no piece sizes.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .int = 1 }}, &.{.{ .int = 2 }} };
+    const seeds = fuzz_seed.slicesThen(.{""}, tails[0..1]) ++ fuzz_seed.slicesThen(.{
+        "a\xd0\xafb",
+        "\xf0\x9f\x98\x80\xe2\x82\xac",
+        "\xe2\x82",
+        "\xff\xd0",
+        "\x80\x80\x80\xf0\x90\x80",
+        "\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCommandOutputText, &seeds);
+    try std.testing.fuzz({}, fuzzCommandOutputText, .{ .corpus = &(seeds ++ @import("fuzz_corpus").acp_command_output_utf8.*) });
 }
 
 test "every saved input of the acp_command_output_utf8 fuzz target starts with the length of the bytes it holds" {

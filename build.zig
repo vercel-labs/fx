@@ -127,6 +127,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
+    withoutTmux(run_exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
     // Tests launch the installed fx binary, and the session boundary test
     // walks the source tree.
@@ -951,8 +952,19 @@ fn addFuzzStep(
             .filters = binary.filters,
             .use_llvm = true,
         });
-        step.dependOn(&b.addRunArtifact(tests).step);
+        const run_tests = b.addRunArtifact(tests);
+        withoutTmux(run_tests);
+        step.dependOn(&run_tests.step);
     }
+}
+
+/// Runs fx's tests outside the developer's tmux: with no `TMUX` or
+/// `TMUX_PANE`, a tmux command a test runs cannot find the server the build
+/// was started in. `src/ui/tmux_command.zig` also gives every test call a
+/// private socket.
+fn withoutTmux(run: *std.Build.Step.Run) void {
+    run.removeEnvironmentVariable("TMUX");
+    run.removeEnvironmentVariable("TMUX_PANE");
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

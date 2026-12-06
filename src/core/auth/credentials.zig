@@ -441,15 +441,13 @@ pub fn resolveForProvider(
         };
     }
     if (provider == .google) {
-        if (preferred) |explicit| {
-            if (model_provider.authorizesCredential(.google, explicit) and explicit != .host_managed) {
-                const chosen = loadPreferredSource(alloc, transport, secret_store, mode, explicit) catch |err| {
-                    if (err == error.OutOfMemory or err == error.Cancelled) return err;
-                    debug_trace.logf("auth", "provider source load failed source={t} err={t}", .{ explicit, err });
-                    return .{ .failure = .{ .source = explicit, .err = err } };
-                };
-                return .{ .credential = chosen };
-            }
+        if (effectivePreferred(.google, preferred)) |explicit| {
+            const chosen = loadPreferredSource(alloc, transport, secret_store, mode, explicit) catch |err| {
+                if (err == error.OutOfMemory or err == error.Cancelled) return err;
+                debug_trace.logf("auth", "provider source load failed source={t} err={t}", .{ explicit, err });
+                return .{ .failure = .{ .source = explicit, .err = err } };
+            };
+            return .{ .credential = chosen };
         }
         // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
         // and never fall back between sources once the plan login fails (SEC-31).
@@ -476,13 +474,34 @@ pub fn resolveForProvider(
         };
         return .{ .credential = credential };
     }
-    return resolvePreferring(
-        alloc,
-        transport,
-        secret_store,
-        mode,
-        if (preferred == .chatgpt_subscription or preferred == .grok_subscription or preferred == .gemini_api_key or preferred == .google_subscription) null else preferred,
-    );
+    return resolvePreferring(alloc, transport, secret_store, mode, effectivePreferred(.gateway, preferred));
+}
+
+test "a preference reads as resolveForProvider acts on it" {
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.gateway, .chatgpt_subscription));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.gateway, .google_subscription));
+    try std.testing.expectEqual(@as(?Source, .fx_login), effectivePreferred(.gateway, .fx_login));
+    // The Gateway still asks for a custom connection's credential by name.
+    try std.testing.expectEqual(@as(?Source, .configured), effectivePreferred(.gateway, .configured));
+    try std.testing.expectEqual(@as(?Source, .gemini_api_key), effectivePreferred(.google, .gemini_api_key));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.google, .host_managed));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.codex, .chatgpt_subscription));
+    try std.testing.expectEqual(@as(?Source, null), effectivePreferred(.gateway, null));
+}
+
+/// The source preference `resolveForProvider` acts on for `provider`: null
+/// where it reads as none, such as a Codex login preferred for the Gateway
+/// or any preference for a provider with one login source.
+pub fn effectivePreferred(provider: model_provider.ProviderId, preferred: ?Source) ?Source {
+    const source = preferred orelse return null;
+    return switch (provider) {
+        .gateway => switch (source) {
+            .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription => null,
+            else => source,
+        },
+        .google => if (model_provider.authorizesCredential(.google, source) and source != .host_managed) source else null,
+        .codex, .grok, .configured => null,
+    };
 }
 
 /// `preferred` is the source the user last chose in the hub. It is an exact

@@ -10,7 +10,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
@@ -69,16 +68,17 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Kills the process groups of fx's runs in flight, restores terminal state,
-/// stops the hook groups, installs the default disposition, and re-raises.
-/// The closer reaches this too, so the TUI's close path stops hook groups
-/// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
-/// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
-/// and `raise(3)`.
+/// Kills every child a signal stops, fx's runs in flight and the hook groups
+/// among them, restores terminal state, installs the default disposition,
+/// and re-raises. A terminal is left to its launcher's watchdog, which ends
+/// the shell's group once fx's end closes its pipe. The closer reaches this
+/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
+/// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
     // A sign-in helper or git runs in a group of its own, so the terminal's
     // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
-    // `NoGroupAfterEnd`). The closer has already stopped them with `stopAll`.
+    // `NoGroupAfterEnd`). The closer has already stopped them in its pass.
     process_group.killLive();
     restoreFoundTty(std.posix.STDIN_FILENO);
     // Signal context cannot recover from a failed async-signal-safe write.
@@ -93,7 +93,6 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    hooks_host.killLiveGroups();
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
@@ -124,9 +123,12 @@ pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
         // The terminal's hang-up never reached a sign-in helper or git in a
         // group of its own, and releasing the terminal next puts SIGHUP's
-        // default back, so stop them first
-        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`).
-        process_group.stopAll();
+        // default back, so stop every child first, each by how it stops, as
+        // a close does (`tests/tla/process_group/ProcessGroup.tla`
+        // `ForeignRestore`, `tests/tla/recovery/HeadlessClose.tla`
+        // StopsByKind). The terminals are left to the shutdown that follows,
+        // which ends each by its own stop once fx gave its own terminal back.
+        _ = process_group.stopEvery(process_group.stop_every_wait_ms, .{ .terminals = false });
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
@@ -865,11 +867,12 @@ pub fn approvalInlineRestoreTransition(
     } };
 }
 
-pub fn commitApprovalInlineRestore(terminal: *TerminalState) void {
+pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
     terminal.alternate_screen_owner = .none;
     terminal.alternate_frame_layout = .{};
+    shell.forgetScreenPaintCut();
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -993,6 +996,7 @@ fn enterAlternateScreen(
     // Keep the flag set if the write fails so shutdown still attempts a restore.
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
+    shell.forgetScreenPaintCut();
     try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
 }
 
@@ -1068,6 +1072,11 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
 /// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
     try shell.writeTerminalBytes(metrics, bytes);
+    feedLifecycleShadow(shell, bytes);
+}
+
+/// Feeds bytes fx wrote outside a frame commit to the shadow grid.
+pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
@@ -1211,7 +1220,11 @@ test "approval inline restore keeps ownership armed until frame commit" {
     try std.testing.expect(terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u64, 51), terminal.alternate_frame_layout.layout_id);
 
-    commitApprovalInlineRestore(&terminal);
+    var shell = TranscriptRuntime{ .stdout_file = std.Io.File.stdout() };
+    defer shell.deinit(std.testing.allocator);
+    try shell.screen_paint_cut.appendSlice(std.testing.allocator, "\x1b[?25l");
+    commitApprovalInlineRestore(&terminal, &shell);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
     try std.testing.expect(!terminal.fileApprovalScreenActive());
     try std.testing.expect(!terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);

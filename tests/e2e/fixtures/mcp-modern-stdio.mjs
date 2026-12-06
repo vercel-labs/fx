@@ -161,6 +161,14 @@ function structuredCopyLine(id) {
   return reply("q".repeat(Math.floor((Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes) / 2)));
 }
 
+// structured_only_line: a result with only structuredContent, no text copy, on one stdout line FX_MCP_LINE_BYTES long
+// or one byte shorter, so a test can put structured data right under fx's line limit.
+function structuredOnlyLine(id) {
+  const reply = (blob) => ({ jsonrpc: "2.0", id, result: { resultType: "complete", content: [], structuredContent: { blob } } });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("s".repeat(Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes));
+}
+
 function send(message) {
   let line = writeEscapedKeys(JSON.stringify(message));
   // A form schema given as raw JSON text goes out as written, with its escapes.
@@ -819,6 +827,10 @@ function handle(message) {
     }
     if (mode === "structured_copy_line") {
       send(structuredCopyLine(message.id));
+      return;
+    }
+    if (mode === "structured_only_line") {
+      send(structuredOnlyLine(message.id));
       return;
     }
     if (mode === "wrapped_text") {

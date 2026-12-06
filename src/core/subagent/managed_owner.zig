@@ -252,6 +252,8 @@ pub const Owner = struct {
     } = null,
     max_history_turns: usize = 8,
     mutex: std.Io.Mutex = .init,
+    /// Signaled under `mutex` when a slot gains or loses a waiter, or its
+    /// work finishes.
     waiters_changed: std.Io.Condition = .init,
     /// Counts each change of what `steer` reads of a work that has not begun
     /// its turn: its worker attaches or detaches, the turn begins on that
@@ -585,6 +587,7 @@ pub const Owner = struct {
             return self.observe(child_id);
         };
         active.waiters += 1;
+        self.waiters_changed.broadcast(io_mod.getIo());
         self.mutex.unlock(io_mod.getIo());
         active.done.waitTimeout(io_mod.getIo(), .{ .duration = duration }) catch |err| switch (err) {
             error.Timeout, error.Canceled => {},
@@ -999,6 +1002,7 @@ pub const Owner = struct {
                     stopTurn(candidate, .shutdown);
                 }
                 candidate.waiters += 1;
+                self.waiters_changed.broadcast(io_mod.getIo());
                 break :blk candidate;
             }
             return;
@@ -1213,6 +1217,42 @@ const SlotFreeWatch = struct {
     }
 };
 
+/// How long a test here waits for the owner or a fixture to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
+/// `err`, for a test wait whose signal never came within `test_wait_limit`,
+/// after it says which state the wait looked for.
+fn waitRanOut(comptime err: anytype, state: []const u8) @TypeOf(err) {
+    std.debug.print("{s}: no signal said that {s} within test_wait_limit\n", .{ @errorName(err), state });
+    return err;
+}
+
+/// Waits until `slot`'s work is cancelled, on the owner's count of start
+/// changes, which every stop moves once it has set `cancel` (`stopTurn`).
+fn waitForCancel(slot: *Slot) !void {
+    const owner = slot.owner;
+    const io = io_mod.getIo();
+    const deadline = test_wait_limit.toDeadline(io);
+    while (true) {
+        const seen = owner.startChanges();
+        if (slot.cancel.load(.seq_cst)) return;
+        if (deadline.deadline.durationFromNow(io).raw.nanoseconds <= 0) return waitRanOut(error.CancelNeverSignalled, "the slot's work was cancelled");
+        owner.awaitStartChange(seen, deadline);
+    }
+}
+
+/// Waits until `slot` has `count` waiters, on `Owner.waiters_changed`.
+fn waitForWaiters(slot: *Slot, count: usize) !void {
+    const owner = slot.owner;
+    const io = io_mod.getIo();
+    const deadline = test_wait_limit.toDeadline(io);
+    owner.mutex.lockUncancelable(io);
+    defer owner.mutex.unlock(io);
+    while (slot.waiters != count) {
+        owner.waiters_changed.waitTimeout(io, &owner.mutex, deadline) catch return waitRanOut(error.WaiterNeverCounted, "the slot's waiters reached the count");
+    }
+}
+
 /// Slot threads that end their work once the owner cancels it, as `slotMain`
 /// ends a work that has no next one: the host's end hook walks the owner's
 /// slots (`Owner.markEnding`). The last thread first waits for the owner to
@@ -1221,10 +1261,13 @@ const TeardownTest = struct {
     watch: *SlotFreeWatch,
     checks: std.atomic.Value(usize) = .init(0),
     listed_freed: std.atomic.Value(usize) = .init(0),
+    missed_cancel: std.atomic.Value(bool) = .init(false),
 
     fn slotMain(self: *TeardownTest, slot: *Slot, last: bool) void {
         const owner = slot.owner;
-        while (!slot.cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+        // A cancel that no signal reports runs this wait to its limit, and
+        // the work then ends anyway, so the test fails instead of hanging.
+        waitForCancel(slot) catch self.missed_cancel.store(true, .seq_cst);
         if (last) self.countListedFreed(owner);
         owner.markEnding(slot.child_id);
         owner.mutex.lockUncancelable(io_mod.getIo());
@@ -1268,6 +1311,7 @@ test "closing the owner frees no slot that another slot's thread can still reach
     // second work ends while it does.
     closed = true;
     owner.deinit();
+    try std.testing.expect(!fixture.missed_cancel.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 1), fixture.checks.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), fixture.listed_freed.load(.seq_cst));
 }
@@ -2541,16 +2585,9 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
             fixture.finish.set(io_mod.getIo());
             if (route_pinned) route.release_fn(route.context);
         }
-        // The owner lock makes cancellation observation occur after its worker request.
-        var cancelled = false;
-        for (0..1000) |_| {
-            owner.mutex.lockUncancelable(io_mod.getIo());
-            cancelled = slot.cancel.load(.seq_cst);
-            owner.mutex.unlock(io_mod.getIo());
-            if (cancelled) break;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
-        try std.testing.expect(cancelled);
+        // The stop sets the cancel under the owner lock, then moves the
+        // count this wait reads.
+        try waitForCancel(slot);
         fixture.start.set(io_mod.getIo());
         try CancellationJoinTest.wait(&fixture.entered);
         route_pinned = route.pin_fn(route.context);
@@ -2575,9 +2612,11 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
         try std.testing.expectEqual(end == .interrupt, slot.shutdown.load(.seq_cst));
         fixture.finish.set(io_mod.getIo());
         // Detach invalidates the approval, but cannot release the worker while pinned.
-        for (0..1000) |_| {
-            if (approvals.pendingRevision() >= 2) break;
-            io_mod.sleep(std.time.ns_per_ms);
+        const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+        while (true) {
+            const seen = approvals.pendingRevision();
+            if (seen >= 2) break;
+            approvals.waitForPendingChange(seen, deadline) catch return waitRanOut(error.ApprovalNeverInvalidated, "the detach invalidated the approval");
         }
         try std.testing.expectEqual(@as(u64, 2), approvals.pendingRevision());
         owner.mutex.lockUncancelable(io_mod.getIo());
@@ -2634,17 +2673,12 @@ test "subagent failure to publish completion returns state unavailable instead o
         slot.done.set(io_mod.getIo());
         thread.join();
     };
-    var pinned = false;
-    for (0..1000) |_| {
+    try waitForWaiters(slot, 1);
+    {
         owner.mutex.lockUncancelable(io_mod.getIo());
-        pinned = slot.waiters == 1;
-        const reaped = if (pinned) owner.takeCompletedSlotLocked(slot) else false;
-        owner.mutex.unlock(io_mod.getIo());
-        try std.testing.expect(!reaped);
-        if (pinned) break;
-        io_mod.sleep(std.time.ns_per_ms);
+        defer owner.mutex.unlock(io_mod.getIo());
+        try std.testing.expect(!owner.takeCompletedSlotLocked(slot));
     }
-    try std.testing.expect(pinned);
     slot.done.set(io_mod.getIo());
     thread.join();
     joined = true;

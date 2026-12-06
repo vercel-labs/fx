@@ -60,6 +60,8 @@ const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const session_sink = @import("../core/session/session_sink.zig");
+const session_callbacks = @import("../core/agent/runtime/session_callbacks.zig");
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
@@ -2059,7 +2061,7 @@ fn handleManualCompact(
             compact_usage.reasoning_tokens != null)
         {
             usage_total.add(compact_usage);
-            recordUsage(@ptrCast(&ctx), compact_usage) catch |err| {
+            SessionCallbacks.replyUsage(@ptrCast(&ctx), compact_usage) catch |err| {
                 debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
             };
         }
@@ -2762,6 +2764,7 @@ fn maybeStartAcpTitleTask(
         .credential_source = session.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
+        .gateway_routing = .on(session.provider, state.provider_order, state.provider_strict),
     }) catch return;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -3529,7 +3532,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
         .append_turn_piece = if (session.sink.keeps(.turns))
-            appendTurnPiece
+            SessionCallbacks.turnProgress
         else if (session.journal != null)
             appendJournalToolIntent
         else
@@ -3539,9 +3542,9 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
         // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
         .session_log_turns = false,
-        .record_usage = if (session.sink.keeps(.usage)) recordUsage else null,
+        .record_usage = if (session.sink.keeps(.usage)) SessionCallbacks.replyUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.state, session),
-        .save_prompt_images = if (session.sink.keeps(.prompt_images)) savePromptImages else null,
+        .save_prompt_images = if (session.sink.keeps(.prompt_images)) SessionCallbacks.promptImages else null,
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
@@ -3558,8 +3561,8 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_text = pushText,
         .push_reasoning_delta = pushReasoningDelta,
         .push_route_recovery_status = pushRouteRecoveryStatus,
-        .save_route_recovery_status = saveRouteRecoveryStatus,
-        .save_recovery_record = if (session.sink.keeps(.turns)) saveRecoveryRecord else null,
+        .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
+        .save_recovery_record = if (session.sink.keeps(.turns)) SessionCallbacks.requestRecord else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -4684,55 +4687,19 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
     }
 }
 
-/// `AgentRuntimeDeps.append_turn_piece` on a saved session: the pieces
-/// finished so far, and the tool calls about to run, reach the store before
-/// the next request. A failed write only defers them to the turn's commit.
-fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    const stored_id = session.sink.id() orelse return;
-    const intent = session.sink.turnProgress(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ stored_id, @errorName(err) });
-        return;
-    };
-    try session.sink.store(intent);
-}
+/// The callbacks that save the turn's facts to the active session's sink
+/// as the runtime reaches them, as on every host.
+const SessionCallbacks = session_callbacks.SessionCallbacks(AcpContext, struct {
+    pub fn writeMutex(ctx: *AcpContext) ?*std.Io.Mutex {
+        const session = if (ctx.state.active_session) |*value| value else return null;
+        return &session.session_write_mutex;
+    }
 
-/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
-/// recovery record on the open turn, so a close saves it clean and a launch
-/// that continues the turn counts only real crashes
-/// (`tests/tla/recovery/HeadlessClose.tla` KillCounts).
-fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return false;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    const saved = (try session.sink.requestRecord(record)) orelse return false;
-    try session.sink.store(saved);
-    return true;
-}
-
-/// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
-/// log as it arrives (D92).
-fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    try session.sink.replyUsage(usage);
-}
-
-/// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
-/// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    try session.sink.routeRecoveryStatus(status);
-}
+    pub fn sink(ctx: *AcpContext) session_sink.SessionSink {
+        const session = if (ctx.state.active_session) |*value| value else return .none;
+        return session.sink;
+    }
+});
 
 /// Where a subagent's captures go: the store's home and the active
 /// session's folder, while captures are on.
@@ -4796,21 +4763,6 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
     const session = if (ctx.state.active_session) |*value| value else return;
     const context = workspaceCaptureContext(session) orelse return;
     session.turn_capture.reach(context, dir, tool_name, &session.session_write_mutex);
-}
-
-/// `AgentRuntimeDeps.save_prompt_images` on v2: the prompt's images become
-/// the session's blobs before its first request (D89). A failure leaves the
-/// rest inline, with no path, as the adapter does for one image the store
-/// refuses.
-fn savePromptImages(raw_ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    const stored_id = session.sink.id() orelse return;
-    session.sink.promptImages(alloc, images) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ stored_id, @errorName(err) });
-    };
 }
 
 /// `AgentRuntimeDeps.append_turn_piece` for a journaled libfx session. The
@@ -5619,6 +5571,38 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
             debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {s}", .{ note.text.len, @errorName(err) });
         };
     }
+}
+
+/// Sends a notice of the session store's, such as that converting a v1
+/// session is slow or that the subagent host left out a subagent it can't
+/// read. It can hold text from the session's files, so it is made
+/// terminal-safe. A client that shows notices gets an ACP v1 Session Notice,
+/// and another gets agent text only while an open replays the session's
+/// history: as with the startup notes, agent text outside a turn would show
+/// as a stray message. The model never reads it.
+pub fn sendStoreNotice(state: *server.ServerState, session_id: []const u8, text: []const u8, replays_history: bool) void {
+    if (!state.client_notices and !replays_history) {
+        debug_trace.logf("acp", "kept a store notice off ACP: client has no notices and the open replays no history: bytes={d}", .{text.len});
+        return;
+    }
+    const safe = text_utils.dupeTerminalSafeText(state.alloc, text) catch {
+        debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: OutOfMemory", .{text.len});
+        return;
+    };
+    defer state.alloc.free(safe);
+    var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
+    const sent = if (state.client_notices) ctx.sendNotice(.info, safe) else sent: {
+        var message_id: acp_types.MessageIdBuffer = undefined;
+        break :sent ctx.sendNoticeAsText(acp_types.generateMessageId(&message_id), safe);
+    };
+    sent catch |err| debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+}
+
+/// Sends the store notices that the subagent host held while the session
+/// opened (`sendStoreNotice`), then frees them.
+pub fn sendHeldStoreNotices(state: *server.ServerState, session_id: []const u8, replays_history: bool) void {
+    defer state.clearStoreNotices();
+    for (state.store_notices.items) |text| sendStoreNotice(state, session_id, text, replays_history);
 }
 
 /// ACP sends a notice as plain text, so the topic is not shown. A session
@@ -7294,6 +7278,44 @@ const HookNoticeCapture = struct {
         try self.bytes.appendSlice(std.testing.allocator, frame);
     }
 };
+
+test "a store notice is a Session Notice where the client shows them, agent text only while an open replays history, and shows control bytes as text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    // A subagent id from the session's log, with escape bytes in it.
+    const text = "fx left out subagent reviewer (x\x1b[2J\x1b]0;pwned\x07y).";
+    // Each control byte shown as text, its backslash escaped in the JSON.
+    const shown = "fx left out subagent reviewer (x\\\\x1b[2J\\\\x1b]0;pwned\\\\x07y).";
+    for ([_]bool{ true, false }, [_][]const u8{ "\"sessionUpdate\":\"notice\"", "\"sessionUpdate\":\"agent_message_chunk\"" }) |notices, kind| {
+        state.client_notices = notices;
+        capture.bytes.clearRetainingCapacity();
+        sendStoreNotice(&state, "session_1", text, true);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "session/update"));
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, kind) != null);
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, shown) != null);
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\\u001b") == null);
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\\u0007") == null);
+    }
+    // With no history replayed, a client that shows notices still gets one,
+    // and any other gets none.
+    state.client_notices = true;
+    capture.bytes.clearRetainingCapacity();
+    sendStoreNotice(&state, "session_1", text, false);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    state.client_notices = false;
+    capture.bytes.clearRetainingCapacity();
+    sendStoreNotice(&state, "session_1", text, false);
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+    // Held notices are sent once, then freed.
+    try state.store_notices.append(alloc, try alloc.dupe(u8, text));
+    sendHeldStoreNotices(&state, "session_1", true);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "session/update"));
+    try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
+}
 
 test "a hook notice is an ACP notice when the client set notices, and agent text when not" {
     const alloc = std.testing.allocator;
@@ -9491,6 +9513,41 @@ test "ACP prompt agent config carries request options from active session" {
     }
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
     try std.testing.expect(tool_ctx.ultrafast_mode);
+}
+
+test "ACP returns a tool-call write the session refuses to the runtime" {
+    // As `cli_ask.zig` "fx ask returns a tool-call write the session refuses
+    // to the runtime": ACP used to trace the error and return.
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    state.active_session.?.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    }) };
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.append_turn_piece.?(deps.ctx, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
+    _ = session_adapter.closeOpenTurns();
+    const running = [_]types.ToolCall{.{ .id = "call_1", .name = "write_file", .arguments_json = "{}" }};
+    try std.testing.expectError(error.TurnEndHeld, deps.append_turn_piece.?(deps.ctx, .{
+        .user = .{ .text = @constCast("another prompt") },
+        .execution = .{},
+        .running_calls = &running,
+    }));
 }
 
 test "a report turn that yields stops as yielded and leaves its journal turn open" {
