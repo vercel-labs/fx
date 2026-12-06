@@ -1,4 +1,6 @@
 const std = @import("std");
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../builtins/image_snapshots.zig").host else {};
 const domain = @import("domain.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = profiles.started_with;
@@ -783,7 +785,7 @@ pub const TestParent = struct {
         errdefer self.tmp.cleanup();
         self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
         errdefer alloc.free(self.home);
-        self.store = try session_adapter.Store.open(alloc, self.home);
+        self.store = try session_adapter.Store.open(alloc, self.home, test_snapshots);
         errdefer self.store.deinit(alloc);
         self.parent = try session_adapter.Session.create(alloc, &self.store, self.home, .ask, self.seed(""));
         errdefer self.parent.close();
@@ -2612,7 +2614,7 @@ test "v2 children live in the parent's log and come back after a reopen (D22)" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, test_snapshots);
     defer store.deinit(alloc);
     var model = "test-model".*;
     const seed: session_adapter.Seed = .{
@@ -2680,7 +2682,7 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, test_snapshots);
     defer store.deinit(alloc);
     var model = "test-model".*;
     const seed: session_adapter.Seed = .{
@@ -2894,7 +2896,7 @@ test "a v2 child keeps what its profile set after a reopen, on each of its spawn
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, test_snapshots);
     defer store.deinit(alloc);
     var model = "test-model".*;
     const seed: session_adapter.Seed = .{
@@ -3006,7 +3008,7 @@ test "a v2 child keeps the profile it started in after a reopen" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, test_snapshots);
     defer store.deinit(alloc);
     var model = "test-model".*;
     const seed: session_adapter.Seed = .{

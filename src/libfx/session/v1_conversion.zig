@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const SnapshotHost = @import("../images/images.zig").SnapshotHost;
 const io_mod = @import("shared").io;
 const types = @import("shared").types;
 const profile_paths = @import("shared").profile_paths;
@@ -801,7 +801,7 @@ pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, 
             // the member arena that keeps what the member holds.
             if (!(try std.json.validate(gpa, bytes))) return problem.set("session.json is not valid JSON", .{});
             if (try isConversationMetadata(a, bytes)) {
-                try readConversation(a, locked, bytes, &member, problem, rules);
+                try readConversation(a, locked, bytes, &member, problem, rules, store.snapshots);
             } else try readOlderFormat(a, store, locked, &member, problem);
         },
     }
@@ -836,7 +836,7 @@ pub fn readSalvage(gpa: Allocator, store: *session_store.Store, locked: *Locked,
     var recoverable = try store.recoverableState(a, &locked.dir, locked.id);
     member.listed_ms = @intCast(@max(recoverable.state.updated_at_ms, 0));
     member.title = recoverable.title;
-    try fromState(a, locked, &recoverable.state, "events.jsonl", &member, problem);
+    try fromState(a, locked, &recoverable.state, "events.jsonl", &member, problem, store.snapshots);
     member.turns = countTurns(member.steps);
     return member;
 }
@@ -864,7 +864,7 @@ fn isConversationMetadata(a: Allocator, bytes: []const u8) Allocator.Error!bool 
 
 /// The current format: `session.json` and `events.jsonl` frames, read as
 /// v1's state load reads them.
-fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem, rules: Rules) !void {
+fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem, rules: Rules, snapshots: SnapshotHost) !void {
     const metadata = session_codec.decodeSessionMetadata(a, metadata_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return problem.set("session.json {s}", .{try describe(a, metadata_bytes, err)}),
@@ -892,7 +892,7 @@ fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, m
         },
     };
 
-    var frames: FrameReader = .{ .arena = a, .dir = &locked.dir, .id = locked.id, .problem = problem, .builder = .init(a) };
+    var frames: FrameReader = .{ .arena = a, .dir = &locked.dir, .id = locked.id, .problem = problem, .snapshots = snapshots, .builder = .init(a) };
     defer frames.builder.deinit();
     try frames.readAll();
     try frames.finish();
@@ -934,6 +934,8 @@ const FrameReader = struct {
     dir: *io_mod.VerifiedDir,
     id: []const u8,
     problem: *Problem,
+    /// Captures the images the oldest format kept only by their file's path.
+    snapshots: SnapshotHost = .{},
     builder: session_log.ConversationTurnBuilder,
     steps: std.ArrayList(Step) = .empty,
     /// The seq of each written turn's last frame, for compaction coverage.
@@ -1008,7 +1010,7 @@ const FrameReader = struct {
                 try reader.builder.begin(value);
                 reader.open_user_seq = seq;
                 var user = value;
-                user.images = try withImages(a, reader.dir, reader.id, value.images, reader.problem);
+                user.images = try withImages(a, reader.dir, reader.id, value.images, reader.problem, reader.snapshots);
                 try reader.keep(.{ .user = user }, seq);
             },
             .assistant => |value| {
@@ -1143,7 +1145,7 @@ const FrameReader = struct {
             if (kept.user.work_id == null) {
                 if (reader.open.items[0].user.work_id) |work_id| kept.user.work_id = try a.dupe(u8, work_id);
             }
-            kept.user.images = try withImages(a, reader.dir, reader.id, kept.user.images, reader.problem);
+            kept.user.images = try withImages(a, reader.dir, reader.id, kept.user.images, reader.problem, reader.snapshots);
             try reader.steps.append(a, .{ .whole = .{ .turn = kept.interruptedTurn(), .ts_ms = reader.last_ts } });
             return;
         }
@@ -1184,12 +1186,12 @@ fn readOlderFormat(a: Allocator, store: *session_store.Store, locked: *Locked, m
     // Schema 3 keeps its history in its log, a legacy session in its
     // snapshot.
     const history_file: []const u8 = if (locked.dir.dir.statFile(io_mod.getIo(), "authority.json", .{ .follow_symlinks = false })) |_| "events.jsonl" else |_| "session.json";
-    try fromState(a, locked, &detail.state, history_file, member, problem);
+    try fromState(a, locked, &detail.state, history_file, member, problem, store.snapshots);
 }
 
 /// Fills `member` from a v1 state as v1's migration leaves it. `history_file`
 /// names the file its turns came from, for a refusal.
-fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSessionState, history_file: []const u8, member: *Member, problem: *Problem) !void {
+fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSessionState, history_file: []const u8, member: *Member, problem: *Problem, snapshots: SnapshotHost) !void {
     member.workspace = state.workspace_root;
     member.created_ms = @intCast(@max(state.created_at_ms, 0));
     member.language = state.conversation_language;
@@ -1214,7 +1216,7 @@ fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSession
     for (state.history, 1..) |*turn, number| {
         switch (turn.*) {
             inline .assistant, .interrupted => |*entry| {
-                entry.user.images = try withImages(a, &locked.dir, locked.id, entry.user.images, problem);
+                entry.user.images = try withImages(a, &locked.dir, locked.id, entry.user.images, problem, snapshots);
                 try storeInline(a, &entry.execution, &stored);
             },
             .compacted_summary => {},
@@ -1290,12 +1292,12 @@ fn turnTime(turn: types.HistoryTurn) u64 {
 /// cannot be read refuses the member, `problem` set, so its v1 folder
 /// stays. One the oldest format saved as only its file's path is captured
 /// from that file, or left out (D82). In `a`.
-fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem) ![]types.ImageAttachment {
+fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem, snapshots: SnapshotHost) ![]types.ImageAttachment {
     var kept: std.ArrayList(types.ImageAttachment) = try .initCapacity(a, images.len);
     for (images) |source| {
         var image = source;
         if (image.inline_data == null and image.snapshot_path == null) {
-            if (try capturePathOnly(a, id, &image)) kept.appendAssumeCapacity(image);
+            if (try capturePathOnly(a, id, &image, snapshots)) kept.appendAssumeCapacity(image);
             continue;
         }
         defer kept.appendAssumeCapacity(image);
@@ -1323,18 +1325,18 @@ fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []
 /// that file once as v1's resume did (`repair_legacy_image_snapshots`):
 /// false when it can't be, and the prompt goes on without it, as in v1
 /// (D82). In `a`.
-fn capturePathOnly(a: Allocator, id: []const u8, image: *types.ImageAttachment) !bool {
-    const folder = try image_attachments.createTempSnapshotDir(a);
+fn capturePathOnly(a: Allocator, id: []const u8, image: *types.ImageAttachment, snapshots: SnapshotHost) !bool {
+    const folder = try snapshots.createTempDir(a);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), folder) catch |err|
         debug_trace.logf("convert", "action=ImageCaptureLeftover session={s} err={s}", .{ id, @errorName(err) });
-    image_attachments.captureImageSnapshot(a, image, folder) catch |err| switch (err) {
+    snapshots.capture(a, image, folder) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             debug_trace.logf("convert", "action=ImageDropped session={s} image={d} err={s}", .{ id, image.id, @errorName(err) });
             return false;
         },
     };
-    try image_attachments.inlineCapturedSnapshot(a, image);
+    try snapshots.inlineCaptured(a, image);
     image.snapshot_path = null;
     return true;
 }

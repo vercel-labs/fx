@@ -17,6 +17,7 @@ const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_gateway = @import("../../../../builtins/gateway.zig");
 const gateway_client = @import("../../../../gateway/client.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
+const image_snapshots = @import("../../../../builtins/image_snapshots.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session.zig").session_codec;
 const model_provider = @import("../../../model/model.zig").model_provider;
@@ -939,6 +940,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .context_registry = self.context_registry,
             .context_enabled = self.context_enabled,
             .image_folder_rules = self.image_folder_rules,
+            .snapshots = image_snapshots.host,
             .snapshot_root_permission_mode = if (self.root_permission_mode != null)
                 snapshotRootPermissionMode
             else

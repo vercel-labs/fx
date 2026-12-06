@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const session_notices = @import("../../libfx/lib.zig").session;
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
@@ -228,7 +229,7 @@ test "shutdown settles queued finishes once without double-saving a pacer-deferr
         defer app.agent().session_persistence.deinit(alloc);
         defer app.agent().worker.deinit(std.heap.c_allocator);
         defer app.pacer.deinit(alloc);
-        _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, root));
+        _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, root, image_snapshots.host));
         var model = "test-model".*;
         app.agent().session_persistence.v2 = try session_adapter.Session.create(alloc, app.agent().session_persistence.v2_store.?, root, .app, .{
             .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },

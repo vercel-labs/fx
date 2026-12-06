@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const profiles = @import("../../host/profiles/profile_loader.zig");
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
@@ -1360,7 +1361,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (failure_provenance) |out| out.* = null;
             var job = queued_job;
-            var snapshot_ownership = worker_runtime.ActivePromptSnapshotOwnership.init(job.images);
+            var snapshot_ownership = worker_runtime.ActivePromptSnapshotOwnership.init(job.images, agent.worker.snapshots);
             agent.worker.beginActivePromptSnapshots(&snapshot_ownership);
             defer agent.worker.endActivePromptSnapshots(&snapshot_ownership);
             agent.worker.active_context_snapshot = &job.context_snapshot;
@@ -2375,8 +2376,8 @@ const FakeApp = struct {
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 4 },
-        session_persistence: app_session_runtime.Persistence = .{},
-        worker: worker_runtime.WorkerRuntime = .{},
+        session_persistence: app_session_runtime.Persistence = .{ .snapshots = image_snapshots.host },
+        worker: worker_runtime.WorkerRuntime = .{ .snapshots = image_snapshots.host },
         child_run: ?agents.ChildRun = null,
     },
     skills_dir: []const u8 = "/tmp/skills",

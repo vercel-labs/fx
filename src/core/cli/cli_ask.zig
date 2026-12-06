@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("shared").testing_allocator;
@@ -833,7 +834,7 @@ const AskContext = struct {
     mode_id: []const u8,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    worker: WorkerRuntime = .{},
+    worker: WorkerRuntime = .{ .snapshots = image_snapshots.host },
     use_process_interrupt_flag: bool = false,
     terminal_client: terminal_client_runtime.Runtime = .{},
     managed_executions: managed_execution.Runtime,
@@ -1102,7 +1103,7 @@ const AskContext = struct {
     fn imageSnapshotStorageDir(self: *AskContext) ![]u8 {
         // Captured into the process's temporary folder; the turn keeps the
         // bytes (D44).
-        return session_store.imageSnapshotTempDir(self.alloc, &self.image_snapshot_temp_dir);
+        return session_store.imageSnapshotTempDir(self.alloc, &self.image_snapshot_temp_dir, image_snapshots.host);
     }
 
     fn captureImageAttachment(self: *AskContext, attachment: *ImageAttachment) !void {
@@ -1148,7 +1149,7 @@ const AskContext = struct {
     }
 
     fn initializeSessionStores(self: *AskContext) !void {
-        self.v2_store = session_adapter.Store.openFromEnv(self.alloc) catch |err| {
+        self.v2_store = session_adapter.Store.openFromEnv(self.alloc, image_snapshots.host) catch |err| {
             if (err == error.OutOfMemory or self.requested_resume != null) return err;
             debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={s}", .{@errorName(err)});
             try self.writeStderr("fx ask: warning: session persistence unavailable; error=");
@@ -2729,6 +2730,7 @@ fn askSocketCore(ctx: *AskContext) libfx.socket.Core {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -9777,7 +9779,7 @@ test "saved API key 401 leaves no saved session" {
     try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("tool_calls").?.array.items.len);
     try std.testing.expect(parsed.value.object.get("auth_failure") != null);
 
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     try std.testing.expectError(
         error.NoSavedSessions,
@@ -11167,7 +11169,7 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
         defer ctx.deinit();
 
-        var store = try session_adapter.Store.open(alloc, home);
+        var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
         defer store.deinit(alloc);
         var permission_state = try ctx.session.snapshotPermissionState(alloc);
         defer permission_state.deinit(alloc);
@@ -11193,7 +11195,7 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
     }
 
-    var reopened_store = try session_adapter.Store.open(alloc, home);
+    var reopened_store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer reopened_store.deinit(alloc);
     const reopened = try session_adapter.Session.resumeSession(alloc, &reopened_store, .{ .id = session_id }, workspace, .ask);
     defer reopened.close();
@@ -11233,6 +11235,7 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -11263,6 +11266,9 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
 /// parts, differs from the hand-built one.
 fn expectAskSocketIsBuilders(ctx: *AskContext) !void {
     try libfx.socket.expectSameSocket(handBuiltAskSocket(ctx), agentRuntimeDeps(ctx));
+    // fx's own binary hands the engine every snapshot function (R-L18g-6).
+    try std.testing.expect(agentRuntimeDeps(ctx).snapshots.filled());
+    try std.testing.expect(ctx.worker.snapshots.filled());
     try libfx.socket.expectSameSocket(
         handBuiltAskSocket(ctx),
         libfx.socket.build(askSocketCore(ctx), askSocketConfig(ctx), askSocketOptions(ctx)),
@@ -11297,7 +11303,7 @@ test "fx ask's socket is the shared builder's, field for field, for text and JSO
     const without_session = agentRuntimeDeps(&ctx);
 
     // `ctx.deinit` frees the store, after the session closes below.
-    ctx.v2_store = try session_adapter.Store.open(alloc, home);
+    ctx.v2_store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     var permission_state = try ctx.session.snapshotPermissionState(alloc);
     defer permission_state.deinit(alloc);
     const v2 = try session_adapter.Session.create(alloc, &ctx.v2_store.?, workspace, .ask, .{

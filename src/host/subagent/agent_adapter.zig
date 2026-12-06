@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const agent_runtime = @import("../../libfx/agent/agent.zig").agent_runtime;
@@ -554,6 +555,7 @@ fn childSocketCore(context: *Context) libfx.socket.Core {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profiles.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -802,6 +804,7 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profiles.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -827,6 +830,8 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
 /// differs from the hand-built one.
 fn expectChildSocketIsBuilders(context: *Context) !void {
     try libfx.socket.expectSameSocket(handBuiltChildSocket(context), runtimeDeps(context));
+    // fx's own binary hands the engine every snapshot function (R-L18g-6).
+    try std.testing.expect(runtimeDeps(context).snapshots.filled());
     try libfx.socket.expectSameSocket(
         handBuiltChildSocket(context),
         libfx.socket.build(childSocketCore(context), childSocketConfig(context), childSocketOptions(context)),

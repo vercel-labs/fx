@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../../../builtins/image_snapshots.zig");
 const testing_allocator = @import("shared").testing_allocator;
 const types = @import("shared").types;
 const debug_trace = @import("shared").debug_trace;
@@ -2766,7 +2767,7 @@ test "common Stop interruption keeps only completed calls from a partially attem
 
     // The interrupted turn is saved and read back the way a resume reads it.
     const session_adapter = @import("../../../session/session.zig").session_adapter;
-    var store = try session_adapter.Store.open(alloc, result_dir);
+    var store = try session_adapter.Store.open(alloc, result_dir, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "test-model".*;
     const saved = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{
@@ -2916,7 +2917,7 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
 
     // Saved as a host saves it: the turn is open, the compaction's line
     // names the cut, and the finished turn commits.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "test-model".*;
     const saved = try session_adapter.Session.create(alloc, &store, fixture.workspace_root, .ask, .{

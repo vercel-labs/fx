@@ -886,9 +886,7 @@ fn mediaTypeExtension(media_type: []const u8) ?[]const u8 {
     return null;
 }
 
-pub const AttachmentProjection = struct {
-    messages: []const types.ChatMessage,
-};
+pub const AttachmentProjection = attachment_rules.AttachmentProjection;
 
 /// Leaves unsafe attachments out of the request and gives the model the
 /// path of each one's saved copy (`savedImagePath`) when it has one.

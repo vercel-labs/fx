@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const testing_allocator = @import("shared").testing_allocator;
@@ -6321,7 +6322,7 @@ test "app_input_runtime Tab toggles session picker scope before autocomplete" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.workspace_root = workspace;
-    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home));
+    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home, image_snapshots.host));
     app.agent().session_persistence.session_picker.active = true;
     app.agent().session_persistence.session_picker.scope = .current_workspace;
     try app.input_runtime.textReplacementState().replace(alloc, "/sk");

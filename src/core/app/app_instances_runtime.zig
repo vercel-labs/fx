@@ -5,6 +5,7 @@
 //! or another subagent starts them.
 
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -274,6 +275,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
             app_session_runtime.Persistence.initInto(&agent.session_persistence);
+            agent.session_persistence.snapshots = image_snapshots.host;
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;
             if (name) |value| try app.applyInstanceProfile(agent, value);

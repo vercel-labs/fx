@@ -8,7 +8,9 @@ const testing_event = @import("shared").testing_event;
 const debug_trace = @import("shared").debug_trace;
 const diff_mod = @import("shared").diff;
 const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contract;
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const SnapshotHost = @import("../images/images.zig").SnapshotHost;
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../builtins/image_snapshots.zig").host else {};
 const attachment_rules = @import("../images/images.zig").attachment_rules;
 const context_contract = @import("../workspace/workspace.zig").context_contract;
 const auto_classifier_context = @import("runtime/auto_classifier_context.zig");
@@ -243,9 +245,11 @@ pub const ActivePromptSnapshotOwnership = struct {
         discarded,
     } = .active,
     shared_ownership: ?types.SnapshotFileOwnership = null,
+    /// Deletes the snapshot files no one holds any longer.
+    snapshots: SnapshotHost,
 
-    pub fn init(images: []const types.ImageAttachment) ActivePromptSnapshotOwnership {
-        return .{ .images = images };
+    pub fn init(images: []const types.ImageAttachment, snapshots: SnapshotHost) ActivePromptSnapshotOwnership {
+        return .{ .images = images, .snapshots = snapshots };
     }
 
     fn ensureSharedOwnership(
@@ -255,7 +259,7 @@ pub const ActivePromptSnapshotOwnership = struct {
         if (self.images.len == 0) return null;
         if (self.state == .preserved or self.state == .discarded) return null;
         if (self.shared_ownership) |ownership| return ownership;
-        const ownership = (try SnapshotFileOwnershipState.create(alloc, self.images)).handle();
+        const ownership = (try SnapshotFileOwnershipState.create(alloc, self.images, self.snapshots)).handle();
         self.shared_ownership = ownership;
         return ownership;
     }
@@ -296,7 +300,7 @@ pub const ActivePromptSnapshotOwnership = struct {
             if (self.shared_ownership) |ownership| {
                 ownership.release();
             } else {
-                image_attachments.deleteUnreferencedImageSnapshots(self.images, &.{});
+                self.snapshots.deleteUnreferenced(self.images, &.{});
             }
             self.state = .discarded;
         }
@@ -306,12 +310,14 @@ pub const ActivePromptSnapshotOwnership = struct {
 const SnapshotFileOwnershipState = struct {
     alloc: std.mem.Allocator,
     images: []types.ImageAttachment,
+    snapshots: SnapshotHost,
     references: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
     transferred: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn create(
         alloc: std.mem.Allocator,
         images: []const types.ImageAttachment,
+        snapshots: SnapshotHost,
     ) !*SnapshotFileOwnershipState {
         const owned_images = try types.dupeImageAttachmentSlice(alloc, images);
         errdefer types.freeImageAttachmentSlice(alloc, owned_images);
@@ -319,6 +325,7 @@ const SnapshotFileOwnershipState = struct {
         state.* = .{
             .alloc = alloc,
             .images = owned_images,
+            .snapshots = snapshots,
         };
         return state;
     }
@@ -341,7 +348,7 @@ const SnapshotFileOwnershipState = struct {
         const self: *SnapshotFileOwnershipState = @ptrCast(@alignCast(raw));
         if (self.references.fetchSub(1, .seq_cst) != 1) return;
         if (!self.transferred.load(.seq_cst)) {
-            image_attachments.deleteUnreferencedImageSnapshots(self.images, &.{});
+            self.snapshots.deleteUnreferenced(self.images, &.{});
         }
         const alloc = self.alloc;
         types.freeImageAttachmentSlice(alloc, self.images);
@@ -637,6 +644,9 @@ pub const ContinueSelection = struct {
 
 pub const WorkerRuntime = struct {
     worker_mutex: std.Io.Mutex = .init,
+    /// Deletes the snapshot files of the prompts the worker drops. Each host
+    /// that runs a worker sets it.
+    snapshots: SnapshotHost = .{},
     worker_cond: std.Io.Condition = .init,
     /// Agent name for `host` trace lines. Only the app's main agent sets
     /// it; other workers log nothing.
@@ -922,7 +932,7 @@ pub const WorkerRuntime = struct {
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = .pending;
 
-        for (self.queued_prompts.items) |prompt| discardQueuedPrompt(alloc, prompt, &.{});
+        for (self.queued_prompts.items) |prompt| discardQueuedPrompt(alloc, prompt, &.{}, self.snapshots);
         self.queued_prompts.deinit(alloc);
         for (self.held_back_feedback.items) |prompt| freeQueuedPrompt(alloc, prompt);
         self.held_back_feedback.deinit(alloc);
@@ -1542,7 +1552,7 @@ pub const WorkerRuntime = struct {
             }
             const prompt = self.queued_prompts.orderedRemove(index);
             debug_trace.eventf("worker", "queued_prompt_discarded", .{ .turn_id = prompt.turn_id }, "worker={x} mail={s} remaining={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
-            discardQueuedPrompt(alloc, prompt, &.{});
+            discardQueuedPrompt(alloc, prompt, &.{}, self.snapshots);
             dropped += 1;
         }
         if (dropped > 0 and self.queued_prompts.items.len == 0) {
@@ -2671,7 +2681,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.unlock(io_mod.getIo());
 
         const prompt = removed orelse return false;
-        discardQueuedPrompt(alloc, prompt, retained_images);
+        discardQueuedPrompt(alloc, prompt, retained_images, self.snapshots);
         debug_trace.eventf(
             "worker",
             "queued_prompt_removed",
@@ -3369,7 +3379,7 @@ pub const WorkerRuntime = struct {
             debug_trace.eventf("worker", "queued_prompts_cleared", .{}, "dropped={d}", .{dropped});
         }
         for (self.queued_prompts.items) |prompt| {
-            discardQueuedPrompt(alloc, prompt, retained_images);
+            discardQueuedPrompt(alloc, prompt, retained_images, self.snapshots);
         }
         self.queued_prompts.clearRetainingCapacity();
         types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -4509,12 +4519,13 @@ fn discardQueuedPrompt(
     alloc: std.mem.Allocator,
     prompt: QueuedPrompt,
     retained_images: []const types.ImageAttachment,
+    snapshots: SnapshotHost,
 ) void {
     if (prompt.stale_shell_handles) {
         debug_trace.logf("worker", "stale shell handles note dropped with queued prompt turn_id={d}", .{prompt.turn_id});
     }
     if (prompt.recovery_checkpoint == null) {
-        image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
+        snapshots.deleteUnreferenced(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
 }
@@ -4547,7 +4558,7 @@ test "active prompt snapshot ownership discards every pre-transfer boundary" {
             .snapshot_path = path,
             .snapshot_sha256 = @constCast("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         }};
-        var ownership = ActivePromptSnapshotOwnership.init(&images);
+        var ownership = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
         ownership.deinit();
         ownership.deinit();
         try std.testing.expectError(
@@ -4590,7 +4601,7 @@ test "session transfer preserves active and finished prompt snapshots" {
         var runtime = WorkerRuntime{};
         defer runtime.deinit(alloc);
         runtime.active_turn_id = 41;
-        var active = ActivePromptSnapshotOwnership.init(&images);
+        var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
         if (phase != .take_before_begin) runtime.beginActivePromptSnapshots(&active);
         if (phase == .finished) {
             const ownership = (try runtime.handoffActivePromptSnapshots(alloc)) orelse
@@ -4837,7 +4848,7 @@ test "session transfer discards mismatched active prompt snapshots" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     runtime.active_turn_id = 42;
-    var active = ActivePromptSnapshotOwnership.init(&active_images);
+    var active = ActivePromptSnapshotOwnership.init(&active_images, test_snapshots);
     runtime.beginActivePromptSnapshots(&active);
 
     runtime.clearQueuedPromptsForSessionTransition(alloc, 42, &unrelated_images);
@@ -4882,7 +4893,7 @@ test "accepted active prompt ownership does not delete history files" {
             .snapshot_sha256 = @constCast("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
         },
     };
-    var ownership = ActivePromptSnapshotOwnership.init(&images);
+    var ownership = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     const accepted = (try ownership.handoff(std.testing.allocator)) orelse
         return error.TestExpectedEqual;
     accepted.transfer();
@@ -4921,7 +4932,7 @@ test "propagated queued snapshots survive finish failure until the last borrower
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "first queued", "model"));
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "second queued", "model"));
 
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     runtime.beginActivePromptSnapshots(&active);
     try runtime.propagateHistoryTurn(alloc, turn, 8);
     const failed_finish_ownership =
@@ -4978,7 +4989,7 @@ test "accepted history prevents propagated queue cleanup from deleting snapshots
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "model"));
 
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     runtime.beginActivePromptSnapshots(&active);
     try runtime.propagateHistoryTurn(alloc, turn, 8);
     const accepted =
@@ -5023,7 +5034,7 @@ test "compaction preserves active snapshots only after persistence succeeds" {
             var runtime: WorkerRuntime = .{};
             defer runtime.deinit(alloc);
             if (queued) try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "model"));
-            var ownership = ActivePromptSnapshotOwnership.init(&images);
+            var ownership = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
             runtime.beginActivePromptSnapshots(&ownership);
             var active = true;
             defer if (active) runtime.endActivePromptSnapshots(&ownership);
@@ -5085,7 +5096,7 @@ test "failed queued prompt dequeue retains borrowed snapshot ownership" {
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "model"));
 
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     runtime.beginActivePromptSnapshots(&active);
     try runtime.propagateHistoryTurn(alloc, turn, 8);
     const failed_finish_ownership =
@@ -5152,7 +5163,7 @@ fn checkHistoryPropagationAllocation(
     try runtime.enqueuePrompt(alloc, second);
     owns_second = false;
 
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     runtime.beginActivePromptSnapshots(&active);
     defer runtime.endActivePromptSnapshots(&active);
 
@@ -5497,7 +5508,7 @@ test "finish ownership handoff deletes snapshots after its last unaccepted relea
         .snapshot_path = path,
         .snapshot_sha256 = @constCast("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     }};
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     const ownership = (try active.handoff(alloc)) orelse return error.TestExpectedEqual;
     active.deinit();
 
@@ -5539,7 +5550,7 @@ test "accepted finish ownership survives queue and pacing release" {
         .snapshot_path = path,
         .snapshot_sha256 = @constCast("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     }};
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     const ownership = (try active.handoff(alloc)) orelse return error.TestExpectedEqual;
     active.deinit();
 
@@ -5578,7 +5589,7 @@ fn checkFinishOwnershipHandoffAllocation(
         .snapshot_path = @constCast(snapshot_path),
         .snapshot_sha256 = @constCast("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     }};
-    var active = ActivePromptSnapshotOwnership.init(&images);
+    var active = ActivePromptSnapshotOwnership.init(&images, test_snapshots);
     const ownership = active.handoff(alloc) catch |err| {
         active.deinit();
         try std.testing.expectError(
@@ -11943,7 +11954,7 @@ test "a committed turn's snapshot files stay with the mail queued behind it" {
         .path = @constCast("/tmp/finished.png"),
         .media_type = @constCast("image/png"),
     }};
-    const state = try SnapshotFileOwnershipState.create(alloc, &images);
+    const state = try SnapshotFileOwnershipState.create(alloc, &images, test_snapshots);
     const ownership = state.handle();
     // The loop has handed the files to history, so none is deleted.
     ownership.transfer();

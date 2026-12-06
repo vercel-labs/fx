@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const build_options = @import("build_options");
 const profile_paths = @import("shared").profile_paths;
 const profiles = @import("../../host/profiles/profile_loader.zig");
@@ -513,7 +514,7 @@ pub const StateOptions = struct {
 /// `collect` leaves these checks out, so `fx doctor` can run them while it
 /// waits on the network checks.
 pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, options: StateOptions) !void {
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         const status: CheckStatus = if (err == error.HomeNotSet) .warn else .fail;
         try appendStateFailure(checks, alloc, status, err);
         return;

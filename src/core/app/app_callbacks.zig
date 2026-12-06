@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -375,6 +376,7 @@ pub fn Bindings(comptime App: type) type {
                 .resolve_call_targets = permission_targets.resolveCallTargets,
                 .describe_target_failure = tool_admission.describeTargetFailure,
                 .load_profile = profile_loader.loadForSocket,
+                .snapshots = image_snapshots.host,
                 .prepare_file_mutation = tool_admission.prepareFileMutation,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
@@ -3830,7 +3832,7 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const store_ptr = try alloc.create(session_adapter.Store);
-    store_ptr.* = try session_adapter.Store.open(alloc, root);
+    store_ptr.* = try session_adapter.Store.open(alloc, root, image_snapshots.host);
 
     var app = CallbackSessionApp{ .alloc = alloc };
     app.agent().session_persistence.v2_store = store_ptr;
@@ -3921,6 +3923,7 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = B.agentExecuteToolCall,
         .publish_committed_file_handoff = B.agentPublishCommittedFileHandoff,
@@ -4050,6 +4053,8 @@ test "the TUI's socket is the shared builder's, field for field" {
     const B = Bindings(FakeApp);
 
     try libfx.socket.expectSameSocket(handBuiltTuiSocket(FakeApp, &app, agent, .{}), B.agentRuntimeDeps(&app, agent));
+    // fx's own binary hands the engine every snapshot function (R-L18g-6).
+    try std.testing.expect(B.agentRuntimeDeps(&app, agent).snapshots.filled());
     try libfx.socket.expectSameSocket(
         handBuiltTuiSocket(FakeApp, &app, agent, .{}),
         libfx.socket.build(B.socketCore(agent), B.socketConfig(&app, agent, .{}), B.socketOptions(agent, .{})),
@@ -4084,7 +4089,7 @@ test "the TUI's socket with and without a v2 session is the shared builder's" {
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const store_ptr = try alloc.create(session_adapter.Store);
-    store_ptr.* = try session_adapter.Store.open(alloc, root);
+    store_ptr.* = try session_adapter.Store.open(alloc, root, image_snapshots.host);
 
     var app = CallbackSessionApp{ .alloc = alloc };
     app.agent().session_persistence.v2_store = store_ptr;
@@ -4257,7 +4262,7 @@ const CommitSplitTestApp = struct {
     fn initWithV2Session(alloc: Allocator, root: []const u8) !CommitSplitTestApp {
         const store_ptr = try alloc.create(session_adapter.Store);
         errdefer alloc.destroy(store_ptr);
-        store_ptr.* = try session_adapter.Store.open(alloc, root);
+        store_ptr.* = try session_adapter.Store.open(alloc, root, image_snapshots.host);
 
         var app = CommitSplitTestApp{ .alloc = alloc, .workspace_root = root };
         app.agent().session_persistence.v2_store = store_ptr;

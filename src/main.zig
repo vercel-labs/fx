@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("builtins/image_snapshots.zig");
 const agents = @import("core/agents/agents.zig");
 const agent_prompts = @import("core/app/agent_prompts.zig");
 const builtin = @import("builtin");
@@ -816,6 +817,8 @@ const App = struct {
             usage_host.host(io_mod.homeDir() orelse ""),
         );
         app_session_runtime.Persistence.initInto(&app.main_agent.session_persistence);
+        app.main_agent.session_persistence.snapshots = image_snapshots.host;
+        app.main_agent.worker.snapshots = image_snapshots.host;
         InputRuntime.initInto(&app.input_runtime);
         SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
         app.main_agent.worker.trace_agent = "main";
@@ -5094,7 +5097,7 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     const ws = try std.testing.allocator.dupe(u8, home);
     defer std.testing.allocator.free(ws);
 
-    var store = try test_session_adapter.Store.open(std.testing.allocator, home);
+    var store = try test_session_adapter.Store.open(std.testing.allocator, home, image_snapshots.host);
     defer store.deinit(std.testing.allocator);
     var model = "test-model".*;
     const sess = try test_session_adapter.Session.create(std.testing.allocator, &store, ws, .app, .{
@@ -5112,6 +5115,7 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     try app.main_agent.session_persistence.pending_input_restore.queue(
         sess.id(),
         sess.pendingInputsReader(),
+        image_snapshots.host,
     );
     try app.main_agent.session_persistence.pending_input_restore.startQueued();
     @import("core/app/restore_test_controls.zig").awaitRunning(&app.main_agent.session_persistence.pending_input_restore);

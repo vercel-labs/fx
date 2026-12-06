@@ -4,8 +4,8 @@ const builtin = @import("builtin");
 const agent_stream_provider = @import("../stream_provider.zig");
 const context_limits = @import("../../model/model.zig").context_limits;
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../../core/images/image_attachments.zig");
 const attachment_rules = @import("../../images/images.zig").attachment_rules;
+const SnapshotHost = @import("../../images/images.zig").SnapshotHost;
 const types = @import("shared").types;
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
@@ -37,6 +37,8 @@ pub const Config = struct {
     session_id: ?[]const u8 = null,
     retry_count: usize,
     cancel_flag: ?*std.atomic.Value(bool),
+    /// Reads the images' snapshots.
+    snapshots: SnapshotHost,
     trace_ctx: debug_trace.TraceContext,
     output_limit: context_limits.Resolved,
     /// The model that reads the images.
@@ -104,10 +106,10 @@ pub fn executeRequest(
         try images.ensureTotalCapacity(alloc, ids.len);
         try verified_images.ensureTotalCapacity(alloc, ids.len);
         for (ids, pointers) |image_id, image| {
-            const verified = image_attachments.loadVerifiedSnapshot(
+            const verified = config.snapshots.loadVerified(
                 alloc,
                 image.*,
-                .{ .cancel_flag = cancel_flag },
+                cancel_flag,
             ) catch |err| switch (err) {
                 error.Cancelled => return error.Cancelled,
                 error.OutOfMemory => return error.OutOfMemory,

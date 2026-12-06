@@ -24,6 +24,7 @@ test {
     _ = @import("builtins/hooks.zig");
     _ = @import("builtins/hooks/herdr.zig");
     _ = @import("builtins/hooks/notifications.zig");
+    _ = @import("builtins/image_snapshots.zig");
     _ = @import("builtins/mcp.zig");
     _ = @import("builtins/modes.zig");
     _ = @import("builtins/providers.zig");
@@ -194,6 +195,7 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("libfx/images/image_data.zig");
+    _ = @import("libfx/images/snapshot_host.zig");
     _ = @import("libfx/model/image_route.zig");
     _ = @import("core/indexer/bounded_read.zig");
     _ = @import("core/indexer/git_config.zig");

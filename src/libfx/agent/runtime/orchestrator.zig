@@ -73,7 +73,9 @@ const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 const runtime_vision_contracts = @import("vision_contracts.zig");
-const image_attachments = @import("../../../core/images/image_attachments.zig");
+const SnapshotHost = @import("../../images/images.zig").SnapshotHost;
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../../builtins/image_snapshots.zig").host else {};
 const attachment_rules = @import("../../images/images.zig").attachment_rules;
 const image_route = @import("../../model/model.zig").image_route;
 const image_data = @import("../../images/images.zig").image_data;
@@ -6308,6 +6310,7 @@ fn loweredRequestByteLimit(rejected_bytes: usize) usize {
 fn fitRequestImages(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
+    snapshots: SnapshotHost,
     request: *agent_stream_provider.RequestData,
     first_body: []const u8,
     limits: request_image_budget.Limits,
@@ -6316,7 +6319,7 @@ fn fitRequestImages(
 ) ![]const u8 {
     var body = first_body;
     while (true) {
-        const projection = try request_image_budget.withholdOldestImages(arena, request.messages, body.len, limits, tool_text_limit);
+        const projection = try request_image_budget.withholdOldestImages(arena, request.messages, snapshots, body.len, limits, tool_text_limit);
         if (projection.withheld == 0) return body;
         var smaller = request.*;
         smaller.messages = projection.messages;
@@ -6341,6 +6344,7 @@ fn fitRequestImages(
 fn holdImagesToBlocks(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
+    snapshots: SnapshotHost,
     request: *agent_stream_provider.RequestData,
     body: []const u8,
     sizes: []const usize,
@@ -6348,7 +6352,7 @@ fn holdImagesToBlocks(
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) ![]const u8 {
-    const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
+    const kept = (try request_image_budget.imageSizes(arena, request.messages, snapshots)).len;
     const cut = sizes.len -| kept;
     const rounded_cut = request_image_budget.blockCut(sizes, cut, limits);
     if (rounded_cut <= cut) return body;
@@ -6425,12 +6429,12 @@ test "a session past its size limit leaves images out a block at a time" {
             .tool_choice = .auto,
             .provider_options = .{},
         };
-        const sizes = try request_image_budget.imageSizes(arena, request.messages);
+        const sizes = try request_image_budget.imageSizes(arena, request.messages, test_snapshots);
         const first = (try provider.buildRequest(arena, request)).?;
-        const fitted = try fitRequestImages(arena, provider, &request, first, limits, 4096, .{});
-        const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
-        const body = try holdImagesToBlocks(arena, provider, &request, fitted, sizes, limits, 4096, .{});
-        const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
+        const fitted = try fitRequestImages(arena, provider, test_snapshots, &request, first, limits, 4096, .{});
+        const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages, test_snapshots)).len;
+        const body = try holdImagesToBlocks(arena, provider, test_snapshots, &request, fitted, sizes, limits, 4096, .{});
+        const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages, test_snapshots)).len;
 
         try std.testing.expect(body.len <= limits.max_request_bytes);
         try std.testing.expect(cut >= minimal and cut >= previous_cut);
@@ -7821,10 +7825,10 @@ fn processQueuedPromptInner(
 
     if (job.recovery_checkpoint) |checkpoint| {
         for (checkpoint.user.images) |attachment| {
-            var verified = image_attachments.loadVerifiedSnapshot(
+            var verified = deps.snapshots.loadVerified(
                 std.heap.c_allocator,
                 attachment,
-                .{ .cancel_flag = config.cancel_flag },
+                config.cancel_flag,
             ) catch |err| {
                 debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
                 return if (err == error.FileNotFound) error.MissingImageSnapshot else err;
@@ -10146,7 +10150,7 @@ fn processQueuedPromptLoop(
                 const loaded_messages = try runtime_execution_memory.materializeToolImages(overlay_arena, config, result_request_messages);
                 const max_dimension = image_data.requestMaxDimension(image_data.countRequestImages(loaded_messages));
                 const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(overlay_arena, loaded_messages, max_dimension, config.max_tool_result_bytes);
-                const projection = try image_attachments.withholdOversizedAttachments(
+                const projection = try deps.snapshots.withholdOversized(
                     overlay_arena,
                     arena,
                     &attachment_dimensions,
@@ -10273,10 +10277,11 @@ fn processQueuedPromptLoop(
             // Images that pass every limit by their own size leave before the
             // build; `fitRequestImages` fits the rest to this model's limit,
             // and `holdImagesToBlocks` rounds what it left out to a block.
-            const request_image_sizes = try request_image_budget.imageSizes(overlay_arena, request_data.messages);
+            const request_image_sizes = try request_image_budget.imageSizes(overlay_arena, request_data.messages, deps.snapshots);
             const past_limit = try request_image_budget.withholdImagesPastLimit(
                 overlay_arena,
                 request_data.messages,
+                deps.snapshots,
                 request_image_budget.largestRequestBytes(agent.requestByteLimit(gateway_model)),
                 config.max_tool_result_bytes,
             );
@@ -10298,6 +10303,7 @@ fn processQueuedPromptLoop(
                 const fitted_body = try fitRequestImages(
                     overlay_arena,
                     deps.agent_stream_provider,
+                    deps.snapshots,
                     &request_data,
                     built_request_body,
                     image_limits,
@@ -10307,6 +10313,7 @@ fn processQueuedPromptLoop(
                 const request_body = try holdImagesToBlocks(
                     overlay_arena,
                     deps.agent_stream_provider,
+                    deps.snapshots,
                     &request_data,
                     fitted_body,
                     request_image_sizes,

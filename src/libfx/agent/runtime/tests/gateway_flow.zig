@@ -17,7 +17,7 @@ const session_store = @import("../../../session/session.zig").session_store;
 const model_capabilities = @import("../../../model/model.zig").model_capabilities;
 const model_provider = @import("../../../model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../../../core/images/image_attachments.zig");
+const image_snapshots = @import("../../../../builtins/image_snapshots.zig");
 const io_mod = @import("shared").io;
 const runtime_config = @import("../config.zig");
 const runtime_deps = @import("../deps.zig");
@@ -570,7 +570,7 @@ fn testCapturedImage(
     errdefer types.freeImageAttachment(alloc, image);
     const snapshot_dir = try testSnapshotDir(alloc, tmp);
     defer alloc.free(snapshot_dir);
-    try image_attachments.captureImageSnapshot(alloc, &image, snapshot_dir);
+    try image_snapshots.host.capture(alloc, &image, snapshot_dir);
     return image;
 }
 
@@ -697,6 +697,7 @@ fn runScriptedVision(
         .gateway_team = null,
         .retry_count = 1,
         .cancel_flag = null,
+        .snapshots = image_snapshots.host,
         .trace_ctx = .{},
         .output_limit = .{
             .value = .{ .bytes = output_limit_bytes },

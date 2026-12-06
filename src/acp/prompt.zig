@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../builtins/image_snapshots.zig");
 const observation = @import("../libfx/agent/agent.zig").runtime_observation;
 const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
@@ -1469,7 +1470,7 @@ pub fn handlePromptWithInputId(
             defer if (temporary_snapshot_dir) |path| alloc.free(path);
             // Captured into a temporary folder; the turn keeps the bytes
             // (D44).
-            const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir);
+            const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir, image_snapshots.host);
             defer alloc.free(snapshot_dir);
             prompt_input.captureImages(alloc, snapshot_dir) catch |err| {
                 withdrawUnusedV2Input(session, unused_v2_input_id);
@@ -2941,6 +2942,7 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -7318,7 +7320,7 @@ test "a turn keeps the custom providers it started with while session/set_config
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"provider":"local","models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     fixture.host.cfg.provider_set.configured_fn = TurnReader.readDefinition;
     var state: server.ServerState = undefined;
     try fixture.connect(alloc, &state);
@@ -7466,7 +7468,7 @@ test "another client's session/new waits for the catalog's first load under the 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var first: server.ServerState = undefined;
     try fixture.connect(alloc, &first);
     defer first.deinit();
@@ -8406,6 +8408,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
@@ -8463,6 +8466,8 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
 /// from the hand-built one.
 fn expectAcpSocketIsBuilders(ctx: *AcpContext) !void {
     try libfx.socket.expectSameSocket(handBuiltAcpSocket(ctx), agentRuntimeDeps(ctx));
+    // fx's own binary hands the engine every snapshot function (R-L18g-6).
+    try std.testing.expect(agentRuntimeDeps(ctx).snapshots.filled());
     try libfx.socket.expectSameSocket(
         handBuiltAcpSocket(ctx),
         libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx)),
@@ -8477,7 +8482,7 @@ test "ACP's socket is the shared builder's, field for field, with no saved sessi
     defer alloc.free(home);
 
     // Declared before the state, so the state closes its session before the store ends.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var test_host = server.testHost(alloc);
     defer test_host.deinit();
@@ -10200,7 +10205,7 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     defer alloc.free(home);
 
     // Declared before the state, so the state closes its session before the store ends.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var test_host = server.testHost(alloc);
     defer test_host.deinit();

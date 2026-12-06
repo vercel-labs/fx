@@ -73,6 +73,12 @@ pub const inline_image_path_prefix = "inline://image-";
 /// passed alongside the cache.
 pub const AttachmentDimensionCache = std.StringHashMapUnmanaged(?image_data.Dimensions);
 
+/// A request's messages after the host left out the images it could not
+/// send (`SnapshotHost.withholdOversized`).
+pub const AttachmentProjection = struct {
+    messages: []const types.ChatMessage,
+};
+
 /// Leaves the images the session dropped out of a request, each with a note
 /// in its place, so no later projection or provider sees an image without
 /// bytes. Returns `messages` itself when none were dropped, otherwise a copy

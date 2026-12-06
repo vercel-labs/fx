@@ -17,6 +17,7 @@ const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const io_mod = @import("shared").io;
 const tool_contracts = @import("../../libfx/agent/agent.zig").runtime_tool_contracts;
 const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
@@ -2277,6 +2278,7 @@ fn executeVisionRequest(
         .session_id = state.runtime.lifecycle_scope.session_id,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
+        .snapshots = image_snapshots.host,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
         // A Token Pass session of a team with Token Pass reads images with a

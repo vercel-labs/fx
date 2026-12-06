@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../builtins/image_snapshots.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const testing_allocator = @import("shared").testing_allocator;
@@ -552,7 +553,7 @@ pub const ActiveSessionState = struct {
     workspace: *Workspace = undefined,
     own_workspace: Workspace = .{},
     /// The session's subagent mail: reports and messages its turns run next.
-    worker: worker_runtime.WorkerRuntime = .{},
+    worker: worker_runtime.WorkerRuntime = .{ .snapshots = image_snapshots.host },
     /// What each report queued in `worker` answers, oldest first, so the
     /// prompt can show it on the subagent call that sent the work (decision
     /// 26). Guarded by `report_mutex`, which also covers posting the report,
@@ -10100,7 +10101,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     const v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
         .preferences = .{ .model = @constCast("old-model"), .effort = .auto, .fast_mode = false },
@@ -13958,7 +13959,7 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_path);
 
-    var store = try session_adapter.Store.open(alloc, home_path);
+    var store = try session_adapter.Store.open(alloc, home_path, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "m".*;
     const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
@@ -14250,7 +14251,7 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_path);
 
-    var store = try session_adapter.Store.open(alloc, home_path);
+    var store = try session_adapter.Store.open(alloc, home_path, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "m".*;
     const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
@@ -14307,7 +14308,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_path);
 
-    var store = try session_adapter.Store.open(alloc, home_path);
+    var store = try session_adapter.Store.open(alloc, home_path, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "m".*;
     const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
@@ -14385,7 +14386,7 @@ test "a session opens with its store's home as its capture home while workspace 
     defer alloc.free(home);
     var test_host = testHost(alloc);
     defer test_host.deinit();
-    test_host.store = try session_adapter.Store.open(alloc, home);
+    test_host.store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     for ([_]bool{ true, false }) |captures| {
         var state = ServerState{
             .alloc = alloc,
@@ -14415,7 +14416,7 @@ const LockTestLog = struct {
         self.tmp = std.testing.tmpDir(.{});
         try self.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
         self.home_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
-        self.store = try session_adapter.Store.open(alloc, self.home_path);
+        self.store = try session_adapter.Store.open(alloc, self.home_path, image_snapshots.host);
         var model = "m".*;
         self.v2 = try session_adapter.Session.create(alloc, &self.store, "/tmp", .acp, .{
             .preferences = .{ .provider = .gateway, .model = &model, .effort = .auto, .fast_mode = false },
