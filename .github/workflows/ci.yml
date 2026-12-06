@@ -197,6 +197,9 @@ jobs:
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
 
+      - name: Check capability resolver boundary
+        run: ./scripts/check-capability-resolver-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 

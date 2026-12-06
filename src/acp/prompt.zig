@@ -296,7 +296,7 @@ fn ultrafastPromptAllowed(
     session: *const server.ActiveSessionState,
 ) bool {
     if (!session.turn_settings.ultrafast_mode) return true;
-    const catalog_ready = state.capability_resolver.catalogEntries() != null;
+    const catalog_ready = state.capability_resolver.answered();
     const bundle = state.cfg.provider_set.select(session.provider);
     const capabilities = state.capability_resolver.available(
         session.model,
