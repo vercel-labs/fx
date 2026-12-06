@@ -24,8 +24,23 @@ from collections.abc import Callable
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports, zig_text
+from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+# Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the review and the gate of #4560).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:

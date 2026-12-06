@@ -10,24 +10,15 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import check_unused_imports
+from scripts.tests.git_env import plain_git
 
 
 def unused(source: str) -> list[str]:
     return [item.name for item in check_unused_imports.unused_in("src/a.zig", source)]
-
-
-@contextmanager
-def plain_git(**variables: str):
-    """The environment with no git variable a developer's shell may set, such
-    as GIT_DIR, git's messages in English, and `variables` on top."""
-    with mock.patch.dict(os.environ, {"LC_ALL": "C", **variables}):
-        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"):
-            os.environ.pop(name, None)
-        yield
 
 
 class CheckUnusedImportsTests(unittest.TestCase):
@@ -152,6 +143,15 @@ class CheckUnusedImportsTests(unittest.TestCase):
         message = str(raised.exception.code)
         self.assertTrue(message.startswith("git ls-files failed with status 128: "), message)
         self.assertIn("not a git repository", message)
+
+    def test_a_git_that_cannot_start_is_named_safely(self) -> None:
+        # The review of #4560: the OSError text was the one message in the
+        # check that did not go through display.
+        failure = OSError(13, "Permission denied\x1b]52;c;aGk=\x07")
+        with mock.patch.object(check_unused_imports.child_process, "run", side_effect=failure):
+            with self.assertRaises(SystemExit) as raised:
+                check_unused_imports.tracked_zig_files(pathlib.Path("."))
+        self.assertEqual("cannot run git ls-files: Permission denied\\x1b]52;c;aGk=\\x07", raised.exception.code)
 
     def test_git_s_message_cannot_drive_the_terminal(self) -> None:
         # The deep review of #4540: git's message, such as a value from its
@@ -351,7 +351,9 @@ class CheckUnusedImportsTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def run_main(self, files: dict[str, bytes], delete: tuple[str, ...] = ()) -> tuple[int, str]:
-        with tempfile.TemporaryDirectory() as tmp:
+        # A GIT_DIR from the developer's shell would point git at another
+        # repository (the review of #4560).
+        with tempfile.TemporaryDirectory() as tmp, plain_git():
             root = pathlib.Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             for path, data in files.items():
@@ -369,6 +371,16 @@ class MainTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
             return code, stderr.getvalue()
+
+    def test_a_git_index_file_from_the_shell_is_never_written(self) -> None:
+        # The gate of #4560: git sets GIT_INDEX_FILE in a hook, and run_main's
+        # `git add` wrote the developer's index through it.
+        with tempfile.TemporaryDirectory() as outside:
+            index = pathlib.Path(outside) / "index"
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(index)}):
+                code, _err = self.run_main({"src/a.zig": b"const x = 1;\n"})
+            self.assertEqual(code, 0)
+            self.assertFalse(index.exists())
 
     def test_a_clean_tree_passes_quietly(self) -> None:
         self.assertEqual(self.run_main({"src/a.zig": b'const io = @import("io.zig");\nconst r = io.read;\n'}), (0, ""))
