@@ -805,10 +805,6 @@ const AskContext = struct {
     context_limits: config_runtime.context_limits.Values = .{},
     /// The built-in tools offered through toolbox, fixed for the run.
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
-    /// The profile's Ultrafast, which a new session saves before the run's
-    /// flags apply. An environment value never rewrites it; a flag is saved
-    /// as the run's choice (`saveRunChoices`).
-    persisted_ultrafast_mode: bool = false,
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
@@ -845,6 +841,9 @@ const AskContext = struct {
     /// run's flags then join it as its choices.
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []const u8 = "",
+    seed_effort: types.ReasoningEffort = .auto,
+    seed_fast_mode: bool = false,
+    seed_ultrafast_mode: bool = false,
     command_timeout_ms: ?usize = null,
     session: SessionRuntime,
     skills_dir: []u8 = &.{},
@@ -1154,9 +1153,9 @@ const AskContext = struct {
         const seed_preferences = session_codec.DurableSessionPreferences{
             .provider = self.seed_provider,
             .model = @constCast(self.seed_model),
-            .effort = self.turn_settings.effort,
-            .fast_mode = self.turn_settings.fast_mode,
-            .ultrafast_mode = self.persisted_ultrafast_mode,
+            .effort = self.seed_effort,
+            .fast_mode = self.seed_fast_mode,
+            .ultrafast_mode = self.seed_ultrafast_mode,
         };
         // Converting a v1 session can be slow; stderr says why (D61).
         store.notice = .{ .context = self, .emit = conversionNotice };
@@ -2112,13 +2111,15 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.provider = startup.provider;
     ctx.seed_provider = startup.seed_provider;
     ctx.seed_model = startup.seed_model;
+    ctx.seed_effort = startup.seed_effort;
+    ctx.seed_fast_mode = startup.seed_fast_mode;
+    ctx.seed_ultrafast_mode = startup.seed_ultrafast_mode;
     ctx.requested_resume = options.resume_target;
     ctx.agent_step_limit = startup.agent_step_limit;
     ctx.context_limits = startup.context_limits;
     ctx.context_limits.applyCommandLine(cfg.context_limit_overrides);
     ctx.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, cfg.tool_placement_overrides);
     ctx.turn_settings = worker_runtime.AgentTurnSettings.fromStartup(&startup);
-    ctx.persisted_ultrafast_mode = startup.configured_ultrafast_mode;
     ctx.permission_mode = permission_mode;
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
@@ -2162,11 +2163,20 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // Each value goes to `session_codec.runChoices` with its source, and what
     // it returns is saved below as the session's choices.
     var run_values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
-    if (options.provider_override != null) {
-        run_values.provider = .{ .value = ctx.provider, .source = .flag };
-    } else if (config_runtime.providerEnvOverride() != null) {
-        run_values.provider = .{ .value = ctx.provider, .source = .env };
-    }
+    // The run's provider always goes with its source: a model flag is kept
+    // only together with the provider it ran on (`session_codec.runChoices`).
+    run_values.provider = .{
+        .value = ctx.provider,
+        .source = if (options.provider_override != null)
+            .flag
+        else if (config_runtime.providerEnvOverride() != null)
+            .env
+        else if (ctx.requested_resume != null)
+            .session
+        else
+            // The settings files' provider, or fx's default when they name none.
+            .settings,
+    };
     if (startup.model_source == .process_override) {
         run_values.model = .{ .value = ctx.model, .source = .env };
     }
@@ -2202,7 +2212,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.turn_settings.ultrafast_mode = false;
         run_values.ultrafast_mode = .{ .value = false, .source = .flag };
     }
-    const run_choices = session_codec.runChoices(run_values);
     if (options.provider_order_override) |order| {
         ctx.turn_settings.provider_order = order;
     }
@@ -2340,26 +2349,30 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (options.effort_override) |effort| {
         if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
             defer alloc.free(message);
-            if (options.output_mode != .json) {
-                try ctx.writeStderr("fx ask: ");
-                try ctx.writeStderr(message);
-                try ctx.writeStderr("\n");
-            }
+            if (options.output_mode != .json) try writeStderrLine(&ctx, "fx ask: ", message);
             return error.UnavailableReasoningEffort;
         }
     }
-    if (run_choices.any()) if (ctx.v2) |v2| {
-        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer ctx.session_write_mutex.unlock(io_mod.getIo());
-        try saveRunChoices(alloc, v2, run_choices);
-    };
-    if (run_choices.provider_not_kept) |not_kept| if (ctx.v2 != null) {
-        const line = try not_kept.text(alloc);
-        defer alloc.free(line);
-        try ctx.writeStderr("fx ask: note: ");
-        try ctx.writeStderr(line);
-        try ctx.writeStderr("\n");
-    };
+    if (ctx.v2) |v2| {
+        // A model the run's provider does not list is not kept with it.
+        if (flaggedModel(run_values) != null) run_values.model_served = catalogListsModel(&ctx, alloc, ctx.model);
+        const run_choices = session_codec.runChoices(run_values);
+        if (run_choices.any()) {
+            ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer ctx.session_write_mutex.unlock(io_mod.getIo());
+            try saveRunChoices(alloc, v2, run_choices);
+        }
+        if (run_choices.provider_not_kept) |not_kept| {
+            const line = try not_kept.text(alloc);
+            defer alloc.free(line);
+            try writeStderrLine(&ctx, "fx ask: note: ", line);
+        }
+        if (run_choices.model_not_kept) |not_kept| {
+            const line = try not_kept.text(alloc);
+            defer alloc.free(line);
+            try writeStderrLine(&ctx, "fx ask: note: ", line);
+        }
+    }
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     scope.restored_image_catalog = restored_image_catalog;
@@ -3005,6 +3018,40 @@ fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8
         bundle.fallbackModelCapabilities(model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Writes one line for the person on stderr, such as a refused effort or a
+/// choice the session does not keep. Under the terminal presentation it
+/// starts on its own row with autowrap on, so it is neither joined to the
+/// banner nor cut at the screen's edge.
+fn writeStderrLine(ctx: *AskContext, prefix: []const u8, text: []const u8) !void {
+    const presenter = ctx.presenter;
+    if (presenter) |live| try live.beginOutsidePrompt();
+    defer if (presenter) |live| live.endOutsidePrompt();
+    try ctx.writeStderr(prefix);
+    try ctx.writeStderr(text);
+    try ctx.writeStderr("\n");
+}
+
+fn flaggedModel(values: session_codec.RunValues) ?[]const u8 {
+    const model = values.model orelse return null;
+    return if (model.source == .flag) model.value else null;
+}
+
+/// Whether the run's provider's catalog lists `model` by its exact id; null
+/// when the provider has no catalog of its own or it could not be read
+/// (`session_codec.RunValues.model_served`).
+fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?bool {
+    const bundle = ctx.cfg.provider_set.select(ctx.provider);
+    if (!bundle.capabilities.authoritative_model_catalog) return null;
+    // A cancelled or failed load leaves the pair that ran to stand.
+    _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
+    if (ctx.capability_resolver.state == .failed) return null;
+    const entries = ctx.capability_resolver.catalogEntries() orelse return null;
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.id, model)) return true;
+    }
+    return false;
 }
 
 /// Saves what a run's flags chose into its session's preferences, so a later

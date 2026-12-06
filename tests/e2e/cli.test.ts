@@ -38,8 +38,11 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
+  shellQuote,
   startFakeGateway,
   TITLE_GENERATION_MARKER,
+  TmuxSession,
+  tmuxAvailable,
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
@@ -9433,6 +9436,59 @@ describe("cli: ask success", () => {
       }
     },
     90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask in a terminal writes a refused --effort on its own line, whole, not joined to the banner",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-tty-effort-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/three-levels";
+      const gateway = startFakeGateway([], {
+        models: [{
+          id: model,
+          type: "language",
+          owned_by: "openai",
+          tags: ["reasoning", "tool-use"],
+          context_window: 400_000,
+          max_tokens: 64_000,
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        }],
+      });
+      let session: TmuxSession | undefined;
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model, auto_upgrade: false })}\n`);
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ask --auto --effort xhigh first`,
+          cwd: realpathSync(workspace),
+          width: 120,
+          // The pane keeps its rows after fx ends, so they can be read.
+          remainOnExit: true,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-tty-effort-key",
+            VERCEL_OIDC_TOKEN: "",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+        });
+        await session.waitForText("(available: low, medium, high)", 30_000);
+        const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
+        // The refusal starts its own row and fits it whole, so no banner text
+        // runs into it and the screen's edge cuts nothing.
+        expect(lines).toContain(`fx ask: Reasoning effort "xhigh" is not available for model "${model}" (available: low, medium, high)`);
+        expect(gateway.requests).toHaveLength(0);
+      } finally {
+        await session?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   // GPT-6 loses the whole prompt cache when the request's own `reasoning`
