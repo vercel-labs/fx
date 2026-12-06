@@ -206,10 +206,7 @@ pub fn calibrateProviderRequest(
     else
         multiplyDivideCeilSaturating(cost.serialized_bytes, calibration.exact_input_tokens, calibration.request.serialized_bytes);
     var result = cost;
-    result.estimated_input_tokens = if (cost.image_identity != null)
-        @max(cost.text_tokens, calibrated_tokens)
-    else
-        @max(1, calibrated_tokens);
+    result.estimated_input_tokens = @max(1, calibrated_tokens);
     return result;
 }
 
@@ -589,8 +586,22 @@ test "provider request image calibration uses exact usage plus text growth witho
     try std.testing.expectEqual(next, calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 1000 }));
     try std.testing.expectEqual(first, calibrateProviderRequest(first, .{ .request = next, .exact_input_tokens = 1000 }));
     try std.testing.expectEqual(first, calibrateProviderRequest(first, .{ .request = first, .exact_input_tokens = 0 }));
-    try std.testing.expectEqual(@as(usize, 150), calibrateProviderRequest(calibrated, .{ .request = third, .exact_input_tokens = 1 }).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), calibrateProviderRequest(calibrated, .{ .request = third, .exact_input_tokens = 1 }).estimated_input_tokens);
     try std.testing.expectEqual(std.math.maxInt(usize), calibrateProviderRequest(calibrated, .{ .request = first, .exact_input_tokens = std.math.maxInt(usize) }).estimated_input_tokens);
+}
+
+test "provider request image calibration accepts lower provider usage" {
+    const cost = RequestCost{
+        .serialized_bytes = 4_000_000,
+        .text_tokens = 324_132,
+        .image_identity = @as([32]u8, @splat(1)),
+        .estimated_input_tokens = 324_132,
+    };
+    const calibrated = calibrateProviderRequest(cost, .{
+        .request = cost,
+        .exact_input_tokens = 89_453,
+    });
+    try std.testing.expectEqual(@as(usize, 89_453), calibrated.estimated_input_tokens);
 }
 
 test "provider request image accounting borrows large payloads and releases scratch" {
