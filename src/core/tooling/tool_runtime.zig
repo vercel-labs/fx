@@ -312,7 +312,7 @@ pub const Context = struct {
     /// and this fx's own path (`self_exe.programPath`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
-        identity.parent_session_id = session_layout.outerChat();
+        identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
         return identity;
     }
@@ -1426,7 +1426,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed, .busy => .failed,
+        .tool_error, .failed, .busy, .too_large => .failed,
     });
     return outcome;
 }
@@ -1572,6 +1572,7 @@ fn callBridgeToolWithin(
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
+        .too_large => .{ .status = .too_large, .bytes = result.model_output },
     };
 }
 

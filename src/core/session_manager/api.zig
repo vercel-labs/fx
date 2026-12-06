@@ -607,9 +607,9 @@ pub const Session = struct {
         // finds the session a host worked in last even when fx dies before
         // the close and another window worked meanwhile (D104, R3.7). Its end
         // is written at once too, so the list's time and turn count are final
-        // without waiting for a close that a crash or a closed tab never
-        // reaches (D107).
-        if (result.published or result.listing_changed or result.turn_started or result.turn_ended) s.updateIndex();
+        // reaches (D107). A turn whose first message comes after its start
+        // writes it once more then, so `-c` holds the message's time (D110).
+        if (result.published or result.listing_changed or result.turn_started or result.turn_ended or result.first_message) s.updateIndex();
         return result.last_seq;
     }
 
@@ -677,8 +677,8 @@ pub const Session = struct {
     }
 
     /// Writes the session's entry. When the host using the session worked
-    /// in it through this handle, that host gets the session's activity time
-    /// as its open time, so `-c` finds the session the host last worked in,
+    /// in it through this handle, that host gets the session's message time
+    /// (D110) as its open time, so `-c` finds the session the host last worked in,
     /// not one it only opened. An import's own lines are no host's work
     /// (D104). The whole entry comes from one read of the session, so it can
     /// never describe a log at one moment with a time from another (D107).
@@ -2337,6 +2337,55 @@ const api_tests = struct {
         defer listed.deinit();
         try expectListedExactly(listed.items, &.{worked});
         try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
+    }
+
+    test "a first turn with no message keeps the created time in the open session too (D20, D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{.turn_started});
+        var st = try s.state(gpa);
+        defer st.deinit(gpa);
+        try testing.expect(st.created_ms > 0);
+        try testing.expectEqual(st.created_ms, st.updated_ms);
+        var peeked = try m.peek(gpa, s.id());
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(st.updated_ms, peeked.state.updated_ms);
+    }
+
+    test "a turn whose message comes after its start credits -c with the message's time before the turn ends (D104, D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const first = "1786460757753-first1";
+        const second = "1786460757753-secnd1";
+        for ([_][]const u8{ first, second }) |id| {
+            const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2000);
+            try s.publishImport();
+        }
+        // The app works in the second session, then in the first.
+        {
+            const r = try m.openResume(.{ .target = .{ .id = second }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, user_item, piece, .turn_committed });
+        }
+        try nextMillisecond();
+        const r = try m.openResume(.{ .target = .{ .id = first }, .workspace = "/w", .host = .app });
+        defer r.release();
+        // A prompt too large to inline: the turn starts alone, its message
+        // follows in its own batch, and fx may die before the turn ends.
+        _ = try r.append(&.{.turn_started});
+        try nextMillisecond();
+        _ = try r.append(&.{user_item});
+        const last = (try m.lastOpened(gpa, "/w", .app)).?;
+        defer gpa.free(last);
+        try testing.expectEqualStrings(first, last);
     }
 
     test "a steering note is a message, and so is a person's message alone (D110)" {

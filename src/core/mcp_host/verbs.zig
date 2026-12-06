@@ -388,6 +388,7 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  Runs the MCP tool TOOL, such as mcp_linear_list_issues, with the JSON
             \\  object of arguments, or with the object on stdin for -. Prints just
             \\  the tool's data, so a command can save it to a file or filter it.
+            \\  The data comes whole, up to 16 MiB; past that none of it comes.
             \\  When stdout is not a terminal, one line on stderr gives the data's
             \\  size and shape, with the values of short fields that repeat.
             \\  list prints every tool of SERVER and search the tools that best
@@ -403,7 +404,8 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  3 outside a command fx's shell tool runs, after that command or its
             \\  agent ends, after 2 minutes with no prompt to ask in, or against
             \\  another fx version, 4 when too many calls are running, 5 when
-            \\  permission is not granted, and 6 when the tool returns an error.
+            \\  permission is not granted, 6 when the tool returns an error, and 7
+            \\  when the tool ran and returned more than 16 MiB.
             \\
         , .{ p, p, p, p }),
     }
@@ -2233,7 +2235,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 9230961167274059241), h);
+    try testing.expectEqual(@as(u64, 17025308527658835691), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");

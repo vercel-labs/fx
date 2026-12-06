@@ -2506,8 +2506,9 @@ not drop the cached prompt):
     wrote it.
   - **Write:** a turn's start still writes the entry at once, which is what
     credits the host for `-c` (D104); a turn's end now writes it too, so
-    the common case costs no re-read. Nothing else writes between them, so
-    a long turn still writes two entries, not one per line.
+    the common case costs no re-read. Nothing else writes between them but
+    a turn's first message when it comes after the start (D110), so a long
+    turn still writes two or three entries, not one per line.
   - **Read:** `list` and `resolve` stat each live root's log, one stat per
     entry, and re-read the log of the entries whose stamp differs. The
     re-read is the same backward scan a resume does, and the entry is
@@ -2614,12 +2615,19 @@ not drop the cached prompt):
     The manager compares an item's `type` with them and keeps no list of
     its own (D17); with none named, every session lists at its created
     time.
-  - **Write:** a batch moves `updated_ms` only when it holds a message.
+  - **Write:** a batch moves `updated_ms` only when it holds a message. A
+    first turn with no message lists at its created time, in the open
+    session as on a read. A turn's start writes the index (D104); when the
+    turn's first message comes in a later batch, as a prompt too large to
+    inline is written, that batch writes it once more, so the `opened`
+    entry holds the message's time even if fx dies before the turn ends.
   - **Read:** a resume, `peek`, and a rebuild find the newest message in
     the backward scan that finds the newest snapshot, parsing only `item`
     lines; when no message follows the snapshot, the scan goes on past it.
     A damaged item behind the snapshot, which open never reads, is not a
-    message and the scan goes on; one after it is damage, as before.
+    message and the scan goes on; a damaged frame there ends the search,
+    and the session lists at the newest turn line the scan saw. Damage
+    after the snapshot is damage, as before.
   - **Formats:** the log and the snapshot keep their fields. A `put` gains
     `updated_key: "message"`. An entry without it, as an older fx wrote,
     holds the time of its newest activity line, so its stamp proves nothing

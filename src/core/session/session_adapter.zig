@@ -5356,7 +5356,7 @@ pub const Session = struct {
     pub const Info = struct {
         /// The stored title, decoded; owned by the caller.
         title: ?[]u8,
-        /// The time of the newest line; 0 before the first turn.
+        /// The time of the newest message (D110); 0 before the publish.
         updated_ms: i64,
     };
 
@@ -11388,6 +11388,22 @@ test "a cancel that came before its turn registered gets its mark when the turn 
         std.Thread.yield() catch {};
     }
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+}
+
+test "the end of the session that watches a cancel stops the cancel marker it started (RULES R3.9)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    var cancelled = std.atomic.Value(bool).init(false);
+    s.watchCancel(&cancelled);
+    try testing.expect(cancel_marker.runningForTest());
+    // libfx's `destroyCore` ends its engine's sessions this way.
+    s.close();
+    try testing.expect(!cancel_marker.runningForTest());
 }
 
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {
@@ -22061,6 +22077,36 @@ test "forkSession copies finished turns, marks title once, leaves source untouch
     const last = (try t.store.manager.lastOpened(alloc, "/w", .app)).?;
     defer alloc.free(last);
     try testing.expectEqualStrings(source_id, last);
+}
+
+test "holderPid names the process that has a session open, and is null when it cannot say" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const created = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    try created.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, created.id());
+    defer alloc.free(id);
+    created.close();
+
+    // Nobody has it open (`lockStatus` is `.free`).
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
+    // `lockStatus` fails: there is no such session.
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid("no-such-session"));
+
+    const holder = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+    defer holder.close();
+    try testing.expectEqual(@as(?i64, std.c.getpid()), t.store.holderPid(id));
+    // The holder's lock file names no PID (`lockStatus` is `.busy(null)`).
+    const lock_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "lock" });
+    defer alloc.free(lock_path);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = lock_path, .data = "not-a-pid" });
+    try testing.expect(try t.store.manager.isBusy(id));
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
 }
 
 test "forkSession forks a live session with an open turn without taking its lock" {

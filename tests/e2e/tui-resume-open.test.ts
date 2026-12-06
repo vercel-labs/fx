@@ -7,7 +7,6 @@
 // and its writer lock is taken, and its finalize with
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,10 +65,10 @@ async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT):
 /// The terminal turns light, as a real one reports it: tmux answers fx's
 /// background query from the pane's style, after the theme notification.
 function turnTerminalLight(session: TmuxSession): void {
-  execFileSync("tmux", ["set-option", "-p", "-t", session.name, "window-style", "bg=#ffffff"]);
+  session.run(["set-option", "-p", "-t", session.name, "window-style", "bg=#ffffff"]);
   const buffer = `${session.name}-theme-light`;
-  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], { input: Buffer.from("\x1b[?997;2n"), stdio: ["pipe", "pipe", "pipe"] });
-  execFileSync("tmux", ["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
+  session.run(["load-buffer", "-b", buffer, "-"], { input: Buffer.from("\x1b[?997;2n"), stdio: ["pipe", "pipe", "pipe"] });
+  session.run(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
 }
 
 function setup() {

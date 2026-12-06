@@ -10,9 +10,11 @@
 // child is the next start: it loads the session and asks it to continue.
 //
 // On Linux a third child creates an engine with a session, which starts the
-// cancel marker, then closes and destroys it: the marker's task ends with the
-// engine's last session store and closes its wake pipe, so the host's process
-// keeps no pipe of the engine's (`RULES.md` R3.9).
+// cancel marker, then closes and destroys it: the host's process keeps no
+// pipe of the engine's (`RULES.md` R3.9). The marker holds no descriptor, and
+// the end of the engine's last session stops its task (`session_adapter.zig`
+// test "the end of the session that watches a cancel stops the cancel marker
+// it started").
 //
 //   node sdk/tests/test-native-core-cancel-mark.mjs [libfx.node]
 import { strict as assert } from "node:assert";
@@ -209,10 +211,8 @@ async function parent(addonPath) {
       const destroyed = child(["--destroy", addonPath, home, workspace], "the destroyed engine");
       const pipes = await destroyed.line((message) => "left" in message);
       assert.equal((await destroyed.exited).code, 0);
-      // The session started the marker, whose wake pipe is among them.
-      assert.ok(pipes.opened >= 2, `the engine opened ${pipes.opened} pipe descriptors`);
-      assert.deepEqual(pipes.left, [], "the destroyed engine left pipe descriptors open");
-      console.log("native core destroy passed: the cancel marker ends with the engine and keeps no pipe");
+      assert.deepEqual(pipes.left, [], `the destroyed engine left pipe descriptors open, of ${pipes.opened} it opened`);
+      console.log("native core destroy passed: the destroyed engine keeps no pipe");
     } else {
       console.log("native core destroy skipped: it reads /proc/self/fd");
     }
