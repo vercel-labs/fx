@@ -140,6 +140,22 @@ pub fn startsWithAny(packed_bytes: []const u8, target: []const u8) bool {
     return false;
 }
 
+pub fn startsWithAnyIgnoreCase(packed_bytes: []const u8, target: []const u8) bool {
+    var iter: Iter = .{ .bytes = packed_bytes };
+    while (iter.next()) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(target, prefix)) return true;
+    }
+    return false;
+}
+
+pub fn endsWithAnyIgnoreCase(packed_bytes: []const u8, target: []const u8) bool {
+    var iter: Iter = .{ .bytes = packed_bytes };
+    while (iter.next()) |suffix| {
+        if (std.ascii.endsWithIgnoreCase(target, suffix)) return true;
+    }
+    return false;
+}
+
 pub fn lookup(packed_pairs: []const u8, key: []const u8) ?[]const u8 {
     var iter: PairIter = .{ .bytes = packed_pairs };
     while (iter.next()) |pair| {
@@ -173,6 +189,8 @@ test "pack and packPairs round-trip every entry without pointers" {
     try std.testing.expect(!contains(&words, "BETA-2"));
     try std.testing.expect(containsIgnoreCase(&words, "BETA-2"));
     try std.testing.expect(startsWithAny(&words, "alpha-extra"));
+    try std.testing.expect(startsWithAnyIgnoreCase(&words, "ALPHA-extra"));
+    try std.testing.expect(endsWithAnyIgnoreCase(&words, "file-BETA-2"));
 
     const pairs_src = [_][2][]const u8{ .{ "amp", "&" }, .{ "api", "key" } };
     const pairs = packPairs(pairs_src);

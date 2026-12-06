@@ -1107,15 +1107,15 @@ test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
         &.{ .{ .int = 3 }, .{ .int = 0 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 9 }, .{ .int = 2 }, .{ .int = 13 }, .{ .int = 2 }, .{ .int = 14 }, .{ .int = 3 }, .{ .int = 0 }, .{ .int = 3 }, .{ .int = 18 }, .{ .int = 1 }, .{ .int = 0 } },
         &.{ .{ .int = 0 }, .{ .int = 2 }, .{ .int = 8 }, .{ .int = 2 }, .{ .int = 6 }, .{ .int = 2 }, .{ .int = 11 }, .{ .int = 2 }, .{ .int = 16 } },
     };
-    try std.testing.fuzz({}, fuzzArgumentRepair, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "",
-            "40",
-            "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
-            "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
-            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
-        }, tails) ++ @import("fuzz_corpus").mcp_argument_repair.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "40",
+        "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
+        "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzArgumentRepair, &seeds);
+    try std.testing.fuzz({}, fuzzArgumentRepair, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_argument_repair.*) });
 }
 
 test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds" {

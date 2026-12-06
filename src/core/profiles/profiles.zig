@@ -10,6 +10,7 @@
 //! resolve outside its own folder or repository.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -362,7 +363,7 @@ pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8)
     if (own.len == 0) return base;
     return switch (profile.prompt_mode) {
         .replace => own,
-        .append => try arena.print("{s}\n\n{s}", .{ base, own }),
+        .append => try fmt_rt.allocPrint(arena, "{s}\n\n{s}", .{ base, own }),
     };
 }
 
@@ -381,7 +382,7 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     if (roots.project) |dir| if (try readProfile(arena, dir, owned, .project, roots.fileRoot(.project, dir), failure)) |profile| return profile;
     if (builtin(name)) |profile| return profile;
     const names = try listNames(arena, roots);
-    failure.* = try arena.print("no profile named '{s}'. Profiles: {s}", .{ name, names });
+    failure.* = try fmt_rt.allocPrint(arena, "no profile named '{s}'. Profiles: {s}", .{ name, names });
     return error.ProfileNotFound;
 }
 
@@ -1103,7 +1104,7 @@ fn readFailure(arena: Allocator, err: anyerror, max_bytes: usize, source: Source
             "it links outside the mod, and a mod's profile may read only its own files"
         else
             "it links outside the repository, and a repository's profile may read only its own files",
-        else => try arena.print("the file couldn't be read ({s})", .{@errorName(err)}),
+        else => try fmt_rt.allocPrint(arena, "the file couldn't be read ({s})", .{@errorName(err)}),
     };
 }
 
@@ -1124,15 +1125,18 @@ test "profile read failures name the limit or the cause instead of an error" {
 }
 
 test "profile parsing stays bounded on fuzzed settings and prompts" {
-    try std.testing.fuzz({}, fuzzProfileParse, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{}",
-            "{\"tools\": [\"read_file\"], \"prompt\": \"replace\"}",
-            "{\"mcp_servers\": [\"*\"], \"model\": \"openai/gpt-5\", \"effort\": \"low\"}",
-            "{\"tools\": 3, \"unknown\": null}",
-            "\xff\x00{",
-        }) ++ @import("fuzz_corpus").profile_parse.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each settings file with no prompt, a prompt, and a prompt that is not text.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Review the diff." }}, &.{.{ .bytes = "\xff\x00" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "{}",
+        "{\"tools\": [\"read_file\"], \"prompt\": \"replace\"}",
+        "{\"mcp_servers\": [\"*\"], \"model\": \"openai/gpt-5\", \"effort\": \"low\"}",
+        "{\"tools\": 3, \"unknown\": null}",
+        "\xff\x00{",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzProfileParse, &seeds);
+    try std.testing.fuzz({}, fuzzProfileParse, .{ .corpus = &(seeds ++ @import("fuzz_corpus").profile_parse.*) });
 }
 
 test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds" {

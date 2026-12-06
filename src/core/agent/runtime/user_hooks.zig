@@ -2,6 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
@@ -741,7 +742,7 @@ pub const TurnHooks = struct {
         }
 
         if (outcome.stop_reason) |stop_reason| {
-            const reason = try arena.print("A hook ended the turn: {s}", .{stop_reason});
+            const reason = try fmt_rt.allocPrint(arena, "A hook ended the turn: {s}", .{stop_reason});
             prepared.* = try runtime_lifecycle.makePreparedBlocked(arena, prepared.call(), .lifecycle_block, reason);
             subject.* = null;
             return .{ .stop_reason = stop_reason };
@@ -934,9 +935,9 @@ fn isJsonObject(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 /// Frames hook context so the model can tell it came from a hook.
 fn frameContext(arena: std.mem.Allocator, event: []const u8, tool: ?[]const u8, text: []const u8) std.mem.Allocator.Error![]u8 {
     if (tool) |name| {
-        return arena.print("<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
+        return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
     }
-    return arena.print("<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
+    return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
 }
 
 /// The step's calls as one JSON array, in order, for the PostToolBatch hook input.
@@ -1642,7 +1643,7 @@ fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint,
         if (held.waiting_hooks == 1) {
             w.writeAll("This folder has 1 hook (") catch return error.OutOfMemory;
         } else {
-            w.print("This folder has {d} hooks (", .{held.waiting_hooks}) catch return error.OutOfMemory;
+            fmt_rt.print(w, "This folder has {d} hooks (", .{held.waiting_hooks}) catch return error.OutOfMemory;
         }
         writeFileList(w, held.waiting_files) catch return error.OutOfMemory;
         w.writeAll(if (held.waiting_hooks == 1) "). It doesn't run until you trust this folder" else "). They don't run until you trust this folder") catch return error.OutOfMemory;

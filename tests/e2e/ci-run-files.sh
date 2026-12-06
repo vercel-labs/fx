@@ -35,6 +35,11 @@ done
 
 CDPATH='' cd -- "$(dirname -- "$0")/." || exit 1
 
+# Every tmux call here and in the tests reaches only this script's own server
+# under TMUX_TMPDIR. With TMUX set, as in a developer's tmux pane, tmux finds
+# that server instead, and the kill-server below would stop it.
+unset TMUX TMUX_PANE
+
 readonly MAX_TARGETED_RETRIES=20
 readonly RETRY_HELPER="./ci-retry-filter.ts"
 

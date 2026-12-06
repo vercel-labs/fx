@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts import zig_text
-from scripts.zig_imports import WHITESPACE, display
+from scripts.zig_imports import WHITESPACE, display, show_error
 
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
@@ -536,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         problems = Checker(args.root).run()
     except (OSError, ValueError, ShapeSourceError) as err:
-        print(f"check_cli_shape: {err}", file=sys.stderr)
+        show_error("check_cli_shape", err)
         return 2
     for problem in problems:
         print(problem.render())

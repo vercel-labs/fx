@@ -1828,14 +1828,17 @@ const Session = struct {
             .handle = pty.slave,
             .flags = .{ .nonblocking = false },
         };
-        // The launcher makes its own session; the door lists it by its pid
-        // until `reapLauncher` or `deinit` collects it.
+        // The launcher makes its own session; the door lists it as a
+        // terminal's launcher until `reapLauncher` or `deinit` collects it.
+        // No signal from fx reaches it: a close ends the terminal by its own
+        // stop (`client.closeEveryTerminal`), which then collects it
+        // (`tests/tla/recovery/HeadlessClose.tla` StopsByKind).
         const spawned = try process_group.spawn(io_mod.getIo(), .{
             .argv = &helper_argv,
             .stdin = .pipe,
             .stdout = .{ .file = slave_file },
             .stderr = .pipe,
-        }, .{});
+        }, .{ .terminal = true });
         var child = spawned.child;
         var child_owned = true;
         errdefer if (child_owned) {

@@ -283,6 +283,9 @@ fn wrapAssistantTextWithBaseGutter(
                     wordBreakFits(out.items[word_break.end..], text, next_word_start, continuation, cols, base_gutter))
                 {
                     const next_width = firstVisibleWidth(text[next_word_start..]) orelse w;
+                    // When the run ends the row's last word, the reflow
+                    // moves no word down: it only wraps at the run.
+                    const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
                     if (try reflowAtWordBreak(
                         alloc,
                         &out,
@@ -300,6 +303,14 @@ fn wrapAssistantTextWithBaseGutter(
                         row_has_content = true;
                         moved_for_orphan = true;
                         if (source_map) |map| try map.rows.append(alloc, word_break.source_end);
+                        // A wrap that moved no word starts its row at the
+                        // next word, as the plain wrap below does for prose.
+                        if (!moves_word and !literal_command) {
+                            has_word_on_row = false;
+                            i += unit.byte_len;
+                            while (i < text.len and text[i] == ' ') : (i += 1) {}
+                            continue;
+                        }
                     }
                 }
             }
@@ -319,6 +330,10 @@ fn wrapAssistantTextWithBaseGutter(
                 has_word_on_row = false;
                 row_has_content = true;
                 i += unit.byte_len;
+                // Prose drops the rest of the run with the space that did not
+                // fit, so the next row starts at its word, not a column right
+                // of it. Literal text keeps its spaces.
+                if (!literal_command) while (i < text.len and text[i] == ' ') : (i += 1) {};
                 if (source_map) |map| try map.rows.append(alloc, i);
                 if (in_open_line) open_after_space = true;
                 continue;
@@ -1989,4 +2004,28 @@ test "a link opening a guttered row keeps its theme color" {
     try std.testing.expect(std.mem.find(u8, out, link_style) != null);
     try std.testing.expect(std.mem.find(u8, out, "\x1b[4m") != null);
     try std.testing.expect(std.mem.find(u8, out, "docs") != null);
+}
+
+test "a reply row that wraps inside a run of spaces starts at its next word" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // The word fills the row, so the run's first space does not fit.
+        .{ .text = "aaaa  bbbb", .cols = 4, .want = "aaaa\nbbbb" },
+        .{ .text = "aaaa bbbb   cccc dddd", .cols = 9, .want = "aaaa bbbb\ncccc dddd" },
+        // The run before the last word crosses the row's end: the orphan
+        // rule wraps there and moves no word.
+        .{ .text = "y   r    b   znchknbn", .cols = 12, .want = "y   r    b\nznchknbn" },
+        // The orphan rule still moves a word down after such a wrap.
+        .{ .text = "aaaa bbbb  cccc dddd eeee", .cols = 9, .want = "aaaa bbbb\ncccc\ndddd eeee" },
+    };
+    for (cases) |case| {
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // Tool output is literal: its spaces stay where they are.
+    const literal = try wrapLiteralToolOutput(alloc, "aaaa  bbbb", 4);
+    defer alloc.free(literal);
+    try std.testing.expectEqualStrings("aaaa\n bbb\nb", literal);
 }

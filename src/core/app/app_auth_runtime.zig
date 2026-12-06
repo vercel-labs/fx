@@ -644,7 +644,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 };
                 var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .google = token } else null;
-                defer if (revocation) |pending| releaseRemoteRevocation(pending);
+                defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
                 var key_delete_failed = false;
                 const key_deleted = gemini_api_key.delete(app.alloc) catch blk: {
                     key_delete_failed = true;
@@ -750,7 +750,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .codex = token } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             const outcome = local.result;
             const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterChatGptLogout"))
                 try app.auth.reconcileAfterChatGptLogout(app.alloc)
@@ -781,7 +781,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .grok = token } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             const outcome = local.result;
             const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterGrokLogout"))
                 try app.auth.reconcileAfterGrokLogout(app.alloc)
@@ -814,7 +814,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.session) |session| .{ .fx_login = session } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             try applyLogoutResult(app, local.result);
             try startRemoteRevocation(app, &revocation, local.kept);
         }
@@ -829,7 +829,7 @@ pub fn Runtime(comptime App: type) type {
             var revocation = pending.* orelse return;
             pending.* = null;
             if (comptime !@hasDecl(@TypeOf(app.auth), "beginRemoteRevocation")) {
-                revocation.deinit();
+                revocation.abandon(kept);
                 return;
             }
             const source = revocation.source();
@@ -839,11 +839,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Frees a revocation that /logout prepared but could not start
-        /// because a later step failed.
-        fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation) void {
+        /// because a later step failed, and gives back `kept`, this fx's
+        /// lease on its kept tokens, so a retry sends them while the TUI
+        /// stays open.
+        fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation, kept: ?pending_revocation.Lease) void {
             debug_trace.logf("auth", "remote revocation dropped reason=logout_error source={t}", .{revocation.source()});
             var owned = revocation;
-            owned.deinit();
+            owned.abandon(kept);
         }
 
         /// Reports a remote revocation that finished with a failure, or confirms
@@ -3855,6 +3857,7 @@ const TestAuth = struct {
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
     logout_changed: bool = false,
+    logout_reconcile_error: ?anyerror = null,
     refresh_change: auth_transition.CredentialChange = .none,
     refresh_error: ?anyerror = null,
     selected_source: ?credentials.Source = null,
@@ -4095,6 +4098,7 @@ const TestAuth = struct {
 
     fn reconcileAfterFxLoginLogout(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.logout_reconcile_count += 1;
+        if (self.logout_reconcile_error) |err| return err;
         return self.logout_changed;
     }
 
@@ -4204,7 +4208,7 @@ const LogoutCommandArgs = struct {
 };
 
 const LogoutCommandFlag = enum { disconnect };
-const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, &builtin_commands.google_logout_options);
+const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, builtin_commands.google_logout_options);
 
 fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutCommandArgs {
     var tokens: std.ArrayList([:0]const u8) = .empty;
@@ -4219,7 +4223,7 @@ fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutComm
     }
     var parsed: LogoutCommandArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.google_logout_options, tokens.items);
+    var parser: cli_flags.Parser = .init(builtin_commands.google_logout_options, tokens.items);
     while (parser.next() catch return error.InvalidLogoutArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLogoutArgs;
@@ -5127,6 +5131,45 @@ test "logout durability failure still reconciles live auth" {
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not confirm durable fx logout.") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, login_flow.remote_revocation_warning) != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "current source is unchanged") == null);
+}
+
+test "a logout that fails before its revocation starts gives the lease back, so a retry while the TUI stays open sends it" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("access-secret", "team-id", stored_login_testing.far_future_ms);
+
+    // `/logout` keeps the fx login, leased to this fx, then fails before it
+    // starts the revocation.
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.logout_reconcile_error = error.TestLogoutStepFailed;
+    try std.testing.expectError(error.TestLogoutStepFailed, Runtime(TestApp).logoutFxLogin(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.auth.remote_revocation_count);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"refresh"});
+
+    // The TUI stays open. A retry, as another fx's `fx login` runs, finds no
+    // live lease on it and sends it.
+    const Issuer = struct {
+        revocations: usize = 0,
+        fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, request.url, "/.well-known/") != null) return .{ .disposition = .accepted, .body = try a.dupe(u8,
+                \\{"issuer":"https://vercel.com","device_authorization_endpoint":"https://vercel.com/device","token_endpoint":"https://vercel.com/token","revocation_endpoint":"https://vercel.com/revoke"}
+            ) };
+            self.revocations += 1;
+            return .{ .disposition = .accepted, .body = try a.dupe(u8, "{}") };
+        }
+    };
+    var issuer: Issuer = .{};
+    const retried = login_flow.retryKeptSignOuts(alloc, .{ .context = &issuer, .execute_fn = Issuer.execute }, null);
+    try std.testing.expectEqual(@as(usize, 1), retried.revoked);
+    // The refresh token and the access token.
+    try std.testing.expectEqual(@as(usize, 2), issuer.revocations);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{});
 }
 
 test "prompt credential refresh failure is recoverable and detail-free" {

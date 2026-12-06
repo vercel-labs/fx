@@ -1,0 +1,86 @@
+# zsh completion for fx. Load it after compinit with:
+#   source <(fx completion zsh)
+
+_fx_words() {
+    case "$1" in
+@@WORDS@@        *) reply=() ;;
+    esac
+}
+
+_fx_flags() {
+    case "$1" in
+@@FLAGS@@        *) reply=() ;;
+    esac
+}
+
+_fx_values() {
+    case "$1" in
+@@VALUES@@        *) reply=() ;;
+    esac
+}
+
+_fx_takes_value() {
+    case "$1" in
+        @@TAKES_VALUE@@) return 0 ;;
+    esac
+    return 1
+}
+
+_fx_takes_key() {
+    case "$1" in
+        @@TAKES_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_fx_keys=(@@KEYS@@)
+
+_fx_takes_settable_key() {
+    case "$1" in
+        @@TAKES_SETTABLE_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_fx_settable_keys=(@@SETTABLE_KEYS@@)
+
+_fx() {
+    local word path='' i extra=0 skip=0
+    local -a reply names
+    for (( i = 2; i < CURRENT; i++ )); do
+        word=${words[i]}
+        if (( skip )); then skip=0; continue; fi
+        case $word in
+            --*=*) continue ;;
+            -*) _fx_takes_value "$word" && skip=1; continue ;;
+        esac
+        _fx_words "$path"
+        names=(${reply%%:*})
+        if (( extra == 0 && ${names[(Ie)$word]} )); then
+            path=${path:+$path }$word
+        else
+            extra=$((extra + 1))
+        fi
+    done
+    if (( skip )); then
+        _fx_values "${words[CURRENT-1]}"
+        if (( ${#reply} )); then compadd -a reply; else _files; fi
+        return
+    fi
+    if [[ ${words[CURRENT]} == -* ]]; then
+        _fx_flags "$path"
+        _describe -t options 'fx option' reply
+        return
+    fi
+    if (( extra > 0 )); then _files; return; fi
+    if _fx_takes_settable_key "$path"; then compadd -a _fx_settable_keys; return; fi
+    if _fx_takes_key "$path"; then compadd -a _fx_keys; return; fi
+    _fx_words "$path"
+    if (( ${#reply} )); then _describe -t commands 'fx command' reply; else _files; fi
+}
+
+if (( $+functions[compdef] )); then
+    compdef _fx fx
+else
+    print -u2 'fx completion: run compinit before loading this script'
+fi

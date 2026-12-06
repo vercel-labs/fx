@@ -616,6 +616,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
                 full_repaint,
                 wire_frame_bytes,
                 partial.accepted_bytes,
+                partial.err,
                 character_rest,
                 accepted_write,
                 scroll_commit,
@@ -915,17 +916,23 @@ fn recoverPartialFrame(
     full_repaint: bool,
     wire_frame: []const u8,
     sink_accepted: usize,
+    sink_err: anyerror,
     character_rest: []const u8,
     accepted_write: AcceptedFrameWrite,
     scroll_commit: frame_scroll_plan.FrameScrollCommit,
 ) !FrameCommitResult {
-    const recovery = recoveryBytes(input.synchronized_update, input.previous.autowrap);
-    var cleanup_buf: [max_character_rest_bytes + max_recovery_bytes]u8 = undefined;
-    @memcpy(cleanup_buf[0..character_rest.len], character_rest);
-    @memcpy(cleanup_buf[character_rest.len..][0..recovery.len], recovery);
-    const cleanup = cleanup_buf[0 .. character_rest.len + recovery.len];
-    const cleanup_result = input.sink.write_frame(input.sink.ctx, input.metrics, cleanup);
-    const cleanup_accepted = acceptedBytesForSinkResult(cleanup, cleanup_result) catch {
+    var cleanup_buf: CutCleanupBuffer = undefined;
+    const cleanup = cutCleanupWith(&cleanup_buf, character_rest, input.synchronized_update, input.previous.autowrap);
+    // A busy terminal that took none of the frame is as the bytes before it
+    // left it: there is nothing to clean up, and its cleanup would only go
+    // out after bytes it still owes. Any other failure still writes the
+    // cleanup, whose own failure ends fx.
+    const nothing_to_clean = sink_accepted == 0 and sink_err == error.WouldBlock;
+    const cleanup_result: FrameSinkWriteResult = if (nothing_to_clean)
+        .complete
+    else
+        input.sink.write_frame(input.sink.ctx, input.metrics, cleanup);
+    const cleanup_accepted = if (nothing_to_clean) 0 else acceptedBytesForSinkResult(cleanup, cleanup_result) catch {
         debug_trace.logf(
             "frame_commit",
             "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
@@ -996,7 +1003,7 @@ fn recoverPartialFrame(
             accepted_write.accepted_bytes,
             accepted_write.applied_scroll_rows,
             if (accepted_write.document_append_interrupted) "true" else "false",
-            @tagName(if (cleanup_accepted == cleanup.len) CleanupState.complete else CleanupState.owed),
+            @tagName(if (nothing_to_clean) CleanupState.none else if (cleanup_accepted == cleanup.len) CleanupState.complete else CleanupState.owed),
         },
     );
     return retry_result(
@@ -1098,6 +1105,24 @@ test "cutCharacterRest takes no byte after a lead byte that is not a continuatio
     try std.testing.expectEqualStrings("", cutCharacterRest("ab\xe2\r\ncd", 3));
     try std.testing.expectEqualStrings("\x83", cutCharacterRest("\xe2\x83\r\n", 1));
     try std.testing.expectEqualStrings("", cutCharacterRest("\xf0\x9f\x1b[0m", 2));
+}
+
+pub const CutCleanupBuffer = [max_character_rest_bytes + max_recovery_bytes]u8;
+
+/// The bytes that end a write a busy terminal cut, so the next bytes find it
+/// in its ground state: the rest of the character the cut split, if any,
+/// then CAN and the resets (`recoveryBytes`). A frame commit sends them
+/// after a cut frame (`recoverPartialFrame`); so does a full-screen paint
+/// written outside it, such as the approval screen.
+pub fn cutCleanup(buf: *CutCleanupBuffer, wire: []const u8, accepted: usize, synchronized_update: bool, expected_autowrap: bool) []const u8 {
+    return cutCleanupWith(buf, cutCharacterRest(wire, accepted), synchronized_update, expected_autowrap);
+}
+
+fn cutCleanupWith(buf: *CutCleanupBuffer, character_rest: []const u8, synchronized_update: bool, expected_autowrap: bool) []const u8 {
+    const recovery = recoveryBytes(synchronized_update, expected_autowrap);
+    @memcpy(buf[0..character_rest.len], character_rest);
+    @memcpy(buf[character_rest.len..][0..recovery.len], recovery);
+    return buf[0 .. character_rest.len + recovery.len];
 }
 
 fn recoveryBytes(synchronized_update: bool, expected_autowrap: bool) []const u8 {

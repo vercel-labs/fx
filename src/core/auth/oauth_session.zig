@@ -126,14 +126,38 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) Stor
 
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
+    // A test's fake Keychain stands in for the login item alone. The other
+    // fx login items, such as the kept sign-outs, stay in the profile file,
+    // so no test reaches the host account's Keychain through them.
+    if (comptime builtin.is_test) return false;
     return storageBackend() == .macos_keychain;
 }
+
+/// Tests only: the fake Keychain a test of a whole flow puts in place of the
+/// macOS Keychain (`FakeOAuthKeychain.install`).
+var test_keychain: ?KeychainBackend = null;
 
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
-    if (comptime builtin.is_test) return .profile_file;
+    if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
     return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
+}
+
+fn keychainBackend() KeychainBackend {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake;
+    }
+    return native_keychain_backend;
+}
+
+/// Asks only for presence, so the WebAssembly builds, which reach
+/// `presence` but never write the Keychain, leave out the native writers.
+fn keychainPresence() native_keychain.Error!host_contract.SecretStorePresence {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake.presence();
+    }
+    return native_keychain.oauthSessionPresence();
 }
 
 pub fn presence() host_contract.SecretStorePresence {
@@ -144,7 +168,7 @@ pub fn presence() host_contract.SecretStorePresence {
     if (storageBackend() == .profile_file or file_presence == .present) {
         return file_presence;
     }
-    const keychain_presence = native_keychain.oauthSessionPresence() catch
+    const keychain_presence = keychainPresence() catch
         return .unavailable;
     if (keychain_presence == .present) return .present;
     if (file_presence == .missing and keychain_presence == .missing) {
@@ -156,7 +180,7 @@ pub fn presence() host_contract.SecretStorePresence {
 pub fn requireSignInStorage() error{CredentialStorageUnavailable}!void {
     if (comptime host_target.is_wasm) return;
     const file_exists = try session_presence.requireWritableProfileFile(auth_file_name, mutation_lock_file_name);
-    try requireSignInDestination(storageBackend(), file_exists, native_keychain_backend);
+    try requireSignInDestination(storageBackend(), file_exists, keychainBackend());
 }
 
 fn requireSignInDestination(backend: StorageBackend, file_exists: bool, keychain: KeychainBackend) error{CredentialStorageUnavailable}!void {
@@ -734,7 +758,7 @@ pub fn load(alloc: Allocator) !?Session {
         return null;
     };
     if (storageBackend() == .macos_keychain) {
-        if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, native_keychain_backend);
+        if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, keychainBackend());
         return loadKeychainWithoutProfile(alloc);
     }
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
@@ -872,10 +896,10 @@ fn loadKeychainUnlocked(alloc: Allocator, fx_dir: *std.Io.Dir, keychain: Keychai
 }
 
 fn loadKeychainWithoutProfile(alloc: Allocator) !?Session {
-    var keychain = try observeKeychain(alloc, native_keychain_backend);
+    var keychain = try observeKeychain(alloc, keychainBackend());
     defer keychain.deinit(alloc);
 
-    if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, native_keychain_backend);
+    if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, keychainBackend());
 
     return switch (selectResolution(.absent, keychain.state())) {
         .missing => null,
@@ -914,7 +938,7 @@ fn lockMutationWithOps(
         wait_ms,
         ops,
         storageBackend(),
-        native_keychain_backend,
+        keychainBackend(),
     );
 }
 
@@ -1357,18 +1381,31 @@ test "OAuth source resolution covers every file and Keychain state" {
 
 const alternate_test_session_json = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"keychain-access\",\"refresh_token\":\"keychain-refresh\",\"expires_at_ms\":2,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";
 
-const FakeOAuthKeychain = struct {
+/// An in-memory Keychain for tests, which counts the calls that reach it.
+pub const FakeOAuthKeychain = struct {
     alloc: Allocator,
     value: ?[]u8 = null,
+    load_calls: usize = 0,
     store_calls: usize = 0,
     delete_calls: usize = 0,
     fail_store: bool = false,
     fail_delete: bool = false,
     unavailable: bool = false,
 
-    fn deinit(self: *FakeOAuthKeychain) void {
+    pub fn deinit(self: *FakeOAuthKeychain) void {
         if (self.value) |value| secret.zeroAndFree(self.alloc, value);
         self.* = undefined;
+    }
+
+    /// Puts this Keychain in place of the macOS Keychain for every fx login
+    /// read and write until `uninstall`; `self` must stay in place until then.
+    pub fn install(self: *FakeOAuthKeychain) void {
+        comptime std.debug.assert(builtin.is_test);
+        test_keychain = self.backend();
+    }
+
+    pub fn uninstall() void {
+        test_keychain = null;
     }
 
     fn backend(self: *FakeOAuthKeychain) KeychainBackend {
@@ -1389,6 +1426,7 @@ const FakeOAuthKeychain = struct {
 
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        self.load_calls += 1;
         const value = self.value orelse return null;
         return try alloc.dupe(u8, value);
     }

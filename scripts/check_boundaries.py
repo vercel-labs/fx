@@ -45,6 +45,35 @@ UNIT_TEST_LIST = "src/unit_test_files.zig"
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
 
+# tmux's commands and their aliases, longest first, so a shell command's
+# text names one whole. The tmux-door rule reads tmux as a program before one
+# of them. Aliases that are plain English words, such as has, display, new,
+# or set, are left out, so a message such as "tmux has no clipboard here" is
+# not a command; ls, attach, and run stay. The rule cannot read a name built
+# at comptime, such as "tm" ++ "ux", or written with an escape; a review
+# still checks those.
+TMUX_COMMANDS = tuple(
+    sorted(
+        set(
+            (
+                "attach-session attach bind-key break-pane breakp capture-pane capturep choose-tree clear-history "
+                "clearhist copy-mode delete-buffer deleteb detach-client display-message display-panes displayp "
+                "find-window findw has-session join-pane joinp kill-pane killp kill-server kill-session kill-window "
+                "killw last-pane lastp last-window link-window linkw list-buffers lsb list-clients lsc list-commands "
+                "lscm list-keys lsk list-panes lsp list-sessions ls list-windows lsw load-buffer loadb lock-server "
+                "move-pane movep move-window movew new-session new-window neww paste-buffer pasteb pipe-pane pipep "
+                "refresh-client rename-session rename-window renamew resize-pane resizep resize-window resizew "
+                "respawn-pane respawnp respawn-window respawnw rotate-window rotatew run-shell run save-buffer saveb "
+                "select-layout selectl select-pane selectp select-window selectw send-keys set-buffer setb "
+                "set-environment setenv set-hook set-option set-window-option setw show-buffer showb show-environment "
+                "showenv show-messages showmsgs show-options show-window-options showw source-file split-window "
+                "splitw start-server switch-client switchc unbind-key unlink-window unlinkw wait-for"
+            ).split()
+        ),
+        key=lambda name: (-len(name), name),
+    )
+)
+
 
 @dataclass(frozen=True)
 class FrontDoor:
@@ -149,8 +178,6 @@ def opens_socket(call: zig_facts.Call) -> bool:
         return True
     if name == "connect" and (parts[-2:-1] in (["posix"], ["system"], ["linux"]) or parts[-3:-1] == ["std", "c"]):
         return True
-    if name == "lookup" and "HostName" in call.callee.split("."):
-        return True
     if name in ("getaddrinfo", "getnameinfo"):
         return True
     if name == "request" and args:
@@ -193,8 +220,69 @@ class StartDoor:
     exceptions: tuple[tuple[str, str, str], ...] = ()
 
 
-# The follow-up that moves the short helpers still outside the process door.
-PROCESS_DOOR_NEXT = "moves to the process door in FXC-3189"
+# The ticket that moves the raw thread starts from before the thread-start
+# check to owned std.Io tasks.
+THREAD_START_NEXT = "FXC-3245"
+
+# The functions whose raw thread start, or detach, predates the thread-start
+# check; FXC-3245 moves each to an owned std.Io task and off this list. The
+# closer's thread is kept apart: it ends the process, so nothing waits for it.
+THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/runtime/closer.zig", "start"),
+    ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
+    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
+    ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
+    ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
+    ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
+    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
+    ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
+    ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
+    ("src/core/app/model_cache_runtime.zig", "startWarmupWithSharedSignIn"),
+    ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
+    ("src/core/flight_recorder/lab.zig", "runEmit"),
+    ("src/core/flight_recorder/lab_script.zig", "executeScriptAction"),
+    ("src/core/indexer/scan.zig", "runMain"),
+    ("src/core/mcp_host/host.zig", "stop"),
+    ("src/core/mcp_host/runtime.zig", "startOwner"),
+    ("src/core/mods/mod_pins.zig", "collectDetached"),
+    ("src/core/notifications/sound.zig", "startDetachedWaiter"),
+    ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
+    ("src/core/runner/vercel/test_server.zig", "start"),
+    ("src/core/session/session_catalog_cache.zig", "listActionableCatalog"),
+    ("src/core/session/session_title_generation.zig", "spawn"),
+    ("src/core/shared/bounded_process.zig", "runLateOutputAfterCancel"),
+    ("src/core/shared/http_pool.zig", "warmAsync"),
+    ("src/core/shared/net_connect.zig", "start"),
+    ("src/core/shared/testing_close_hold.zig", "heldAfterSave"),
+    ("src/core/shared/testing_fifo.zig", "start"),
+    ("src/core/shared/testing_listener.zig", "start"),
+    ("src/core/shared/testing_signal_storm.zig", "start"),
+    ("src/core/shared/testing_threads.zig", "spawn"),
+    ("src/core/subagent/managed_owner.zig", "startSlot"),
+    ("src/core/terminal/client.zig", "admit"),
+    ("src/core/terminal/client.zig", "workerMain"),
+    ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
+    ("src/core/upgrade/auto_upgrade.zig", "start"),
+    ("src/core/upgrade/upgrade_helpers.zig", "start"),
+    ("src/core/upgrade/upgrade_runtime.zig", "runInner"),
+    ("src/core/workspace/capture_store.zig", "captureBesideFifo"),
+    ("src/core/workspace/capture_store.zig", "captureConcurrently"),
+    ("src/core/workspace/directory_completion_job.zig", "spawn"),
+    ("src/core/workspace/file_index.zig", "startLoad"),
+    ("src/core/workspace/grep_search.zig", "runParallelScan"),
+    ("src/gateway/raw_answer_testing.zig", "abandon"),
+    ("src/gateway/raw_answer_testing.zig", "serve"),
+    ("src/gateway/stuck_lookup_testing.zig", "cancelOnceStuck"),
+    ("src/napi_core_main.zig", "createRuntime"),
+    ("src/tools/web/http_fetch.zig", "start"),
+    ("src/usage/usage.zig", "maybeStartLocked"),
+)
+
+
+def starts_thread(call: zig_facts.Call) -> bool:
+    """A raw thread start or detach: std.Thread.spawn, under any name that ends
+    in Thread, or a handle's detach."""
+    return call.callee.endswith("Thread.spawn") or call.callee.endswith(".detach")
 
 
 # What a module that decides and never acts may not hold in its production
@@ -205,7 +293,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -307,28 +395,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
                 ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),
                 ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
                 ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
-                ("src/builtins/skills.zig", "installFromGitHub", PROCESS_DOOR_NEXT),
-                ("src/core/app/trace_report.zig", "processMemorySnapshot", PROCESS_DOOR_NEXT),
-                ("src/core/cli/doctor_probes.zig", "spawn", PROCESS_DOOR_NEXT),
-                ("src/core/github/github_publish.zig", "runPublishCommand", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native.zig", "runClipboardCopy", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native.zig", "run_clipboard_process", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native.zig", "run_clipboard_read", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "loadFromChild", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "runInteractiveStore", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "storeValueMac", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "runMcpKeychainChild", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "storeMcpValueMacControlled", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "deleteMcpValueMac", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "deleteServiceItem", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/url_opener.zig", "launchActual", PROCESS_DOOR_NEXT),
-                ("src/core/images/image_attachments.zig", "runBoundedChild", PROCESS_DOOR_NEXT),
-                ("src/core/notifications/sound.zig", "spawnSoundProcess", PROCESS_DOOR_NEXT),
-                ("src/core/rex_rename/rex_cli.zig", "run", PROCESS_DOOR_NEXT),
-                ("src/core/rex_rule/rex_cli.zig", "capture", PROCESS_DOOR_NEXT),
-                ("src/core/upgrade/upgrade_helpers.zig", "extractTarGz", PROCESS_DOOR_NEXT),
-                ("src/ui/shell_runtime.zig", "tmuxScreenIsClear", PROCESS_DOOR_NEXT),
-                ("src/ui/shell_runtime.zig", "runTmuxHistoryClear", PROCESS_DOOR_NEXT),
             ),
         ),
     ),
@@ -366,11 +432,61 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
         CallScan(
             "src",
             appends_session_log,
-            "Only Session.writeHeld appends to a session's log: once a close reached the session, it refuses every "
+            "Only Session.writeHeld appends to a session's log: once a close reached the session, Session.admit refuses every "
             "end of a turn that did not complete, so the turn stays open for the next launch "
             "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
             allowed=("src/core/session_manager",),
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
+        ),
+    ),
+    "thread-start": (
+        CallScan(
+            "src",
+            starts_thread,
+            "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
+            "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
+            f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
+            "moves them:",
+            allowed_in=THREAD_STARTS_BEFORE,
+        ),
+    ),
+    "tmux-door": (
+        Scan(
+            "src",
+            (
+                # tmux as a program's name: the first word of an argv, also
+                # after env, nice, or the like by name or path, a constant or
+                # a variable set to it, a default or a fallback, a return
+                # value, an argv append, insert, or index, a field named for a
+                # program, or a call argument before its arguments.
+                r'(?:^|\{)\s*"tmux"\s*[,}]',
+                r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
+                r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
+                r'^\s*\w+\s*=\s*"tmux"\s*;',
+                r'\]\s*=\s*"tmux"\s*;',
+                r'\b(?:return|orelse|else|catch)\s+"tmux"',
+                r'\b(?:append|insert)\w*\([^;\n]*"tmux"\s*\)',
+                r'\b(?:program|exe|executable|cmd|command|binary|bin)\s*(?::[^=\n]+)?=\s*"tmux"',
+                r'[(,]\s*"tmux"\s*,\s*&',
+                # tmux by its path: "/usr/bin/tmux".
+                r'/tmux"',
+                # tmux in a shell command's text, in a string or a multiline
+                # string, with a flag, one of its commands, or a shell
+                # variable: "tmux -L x ls", "cd /tmp && tmux kill-server;
+                # true", "tmux clearhist", "tmux $cmd". A command ends at any
+                # character but a letter, a digit, "_", or "-", so "tmux
+                # ls-files" is not "tmux ls". A message that names tmux, such
+                # as "tmux allow-passthrough is off", is not one.
+                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')(?=[^\w-]|$)|\\?"?\$)',
+            ),
+            "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
+            "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
+            "so a test never touches the developer's tmux. Run tmux there:",
+            # Tests too: the test that cleared a live pane's history was one.
+            until_test=False,
+            # The command's name is a string.
+            code_only=False,
+            allowed=("src/ui/tmux_command.zig",),
         ),
     ),
     "toolbox": (
@@ -634,14 +750,14 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     for source in sources:
         facts = tree.facts_of(source, code=rule.code_only)
         text = tree.text(source)
-        lines = text.split("\n")
+        lines = zig_text.lines(text)
         # The code view keeps every byte in its place, so its bytes and lines
         # are the file's.
         searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
         # Above the tests is every byte before the first top-level test, so
         # code on its line before it counts too.
         end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
-        above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
+        above = zig_text.lines(zig_text.decode(searched[:end]))
         hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
             hits |= {line for line, start in facts.globals if start < end}
@@ -668,7 +784,7 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
             }
         )
         if hits:
-            lines = tree.text(source).split("\n")
+            lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
     return found
 
@@ -698,7 +814,7 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
         calls = [call for call in tree.facts_of(source).eql if not call.in_test and any(names_constant(tree, source, value, rule) for value in call.values)]
         if not calls:
             continue
-        lines = tree.text(source).split("\n")
+        lines = zig_text.lines(tree.text(source))
         found += [f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}" for call in calls]
     return found
 
@@ -714,7 +830,7 @@ def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     tree.load(sources)
     found = []
     for source in sources:
-        lines = tree.text(source).split("\n")
+        lines = zig_text.lines(tree.text(source))
         for call in tree.facts_of(source).starts:
             if call.in_test or call.testing:
                 continue

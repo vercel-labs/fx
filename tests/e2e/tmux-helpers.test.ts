@@ -60,7 +60,11 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DOCTOR_BEARER_UNSET",
+  "FX_TEST_HDR_MOD_UNSET",
+  "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -547,6 +551,33 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
       else process.env[key] = value;
     }
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A pane starts from its tmux server's environment, so a server that a
+// TmuxSession starts must hold FX_SOUND=0 even when the tests run with sound.
+// Every tmux call here names the test's own socket, and TMUX and TMUX_PANE
+// are cleared while it runs, so it never reaches a developer's tmux server.
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = { FX_SOUND: process.env.FX_SOUND, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.FX_SOUND = "max";
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -1823,6 +1854,92 @@ test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large wor
   expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
 });
 
+// A pane's launch with `env`, with `inherited` as this process's environment.
+function launchWith(env: Record<string, string | undefined>, inherited: Record<string, string | undefined>) {
+  return buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/tmp/fx-env-rule",
+    env,
+    exitStatusPath: "/tmp/fx-env-rule.exit-status",
+    launchScriptPath: "/tmp/fx-env-rule.launch.sh",
+    inheritedEnv: inherited,
+  });
+}
+
+test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environment", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const copies: Record<string, Record<string, string | undefined>> = {
+    spread: { ...inherited },
+    assign: Object.assign({}, inherited),
+    clone: structuredClone(inherited),
+    spreadWithOwnValues: { ...inherited, HOME: "/Users/example", FX_AUTO_UPGRADE: "0" },
+  };
+  for (const [form, env] of Object.entries(copies)) {
+    expect(() => launchWith(env, inherited), form).toThrow(
+      "TmuxSession env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+    );
+  }
+});
+
+test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
+  const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
+  const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ HOME: "/Users/example", ...own }, inherited);
+  for (const [key, value] of Object.entries(own)) {
+    expect(built.launchScript).toContain(shellQuote(`${key}=${value}`));
+  }
+});
+
+test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
+  expect(built.launchScript).toContain(shellQuote("FOO=1"));
+});
+
+test("buildTmuxLaunchCommand takes a test's own FX_MODEL over the runner's", () => {
+  const inherited = { FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_MODEL: "test/model" }, inherited);
+  expect(built.launchScript).toContain(shellQuote("FX_MODEL=test/model"));
+});
+
+test("buildTmuxLaunchCommand passes a credential at the runner's value", () => {
+  const inherited = { AI_GATEWAY_API_KEY: "runner-key", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ AI_GATEWAY_API_KEY: "runner-key" }, inherited);
+  expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=runner-key"]);
+});
+
+test("buildTmuxLaunchCommand takes an explicit unset of a runner's name", () => {
+  const inherited = { FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_DEBUG_RECORD: undefined }, inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+});
+
+test("TmuxSession.create refuses a copy of process.env before it starts tmux", async () => {
+  const socketName = `fx-env-copy-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...process.env } }),
+    ).rejects.toThrow("FX_TEST_RUNNER_CANARY");
+    expect(spawnSync("tmux", ["-L", socketName, "list-sessions"]).status).not.toBe(0);
+  } finally {
+    spawnSync("tmux", ["-L", socketName, "kill-server"]);
+  }
+});
+
+test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
+  const helpers = join(import.meta.dirname, "tmux-helpers.ts");
+  const child = spawnSync(
+    process.execPath,
+    ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
+    { env: fxChildEnv(), encoding: "utf8" },
+  );
+  expect(child.stdout.trim(), child.stderr).toBe("1");
+  expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
+  expect(fxChildEnv()).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+});
+
 tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
   const root = mkdtempSync(join(tmpdir(), "fx-tmux-large-env-"));
   const probePath = join(root, "probe.mjs");
@@ -2056,7 +2173,11 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
 // read as code. A template literal, and the code in its `${...}`, may span
 // lines and nest, and that code stays code. A `/` starts a regex literal
 // where a value can start: at the start of the code, after an operator or an
-// opening bracket, or after a keyword such as `return`.
+// opening bracket, or after a keyword such as `return` or `else`. After
+// `x++`, `x--`, or a non-null `x!` a value ends, so a `/` there divides, and
+// a keyword after a `.` is a property name. A regex right after a control
+// statement's `)`, as in `if (x) /re/`, is read as a division: telling that
+// `)` from a call's needs a parser, and no file this scan reads has one.
 function codeLines(text: string): string[] {
   let inBlock = false;
   // The last code before here, across lines, to tell a regex from a division.
@@ -2065,7 +2186,9 @@ function codeLines(text: string): string[] {
   const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
   const regexMayStart = () => {
     const before = last.trimEnd();
-    return before === "" || /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /\b(return|typeof|case|in|of|delete|void|throw|new|yield|await)$/.test(before);
+    if (before === "") return true;
+    if (/(\+\+|--)$/.test(before) || /[\w$)\]]!$/.test(before)) return false;
+    return /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /(?<![.\w$])(return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(before);
   };
   return text.split("\n").map((line) => {
     let code = "";
@@ -2268,6 +2391,20 @@ test("heldReplyProblems reads a regex literal as one token, also with quotes, ba
   }
   // A slash after a value is a division, not a regex.
   expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // A regex after `else` or `do`.
+  for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
+    expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+  // A division after a name, a non-null assertion, an increment or a
+  // decrement, or a property named like a keyword, one form to a line: a slash read as a
+  // regex would end at the comment and leave its endPending as code.
+  for (const division of ["total / 2", "count! / 2", "fn()! / 2", "arr[0]! / 2", "i++ / 2", "i-- / 2", "a.of / 2"]) {
+    expect(heldReplyProblems("a.ts", heldSource(`const x = ${division}; // endPending(pending)`, serverWith("pending"))).problems, division).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
 });
 
 test("heldReplyProblems gives each stop to one endPending, also across lines", () => {

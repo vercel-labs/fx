@@ -161,6 +161,19 @@ function tokenReply(c: SubscriptionCase): string {
   return body + "}";
 }
 
+/**
+ * What `start` returns. If it throws, `rollBack` first stops what started
+ * before it, so fakes that fail to start leave nothing running.
+ */
+function startOrRollBack<T>(start: () => T, rollBack: () => void): T {
+  try {
+    return start();
+  } catch (error) {
+    rollBack();
+    throw error;
+  }
+}
+
 /** The fake issuer and provider for one run, and a fake gateway that must stay unused. */
 function startFakes(c: SubscriptionCase, authPath: string, helpers: any) {
   const requests: string[] = [];
@@ -206,14 +219,14 @@ function startFakes(c: SubscriptionCase, authPath: string, helpers: any) {
     },
   });
   const gatewayRequests: string[] = [];
-  const gateway = Bun.serve({
+  const gateway = startOrRollBack(() => Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       gatewayRequests.push(`${request.method} ${new URL(request.url).pathname}`);
       return new Response("the fake gateway is not part of this run", { status: 500 });
     },
-  });
+  }), () => server.stop(true));
   const base = `http://127.0.0.1:${server.port}`;
   const gatewayBase = `http://127.0.0.1:${gateway.port}`;
   const env: Record<string, string> = c.provider === "codex"
@@ -304,8 +317,18 @@ function classify(c: SubscriptionCase, exit: number | null, signal: string | nul
   return "unknown";
 }
 
+// The case's folder goes on every path: fakes that fail to start, a stop that
+// throws, and a normal end.
 async function runSubscriptionCase(c: SubscriptionCase, helpers: any, scratch: string): Promise<Observation> {
   const root = mkdtempSync(join(scratch, `${c.id}-`));
+  try {
+    return await runSubscriptionCaseIn(root, c, helpers);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runSubscriptionCaseIn(root: string, c: SubscriptionCase, helpers: any): Promise<Observation> {
   const home = join(root, "home");
   const tmp = join(root, "tmp");
   mkdirSync(home, { recursive: true });
@@ -356,7 +379,6 @@ async function runSubscriptionCase(c: SubscriptionCase, helpers: any, scratch: s
     };
   } finally {
     fakes.stop();
-    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -377,7 +399,7 @@ async function startMcpFakes() {
   const mcpRequests: Array<{ method: string; authorization: string | null }> = [];
   const unexpected: string[] = [];
   let tokenRequests = 0;
-  const server = Bun.serve({
+  const server = startOrRollBack(() => Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
@@ -407,15 +429,18 @@ async function startMcpFakes() {
       unexpected.push(`${request.method} ${path}`);
       return new Response("not found", { status: 404 });
     },
-  });
+  }), () => upstream.stop());
   const gatewayRequests: string[] = [];
-  const gateway = Bun.serve({
+  const gateway = startOrRollBack(() => Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       gatewayRequests.push(`${request.method} ${new URL(request.url).pathname}`);
       return new Response("the fake gateway is not part of this run", { status: 500 });
     },
+  }), () => {
+    server.stop(true);
+    upstream.stop();
   });
   return {
     base: `http://127.0.0.1:${server.port}`,
@@ -463,8 +488,17 @@ function classifyMcp(exit: number | null, signal: string | null, stdout: string,
   return "unknown";
 }
 
+// The case's folder goes on every path, as in runSubscriptionCase.
 async function runMcpCase(c: McpCase, scratch: string): Promise<Observation> {
   const root = mkdtempSync(join(scratch, `${c.id}-`));
+  try {
+    return await runMcpCaseIn(root, c);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runMcpCaseIn(root: string, c: McpCase): Promise<Observation> {
   const home = join(root, "home");
   const tmp = join(root, "tmp");
   mkdirSync(home, { recursive: true });
@@ -526,7 +560,6 @@ async function runMcpCase(c: McpCase, scratch: string): Promise<Observation> {
     };
   } finally {
     fakes.stop();
-    rmSync(root, { recursive: true, force: true });
   }
 }
 

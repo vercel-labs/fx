@@ -40,7 +40,7 @@ import sys
 from collections import defaultdict
 
 from scripts import zig_facts, zig_text
-from scripts.zig_imports import WHITESPACE, display, string_value
+from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -335,9 +335,11 @@ _ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$
 
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
-    """Lists what is wrong with src/unit_test_files.zig: an import that is not
-    one of its list lines, a file with named tests that it leaves out, or a
-    listed file that is gone or has no named tests.
+    """Lists what is wrong with src/unit_test_files.zig, the one answer every
+    caller reads, `check` and the PGSO unit test shards alike: an import that
+    is not one of its list lines, a file with named tests that it leaves out,
+    or a listed file that is gone or has no named tests. Zig reads the imports
+    in any order, so their order is not checked.
     The module boundary checks skip this file, so it may import only files
     with tests of their own. `files` is `test_files(src)` when the caller has
     it already."""
@@ -535,7 +537,7 @@ def run(argv: list[str]) -> int:
         try:
             outside = outside_problems()
         except zig_facts.FactsError as error:
-            print(f"error: {display(str(error))}", file=sys.stderr)
+            show_error("error", error)
             return 2
         found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
         # A problem names paths and imports from the repository.

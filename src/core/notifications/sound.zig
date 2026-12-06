@@ -1,8 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const notification_contract = @import("notification_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const macos_player_path = "/usr/bin/afplay";
 
@@ -43,7 +46,7 @@ fn ensureCueSoundPath(cue: Cue) ?[]const u8 {
 
     const dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const sep: []const u8 = if (dir.len > 0 and dir[dir.len - 1] == '/') "" else "/";
-    const path = std.mem.print(&sound_path_bufs[idx], "{s}{s}{s}", .{ dir, sep, materializedName(cue) }) catch return null;
+    const path = fmt_rt.bufPrint(&sound_path_bufs[idx], "{s}{s}{s}", .{ dir, sep, materializedName(cue) }) catch return null;
     const chime = embeddedChime(cue);
 
     const reusable = cueFileMatches(path, chime);
@@ -214,10 +217,15 @@ pub const Player = struct {
 
 const ChildWaiter = struct {
     child: std.process.Child,
+    slot: process_group.Slot,
 
     fn reap(raw: *anyopaque) void {
         const self: *ChildWaiter = @ptrCast(@alignCast(raw));
-        const term = self.child.wait(io_mod.getIo()) catch |err| {
+        const waited = self.child.wait(io_mod.getIo());
+        // Reaped, or its wait failed and nothing else will reap it: the
+        // listing ends either way.
+        process_group.release(self.slot);
+        const term = waited catch |err| {
             debug_trace.logf(
                 "notifications",
                 "sound child wait failed err={s}",
@@ -271,14 +279,18 @@ fn unsupportedStartWaiter(_: ?*anyopaque, _: Process) std.Thread.SpawnError!void
 fn spawnSoundProcess(_: ?*anyopaque, argv: []const []const u8) std.process.SpawnError!Process {
     const waiter = try std.heap.c_allocator.create(ChildWaiter);
     errdefer std.heap.c_allocator.destroy(waiter);
-    waiter.* = .{
-        .child = try std.process.spawn(io_mod.getIo(), .{
-            .argv = argv,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }),
+    const spawned = process_group.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }, .{}) catch |err| return switch (err) {
+        // The door's list is full, so the sound does not start, as when the
+        // system has no room for another process.
+        error.TooManyChildren => error.SystemResources,
+        else => |e| e,
     };
+    waiter.* = .{ .child = spawned.child, .slot = spawned.slot };
     return .{
         .ctx = waiter,
         .wait = ChildWaiter.reap,
@@ -527,4 +539,16 @@ test "Linux attention emits exactly one bell without spawning" {
     try std.testing.expectEqual(@as(usize, 0), state.sound_path_count);
     try std.testing.expectEqual(@as(usize, 0), state.spawn_count);
     try std.testing.expectEqual(@as(usize, 1), state.bell_count);
+}
+
+test "a sound's player holds at the process door once a close saved" {
+    // A plain shell stands in for the player, so nothing plays.
+    const Play = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const process = spawnSoundProcess(null, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+            process.reap();
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Play.run, .{}));
 }

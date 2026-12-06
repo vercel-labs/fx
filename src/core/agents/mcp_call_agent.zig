@@ -70,6 +70,16 @@ pub const McpCallAgent = struct {
         }
     }
 
+    /// Whether a build waits for the app's thread. The app visits a hidden
+    /// agent with no other work for it, so its commands' calls never wait for
+    /// the agent's next turn.
+    pub fn hasPending(self: *McpCallAgent) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.pending != null;
+    }
+
     /// On the app's thread: takes the builds that wait, oldest first. The app
     /// builds each, then calls `finish` on it.
     pub fn take(self: *McpCallAgent) ?*Build {
@@ -146,9 +156,14 @@ test "a build waits for the app's thread, and the agent's end fails it and every
     var first: Build = .{ .arena = arena_state.allocator() };
     var first_outcome: ?error{AgentEnded} = null;
     TestWake.queued.reset();
+    try std.testing.expect(!agent.hasPending());
     const thread = try std.Thread.spawn(.{}, Requester.run, .{ &agent, &first, &first_outcome });
     TestWake.queued.waitUncancelable(io);
+    // The app sees it waits, so it visits the agent even when it is hidden
+    // and has no other work.
+    try std.testing.expect(agent.hasPending());
     const taken = agent.take();
+    try std.testing.expect(!agent.hasPending());
     try std.testing.expectEqual(@as(?*Build, &first), taken);
     first.result = &built;
     agent.finish(&first);

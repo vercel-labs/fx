@@ -529,6 +529,18 @@ pub fn prepareCredential(
     );
 }
 
+/// `prepareCredential` for a credential the caller already read with
+/// `credentials.resolveForProvider` in `.refresh_if_needed` mode, as ACP's
+/// startup does, so the store is not read a second time. Takes
+/// `resolution.credential`; the caller owns the result.
+pub fn prepareReadCredential(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    resolution: *credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    return prepareResolvedCredential(alloc, provider, io_mod.milliTimestamp(), resolution);
+}
+
 fn prepareResolvedCredential(
     alloc: Allocator,
     provider: model_provider.ProviderId,
@@ -1330,6 +1342,15 @@ pub const RemoteRevocation = union(enum) {
         }
         self.* = undefined;
     }
+
+    /// Frees a revocation that will not be sent, and gives back `kept`, this
+    /// fx's lease on its kept tokens, or null when they are not kept: no
+    /// request sends them now, so the next retry, in another fx too, sends
+    /// them while this one stays open.
+    pub fn abandon(self: *RemoteRevocation, kept: ?pending_revocation.Lease) void {
+        if (kept) |lease| pending_revocation.release(std.heap.c_allocator, self.keptSource(), self.refreshToken(), lease);
+        self.deinit();
+    }
 };
 
 pub const RemoteRevocationOutcome = struct {
@@ -1352,12 +1373,17 @@ const RemoteRevocationTask = struct {
     /// Set when the revocation returns, so shutdown can wait on it.
     done: std.Io.Event = .unset,
     cancel: std.atomic.Value(bool) = .init(false),
+    /// Written only by the worker; read only after `future.await`.
     failed: bool = false,
     /// This fx's lease on `target`'s tokens, kept to revoke later
     /// (`pending_revocation`), or null when they are not kept: a confirmed
     /// revocation forgets them, and any other end leaves them for a later
-    /// retry.
+    /// retry. Set before the worker starts and never changed, so shutdown
+    /// may read it while the worker runs.
     kept: ?pending_revocation.Lease,
+    /// The worker forgot the kept tokens, because no retry could ever send
+    /// them. Written only by the worker; read only after `future.await`.
+    forgotten: bool = false,
     quiet: bool = false,
 
     /// Takes ownership of `target` only when the task starts.
@@ -1395,7 +1421,7 @@ const RemoteRevocationTask = struct {
     fn keepFailed(self: *RemoteRevocationTask, alloc: Allocator, err: anyerror, lease: pending_revocation.Lease) void {
         if (!pending_revocation.retryable(err)) {
             pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
-            self.kept = null;
+            self.forgotten = true;
             return;
         }
         if (self.cancel.load(.acquire)) return;
@@ -1408,7 +1434,7 @@ const RemoteRevocationTask = struct {
         const outcome: RemoteRevocationOutcome = .{
             .source = self.target.source(),
             .failed = self.failed,
-            .retry_kept = self.failed and self.kept != null,
+            .retry_kept = self.failed and self.kept != null and !self.forgotten,
             .quiet = self.quiet,
         };
         self.target.deinit();
@@ -4293,7 +4319,7 @@ pub const Runtime = struct {
             .now => {
                 const kept = pending_revocation.keep(alloc, target.keptSource(), target.keptTokens());
                 debug_trace.logf("auth", "dropped sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept != null, when });
-                // Releases `target` itself when the worker cannot start.
+                // Abandons `target` itself when the worker cannot start.
                 _ = self.startRemoteRevocation(target, kept, true);
             },
             .keep_only => {
@@ -4496,10 +4522,10 @@ pub const Runtime = struct {
     }
 
     /// Revokes a signed-out session's tokens on a worker and takes ownership
-    /// of `target`. Returns false, after releasing `target`, when the worker
-    /// cannot start; the revocation then did not happen. `kept` is this fx's
-    /// lease on `target`'s tokens, kept to revoke later
-    /// (`pending_revocation`), or null when they are not kept.
+    /// of `target`. Returns false, after abandoning `target`, when the worker
+    /// cannot start; the revocation then did not happen, and the tokens stay
+    /// kept for a retry. `kept` is this fx's lease on `target`'s tokens, kept
+    /// to revoke later (`pending_revocation`), or null when they are not kept.
     pub fn beginRemoteRevocation(self: *Self, target: RemoteRevocation, kept: ?pending_revocation.Lease) bool {
         return self.startRemoteRevocation(target, kept, false);
     }
@@ -4507,16 +4533,16 @@ pub const Runtime = struct {
     fn startRemoteRevocation(self: *Self, target: RemoteRevocation, kept: ?pending_revocation.Lease, quiet: bool) bool {
         var owned = target;
         if (comptime builtin.single_threaded) {
-            owned.deinit();
+            owned.abandon(kept);
             return false;
         }
         self.remote_revocation_tasks.ensureUnusedCapacity(std.heap.c_allocator, 1) catch {
-            owned.deinit();
+            owned.abandon(kept);
             return false;
         };
         const task = RemoteRevocationTask.start(self.oauth_transport, owned, kept, quiet) catch |err| {
             debug_trace.logf("auth", "remote revocation task unavailable source={t} err={s}", .{ owned.source(), @errorName(err) });
-            owned.deinit();
+            owned.abandon(kept);
             return false;
         };
         self.remote_revocation_tasks.appendAssumeCapacity(task);
@@ -7364,6 +7390,109 @@ test "a refused revocation on a worker gives its lease back, so a retry while th
     try std.testing.expectEqual(@as(usize, 1), retried.revoked);
     try std.testing.expectEqual(@as(usize, 1), accepting.calls.load(.seq_cst));
     try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{});
+}
+
+test "a revocation whose worker cannot start gives its lease back, so a retry while the TUI stays open sends it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // As `/logout` keeps the Grok token, leased to this fx, then finds no
+    // worker to revoke it on, as in a single-threaded build.
+    const kept = pending_revocation.keep(alloc, .grok, .{ .refresh_token = "grok-unstarted" }).?;
+    var unused: RevocationTestTransport = .{ .accept = true };
+    var runtime: Runtime = .{ .oauth_transport = unused.provider() };
+    defer runtime.deinit(alloc);
+    const token = try std.heap.c_allocator.dupe(u8, "grok-unstarted");
+    {
+        const previous_limit = std.testing.io_instance.concurrent_limit;
+        std.testing.io_instance.concurrent_limit = .nothing;
+        defer std.testing.io_instance.concurrent_limit = previous_limit;
+        try std.testing.expect(!runtime.beginRemoteRevocation(.{ .grok = token }, kept));
+    }
+    try std.testing.expectEqual(@as(usize, 0), unused.calls.load(.seq_cst));
+    try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{"grok-unstarted"});
+
+    // The runtime stays open. A retry, as another fx's `fx login grok` runs,
+    // finds no live lease on it and sends it.
+    var accepting: RevocationTestTransport = .{ .accept = true };
+    const retried = grok_oauth.retryKeptSignOuts(alloc, accepting.provider(), null);
+    try std.testing.expectEqual(@as(usize, 1), retried.revoked);
+    try std.testing.expectEqual(@as(usize, 1), accepting.calls.load(.seq_cst));
+    try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{});
+}
+
+/// Answers the issuer's discovery without a revocation endpoint, so the
+/// revocation fails for good, but only once shutdown's grace for it has
+/// passed. It never reads the cancel flag, as a request stuck in connect
+/// would not, so nothing orders the worker's end after shutdown's look at the
+/// task: ThreadSanitizer reports any field that both of them touch.
+const LateEndpointlessIssuer = struct {
+    /// When the test began shutdown, on the wall clock.
+    shutdown_started_ms: std.atomic.Value(i64) = .init(not_shut_down_ms),
+
+    const not_shut_down_ms: i64 = std.math.maxInt(i64);
+    const answer_after_grace_ms: i64 = 500;
+
+    fn provider(self: *LateEndpointlessIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *LateEndpointlessIssuer = @ptrCast(@alignCast(raw.?));
+        while (io_mod.milliTimestamp() < self.shutdown_started_ms.load(.seq_cst) +| (remote_revocation_shutdown_grace_ms + answer_after_grace_ms)) {
+            // A yield that fails only makes the loop look again sooner.
+            std.Thread.yield() catch {};
+        }
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8,
+            \\{"issuer":"https://vercel.test","device_authorization_endpoint":"https://vercel.test/device","token_endpoint":"https://vercel.test/token"}
+        ) };
+    }
+};
+
+test "shutdown that gives up on a revocation the issuer then refuses for good reads only what the worker never writes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    // In fx, tracing can be turned on, so shutdown's trace line reads the
+    // task. A filtered test build that never turns it on would drop that line
+    // and its read. Turning it on would order the threads through the trace
+    // lock, which hides the race, so this only keeps it possible.
+    std.mem.doNotOptimizeAway(&debug_trace.configure);
+
+    // As TUI `/logout` keeps the fx login, leased to this fx, then revokes it
+    // on a worker, whose issuer answers only after shutdown's grace, and
+    // without a revocation endpoint.
+    var discarded = try login_flow.DiscardedSignIn.copy(alloc, "late-access", "late-refresh", "https://vercel.test", "client");
+    defer discarded.deinit(alloc);
+    const target = (try RemoteRevocation.ofDiscardedSignIn(.fx_login, discarded)).?;
+    const kept = pending_revocation.keep(alloc, .fx_login, target.keptTokens()).?;
+    var issuer: LateEndpointlessIssuer = .{};
+    var runtime: Runtime = .{ .oauth_transport = issuer.provider() };
+    try std.testing.expect(runtime.beginRemoteRevocation(target, kept));
+    issuer.shutdown_started_ms.store(io_mod.milliTimestamp(), .seq_cst);
+    runtime.deinit(alloc);
+
+    // No retry could ever send it, so the worker forgot it.
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{});
 }
 
 /// Answers discovery, then holds the token request until the test releases

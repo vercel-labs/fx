@@ -373,8 +373,15 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
         .codex => "fx login codex",
         .grok => "fx login grok",
         .google => "set GEMINI_API_KEY",
-        .configured => profile_paths.displayText("check the connection's auth in ~/.fx/settings.json"),
+        .configured => profile_paths.displayText("check the connection's auth in ~/.fx/settings.json or its mod"),
     };
+}
+
+/// The fix for a connection whose definition is known: its mod when a mod
+/// provides it, else settings.json. Caller owns the text.
+fn connectionAuthFix(alloc: Allocator, definition: *const configured_provider.Definition) ![]u8 {
+    if (definition.mod_name) |mod| return fmt_rt.allocPrint(alloc, "check the connection's auth in mod {s}", .{mod});
+    return alloc.dupe(u8, profile_paths.displayText("check the connection's auth in ~/.fx/settings.json"));
 }
 
 fn appendAuthCheck(
@@ -387,7 +394,7 @@ fn appendAuthCheck(
     if (provider == .configured) {
         if (providers) |registry| {
             if (registry.get(provider.label())) |definition| {
-                try appendConfiguredAuthCheck(checks, alloc, auth, provider, definition);
+                try appendConfiguredAuthCheck(checks, alloc, auth, definition);
                 return;
             }
         }
@@ -410,7 +417,6 @@ fn appendConfiguredAuthCheck(
     checks: *std.ArrayList(Check),
     alloc: Allocator,
     auth: auth_runtime.StatusSnapshot,
-    provider: model_provider.ProviderId,
     definition: *const configured_provider.Definition,
 ) !void {
     switch (definition.auth) {
@@ -420,7 +426,9 @@ fn appendConfiguredAuthCheck(
         },
         .bearer => |env| {
             if (auth.missingHelp(.cli)) |help| {
-                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = loginCommand(provider) });
+                const fix = try connectionAuthFix(alloc, definition);
+                errdefer alloc.free(fix);
+                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = fix, .owned_fix = fix });
                 return;
             }
             const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type bearer ({s})", .{ definition.id, env });
@@ -446,10 +454,14 @@ fn appendConfiguredAuthCheck(
                 try appendCheckOwned(checks, alloc, "auth", .ok, detail);
             } else {
                 const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type command ({s}, not found or not executable)", .{ definition.id, shown_program });
-                try appendCheckPrintedFix(checks, alloc, "auth", .fail, detail, "check providers.{s}.auth.command in {s} or PATH", .{
-                    definition.id,
-                    profile_paths.displayText("~/.fx/settings.json"),
-                });
+                if (definition.mod_name) |mod| {
+                    try appendCheckPrintedFix(checks, alloc, "auth", .fail, detail, "check providers.{s}.auth.command in mod {s} or PATH", .{ definition.id, mod });
+                } else {
+                    try appendCheckPrintedFix(checks, alloc, "auth", .fail, detail, "check providers.{s}.auth.command in {s} or PATH", .{
+                        definition.id,
+                        profile_paths.displayText("~/.fx/settings.json"),
+                    });
+                }
             }
         },
     }
@@ -1179,6 +1191,45 @@ test "the earlier session folders hint names the folder FX_HOME moves" {
     const moved = try keptFoldersDetail(alloc, 2);
     defer alloc.free(moved);
     try std.testing.expectEqualStrings("2 earlier session folder(s) under $FX_HOME/sessions keep files their conversion left out", moved);
+}
+
+test "a connection's sign-in fix names settings.json or its mod, by where the connection came from" {
+    const alloc = std.testing.allocator;
+
+    const settings_json = "{\"cmd_settings\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"demo-missing-helper\"]}}}";
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, settings_json, .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+    const settings_fix = try connectionFix(alloc, &settings_registry, "cmd_settings", .{});
+    defer alloc.free(settings_fix);
+    try std.testing.expectEqualStrings("check providers.cmd_settings.auth.command in ~/.fx/settings.json or PATH", settings_fix);
+    const settings_provider = try model_provider.parse("cmd_settings").?.bind(settings_registry);
+    try std.testing.expectEqualStrings("check the connection's auth in ~/.fx/settings.json or its mod", loginCommand(settings_provider));
+
+    const mod_json = "{\"cmd_mod\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v2\",\"auth\":{\"type\":\"command\",\"command\":[\"demo-missing-helper\"]}},\"bearer_mod\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v3\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_DOCTOR_BEARER_UNSET\"}}}";
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mod_json, .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    const mod_command_fix = try connectionFix(alloc, &mod_registry, "cmd_mod", .{});
+    defer alloc.free(mod_command_fix);
+    try std.testing.expectEqualStrings("check providers.cmd_mod.auth.command in mod demo-kit or PATH", mod_command_fix);
+    const mod_bearer_fix = try connectionFix(alloc, &mod_registry, "bearer_mod", .{});
+    defer alloc.free(mod_bearer_fix);
+    try std.testing.expectEqualStrings("check the connection's auth in mod demo-kit", mod_bearer_fix);
+}
+
+/// The fix doctor prints for connection `id`'s auth check, owned by the caller.
+fn connectionFix(alloc: Allocator, registry: *const configured_provider.Registry, id: []const u8, auth: auth_runtime.StatusSnapshot) ![]u8 {
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    const provider = try model_provider.parse(id).?.bind(registry.*);
+    try appendAuthCheck(&checks, alloc, auth, provider, registry);
+    return alloc.dupe(u8, checks.items[0].fix.?);
 }
 
 test "format config presence names existing layers" {

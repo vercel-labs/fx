@@ -806,7 +806,9 @@ describe("configured providers", () => {
       (f.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       f.save();
       const env = { ...f.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const first = await runFx(["ask", "--json", "remember remote"], { cwd: f.workspace, env: { ...env, FX_PROVIDER: "remote" }, timeoutMs: 20000 });
+      // A session keeps a --provider flag with that connection's saved
+      // model; FX_PROVIDER would apply to the one run.
+      const first = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: f.workspace, env, timeoutMs: 20000 });
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       const resumed = await runFx(["ask", "--json", "--resume", id, "continue"], { cwd: f.workspace, env, timeoutMs: 20000 });
@@ -1864,7 +1866,7 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_PROBE_ORG: undefined, FX_PROBE_TEAM: "" }, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json\n");
+      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json or its mod\n");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
@@ -3198,6 +3200,59 @@ describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake })
       expect(json.model).toBe("local-model");
       expect(json.served_model).toBe("served-model-CCC");
       expect(occurrences(result.stderr, servedNotice("local-model", "served-model-CCC"))).toBe(1);
+    } finally { f.close(); }
+  });
+});
+
+describe("a custom connection as a run's choice", () => {
+  test("fx ask does not keep a --provider that has no model outside FX_MODEL, says so, and the session goes on with its own", async () => {
+    const f = fixture();
+    try {
+      // `remote` has no saved model, so this run's model comes from FX_MODEL alone.
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ model: f.requests.at(-1)!.body.model, authorization: f.requests.at(-1)!.authorization });
+
+      const first = await ask(["first"]);
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      const flagged = await ask(["--resume", "last", "--provider", "remote", "second"], { FX_MODEL: "remote-model" });
+      expect(flagged.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(flagged.stderr).toContain("fx ask: note: --provider remote is not kept for this session: no remote model is set outside FX_MODEL\n");
+
+      // The session keeps the provider and model it had.
+      const resumed = await ask(["--resume", "last", "third"]);
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+      expect(resumed.stderr).not.toContain("is not kept");
+
+      // With --model beside it, the flagged provider is kept with that model.
+      const both = await ask(["--resume", "last", "--provider", "remote", "--model", "remote-model", "fourth"]);
+      expect(both.code).toBe(0);
+      expect(both.stderr).not.toContain("is not kept");
+      const after = await ask(["--resume", "last", "fifth"]);
+      expect(after.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+
+      // A new session started that way starts from the settings' provider
+      // and model, so a resume goes on with those.
+      const fresh = await ask(["--provider", "remote", "new session"], { FX_MODEL: "remote-model" });
+      expect(fresh.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(fresh.stderr).toContain("fx ask: note: --provider remote is not kept for this session: no remote model is set outside FX_MODEL\n");
+      expect((await ask(["--resume", "last", "after the new session"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      // So does a new session that the environment alone pointed elsewhere.
+      const fromEnv = await ask(["environment session"], { FX_PROVIDER: "remote", FX_MODEL: "remote-model" });
+      expect(fromEnv.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect((await ask(["--resume", "last", "after the environment session"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
     } finally { f.close(); }
   });
 });
