@@ -88,6 +88,9 @@ const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
 const EXIT_ID = "tui_client_exit_1";
 const INVALID_ID = "tui_client_invalid_1";
+// A shell call in an old input shape, which fails the loop's validation before it runs: fx acp
+// sends its failed update with the validation error at once (X188).
+const OLD_SHAPE_ID = "tui_client_old_shape_1";
 const MALFORMED_ID = "tui_client_malformed_1";
 const DENIED_ID = "tui_client_denied_1";
 const STREAM_ID = "tui_client_stream_1";
@@ -113,9 +116,10 @@ const PROMPTS = ["Write the long reply.", "Read the note, fix the answer, then f
 const FINAL = "TUI_CLIENT_DONE";
 
 /// The story's replies, in order: the long reply, then (after the turn
-/// compacts first) a shell call, an edit, and the last reply. The status
-/// call waits for `landerWorking`, so both hosts list and stop a lander that
-/// is in its turn, not one whose message still waits.
+/// compacts first) a shell call, an MCP call, a fetch, calls that fail or
+/// that fx does not run, the subagent calls, the edits, and the last reply.
+/// The status call waits for `landerWorking`, so both hosts list and stop a
+/// lander that is in its turn, not one whose message still waits.
 async function replies(landerWorking: Promise<void>) {
   const helpers = await targetHelpers();
   const usage = { inputTokens: { total: 900, noCache: 900, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 12, text: 12, reasoning: 0 } };
@@ -134,6 +138,7 @@ async function replies(landerWorking: Promise<void>) {
     helpers.fakeGatewayToolCall(EXIT_ID, "shell", { action: "run", command: "sh out.sh", yield_time_ms: 30_000 }),
     // A zero time limit is an invalid field, so the shell refuses the request before it runs.
     helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
+    helpers.fakeGatewayToolCall(OLD_SHAPE_ID, "shell", { command: "cat note.txt", description: "Read the note" }),
     // A read whose arguments are not JSON, which fx blocks before it runs: its card says so.
     helpers.fakeGatewaySse([
       { type: "tool-call", toolCallId: MALFORMED_ID, toolName: "read_file", input: "{\"path\":" },

@@ -56,6 +56,11 @@ ClientStep(o) ==
       [] o.op = "unlock" -> Unlock(o.who)
       [] o.op = "exit" -> Exit(o.who)
       [] o.op = "crash" -> Crash(o.who)
+      [] o.op = "turn_start" -> TurnStart
+      [] o.op = "turn_save" -> TurnSave
+      [] o.op = "ask" -> Ask
+      [] o.op = "join_load" -> JoinListLoad
+      [] o.op = "join_answer" -> JoinAnswer
       [] NoMatch -> FALSE
 
 TraceNext == i < Len(TraceLog) /\ i' = i + 1 /\ ClientStep(NextOp)

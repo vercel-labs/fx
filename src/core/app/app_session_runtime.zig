@@ -51,6 +51,7 @@ const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const session_display_metadata = @import("../../libfx/lib.zig").session_display_metadata;
 const session_title_generation = @import("../../libfx/lib.zig").session_title_generation;
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+const app_session_leader_runtime = @import("app_session_leader_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("../../libfx/lib.zig").session_store;
 const session_catalog_cache = @import("../../libfx/lib.zig").session_catalog_cache;
@@ -969,6 +970,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            serveSession(app, agent);
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -2019,6 +2021,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            serveSession(app, agent);
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
@@ -2194,6 +2197,7 @@ pub fn Runtime(comptime App: type) type {
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
             v2_owned = false;
+            serveSession(app, agent);
             errdefer closeWritableSession(app, agent);
             // Before the replay: the resume projection copies the window's
             // retention, so the whole newest cycle comes back.
@@ -3658,12 +3662,20 @@ pub fn Runtime(comptime App: type) type {
                 return null;
             }
             // The turn's end capture was taken on its worker as the turn
-            // finished (`endWorkspaceCapture`); this commit, which may run on
-            // the UI thread, only writes what is held, and a retry reuses it.
+            // finished (`endWorkspaceCapture`); this commit runs on the UI
+            // thread, in the tick that drains the worker's events
+            // (`app_worker_runtime.zig` drainEvents) or in the shutdown settle,
+            // with no lock held before `write_mutex`. It only writes what is
+            // held, and a retry reuses it.
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+                // Lock order: `write_mutex`, the served session's audience, then the log's own lock.
+                const hold = holdServedCommit(app, agent, v2);
+                var committed = false;
+                defer hold.finish(committed);
                 const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
+                committed = save_failure == null;
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -6744,9 +6756,34 @@ pub fn Runtime(comptime App: type) type {
                 agent.session.clearWebFetchArtifacts();
             }
             disableSubagentHost(app, agent);
-            v2.close();
+            if (retireServedSession(app, agent, v2) == .close_now) v2.close();
             agent.session_persistence.v2 = null;
             return handoff;
+        }
+
+        /// Serves `agent`'s session on the TUI's leader socket when `agent` is the first
+        /// instance (R-S14a3-served). Each open of a session calls it: a fresh one, a pick, a
+        /// resume.
+        fn serveSession(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "session_leader")) return;
+            if (agent != &app.main_agent) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            app.session_leader.publishSession(v2, app.workspace_root);
+        }
+
+        /// The audience hold of a save of the first instance's served session (G4).
+        fn holdServedCommit(app: *App, agent: *AppAgent, v2: *session_adapter.Session) app_session_leader_runtime.CommitHold {
+            if (comptime !@hasField(App, "session_leader")) return .{};
+            if (agent != &app.main_agent) return .{};
+            return app.session_leader.holdForCommit(v2);
+        }
+
+        /// Takes `v2` off the leader socket before it closes. `.kept` when a join holds it: the
+        /// last join closes it then.
+        fn retireServedSession(app: *App, agent: *AppAgent, v2: *session_adapter.Session) app_session_leader_runtime.Retire {
+            if (comptime !@hasField(App, "session_leader")) return .close_now;
+            if (agent != &app.main_agent) return .close_now;
+            return app.session_leader.retireSession(v2);
         }
 
         /// Subagents on v2 keep their state in the session's log (D22). A

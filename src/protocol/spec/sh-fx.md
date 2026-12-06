@@ -194,6 +194,8 @@ A load's replay of the running turn holds the updates that its copy kept, in ord
 
 After its answer, the joined client gets each update of the session once, in order, with the same capability filter as its own sessions.
 
+A client on a leader socket that reads too slowly is dropped, and no client slows fx down for the others: each frame must reach it within one second, and fx holds at most 4 MiB of frames it has not sent to it yet, counted from its join. Past either limit fx ends that connection, so the client leaves every session it had open, and fx traces `event=leader_frame_cut` or `event=follower_dropped` with `reason=outbox_full`. Known limit: the client that started `fx acp` on its standard input has no such limits. fx waits for it, so an editor that reads slowly still delays the other clients of its sessions.
+
 A load gives each saved message a `messageId` made from its turn's number in the session log and its place in that turn, such as `turn-3-1`. So every load gives a saved message the same id, which can differ from the id the message had while it was live. A turn that the log gave no number gets random ids on replay, as a live message does. A message of the running turn keeps the id it had when it was live, in the running turn's replay too. `tests/tla/acp/AcpFollow.tla` checks the same id on every load as `StableIds`, and `tests/tla/drivers/acp/follow/driver.ts` checks it on fx.
 
 Joining needs no capability, so a client that knows only ACP can follow a session.
@@ -652,6 +654,8 @@ The process makes its socket when it starts, in a new folder named `fx-leader-` 
 The socket speaks newline-delimited JSON-RPC 2.0, as stdio does, and serves ACP as stdio does. A connection on the socket is a full ACP connection of the same process: it gets the same answers as stdio to the same requests, and it shares the process's store and session table, so a session it opens or joins is the one stdio sees. Its `initialize` answer is the stdio answer plus `_meta["sh.fx/leader"]`: the process's `pid` and the ids of the sessions it leads, `sessions`. Before it uses a line, a reader connects to its socket and checks that `sessions` lists the session: a socket that refuses the connection belongs to a process that is gone, and the session has no leader until another process takes its lock.
 
 `tests/tla/acp/AcpLeader.tla` checks which process a line names, when its socket answers, and when that process leads the session, and `tests/tla/drivers/acp/leader/driver.ts` checks the same on fx.
+
+The interactive `fx` also serves a leader socket for the sessions it leads, and writes the same line. Its socket serves less than `fx acp`'s. Its `initialize` answer lists only what it serves: `loadSession` and `sh.fx/sessionState`, with `sh.fx/leader`. `session/load` of its session gives the saved turns, then the updates that its running turn has sent so far, then the answer, in the order a join in `fx acp` keeps. After its answer, the client gets each later update of the turn, as a client of `fx acp` does, the person's prompt that starts a turn among them. The client only reads the session. Known limit: every other request, `session/new` and `session/prompt` among them, gets `-32601`, and a load of another session it leads, such as a subagent's, gets `Session not found`. It does not list `sh.fx/sessionClients` yet, so a client gets no client id and no list of the session's clients. `tests/tla/drivers/acp/tui_leader/join.ts` checks the join on fx.
 
 ### When the leader dies
 
