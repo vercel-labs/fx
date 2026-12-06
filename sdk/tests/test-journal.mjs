@@ -172,7 +172,7 @@ const requests = [];
 const sessionHeaders = [];
 // While armed, the model request that follows the tool step of "use the
 // tool, then hold" stays open with no response, so a test can cancel it.
-const hold = { armed: false, responses: [] };
+const hold = { armed: false, responses: [], onHeld: null };
 const server = createServer((request, response) => {
   let body = "";
   request.setEncoding("utf8");
@@ -199,6 +199,7 @@ const server = createServer((request, response) => {
     if (hold.armed && scriptText(prompt) === "use the tool, then hold" && toolResults(prompt).length > 0) {
       hold.armed = false;
       hold.responses.push(response);
+      hold.onHeld?.();
       return;
     }
     response.end(framesFor(prompt).map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n");
@@ -1630,18 +1631,21 @@ async function cancelWhileHeld(backend) {
       return cursor;
     },
   };
-  // The core's answer to the prompt ends the hold: a stop reason, or the
-  // web core's error for a cancelled request.
+  // The core's answer to the prompt, a stop reason or the web core's error
+  // for a cancelled request, ends the hold once the work that answer starts
+  // has run, so a result that did not wait for the store would come first.
   const onEvent = (event) => {
     if (event.type !== "acp.receive") return;
-    if (typeof event.message?.result?.stopReason === "string" || event.message?.error?.message === "Cancelled") release();
+    if (typeof event.message?.result?.stopReason === "string" || event.message?.error?.message === "Cancelled") setImmediate(release);
   };
   const agent = await createFxEngine(options(backend, undefined, { persistence, onEvent }));
   hold.armed = true;
+  const requestHeld = new Promise((resolveHeld) => { hold.onHeld = resolveHeld; });
   const turn = agent.prompt("use the tool, then hold");
   const drained = (async () => { for await (const _ of turn) {} })();
-  for (let waited = 0; hold.responses.length === 0 && waited < 5_000; waited += 10) await sleepMs(10);
-  assert.equal(hold.responses.length, 1, `${backend}: the request after the tool step never arrived`);
+  // The tool step is done and the next model request is open.
+  await requestHeld;
+  hold.onHeld = null;
   turn.cancel();
   const result = await turn.result.then((value) => ({ value, cancelStored }));
   await drained;
