@@ -295,6 +295,30 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertFalse(worker.is_alive())
             self.assertEqual([], errors)
 
+    def test_a_heartbeat_that_takes_long_leaves_a_look_not_a_wait_of_less_than_none(self) -> None:
+        # A heartbeat that waited for room on a full stdout could leave the
+        # next one due, and the wait for it below zero, which `wait`
+        # refuses. A clock that moves only when the test moves it.
+        clock = [0.0]
+        waits: list[float] = []
+
+        class Child:
+            def wait(self, seconds: float) -> bool:
+                waits.append(seconds)
+                if seconds < 0:
+                    raise ValueError(seconds)
+                clock[0] += seconds
+                return len(waits) >= 4
+
+        def slow_heartbeat(_seconds: float) -> None:
+            clock[0] += runner.COMMAND_HEARTBEAT_SECONDS * 2.5
+
+        with mock.patch.object(runner.time, "monotonic", lambda: clock[0]):
+            self.assertFalse(runner._wait_for_command(Child(), 0.0, 10_000, slow_heartbeat))
+        self.assertEqual(4, len(waits))
+        self.assertEqual([], [seconds for seconds in waits if seconds < 0])
+        self.assertIn(0.0, waits, "the heartbeat left the next one due, so a look")
+
     def test_silent_command_emits_periodic_heartbeats(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)

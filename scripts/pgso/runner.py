@@ -239,6 +239,27 @@ class _Shown:
             self.dropped = True
 
 
+def _wait_for_command(child: child_process.Child, started: float, timeout_s: float, heartbeat: Callable[[float], None]) -> bool:
+    """Waits for the command to end within `timeout_s` seconds of `started`,
+    and calls `heartbeat` with the seconds it has run every
+    COMMAND_HEARTBEAT_SECONDS while it runs; whether it ran past its limit.
+    A heartbeat can take long, such as one that waits for room on a full
+    stdout, and leave the next one due at once: that wait is a look."""
+    deadline = started + timeout_s
+    next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            return True
+        if child.wait(max(min(deadline, next_heartbeat) - now, 0.0)):
+            return False
+        now = time.monotonic()
+        if next_heartbeat <= now < deadline:
+            heartbeat(now - started)
+            while next_heartbeat <= now:
+                next_heartbeat += COMMAND_HEARTBEAT_SECONDS
+
+
 def run_checked(
     argv: Sequence[str | os.PathLike[str]],
     *,
@@ -320,25 +341,12 @@ def run_checked(
         stderr_shown = _Shown(sys.stderr, stderr_capture, signalled)
         child.read("stdout", stdout_shown)
         child.read("stderr", stderr_shown)
-        timed_out = False
-        deadline = started + timeout_s
-        next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                break
-            if child.wait(min(deadline, next_heartbeat) - now):
-                break
-            now = time.monotonic()
-            if next_heartbeat <= now < deadline:
-                emit_progress(
-                    f"command still running after {now - started:.1f}s: "
-                    f"{command_display} (log: {log_path})",
-                    signalled,
-                )
-                while next_heartbeat <= now:
-                    next_heartbeat += COMMAND_HEARTBEAT_SECONDS
+        timed_out = _wait_for_command(
+            child,
+            started,
+            timeout_s,
+            lambda seconds: emit_progress(f"command still running after {seconds:.1f}s: {command_display} (log: {log_path})", signalled),
+        )
         # What is left of the group, such as a grandchild that holds the
         # output pipes open, ends with the command, so the reads end too.
         child.finish()

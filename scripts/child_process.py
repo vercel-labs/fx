@@ -7,7 +7,10 @@ grandchild that holds the output pipes open. `started` gives a `Child` for a
 thread, the script's handlers of Ctrl-C, SIGTERM, and SIGHUP (R3.9). It starts
 no thread: while the block waits in the Child (`wait`, `stop`, `finish`, or a
 read of `stream`), one pump on the block's own thread moves the child's output
-and input and sees the child end. `run` needs a time limit (R2.3).
+and input and sees the child end. `run` needs a time limit (R2.3), and every
+time limit holds whatever the child writes: the pump looks at its deadline
+before each wait, and `wait(0)`, the one look that does not wait, is a call of
+its own. Every time limit of a script is checked by `check_time_limit`.
 
 A child in its own group does not get the terminal's Ctrl-C or a signal sent
 to the script's group, so the Child passes them on:
@@ -17,8 +20,8 @@ to the script's group, so the Child passes them on:
   signal comes, and the pump reads it there, so a signal never cuts the
   Child's work in the middle.
 - The Child swaps those handlers in, and back, with the three signals held
-  (`Handlers`, `signals_held`): one that comes during a swap waits until the
-  swap is whole.
+  (`Handlers`, `_signals_held`): one that comes during a swap waits until the
+  swap is whole, and the Child then takes it itself.
 - The first signal stops the group: SIGTERM, then SIGKILL once the child ends
   or STOP_GRACE_SECONDS pass. The call that the block waits in then ends as it
   says: `wait` gives True, and a read of `stream` meets the end.
@@ -26,7 +29,10 @@ to the script's group, so the Child passes them on:
   the other end of a pipe.
 - Leaving the block stops and reaps the group, closes every pipe, puts the
   script's handlers back, and only then raises each signal it got again, in
-  the order it came, to the handler the script had: Ctrl-C raises
+  the order it came, to the handler the script had. One function reads every
+  signal (`_take_signals`): those in the wake pipe first, then those held,
+  which came later. Two that came in one hold go in number order, since the
+  system keeps no order for them. Ctrl-C raises
   KeyboardInterrupt, a handler of the script's own runs, such as pgso's
   `cancellation_guard`, and a signal with its default action ends the script.
 
@@ -46,6 +52,7 @@ another way.
 
 from __future__ import annotations
 
+import argparse
 import codecs
 import contextlib
 import functools
@@ -85,14 +92,25 @@ def _step(name: str) -> None:
 
 def check_time_limit(seconds: object) -> float:
     """`seconds`, when it is a time limit of some seconds (R2.3); else
-    ValueError, for None, a bool, NaN, infinity, zero, or less."""
+    ValueError, for None, a bool, NaN, infinity, zero, or less. Every time
+    limit of a script is checked here: a child's, and each option and file
+    value that gives one (`time_limit_option`)."""
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"a child needs a time limit of some seconds, not {seconds!r}")
+        raise ValueError(f"a time limit must be some seconds, not {seconds!r}")
     return float(seconds)
 
 
+def time_limit_option(text: str) -> float:
+    """A command-line option's time limit, as `check_time_limit` checks it:
+    the `type` of an argparse option."""
+    try:
+        return check_time_limit(float(text))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 @contextlib.contextmanager
-def signals_held() -> Iterator[None]:
+def _signals_held() -> Iterator[None]:
     """Holds Ctrl-C, SIGTERM, and SIGHUP on this thread for the block: one
     that comes waits, and its handler runs as the block ends. On the main
     thread, the one where Python runs handlers, no handler of theirs runs
@@ -119,10 +137,13 @@ class Handlers:
         self._wakeup_fd = wakeup_fd
         self._old: dict[int, object] = {}
         self._old_wakeup = -1
+        # Whether the swap in set the wakeup fd, so the swap back puts the
+        # old one back only then.
+        self._wakeup_swapped = False
         self._swapped = False
 
     def __enter__(self) -> Handlers:
-        with signals_held():
+        with _signals_held():
             self.swap_in()
         return self
 
@@ -131,7 +152,7 @@ class Handlers:
 
     def restore(self) -> None:
         """Puts the script's handlers back; once, however often it is called."""
-        with signals_held():
+        with _signals_held():
             self.swap_back()
 
     def swap_in(self) -> None:
@@ -142,6 +163,7 @@ class Handlers:
         try:
             if self._wakeup_fd is not None:
                 self._old_wakeup = signal.set_wakeup_fd(self._wakeup_fd, warn_on_full_buffer=False)
+                self._wakeup_swapped = True
             for signum, handler in self._new.items():
                 _step(f"swapping {signal.Signals(signum).name}")
                 # Kept first, so that the swap back puts it back even when
@@ -160,7 +182,8 @@ class Handlers:
         for signum, handler in self._old.items():
             _step(f"restoring {signal.Signals(signum).name}")
             signal.signal(signum, handler)
-        if self._wakeup_fd is not None:
+        if self._wakeup_swapped:
+            self._wakeup_swapped = False
             signal.set_wakeup_fd(self._old_wakeup)
 
     def signals(self) -> tuple[int, ...]:
@@ -258,7 +281,7 @@ class Child:
     @property
     def signal(self) -> int | None:
         """The first signal the block got, or None."""
-        self._take_wakes()
+        self._take_signals()
         return self.signals[0] if self.signals else None
 
     def read(self, name: str, take: Callable[[str | bytes], None]) -> None:
@@ -310,7 +333,10 @@ class Child:
         once on a second signal."""
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s < 0:
             raise ValueError(f"a wait takes some seconds or none, not {timeout_s!r}")
-        self._pump(lambda: self._exited or bool(self.signals), time.monotonic() + timeout_s)
+        if timeout_s == 0:
+            self._look()
+        else:
+            self._pump(lambda: self._exited or bool(self.signals), time.monotonic() + timeout_s)
         if self.signals:
             self.stop()
             return True
@@ -359,52 +385,56 @@ class Child:
         nothing, so it cuts nothing: Python has already written the signal's
         number to the wake pipe, where the pump reads it."""
 
-    def _take_wakes(self) -> None:
-        """Notes each passed-on signal whose number waits in the wake pipe,
-        on the Child's own thread."""
-        if self._wake_read is None or threading.current_thread() is not self._thread:
+    def _take_signals(self, held: tuple[int, ...] = ()) -> None:
+        """Notes each passed-on signal that came, in the order it came, on the
+        Child's own thread: first each one whose number waits in the wake
+        pipe, which came before the signals were held, then each of `held`
+        that waits while they are held, which came after. It is the one
+        reader of both, so no caller can take them in another order. Two of
+        `held` that both wait are taken in number order, since the system
+        keeps no order for them."""
+        if threading.current_thread() is not self._thread:
             return
-        while True:
+        while self._wake_read is not None:
             try:
                 data = os.read(self._wake_read, READ_BYTES)
             except BlockingIOError:
-                return
+                break
             if not data:
-                return
+                break
             for number in data:
                 if number in _PASSED_ON:
                     self._note(number)
+        if held and self._on_main:
+            for signum in sorted(signal.sigpending() & set(held)):
+                signal.sigwait({signum})
+                self._note(signum)
 
     def _note(self, signum: int) -> None:
         self._received += 1
         if signum not in self.signals:
             self.signals.append(signum)
 
-    def _take_held(self, swapped: tuple[int, ...]) -> None:
-        """Notes each of the `swapped` signals that waits while the signals
-        are held, and takes it, so that it is raised again in its turn, after
-        those that came before it; on the main thread, where the swap was."""
-        if not self._on_main:
-            return
-        for signum in sorted(signal.sigpending() & set(swapped)):
-            signal.sigwait({signum})
-            self._note(signum)
-
     def _open(self) -> None:
         """Makes what the Child needs before the child starts, with the
         signals held, so that each thing has its owner from the moment it is
         made."""
-        with signals_held():
+        with _signals_held():
             self._wake_read, self._wake_write = os.pipe()
             os.set_blocking(self._wake_read, False)
             os.set_blocking(self._wake_write, False)
             self._selector = selectors.DefaultSelector()
-            self._selector.register(self._wake_read, selectors.EVENT_READ, self._take_wakes)
+            self._selector.register(self._wake_read, selectors.EVENT_READ, self._take_signals)
             if self._on_main:
                 # A signal the script ignores stays ignored.
                 ours = {signum: self._receive for signum in _PASSED_ON if _passes_on(signal.getsignal(signum))}
                 self._handlers = Handlers(ours, wakeup_fd=self._wake_write)
                 self._handlers.swap_in()
+                # A signal that came during the swap waits, held. The Child
+                # takes it here, as the close takes one, so the system's own
+                # order for held signals, which differs between systems,
+                # decides nothing.
+                self._take_signals(self._handlers.signals())
             else:
                 with _off_main_lock:
                     _off_main[id(self)] = self
@@ -469,7 +499,7 @@ class Child:
         """Stops the group for the signals noted so far: the first starts a
         stop, and a second kills the group at once. A stop whose grace has
         passed kills the group too."""
-        self._take_wakes()
+        self._take_signals()
         if self.process is None or self._exited:
             return
         if self.signals and not self._stopping:
@@ -478,25 +508,34 @@ class Child:
             self._signal_group(signal.SIGKILL)
             self._killed = True
 
-    def _pump(self, done: Callable[[], bool], deadline: float | None) -> None:
+    def _pump(self, done: Callable[[], bool], deadline: float | None) -> bool:
         """Moves the child's output and input, and notes its end and each
-        signal, until `done()` or until `deadline` passes (None: no deadline).
-        It looks at least once, so a deadline already past is a look."""
+        signal, until `done()` or until `deadline` passes (None: no deadline);
+        whether `done()`. The deadline is looked at before each wait, so a
+        pipe that stays readable, or a child that writes all the time, keeps
+        nothing going past it. `_look` is the one look that does not wait."""
         while True:
             self._act()
             if done():
-                return
+                return True
             now = time.monotonic()
-            timeout = None if deadline is None else max(deadline - now, 0.0)
+            if deadline is not None and now >= deadline:
+                return False
+            timeout = None if deadline is None else deadline - now
             if self._stopping and not self._killed and not self._exited:
                 until_kill = max(self._kill_at - now, 0.0)
                 timeout = until_kill if timeout is None else min(timeout, until_kill)
             _step("waiting")
             for key, _events in self._selector.select(timeout):
                 key.data()
-            if deadline is not None and time.monotonic() >= deadline:
-                self._act()
-                return
+
+    def _look(self) -> None:
+        """One look that does not wait (`wait(0)`): moves what is ready now,
+        and notes the child's end and each signal."""
+        self._act()
+        for key, _events in self._selector.select(0):
+            key.data()
+        self._act()
 
     def _read_some(self, name: str) -> None:
         reader = self._readers[name]
@@ -516,6 +555,9 @@ class Child:
             self._close_pipe("stdin")
 
     def _read_stream(self, name: str, buffer: memoryview, deadline: float) -> int:
+        """One read of the `name` pipe for `stream`: what came before
+        `deadline`, the end once the block got a signal, or TimeoutError once
+        the deadline has passed, however much the child still writes."""
         pipe = self._pipes.get(name)
         if pipe is None:
             return 0
@@ -578,7 +620,7 @@ class Child:
         """Closes all that the Child holds, reaps a child that `finish` left,
         and puts the script's handlers back, all with the signals held, so
         that no handler of the script's runs before all of it is done."""
-        with signals_held():
+        with _signals_held():
             _step("closing")
             try:
                 self._close_pipes()
@@ -592,8 +634,7 @@ class Child:
                 if self._handlers is not None:
                     swapped = self._handlers.signals()
                     self._handlers.swap_back()
-                self._take_held(swapped)
-                self._take_wakes()
+                self._take_signals(swapped)
                 with _off_main_lock:
                     _off_main.pop(id(self), None)
                 self._close_exit_watch()
