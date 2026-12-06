@@ -5711,8 +5711,9 @@ test "running tool calls reach append_turn_piece before they run" {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.appends += 1;
             self.finished_steps = progress.execution.tool_steps.len;
+            const running_text = if (progress.running_assistant) |text| try std.testing.allocator.dupe(u8, text) else null;
             if (self.running_text) |text| std.testing.allocator.free(text);
-            self.running_text = if (progress.running_assistant) |text| try std.testing.allocator.dupe(u8, text) else null;
+            self.running_text = running_text;
             for (progress.running_calls) |call| {
                 try self.running.append(std.testing.allocator, try std.testing.allocator.dupe(u8, call.id));
             }

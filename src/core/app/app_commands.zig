@@ -4002,8 +4002,7 @@ test "sandbox setup command builds prompt with live settings, last remote destin
         fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
 
         fn submitUserPrompt(self: *@This(), text: []const u8) !void {
-            if (self.submitted) |old| self.alloc.free(old);
-            self.submitted = try self.alloc.dupe(u8, text);
+            try text_utils.replaceOwned(self.alloc, &self.submitted, text);
         }
     };
 
@@ -4055,8 +4054,7 @@ test "sandbox setup command ignores malformed workspace .fx.json" {
         fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
 
         fn submitUserPrompt(self: *@This(), text: []const u8) !void {
-            if (self.submitted) |old| self.alloc.free(old);
-            self.submitted = try self.alloc.dupe(u8, text);
+            try text_utils.replaceOwned(self.alloc, &self.submitted, text);
         }
     };
 

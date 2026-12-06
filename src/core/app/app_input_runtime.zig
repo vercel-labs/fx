@@ -5112,8 +5112,7 @@ const RoutingFakeApp = struct {
     }
 
     pub fn handleCommand(self: *RoutingFakeApp, command: []const u8) !void {
-        if (self.last_command) |previous| self.alloc.free(previous);
-        self.last_command = try self.alloc.dupe(u8, command);
+        try text_utils.replaceOwned(self.alloc, &self.last_command, command);
         self.input_len_at_command = self.input_runtime.edit_state.input.items.len;
         self.pasted_block_count_at_command = self.input_runtime.entities.pasted_blocks.items.len;
     }
@@ -17807,8 +17806,7 @@ const FakeSubmitApp = struct {
     }
 
     pub fn handleCommand(self: *FakeSubmitApp, text: []const u8) !void {
-        if (self.last_command) |old| self.alloc.free(old);
-        self.last_command = try self.alloc.dupe(u8, text);
+        try text_utils.replaceOwned(self.alloc, &self.last_command, text);
         self.command_count += 1;
         self.input_len_at_command = self.input_runtime.edit_state.input.items.len;
         if (std.mem.eql(u8, text, "/images clear")) {

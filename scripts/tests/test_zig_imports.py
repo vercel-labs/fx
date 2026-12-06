@@ -231,6 +231,65 @@ class ReaderTests(unittest.TestCase):
             return facts.error
         return list(facts.imports)
 
+    def test_free_then_assign_names_each_value_a_failed_try_leaves_freed(self) -> None:
+        source = "\n".join([
+            "const std = @import(\"std\");",
+            "const Allocator = std.mem.Allocator;",
+            "const S = struct {};",
+            "fn f(a: Allocator, self: *S, x: []const u8, c: bool) !void {",
+            "    if (self.name) |old| a.free(old);",
+            "    self.name = try a.dupe(u8, x);",
+            "    a.free(self.text);",
+            "    self.text = try a.dupe(u8, x);",
+            "    if (c) a.free(self.raw);",
+            "    self.raw = try a.dupe(u8, x);",
+            "    if (self.one) |old| a.free(old);",
+            "    if (self.two) |old| { a.free(old); }",
+            "    self.one = try a.dupe(u8, x);",
+            "    self.two = try a.dupe(u8, x);",
+            "    a.free(self.list);",
+            "    const next = try a.alloc(u8, 1);",
+            "    self.list = next;",
+            "    secret.zeroAndFree(a, self.token);",
+            "    self.token = try a.dupe(u8, x);",
+            "    if (self.turn) |old| freeTurn(a, old);",
+            "    self.turn = try a.dupe(u8, x);",
+            "}",
+            "fn safe(a: Allocator, self: *S, x: []const u8) !void {",
+            "    const copy = try a.dupe(u8, x);",
+            "    if (self.name) |old| a.free(old);",
+            "    self.name = copy;",
+            "    defer if (self.tmp) |t| a.free(t);",
+            "    self.tmp = try a.dupe(u8, x);",
+            "    errdefer a.free(self.e);",
+            "    self.e = try a.dupe(u8, x);",
+            "    a.free(self.done);",
+            "    self.done = &.{};",
+            "    if (self.both) |old| a.free(old) else {}",
+            "    self.both = try a.dupe(u8, x);",
+            "    a.free(self.other);",
+            "    self.name2 = try a.dupe(u8, x);",
+            "    if (self.kept) |_| a.free(self.raw);",
+            "    self.kept = try a.dupe(u8, x);",
+            "    freeze(a, self.cold);",
+            "    self.cold = try a.dupe(u8, x);",
+            "    self.freeAll(self.many);",
+            "    self.many = try a.dupe(u8, x);",
+            "}",
+            "const secret = struct {",
+            "    fn zeroAndFree(_: Allocator, _: anytype) void {}",
+            "};",
+            "fn freeTurn(_: Allocator, _: anytype) void {}",
+            "fn freeze(_: Allocator, _: anytype) void {}",
+            "",
+        ])
+        self.assertTrue(zig_accepts(source.encode()))
+        found = list(zig_facts.read_text(source).free_then_assign)
+        self.assertEqual(
+            [(6, "self.name"), (8, "self.text"), (10, "self.raw"), (13, "self.one"), (14, "self.two"), (17, "self.list"), (19, "self.token"), (21, "self.turn")],
+            found,
+        )
+
     def test_the_strings_view_keeps_only_strings_and_each_in_its_place(self) -> None:
         source = 'const a = "x // y"; // "not a string"\nconst b =\n    \\\\tmux ls\n;\nconst c = \'"\';\n'
         self.assertTrue(zig_accepts(source.encode()))

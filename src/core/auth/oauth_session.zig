@@ -1561,8 +1561,9 @@ test "OAuth migration keeps a valid file authoritative until verified cleanup" {
     defer persisted.deinit(alloc);
     try std.testing.expectEqualStrings("access", persisted.access_token);
 
+    const updated_token = try alloc.dupe(u8, "keychain-only-update");
     secret.zeroAndFree(alloc, loaded.access_token);
-    loaded.access_token = try alloc.dupe(u8, "keychain-only-update");
+    loaded.access_token = updated_token;
     try mutation.save(alloc, loaded);
     try std.testing.expectError(
         error.FileNotFound,
@@ -1651,8 +1652,9 @@ test "OAuth migration preserves and updates the file when Keychain publication f
     var loaded = (try mutation.load(alloc)).?;
     defer loaded.deinit(alloc);
     try std.testing.expectEqual(Authority.profile_file, mutation.authority);
+    const updated_token = try alloc.dupe(u8, "updated-access");
     secret.zeroAndFree(alloc, loaded.access_token);
-    loaded.access_token = try alloc.dupe(u8, "updated-access");
+    loaded.access_token = updated_token;
     try mutation.save(alloc, loaded);
 
     var persisted = (try loadFromDir(alloc, &tmp.dir)).?;

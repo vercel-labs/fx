@@ -19,6 +19,7 @@
 //!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
+//!      "free_then_assign": [[LINE, HEX], ...],
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
@@ -55,6 +56,15 @@
 //! spawn, run, exec, or fork, named through any constants as `eql` reads
 //! them, with the name of the innermost function it is in (null when none),
 //! whether an argument names something in std.testing, and the call's path.
+//!
+//! `free_then_assign` holds each statement that frees a value X when a later
+//! statement of its block assigns X again and a `try` can return before
+//! that assignment is done: in it, or in a statement between. Each is the
+//! assignment's line and X as its tokens joined. A statement frees X when it
+//! is `a.free(X)`, `if (X) |v| a.free(v)`, or `if (c) a.free(X)`, or the same
+//! with a helper that takes the allocator first, `zeroAndFree(a, X)` or one
+//! named `free` and a capital, such as `freeUserTurn(a, X)`. When the `try`
+//! returns, X still holds the freed bytes, for its owner to free again.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -562,6 +572,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }
     try out.writeByte(']');
     try writeStarts(gpa, out, &source);
+    try writeFreeThenAssign(gpa, out, &source);
     if (wanted.calls) try writeCalls(gpa, out, &source);
     if (wanted.code) {
         try out.writeAll(",\"code\":");
@@ -716,6 +727,98 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         try out.writeAll("]]");
     }
     try out.writeByte(']');
+}
+
+/// Writes `,"free_then_assign":[...]`, as the file's comment says, in source
+/// order.
+fn writeFreeThenAssign(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    var found: std.ArrayList(struct { u32, []const u8 }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, nodeAt(i)) orelse continue;
+        if (statements.len < 2) continue;
+        for (statements, 0..) |first, at| {
+            const freed = try freedValue(gpa, tree, first) orelse continue;
+            for (statements[at + 1 ..], at + 1..) |later, end| {
+                if (tree.nodeTag(later) != .assign) continue;
+                const target = tree.nodeData(later).node_and_node[0];
+                if (!std.mem.eql(u8, freed, try tokenText(gpa, tree, target))) continue;
+                const fails = for (statements[at + 1 .. end + 1]) |between| {
+                    if (holdsTry(tree, between)) break true;
+                } else false;
+                if (fails) try found.append(gpa, .{ source.line(tree.firstToken(later)), freed });
+                break;
+            }
+        }
+    }
+    std.mem.sort(struct { u32, []const u8 }, found.items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, []const u8 }, b: struct { u32, []const u8 }) bool {
+            return a[0] < b[0];
+        }
+    }.lessThan);
+    try out.writeAll(",\"free_then_assign\":[");
+    for (found.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        try out.print("[{d},", .{entry[0]});
+        try writeHex(out, entry[1]);
+        try out.writeByte(']');
+    }
+    try out.writeByte(']');
+}
+
+/// The value statement `node` frees, as its tokens joined, or null when it
+/// frees none: X of `a.free(X)`, `if (X) |v| a.free(v)`, or `if (c) a.free(X)`,
+/// with the `if`'s body alone or in a block, or of the same with a free
+/// helper (`freeArgument`).
+fn freedValue(gpa: Allocator, tree: *const Ast, node: Ast.Node.Index) Allocator.Error!?[]const u8 {
+    var buffer: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&buffer, node)) |call| {
+        const argument = freeArgument(tree, call) orelse return null;
+        return try tokenText(gpa, tree, argument);
+    }
+    const branch = tree.fullIf(node) orelse return null;
+    if (branch.ast.else_expr != .none) return null;
+    var body = branch.ast.then_expr;
+    var statements_buffer: [2]Ast.Node.Index = undefined;
+    if (tree.blockStatements(&statements_buffer, body)) |statements| {
+        if (statements.len != 1) return null;
+        body = statements[0];
+    }
+    var call_buffer: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&call_buffer, body) orelse return null;
+    const argument = freeArgument(tree, call) orelse return null;
+    const capture = branch.payload_token orelse return try tokenText(gpa, tree, argument);
+    if (tree.nodeTag(argument) != .identifier) return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(argument)), tree.tokenSlice(capture))) return null;
+    return try tokenText(gpa, tree, branch.ast.cond_expr);
+}
+
+/// Whether a `try` is among the tokens of `node`.
+fn holdsTry(tree: *const Ast, node: Ast.Node.Index) bool {
+    var token = tree.firstToken(node);
+    while (token <= tree.lastToken(node)) : (token += 1) {
+        if (tree.tokenTag(token) == .keyword_try) return true;
+    }
+    return false;
+}
+
+/// The value a call frees, or null for any other call: the one argument of
+/// a method named `free`, such as `alloc.free(x)`, or the second of two
+/// arguments of a helper named `zeroAndFree` or `free` and a capital, such
+/// as `secret.zeroAndFree(alloc, x)` or `types.freeUserTurn(alloc, x)`.
+fn freeArgument(tree: *const Ast, call: Ast.full.Call) ?Ast.Node.Index {
+    const callee = call.ast.fn_expr;
+    const name = switch (tree.nodeTag(callee)) {
+        .field_access => tree.tokenSlice(tree.nodeData(callee).node_and_token[1]),
+        .identifier => tree.tokenSlice(tree.nodeMainToken(callee)),
+        else => return null,
+    };
+    if (call.ast.params.len == 1 and tree.nodeTag(callee) == .field_access and std.mem.eql(u8, name, "free")) return call.ast.params[0];
+    const helper = std.mem.eql(u8, name, "zeroAndFree") or
+        (std.mem.startsWith(u8, name, "free") and name.len > 4 and std.ascii.isUpper(name[4]));
+    if (call.ast.params.len == 2 and helper) return call.ast.params[1];
+    return null;
 }
 
 /// The tokens of `node` joined, without the spaces and comments between

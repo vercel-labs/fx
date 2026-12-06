@@ -101,6 +101,10 @@ class Facts:
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
     starts: tuple[StartCall, ...] = ()
+    # Each statement that frees a value and is followed in its block by
+    # `value = try ...`: the assignment's line and the value as its tokens
+    # joined. A failed `try` leaves the freed value for its owner to free again.
+    free_then_assign: tuple[tuple[int, str], ...] = ()
     calls: tuple[Call, ...] | None = None
     code: str | None = None
     strings: str | None = None
@@ -263,6 +267,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
                 for number, in_test, function, testing, parts in entry["starts"]
             ),
+            free_then_assign=tuple((number, text(value)) for number, value in entry["free_then_assign"]),
             calls=tuple(
                 Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
                 for number, function, callee, args in entry["calls"]

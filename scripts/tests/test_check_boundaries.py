@@ -154,7 +154,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing", "copy-before-free"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -956,6 +956,51 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(b"worker.zig:12:", result.stderr)
         self.assertNotIn(b"worker.zig:16:", result.stderr)
         self.assertNotIn(listed_path.encode(), result.stderr)
+
+
+class CopyBeforeFreeTests(unittest.TestCase):
+    def test_a_value_freed_before_its_new_copy_is_found_in_code_and_tests(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/names.zig": (
+                    'const std = @import("std");\n'
+                    "const S = struct { name: ?[]u8 = null, text: []u8 = &.{} };\n"
+                    "fn rename(a: std.mem.Allocator, s: *S, x: []const u8) !void {\n"
+                    "    if (s.name) |old| a.free(old);\n"
+                    "    s.name = try a.dupe(u8, x);\n"
+                    "}\n"
+                    "fn copyFirst(a: std.mem.Allocator, s: *S, x: []const u8) !void {\n"
+                    "    const copy = try a.dupe(u8, x);\n"
+                    "    a.free(s.text);\n"
+                    "    s.text = copy;\n"
+                    "}\n"
+                    "fn local(a: std.mem.Allocator, x: []const u8) ![]u8 {\n"
+                    "    var full = try a.dupe(u8, x);\n"
+                    "    const next = a.dupe(u8, full) catch |err| {\n"
+                    "        a.free(full);\n"
+                    "        return err;\n"
+                    "    };\n"
+                    "    a.free(full);\n"
+                    "    full = next;\n"
+                    "    return full;\n"
+                    "}\n"
+                    'test "x" {\n'
+                    "    var s: S = .{ .text = try std.testing.allocator.dupe(u8, \"a\") };\n"
+                    "    std.testing.allocator.free(s.text);\n"
+                    "    s.text = try std.testing.allocator.dupe(u8, \"b\");\n"
+                    "    std.testing.allocator.free(s.text);\n"
+                    "}\n"
+                ),
+            }
+        )
+        self.assertTrue(zig_accepts((repo.path / "src/core/names.zig").read_bytes()))
+        result = repo.check("copy-before-free")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"RULES.md R3.9", result.stderr)
+        self.assertIn(b"src/core/names.zig:5: s.name = try a.dupe(u8, x);", result.stderr)
+        self.assertIn(b'src/core/names.zig:25: s.text = try std.testing.allocator.dupe(u8, "b");', result.stderr)
+        self.assertEqual(2, result.stderr.count(b"src/core/names.zig:"), result.stderr)
 
 
 class StartDoorTests(unittest.TestCase):

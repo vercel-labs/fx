@@ -2428,8 +2428,7 @@ const FakeShell = struct {
 
     fn updateRawBytesEntry(self: *FakeShell, alloc: std.mem.Allocator, entry_id: u32, line: []const u8) !bool {
         const index = entry_id - 1;
-        alloc.free(self.raw_entries.items[index]);
-        self.raw_entries.items[index] = try alloc.dupe(u8, line);
+        try text_utils.replaceOwned(alloc, &self.raw_entries.items[index], line);
         self.updated_entries += 1;
         return true;
     }

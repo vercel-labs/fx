@@ -1799,8 +1799,9 @@ pub const Server = struct {
             r.bad_session = true;
             return;
         }
+        const copy = try r.gpa.dupe(u8, id);
         if (r.incoming_session) |v| r.gpa.free(v);
-        r.incoming_session = try r.gpa.dupe(u8, id);
+        r.incoming_session = copy;
     }
 
     fn onEventId(r: *Server, key: u64, event_id: ?[]const u8, retry_ms: ?u32) Error!void {
@@ -1809,8 +1810,9 @@ pub const Server = struct {
         const id = if (event_id) |e| if (http_headers.validEventId(e)) e else null else null;
         if (key == r.listen_key) {
             if (id) |e| {
+                const copy = try r.gpa.dupe(u8, e);
                 if (r.listen_last_event_id) |v| r.gpa.free(v);
-                r.listen_last_event_id = try r.gpa.dupe(u8, e);
+                r.listen_last_event_id = copy;
             }
             return r.stepLegacy(.listen_event);
         }

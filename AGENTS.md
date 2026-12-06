@@ -227,6 +227,8 @@ Use the `zig` skill (`.fx/skills/zig/SKILL.md`) when you write, review, or upgra
 
 * When a function returns allocated memory, document who owns it (caller or callee).
 
+* To replace an owned value, make the new copy first and free the old one after, as `text_utils.replaceOwned` does. Freeing first leaves the freed value in place when the copy fails, and its owner frees it again. `scripts/check-copy-before-free-boundary.sh` enforces this in CI.
+
 * Return errors rather than panicking. `@panic` is for programmer bugs, not runtime conditions.
 
 ### Strings and JSON

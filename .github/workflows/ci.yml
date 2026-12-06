@@ -197,6 +197,9 @@ jobs:
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
 
+      - name: Check copy before free
+        run: ./scripts/check-copy-before-free-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 
@@ -1769,6 +1772,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-copy-before-free-boundary.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh

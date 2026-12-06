@@ -294,8 +294,9 @@ pub const Auth = struct {
     fn takeChallenge(a: *Auth, raw: []const u8) Error!discovery.Challenge {
         const c = (try discovery.parseChallenge(a.flow_arena.allocator(), raw)) orelse discovery.Challenge{};
         if (c.resource_metadata) |url| {
+            const copy = try a.gpa.dupe(u8, url);
             if (a.challenge_url) |old| a.gpa.free(old);
-            a.challenge_url = try a.gpa.dupe(u8, url);
+            a.challenge_url = copy;
         }
         return c;
     }
@@ -1182,6 +1183,31 @@ const unrefreshable_login = "{\"access\":\"at\",\"refresh\":null,\"expires_at_ms
 fn neededSignIn(a: *Auth) ?@FieldType(Action, "needs_sign_in") {
     for (a.actions.items) |x| if (x == .needs_sign_in) return x.needs_sign_in;
     return null;
+}
+
+test "a challenge whose metadata URL cannot be copied keeps the one before, freed once" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var second_failed = false;
+    for (0..32) |fail_index| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        var a: Auth = .init(testing.io, failing.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        _ = a.takeChallenge("Bearer resource_metadata=\"https://x.example/one\"") catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        _ = a.takeChallenge("Bearer resource_metadata=\"https://x.example/two\"") catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqualStrings("https://x.example/one", a.challenge_url.?);
+            second_failed = true;
+            continue;
+        };
+        try testing.expectEqualStrings("https://x.example/two", a.challenge_url.?);
+    }
+    try testing.expect(second_failed);
 }
 
 test "a 401 to a token fx sent is kept with the server's words; one to a request with no token is not" {

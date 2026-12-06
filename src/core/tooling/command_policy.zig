@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const command_classification = @import("../shell_command/command_classification.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
@@ -2319,6 +2320,15 @@ test "a double-quoted su -c script gets the notes of its single-quoted twin" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(long).?);
 }
 
+fn nestForAllocationFailures(gpa: std.mem.Allocator) !void {
+    const text = try nestInSuScripts(gpa, 3, "su -c \"", "id");
+    gpa.free(text);
+}
+
+test "nestInSuScripts frees its text once when a copy fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, nestForAllocationFailures, .{});
+}
+
 /// `innermost` in `depth` scripts of `su -c` in double quotes, each one
 /// opened by `opening`, with a `\` before each byte that the outer shell
 /// reads itself. The caller owns the result.
@@ -2334,8 +2344,9 @@ fn nestInSuScripts(gpa: std.mem.Allocator, depth: usize, opening: []const u8, in
             try outer.append(gpa, ch);
         }
         try outer.append(gpa, '"');
+        const nested = try outer.toOwnedSlice(gpa);
         gpa.free(text);
-        text = try outer.toOwnedSlice(gpa);
+        text = nested;
     }
     return text;
 }

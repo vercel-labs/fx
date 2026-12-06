@@ -4363,8 +4363,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     // it as sent.
     var older = try checkpoint.dupe(alloc);
     defer older.deinit(alloc);
-    alloc.free(older.execution.context_notes[0].text);
-    older.execution.context_notes[0].text = try alloc.dupe(u8, "<fx-skill-used>\nFor that turn the user named the skill requested-workflow, and fx sent its full text with that message. If it still applies, load it again with the skill tool, using its location from the skill catalog.\n</fx-skill-used>");
+    try text_utils.replaceOwned(alloc, &older.execution.context_notes[0].text, "<fx-skill-used>\nFor that turn the user named the skill requested-workflow, and fx sent its full text with that message. If it still applies, load it again with the skill tool, using its location from the skill catalog.\n</fx-skill-used>");
     var older_gateway = FakeGateway.init(alloc, &.{.{ .content = "Done" }});
     defer older_gateway.deinit();
     var older_hooks = FakeAgentRuntimeDeps.init(alloc);

@@ -1650,6 +1650,7 @@ pub const Runtime = struct {
                     .{ execution_id, if (force) "true" else "false" },
                 );
                 var prepared = try self.prepareSnapshotForEntry(alloc, entry);
+                errdefer prepared.deinit(alloc);
                 if (prepared.snapshot.state == .running) {
                     prepared.snapshot.state = .lost;
                     prepared.snapshot.output_incomplete = true;
@@ -1657,11 +1658,7 @@ pub const Runtime = struct {
                     prepared.snapshot.running_ms = null;
                     prepared.snapshot.quiet_ms = null;
                     prepared.snapshot.quiet_notice = false;
-                    if (prepared.snapshot.error_name) |name| alloc.free(name);
-                    prepared.snapshot.error_name = try alloc.dupe(
-                        u8,
-                        "StopSettlementTimedOut",
-                    );
+                    try text_utils.replaceOwned(alloc, &prepared.snapshot.error_name, "StopSettlementTimedOut");
                 }
                 return prepared;
             }

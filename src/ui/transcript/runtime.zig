@@ -7686,8 +7686,9 @@ pub const TranscriptRuntime = struct {
             // The saved call keeps the path as the call named it; its result
             // names the file core resolved, as live.
             if (savedResolvedPath(call, result)) |path| {
+                const resolved = try resolvedPathIn(alloc, path, self.saved_calls_root);
                 if (detail.resolved_path) |old| alloc.free(old);
-                detail.resolved_path = try resolvedPathIn(alloc, path, self.saved_calls_root);
+                detail.resolved_path = resolved;
             }
         }
     }

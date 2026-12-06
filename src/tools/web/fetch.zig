@@ -529,8 +529,7 @@ const MockTransport = struct {
         self.calls += 1;
         self.seen_cancel_flag = options.cancel_flag;
         if (self.observed_runtime) |runtime| self.observed_cache_lock = runtime.lockHeldForTest();
-        if (self.seen_url) |old| alloc.free(old);
-        self.seen_url = try alloc.dupe(u8, target.url.retrieval_url);
+        try text_utils.replaceOwned(alloc, &self.seen_url, target.url.retrieval_url);
         if (self.err) |err| return err;
         const body = try alloc.dupe(u8, self.body);
         errdefer alloc.free(body);

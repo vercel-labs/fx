@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const execution_observation = @import("../agent/runtime/observation.zig");
 const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -9357,7 +9358,6 @@ test "a new subagent saves what its profile set, unless that would not fit in a 
     defer second.deinit(alloc);
     try registry.appendPersistent(alloc, "kid-big", "big", "", second);
     try registry.setProfile(alloc, "kid-big", "wide");
-    const text_utils = @import("../shared/text_utils.zig");
     var names: [40][]const u8 = undefined;
     for (&names, 0..) |*slot, index| slot.* = try alloc.print("{s}{d}", .{ text_utils.repeat("t", 90), index });
     defer for (names) |name| alloc.free(name);
@@ -14810,8 +14810,7 @@ test "a note tells the parent that a subagent waits on its approval" {
                 .report => return,
                 .message => |message| {
                     self.posts += 1;
-                    if (self.text) |old| std.testing.allocator.free(old);
-                    self.text = try std.testing.allocator.dupe(u8, message.text);
+                    try text_utils.replaceOwned(std.testing.allocator, &self.text, message.text);
                 },
             }
         }
@@ -16271,10 +16270,8 @@ test "FXC-2139 T3: messageParent falls back to caller_id on childName OOM and lo
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             switch (delivery) {
                 .message => |msg| {
-                    if (self.agent) |old| std.testing.allocator.free(old);
-                    if (self.child_id) |old| std.testing.allocator.free(old);
-                    self.agent = try std.testing.allocator.dupe(u8, msg.agent);
-                    self.child_id = try std.testing.allocator.dupe(u8, msg.child_id);
+                    try text_utils.replaceOwned(std.testing.allocator, &self.agent, msg.agent);
+                    try text_utils.replaceOwned(std.testing.allocator, &self.child_id, msg.child_id);
                 },
                 .report => {},
             }

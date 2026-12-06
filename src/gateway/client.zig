@@ -3283,11 +3283,11 @@ pub fn fetchOnOpenJobWithResponseHeaders(
         const trimmed = std.mem.trim(u8, header.value, " \t\r\n");
         if (trimmed.len == 0) continue;
         if (std.ascii.eqlIgnoreCase(header.name, "dpop-nonce")) {
+            const next_nonce = try alloc.dupe(u8, trimmed);
             if (dpop_nonce) |prev| secret.zeroAndFree(alloc, prev);
-            dpop_nonce = try alloc.dupe(u8, trimmed);
+            dpop_nonce = next_nonce;
         } else if (std.ascii.eqlIgnoreCase(header.name, "date")) {
-            if (date_header) |prev| alloc.free(prev);
-            date_header = try alloc.dupe(u8, trimmed);
+            try text_utils.replaceOwned(alloc, &date_header, trimmed);
         }
     }
 

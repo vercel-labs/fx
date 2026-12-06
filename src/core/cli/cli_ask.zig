@@ -4019,8 +4019,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             ctx.last_recovery_notice_kind = null;
         },
         .provider_resolved => |slug| {
-            if (ctx.resolved_provider) |old| ctx.alloc.free(old);
-            ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
+            try text_utils.replaceOwned(ctx.alloc, &ctx.resolved_provider, slug);
         },
         .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
