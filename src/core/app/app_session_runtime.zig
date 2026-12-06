@@ -9,6 +9,7 @@ const build_options = @import("build_options");
 const question_answer = @import("../agent/question_answer.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const tool_admission = @import("../agent/runtime/tool_admission.zig");
 const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
@@ -4239,6 +4240,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
+            const routing: model_capabilities.GatewayRouting = if (comptime agents.hasAgentField(App, "worker")) routing: {
+                const settings = agent.worker.effectiveAgentTurnSettings();
+                break :routing .on(provider, settings.provider_order, settings.provider_strict);
+            } else .{};
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
                 .model = title_model.?,
@@ -4249,6 +4254,7 @@ pub fn Runtime(comptime App: type) type {
                 .credential_source = credential.source,
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
+                .gateway_routing = routing,
             }) catch |err| {
                 agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err);
                 return;

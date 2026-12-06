@@ -2762,6 +2762,7 @@ fn maybeStartAcpTitleTask(
         .credential_source = session.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
+        .gateway_routing = .on(session.provider, state.provider_order, state.provider_strict),
     }) catch return;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
