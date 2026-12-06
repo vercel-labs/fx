@@ -6815,6 +6815,136 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
   }
 }, TIMEOUT * 15);
 
+test("an open that leaves out more subagents than its notice lines names the first ones and counts the rest in one line", async () => {
+  const fixture = createFixture("fx-v2-many-left-out-");
+  let round: 1 | 2 = 1;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+    if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
+    const word = round === 1 ? "one" : "two";
+    if (body.includes(`agent-${word}-w`)) return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
+    if (body.includes(`agent-${word}`)) return fakeGatewayToolCall(`agent-${word}-w`, "subagent", { request: { action: "message", agent: "writer", message: `Write round ${word}.` } });
+    return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
+  }, { classifierDecision: "clear" });
+  try {
+    const first = await ask(fixture, gateway, ["First agent review."]);
+    expect(first.code).toBe(0);
+    const id = JSON.parse(first.stdout).session_id;
+    // The reviewer's spawn line gets a mode fx never writes, and six more
+    // children like it follow it, each with its own id and a finish line.
+    let reviewerId = "";
+    const copies = [1, 2, 3, 4, 5, 6];
+    rebuildLog(fixture.home, id, (line) => {
+      if (line.kind === "child_spawned" && line.data?.agent === "reviewer") {
+        reviewerId = line.child;
+        const left = { ...line, data: { ...line.data, permission_mode: 5 } };
+        return [left, ...copies.map((n) => ({ ...left, child: `${line.child}-c${n}`, data: { ...left.data, agent: `reviewer-c${n}` } }))];
+      }
+      if (line.kind === "child_finished" && reviewerId !== "" && line.child === reviewerId) {
+        return [line, ...copies.map((n) => ({ ...line, child: `${line.child}-c${n}` }))];
+      }
+      return line;
+    });
+    expect(reviewerId).not.toBe("");
+    round = 2;
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+    expect(resumed.signal).toBeNull();
+    expect(resumed.code).toBe(0);
+    // Seven children are left out, and the user hears of them in five lines:
+    // the first four by name and id, then one that counts the other three.
+    const told = resumed.stderr.split("\n").filter((line) => line.includes("can't read what this session's log saved"));
+    expect(told).toHaveLength(5);
+    expect(told[0]).toBe(`fx ask: fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out. That subagent's own log is still saved.`);
+    expect(told.slice(0, 4).every((line) => line.includes("so it left that subagent out."))).toBe(true);
+    expect(told[4]).toBe("fx ask: fx can't read what this session's log saved for 3 more of its subagents, so it left them out too. Their own logs are still saved.");
+    // The writer was never touched, so it keeps its conversation.
+    const writer = await command(fixture, gateway, ["session", `${id}/writer`, "--json"]);
+    expect(writer.code).toBe(0);
+    expect(JSON.parse(writer.stdout).history_len).toBe(2);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("a subagent left out does not count toward the 256 open subagents, before or after the listed ones, so later opens still work", async () => {
+  // A: 255 subagents fx can read and the reviewer it can't, then a new
+  // reviewer takes the place, and the session opens again. B: 256 fx can
+  // read, then the reviewer it can't.
+  for (const { readable, last } of [{ readable: 255, last: false }, { readable: 256, last: true }]) {
+    const fixture = createFixture("fx-v2-left-out-limit-");
+    let round: 1 | 2 | 3 = 1;
+    const words = { 1: "one", 2: "two", 3: "three" } as const;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isChildRequest(body)) return fakeGatewayFinalText(`AGENT_WORK_${words[round].toUpperCase()}`);
+      if (isReportTurn(body)) return fakeGatewayFinalText(`AGENT_REPORT_${words[round].toUpperCase()}`);
+      const word = words[round];
+      if (body.includes(`agent-${word}-w`)) return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
+      if (body.includes(`agent-${word}`)) return fakeGatewayToolCall(`agent-${word}-w`, "subagent", { request: { action: "message", agent: "writer", message: `Write round ${word}.` } });
+      return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
+    }, { classifierDecision: "clear" });
+    try {
+      const first = await ask(fixture, gateway, ["First agent review."]);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id;
+      // The reviewer's spawn line gets a mode fx never writes. Copies of the
+      // writer's lines, each with its own id and name, make up the rest. In
+      // B the reviewer's lines go after all of them.
+      const lines: any[] = [];
+      rebuildLog(fixture.home, id, (line) => {
+        lines.push(line);
+        return line;
+      });
+      const reviewerId: string = lines.find((line) => line.kind === "child_spawned" && line.data?.agent === "reviewer")?.child ?? "";
+      const writerSpawn = lines.find((line) => line.kind === "child_spawned" && line.data?.agent === "writer");
+      const writerId: string = writerSpawn?.child ?? "";
+      const writerFinish = lines.find((line) => line.kind === "child_finished" && line.child === writerId);
+      const pads = Array.from({ length: readable - 1 }, (_, n) => n + 1).flatMap((n) => [
+        { ...writerSpawn, child: `${writerId}-p${n}`, data: { ...writerSpawn.data, agent: `pad-${n}` } },
+        { ...writerFinish, child: `${writerId}-p${n}` },
+      ]);
+      const edited = lines.map((line) => (line.kind === "child_spawned" && line.child === reviewerId ? { ...line, data: { ...line.data, permission_mode: 5 } } : line));
+      const at = edited.indexOf(writerFinish);
+      let rebuilt = [...edited.slice(0, at + 1), ...pads, ...edited.slice(at + 1)];
+      if (last) {
+        const ofReviewer = (line: any) => (line.kind === "child_spawned" || line.kind === "child_finished") && line.child === reviewerId;
+        rebuilt = [...rebuilt.filter((line) => !ofReviewer(line)), ...rebuilt.filter(ofReviewer)];
+      }
+      let written = false;
+      rebuildLog(fixture.home, id, () => {
+        if (written) return null;
+        written = true;
+        return rebuilt;
+      });
+      expect(at).toBeGreaterThan(0);
+      expect(reviewerId).not.toBe("");
+      expect(writerId).not.toBe("");
+      round = 2;
+      const second = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      expect(second.signal).toBeNull();
+      expect(second.code).toBe(0);
+      expect(second.stderr).toContain(`fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out.`);
+      // The writer is listed, so it goes on with its conversation.
+      const writing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Write round two."));
+      expect(writing.length).toBeGreaterThan(0);
+      expect(writing.every((request: any) => request.body.includes("Write round one."))).toBe(true);
+      if (last) continue;
+      // A new reviewer took the place, so 256 are listed. The next open still
+      // works, and that reviewer goes on with its conversation.
+      round = 3;
+      const third = await ask(fixture, gateway, ["--resume", id, "Third agent review."]);
+      expect(third.signal).toBeNull();
+      expect(third.code).toBe(0);
+      const reviewing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Review round three."));
+      expect(reviewing.length).toBeGreaterThan(0);
+      expect(reviewing.every((request: any) => request.body.includes("Review round two.") && !request.body.includes("Review round one."))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 10);
+
 test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its workspace, title and model each as
   // the bytes of the same text, which no JSON writer saves.
