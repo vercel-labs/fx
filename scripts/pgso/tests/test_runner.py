@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import select
 import shlex
 import signal
 import sys
@@ -14,8 +15,57 @@ import time
 import unittest
 from unittest import mock
 
+from scripts import child_process
+from scripts.pgso import runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import cancellation_guard, run_checked
+
+
+class FakeChild:
+    """A `child_process.Child` that has ended: it gives `output` on stdout,
+    ended at `exited_at`, and got `signal`, or none."""
+
+    def __init__(self, output: str, *, exited_at: float, returncode: int = 0, signal: int | None = None) -> None:
+        self.process = mock.Mock(returncode=returncode, args=("fixture",))
+        self.output = output
+        self.exited_at = exited_at
+        self.signal = signal
+        self.finished = 0
+
+    def read(self, name: str, take) -> None:
+        if name == "stdout" and self.output:
+            take(self.output)
+
+    def wait(self, _timeout_s: float) -> bool:
+        return True
+
+    def finish(self) -> None:
+        self.finished += 1
+
+
+def full_pipe() -> tuple[int, int, int]:
+    """A pipe whose write end does not block, filled until it takes no more:
+    its read end, its write end, and how many bytes it holds."""
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    held = 0
+    while True:
+        try:
+            held += os.write(write_end, b"f" * 4096)
+        except BlockingIOError:
+            return read_end, write_end, held
+
+
+def read_exactly(fd: int, count: int, seconds: float) -> bytes:
+    """`count` bytes of `fd`, or what came within `seconds`."""
+    deadline = time.monotonic() + seconds
+    data = b""
+    while len(data) < count:
+        ready, _, _ = select.select([fd], [], [], max(0.0, deadline - time.monotonic()))
+        if not ready:
+            break
+        data += os.read(fd, count - len(data))
+    return data
 
 
 class PgsoRunnerTests(unittest.TestCase):
@@ -31,81 +81,22 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertFalse(result.stdout_truncated)
 
     def test_elapsed_stops_at_process_exit_before_output_drains(self) -> None:
-        from scripts.pgso import runner
-
-        exited = threading.Event()
-        completion_observed = threading.Event()
-        release_output = threading.Event()
-        process = mock.Mock()
-        process.stdout = io.StringIO("child output\n")
-        process.stderr = io.StringIO("")
-        process.returncode = None
-        process.poll.side_effect = lambda: process.returncode
-        waiter_ident: int | None = None
-
-        def wait(*args, **kwargs):
-            nonlocal waiter_ident
-            waiter_ident = threading.get_ident()
-            process.returncode = 0
-            exited.set()
-            return 0
-
-        def clock() -> float:
-            if release_output.is_set():
-                return 10.0
-            if exited.is_set() and threading.get_ident() == waiter_ident:
-                completion_observed.set()
-                return 2.0
-            return 1.0
-
-        stream_pipe = runner._stream_pipe
-
-        def delayed_output(*args):
-            release_output.wait()
-            stream_pipe(*args)
-
-        process.wait.side_effect = wait
-        results: list[runner.CommandResult] = []
-        errors: list[BaseException] = []
+        # The command ended at 2.0; its output drained by 10.0.
+        child = FakeChild("child output\n", exited_at=2.0)
+        clock = iter([1.0])
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
-
-            def invoke() -> None:
-                try:
-                    results.append(
-                        run_checked(
-                            ["fixture"],
-                            cwd=root,
-                            env={},
-                            timeout_s=20,
-                            log_path=root / "timing.json",
-                        )
-                    )
-                except BaseException as error:
-                    errors.append(error)
-
             with (
-                mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(process)),
-                mock.patch("scripts.pgso.runner.child_process.stop"),
-                mock.patch("scripts.pgso.runner.time.monotonic", side_effect=clock),
-                mock.patch("scripts.pgso.runner._stream_pipe", side_effect=delayed_output),
+                mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(child)),
+                mock.patch("scripts.pgso.runner.time.monotonic", side_effect=lambda: next(clock, 10.0)),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                worker = threading.Thread(target=invoke, daemon=True)
-                worker.start()
-                try:
-                    observed_before_drain = completion_observed.wait(timeout=0.5)
-                finally:
-                    release_output.set()
-                    worker.join(timeout=2)
-
-            self.assertFalse(worker.is_alive())
-            self.assertEqual([], errors)
-            self.assertTrue(observed_before_drain)
-            self.assertEqual(1.0, results[0].elapsed_seconds)
-            self.assertEqual("child output\n", results[0].stdout)
+                result = run_checked(["fixture"], cwd=root, env={}, timeout_s=20, log_path=root / "timing.json")
+            self.assertEqual(1.0, result.elapsed_seconds)
+            self.assertEqual("child output\n", result.stdout)
+            self.assertEqual(1, child.finished)
             log = json.loads((root / "timing.json").read_text())
-            self.assertEqual(results[0].elapsed_seconds, log["elapsed_seconds"])
+            self.assertEqual(result.elapsed_seconds, log["elapsed_seconds"])
 
     def test_cancellation_guard_converts_sigterm_and_restores_handlers(self) -> None:
         installed: dict[object, object] = {}
@@ -151,7 +142,7 @@ class PgsoRunnerTests(unittest.TestCase):
                             "-c",
                             (
                                 "import time; "
-                                "print('early output', flush=True); "
+                                "print('early ' + 'output', flush=True); "
                                 "time.sleep(1)"
                             ),
                         ],
@@ -323,33 +314,180 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertLess(len(log["stderr"]), 256)
 
     def test_interruption_terminates_the_process_group_and_logs_cancellation(self) -> None:
+        # A signal whose handler does not raise still ends the command as
+        # cancelled.
+        child = FakeChild("partial stdout\n", exited_at=0.0, returncode=-2, signal=signal.SIGINT)
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
-            process = mock.Mock()
-            process.stdout = io.StringIO("partial stdout\n")
-            process.stderr = io.StringIO("")
-            process.poll.return_value = None
-            process.wait.side_effect = KeyboardInterrupt()
-            process.returncode = -2
             log_path = root / "cancelled.json"
-
             with (
-                mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(process)),
-                mock.patch("scripts.pgso.runner.child_process.stop") as terminate,
-                self.assertRaises(KeyboardInterrupt),
+                mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(child)),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(PgsoError, "command cancelled by SIGINT"),
             ):
-                run_checked(
-                    ["fixture"],
-                    cwd=root,
-                    env={},
-                    timeout_s=5,
-                    log_path=log_path,
-                )
-
-            terminate.assert_called_once_with(process)
+                run_checked(["fixture"], cwd=root, env={}, timeout_s=5, log_path=log_path)
+            self.assertEqual(1, child.finished)
             log = json.loads(log_path.read_text())
             self.assertEqual("cancelled", log["status"])
             self.assertEqual("partial stdout\n", log["stdout"])
+
+    def test_a_signal_stops_the_command_and_reaches_the_cancellation_guard(self) -> None:
+        def at_wait(step: str) -> None:
+            if step == "waiting" and not sent:
+                sent.append(step)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        sent: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "cancelled.json"
+            began = time.monotonic()
+            with (
+                mock.patch.object(child_process, "_step_hook", at_wait),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                cancellation_guard(),
+            ):
+                run_checked(["sh", "-c", "echo before; exec sleep 20"], cwd=root, env=os.environ.copy(), timeout_s=60, log_path=log_path)
+            self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
+            log = json.loads(log_path.read_text())
+            self.assertEqual("cancelled", log["status"])
+            self.assertEqual(-signal.SIGTERM, log["returncode"])
+
+    def test_output_reaches_a_stdout_that_does_not_block_once_it_has_room(self) -> None:
+        # The deep review of #4457: a write to a stdout that `bun test` left
+        # set not to block raised BlockingIOError, and the reader closed the
+        # child's pipe in the middle of its output.
+        read_end, write_end, held = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        has_waited = threading.Event()
+        writable = runner._writable
+
+        def noted(*args) -> bool:
+            has_waited.set()
+            return writable(*args)
+
+        output = "x" * 200_000
+        results: list[runner.CommandResult] = []
+        errors: list[BaseException] = []
+
+        def invoke() -> None:
+            try:
+                with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+                    results.append(run_checked(
+                        [sys.executable, "-c", f"print('x' * {len(output)}, end='')"],
+                        cwd=pathlib.Path(tmp), env=os.environ.copy(), timeout_s=30, log_path=pathlib.Path(tmp) / "out.json",
+                    ))
+            except BaseException as error:
+                errors.append(error)
+
+        with mock.patch.object(runner, "_writable", noted, create=True), contextlib.redirect_stdout(sink):
+            worker = threading.Thread(target=invoke, daemon=True)
+            worker.start()
+            # The pipe is full, so the first write waits for room; only then
+            # does the test read it.
+            waited = has_waited.wait(10)
+            shown = read_exactly(read_end, held, 10)
+            drained = b""
+            while worker.is_alive() or not drained.endswith(output[-10:].encode()):
+                chunk = read_exactly(read_end, 1 << 16, 0.2)
+                if not chunk and not worker.is_alive():
+                    break
+                drained += chunk
+            worker.join(10)
+        self.assertEqual([], errors)
+        self.assertTrue(waited, "no write waited for room")
+        self.assertEqual(held, len(shown))
+        self.assertEqual(output, results[0].stdout)
+        self.assertIn(output.encode(), drained)
+
+    def test_a_stdout_that_stays_full_gives_up_after_its_bound_and_keeps_the_output(self) -> None:
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            began = time.monotonic()
+            with mock.patch.object(runner, "SINK_WAIT_SECONDS", 0.2), contextlib.redirect_stdout(sink):
+                result = run_checked(
+                    [sys.executable, "-c", "print('kept', end='')"],
+                    cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "out.json",
+                )
+            self.assertLess(time.monotonic() - began, 10)
+            self.assertEqual("kept", result.stdout)
+            self.assertEqual("kept", json.loads((root / "out.json").read_text())["stdout"])
+
+    def test_a_signal_ends_the_wait_for_room_on_a_full_stdout_at_once(self) -> None:
+        # With a stdout that does not block and stays full, a signal took
+        # the reader's wait for room, THREAD_GRACE_SECONDS, and one wait of
+        # SINK_WAIT_SECONDS for each cancel line to end the script, and a
+        # second Ctrl-C did not shorten them.
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        # Room for the start line only; the command's output fills the rest.
+        os.read(read_end, 4096)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        waiting = threading.Event()
+        writable = runner._writable
+
+        def noted(*args) -> bool:
+            waiting.set()
+            return writable(*args)
+
+        signalled_at: list[float] = []
+
+        def signal_once_full() -> None:
+            if waiting.wait(10):
+                # A short line still fits in the last page the output left
+                # part empty; fill it too, so no line has room.
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(write_end, b"f")
+                signalled_at.append(time.monotonic())
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "cancelled.json"
+            sender = threading.Thread(target=signal_once_full, daemon=True)
+            # SINK_WAIT_SECONDS stays 30 s: only the signal may end the waits.
+            with (
+                mock.patch.object(runner, "_writable", noted),
+                contextlib.redirect_stdout(sink),
+                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                cancellation_guard(),
+            ):
+                sender.start()
+                run_checked(
+                    [sys.executable, "-c", "import sys, time; sys.stdout.write('x' * 100000); sys.stdout.flush(); time.sleep(20)"],
+                    cwd=root, env=os.environ.copy(), timeout_s=60, log_path=log_path,
+                )
+            ended_at = time.monotonic()
+            sender.join(10)
+            self.assertEqual(1, len(signalled_at), "the command's output never filled stdout")
+            took = ended_at - signalled_at[0]
+            self.assertLess(took, 2, f"the script took {took:.2f} s to end after the signal")
+            log = json.loads(log_path.read_text())
+            self.assertEqual("cancelled", log["status"])
+
+    def test_a_write_to_a_full_stream_gives_up_once_told_to(self) -> None:
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        stop = threading.Event()
+        timer = threading.Timer(0.2, stop.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        began = time.monotonic()
+        self.assertFalse(runner._show(sink, "more\n", stop.is_set))
+        took = time.monotonic() - began
+        self.assertGreaterEqual(took, 0.15)
+        self.assertLess(took, 1, f"the write took {took:.2f} s to give up")
 
     def test_a_listed_exit_code_passes_and_any_other_still_fails(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:

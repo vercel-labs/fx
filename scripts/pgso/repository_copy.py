@@ -95,25 +95,23 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error
-        # This function reads both pipes, so it closes them, before the
-        # group is stopped.
-        owned.callback(archive.stderr.close)
-        owned.callback(archive.stdout.close)
+        # This function reads stdout itself; the child reads stderr.
+        errors = archive.collect("stderr")
         read_error: OSError | tarfile.TarError | None = None
         try:
-            try:
-                with tarfile.open(fileobj=archive.stdout, mode="r|") as tree:
-                    # `tar` keeps the tracked links and modes as git holds them,
-                    # and refuses an entry whose own path leaves the folder.
-                    tree.extractall(folder, filter="tar")
-            except (OSError, tarfile.TarError) as error:
-                read_error = error
-                # A git still writing has nobody to read it now.
-                child_process.stop(archive)
-            status = archive.wait(timeout=GIT_TIMEOUT_S)
-        except subprocess.TimeoutExpired as error:
-            raise PgsoError(f"could not write the snapshot of {commit}: {error}") from error
-        reason = os.fsdecode(archive.stderr.read()).strip() if archive.stderr else ""
+            with tarfile.open(fileobj=archive.process.stdout, mode="r|") as tree:
+                # `tar` keeps the tracked links and modes as git holds them,
+                # and refuses an entry whose own path leaves the folder.
+                tree.extractall(folder, filter="tar")
+        except (OSError, tarfile.TarError) as error:
+            read_error = error
+            # A git still writing has nobody to read it now.
+            archive.stop()
+        if not archive.wait(GIT_TIMEOUT_S):
+            raise PgsoError(f"could not write the snapshot of {commit}: git archive did not end in {GIT_TIMEOUT_S} s")
+        archive.finish()
+        status = archive.process.returncode
+        reason = os.fsdecode(errors()).strip()
         if status != 0 and reason:
             raise PgsoError(f"git archive {commit} failed: {reason}") from read_error
         if read_error is not None:
