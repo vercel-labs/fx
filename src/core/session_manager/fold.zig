@@ -95,8 +95,8 @@ pub const State = struct {
     /// The last line is `closed`.
     clean_exit: bool = false,
     last_seq: u64 = 0,
-    /// `ts` of line 1 and of the newest message; 0 before the first message
-    /// (D20, D110). The session fills both in the copies it hands out, from the
+    /// `ts` of line 1 and of the newest message, else the created time; 0
+    /// before the publish (D20, D110). The session fills both in the copies it hands out, from the
     /// log it reads and writes; the fold and snapshots leave them alone.
     created_ms: u64 = 0,
     updated_ms: u64 = 0,

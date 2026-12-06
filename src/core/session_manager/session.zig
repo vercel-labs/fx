@@ -1623,7 +1623,9 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
                 const body = schema.parseBody(arena, .snapshot, line.body()) catch |err| return corruptBody(err);
                 snapshot = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .state = body.snapshot.state };
             }
-            if (snapshot != null and message_ms != null) break;
+            // With no message types named, no line is a message, so the
+            // scan ends at the snapshot (D110).
+            if (snapshot != null and (message_ms != null or env.options.message_types.len == 0)) break;
         }
     }
 
@@ -3373,6 +3375,35 @@ const session_tests = struct {
         try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
         try testing.expectEqual(@as(u64, 1), listed.state.continued);
         try testing.expectEqual(@as(u64, 2), listed.state.listedTurns());
+    }
+
+    test "with no message types named, damage behind the snapshot still reads the created time (D110)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        // A snapshot after every batch, and no message types.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        try nextMillisecond();
+        _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "tool_call", .data = "{\"name\":\"read\"}" } }, .turn_committed });
+        try nextMillisecond();
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const at = std.mem.find(u8, bytes, "\"tool_call\"").?;
+        const dir = try t.env.s.openDir(t.env.root, id);
+        defer t.env.s.closeDir(dir);
+        try @import("storage_fault.zig").flipBit(io, dir, "log.jsonl", at + 3, 1);
+
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(listed.created_ms, listed.updated_ms);
     }
 
     test "a second writer gets Busy while the first holds the session" {
