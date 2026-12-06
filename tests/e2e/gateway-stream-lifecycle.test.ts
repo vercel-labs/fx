@@ -13778,6 +13778,37 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(trace).toContain("action=continue_text");
   }, 40_000);
 
+  // Gemini through AI Gateway sends a tool call only once it is whole, so a
+  // reply cut while it wrote one shows only its short preamble; the usage
+  // counts the call's tokens as text.
+  const droppedCallReply = () => fakeGatewaySse([
+    { type: "reasoning-start", id: "r" },
+    { type: "reasoning-delta", id: "r", delta: "planning the file" },
+    { type: "reasoning-end", id: "r" },
+    { type: "text-delta", id: "preamble", delta: "I'll write numbers.txt in a single write_file call." },
+    {
+      type: "finish",
+      finishReason: { unified: "length", raw: "MAX_TOKENS" },
+      usage: { inputTokens: { total: 8_163 }, outputTokens: { total: 32_768, text: 24_132, reasoning: 8_636 } },
+    },
+  ]);
+
+  test("a reply cut while it wrote a tool call the provider dropped is asked for smaller steps, not to continue its text", async () => {
+    const { result, json, bodies, trace } = await askWithReplies("cut-dropped-call", [
+      droppedCallReply,
+      () => fakeGatewayFinalText("wrote it in parts"),
+    ], { context_window: 1_000_000, max_tokens: 1_000_000 });
+
+    expect(result.code).toBe(0);
+    expect(json.final_output).toBe("wrote it in parts");
+    expect(bodies).toHaveLength(2);
+    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 32768 tokens before its tool call was complete, so fx did not run it.");
+    expect(lastPromptOf(bodies[1]!)).not.toContain("Continue exactly where it stopped");
+    expect(result.stderr).toContain("The reply reached the output limit of 32768 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
+    expect(trace).toContain("action=ask_smaller_steps");
+    expect(trace).toContain("cut reply dropped a tool call");
+  }, 40_000);
+
   test("a reply that spent its limit before a cut-off tool call is asked for again in smaller steps at low effort without running the call", async () => {
     const { result, json, bodies, trace, cutCallRan } = await askWithReplies("cut-tool-call-resend", [
       cutToolCallReply,
