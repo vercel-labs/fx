@@ -198,7 +198,10 @@ const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .de
 const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
 
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
-const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
+/// How many recent runs `fx hook log` shows when `--limit` is not given. Its
+/// help and its parser read it from here.
+pub const hook_log_default_limit = 20;
+const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
 /// `fx hook log` options.
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
