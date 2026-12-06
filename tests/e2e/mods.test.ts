@@ -412,7 +412,8 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     }
   }, 60_000);
 
-  // Neither mod asks before it updates, so the hang-up is found only by the result line that the batch writes after each mod.
+  // Neither mod asks before it updates. The terminal hung up before the batch starts, so the check before alpha's change ends the batch
+  // before any mod changes, and alpha keeps its version even when it has a change to take.
   test.each([
     ["with --yes, when alpha and beta change only their version", ["mod", "update", "--yes"], true],
     ["without --yes, when alpha and beta change only their version", ["mod", "update"], true],
@@ -432,8 +433,146 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       expect(result.exited).toBe(true);
       expect(result.code).toBe(129);
       const mods = (await listJson(f)).mods;
-      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: alphaChanges ? "1.1.0" : "1.0.0" });
+      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: "1.0.0" });
       expect(mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("a single fx mod update of a version-only change with stdout on a hung-up terminal ends with 129 and keeps the version", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("http://127.0.0.1:1/v1", null, "2.0.0")));
+      const result = await runFxAfterHangUp(f, "update-plain-yes", ["mod", "update", "glm", "--yes"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("a batch fx mod update --yes whose first mod changes only its version, on a hung-up terminal, changes no mod and exits 129", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { name: "beta", version: "1.0.0", description: "Beta" });
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ name: "beta", version: "2.0.0", description: "Beta" }));
+      const result = await runFxAfterHangUp(f, "batch-first-plain-yes", ["mod", "update", "--yes"], null, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      const mods = (await listJson(f)).mods;
+      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: "1.0.0" });
+      expect(mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod rm with stdout on a hung-up terminal ends with 129 and keeps the mod", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "rm", ["mod", "rm", "glm"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", status: "on" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod off with stdout on a hung-up terminal ends with 129 and leaves the mod on", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "off", ["mod", "off", "glm"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", status: "on", on: true });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod on with stdout on a hung-up terminal ends with 129 and leaves the mod off", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      expect((await fxMod(f, ["off", "glm"])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "on", ["mod", "on", "glm"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", status: "off", on: false });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod add --yes with stderr to a file and stdout on a hung-up terminal ends with 129 and installs nothing", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const result = await runFxAfterHangUp(f, "add-yes-stderr-file", ["mod", "add", "--yes", folder]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(isModLink(f, "glm")).toBe(false);
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+});
+
+/** Runs fx with stdout and stderr sent where `redirect` says in a shell, as a script sends them to files or /dev/null. */
+async function fxModRedirected(f: Fixture, args: string[], redirect: string): Promise<number> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `exec "$0" "$@" ${redirect}`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+  });
+  return child.exited;
+}
+
+// With no terminal, a change still runs and exits 0: the hang-up check passes only for a terminal that hung up.
+describe("fx mod with stdout and stderr in files or on /dev/null still changes mods", () => {
+  test("a version-only fx mod update with stdout and stderr in files exits 0 and updates", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("http://127.0.0.1:1/v1", null, "2.0.0")));
+      const out = join(f.home, "update.stdout");
+      const err = join(f.home, "update.stderr");
+      expect(await fxModRedirected(f, ["update", "glm", "--yes"], `>"${out}" 2>"${err}"`)).toBe(0);
+      expect(readFileSync(out, "utf8")).toContain("Updated glm from folder.");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod off, on, and rm with stdout and stderr on /dev/null exit 0 and change the mod", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      expect(await fxModRedirected(f, ["off", "glm"], ">/dev/null 2>&1")).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ status: "off" });
+      expect(await fxModRedirected(f, ["on", "glm"], ">/dev/null 2>&1")).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ status: "on" });
+      expect(await fxModRedirected(f, ["rm", "glm"], ">/dev/null 2>&1")).toBe(0);
+      expect((await listJson(f)).count).toBe(0);
     } finally {
       f.close();
     }
