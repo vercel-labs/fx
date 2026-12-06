@@ -1,11 +1,14 @@
 import json
+import os
 import pathlib
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from scripts.compare_signed_macos import compare_payloads, main, measurement_record, signature_layout
+from scripts.compare_signed_macos import compare_payloads, main, measurement_record, run, signature_layout
 from scripts.pgso.qualify import MeasurementResult, compare_samples
 
 
@@ -99,6 +102,38 @@ class SignedMacosComparisonTests(unittest.TestCase):
     def test_rejects_added_trailing_content(self):
         with self.assertRaisesRegex(ValueError, "trailing data"):
             compare_payloads(fixture(32), fixture(16) + b"extra")
+
+
+class ToolFailureTests(unittest.TestCase):
+    """A tool that fails or cannot start is a ValueError with its reason, and
+    the script prints it without a traceback (the review of #4540)."""
+
+    def test_a_tool_that_exits_with_an_error_gives_its_status_and_reason(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["codesign"], output="", stderr="code object is not signed at all\n")
+        with mock.patch("scripts.compare_signed_macos.child_process.run", side_effect=failed):
+            with self.assertRaisesRegex(ValueError, r"^codesign failed with status 1: code object is not signed at all$"):
+                run(["codesign", "--display"], 30, text=True)
+
+    def test_a_tool_that_cannot_start_gives_the_reason(self) -> None:
+        with mock.patch("scripts.compare_signed_macos.child_process.run", side_effect=FileNotFoundError(2, "No such file or directory")):
+            with self.assertRaisesRegex(ValueError, r"^cannot run codesign: No such file or directory$"):
+                run(["codesign", "--verify"], 60)
+
+    def test_the_script_prints_a_failure_without_a_traceback(self) -> None:
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            for name in ("control", "candidate"):
+                (folder / name).write_bytes(b"x")
+            # PATH holds no codesign, so the first check cannot start.
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "scripts.compare_signed_macos", "--control", str(folder / "control"),
+                 "--candidate", str(folder / "candidate"), "--output", str(folder / "out"), "--source-sha", "0" * 40],
+                cwd=repo, capture_output=True, text=True, env={**os.environ, "PATH": tmp}, timeout=60,
+            )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("compare_signed_macos: cannot run codesign: ", result.stderr)
 
 
 if __name__ == "__main__":
