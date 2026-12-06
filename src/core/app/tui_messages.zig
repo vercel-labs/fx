@@ -68,6 +68,8 @@ pub const Reads = struct {
     served: ?*ServedSession,
     /// The id of the session the turn runs in, lent for the call, or null when it has no saved log.
     session_id: *const fn (context: *anyopaque) ?[]const u8,
+    /// Whether the TUI's managed executions still run the command of `call_id`'s call.
+    command_running: *const fn (context: *anyopaque, call_id: []const u8) bool,
 };
 
 /// How the turn ended, kept from its end until its finished prompt brings the summary.
@@ -259,8 +261,14 @@ fn sinkLacks(context: *anyopaque, need: turn_sink.Need) bool {
     return entry.joiners.someLacksLocked(need);
 }
 
-fn sinkReachedNobody(_: *anyopaque) bool {
-    return false;
+/// Whether the message just sent reached no client: there is no shadow and no joiner is listed.
+/// While the TUI's turn runs, its shadow draws the reply, so a joiner that left never makes the
+/// turn's messages count as lost.
+fn sinkReachedNobody(context: *anyopaque) bool {
+    const self = stateOf(context);
+    if (self.reads != null) return false;
+    const entry = self.held orelse return true;
+    return entry.joiners.members.items.len == 0;
 }
 
 /// The running turn's messages, made at its first hook. `reads` is kept for the turn.
@@ -287,9 +295,12 @@ fn turnOf(self: *State, reads: ?Reads) ?*turn_updates.TurnUpdates {
     return updates;
 }
 
-/// The TUI's commands keep no held output for the shadow.
-fn commandRunning(_: *turn_updates.TurnUpdates, _: []const u8) bool {
-    return false;
+/// Whether `call_id`'s command still runs, from the TUI's managed executions, as fx acp asks its
+/// own (`src/acp/prompt.zig` commandRunning): a running command's held bytes wait for its next
+/// chunk, so no client gets a character cut (`tests/tla/acp/AcpTuiLeader.tla` HeldWhileRunning).
+fn commandRunning(updates: *turn_updates.TurnUpdates, call_id: []const u8) bool {
+    const reads = stateOf(updates.sink.context).reads orelse return false;
+    return reads.command_running(reads.context, call_id);
 }
 
 const host_vtable: turn_messages.Host.VTable = .{
@@ -586,6 +597,8 @@ const TestTurn = struct {
     joiner_writer: frame_writer.Writer = undefined,
     state: State = .{},
     updates: turn_updates.TurnUpdates = undefined,
+    /// What the test's managed executions say about every call's command.
+    command_runs: bool = false,
 
     const session_id = "s-test";
 
@@ -632,7 +645,13 @@ const TestTurn = struct {
             .draw = .{ .ctx = self, .text = drawNothing, .semantic = null },
             .served = self.served,
             .session_id = sessionIdOf,
+            .command_running = commandRuns,
         };
+    }
+
+    fn commandRuns(context: *anyopaque, _: []const u8) bool {
+        const self: *TestTurn = @ptrCast(@alignCast(context));
+        return self.command_runs;
     }
 
     fn noTools(_: *anyopaque) tool_dispatch.Registry {
@@ -697,4 +716,49 @@ test "the TUI's prompt reaches a listed joiner once and stays first in the serve
     try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"user_message_chunk\"") != null);
     try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "Find the bug.") != null);
     try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"s-test\"") != null);
+}
+
+test "a running command's held bytes wait for its next chunk, so a listed joiner gets the character whole" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    turn.command_runs = true;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    _ = try turn_messages.startCall(&turn.updates, hostOf(&turn.state), arena_state.allocator(), .{ .id = "call_1", .name = "shell", .arguments_json = "{\"command\":\"printf\"}" });
+    // The command's first chunk ends inside "\u{e9}"; its card gets its final update while the
+    // command still runs (a yield); its next chunk completes the character.
+    try turn.updates.sendCommandOutput("call_1", .stdout, "a\xc3");
+    try turn.updates.finishCommandOutput("call_1");
+    try turn.updates.sendCommandOutput("call_1", .stdout, "\xa9b");
+    if (!connection.follow_supported) return;
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\u{e9}b") != null);
+}
+
+test "the TUI's turn reaches nobody only with no shadow and no joiner" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    const sink: turn_sink.Sink = .{ .context = &turn.state, .vtable = &sink_vtable };
+    {
+        const held = sink.hold();
+        defer held.release();
+        try std.testing.expect(!held.reachedNobody());
+    }
+    // No shadow: the listed joiner still takes the turn's messages.
+    turn.state.reads = null;
+    {
+        const held = sink.hold();
+        defer held.release();
+        try std.testing.expect(!held.reachedNobody());
+    }
+    const entry = turn.served.current.?;
+    {
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        entry.joiners.closeLocked(std.testing.allocator, entry.id);
+    }
+    const held = sink.hold();
+    defer held.release();
+    try std.testing.expect(held.reachedNobody());
 }

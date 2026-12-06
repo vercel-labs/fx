@@ -1556,7 +1556,16 @@ pub fn Bindings(comptime App: type) type {
                 .draw = .{ .ctx = agent, .text = messagePushReplyText, .semantic = semanticPresentationSink(agent) },
                 .served = if (comptime @hasField(App, "session_leader")) appOf(agent).session_leader.servedSession() else null,
                 .session_id = messageSessionId,
+                .command_running = messageCommandRunning,
             };
+        }
+
+        /// Whether the main agent's managed executions still run `call_id`'s command, for its
+        /// commands' output, which goes to the agent (`onCommandOutputChunk`).
+        fn messageCommandRunning(context: *anyopaque, call_id: []const u8) bool {
+            if (comptime !agents.hasAgentField(App, "managed_executions")) return false;
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            return agent.managed_executions.commandRunningForOutputContext(@ptrCast(agent), call_id);
         }
 
         /// The id of the main agent's saved session, lent for the call.
