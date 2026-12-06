@@ -365,9 +365,9 @@ class PgsoRunnerTests(unittest.TestCase):
         has_waited = threading.Event()
         writable = runner._writable
 
-        def noted(fd: int, deadline: float) -> bool:
+        def noted(*args) -> bool:
             has_waited.set()
-            return writable(fd, deadline)
+            return writable(*args)
 
         output = "x" * 200_000
         results: list[runner.CommandResult] = []
@@ -419,6 +419,75 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertLess(time.monotonic() - began, 10)
             self.assertEqual("kept", result.stdout)
             self.assertEqual("kept", json.loads((root / "out.json").read_text())["stdout"])
+
+    def test_a_signal_ends_the_wait_for_room_on_a_full_stdout_at_once(self) -> None:
+        # With a stdout that does not block and stays full, a signal took
+        # the reader's wait for room, THREAD_GRACE_SECONDS, and one wait of
+        # SINK_WAIT_SECONDS for each cancel line to end the script, and a
+        # second Ctrl-C did not shorten them.
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        # Room for the start line only; the command's output fills the rest.
+        os.read(read_end, 4096)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        waiting = threading.Event()
+        writable = runner._writable
+
+        def noted(*args) -> bool:
+            waiting.set()
+            return writable(*args)
+
+        signalled_at: list[float] = []
+
+        def signal_once_full() -> None:
+            if waiting.wait(10):
+                # A short line still fits in the last page the output left
+                # part empty; fill it too, so no line has room.
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(write_end, b"f")
+                signalled_at.append(time.monotonic())
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "cancelled.json"
+            sender = threading.Thread(target=signal_once_full, daemon=True)
+            # SINK_WAIT_SECONDS stays 30 s: only the signal may end the waits.
+            with (
+                mock.patch.object(runner, "_writable", noted),
+                contextlib.redirect_stdout(sink),
+                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                cancellation_guard(),
+            ):
+                sender.start()
+                run_checked(
+                    [sys.executable, "-c", "import sys, time; sys.stdout.write('x' * 100000); sys.stdout.flush(); time.sleep(20)"],
+                    cwd=root, env=os.environ.copy(), timeout_s=60, log_path=log_path,
+                )
+            ended_at = time.monotonic()
+            sender.join(10)
+            self.assertEqual(1, len(signalled_at), "the command's output never filled stdout")
+            took = ended_at - signalled_at[0]
+            self.assertLess(took, 2, f"the script took {took:.2f} s to end after the signal")
+            log = json.loads(log_path.read_text())
+            self.assertEqual("cancelled", log["status"])
+
+    def test_a_write_to_a_full_stream_gives_up_once_told_to(self) -> None:
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        stop = threading.Event()
+        timer = threading.Timer(0.2, stop.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        began = time.monotonic()
+        self.assertFalse(runner._show(sink, "more\n", stop.is_set))
+        took = time.monotonic() - began
+        self.assertGreaterEqual(took, 0.15)
+        self.assertLess(took, 1, f"the write took {took:.2f} s to give up")
 
     def test_a_listed_exit_code_passes_and_any_other_still_fails(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:

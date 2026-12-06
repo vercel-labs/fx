@@ -251,6 +251,45 @@ class ChildProcessTests(Scratch):
             self.assertTrue(alive(pid))
         self.assertTrue(gone(pid), "the grandchild still runs")
 
+    def test_leaving_the_block_never_waits_for_threads_whose_work_ended(self) -> None:
+        # A reader is still alive for a moment after its wake. The wait for
+        # the readers looked at whether they were alive, so 2 to 5 children
+        # in 100 waited out THREAD_GRACE_SECONDS.
+        slowest = 0.0
+        for _ in range(300):
+            began = time.monotonic()
+            child_process.run(["true"], timeout_s=10)
+            slowest = max(slowest, time.monotonic() - began)
+        self.assertLess(slowest, 1, f"the slowest of 300 children took {slowest:.2f} s")
+
+    def test_a_watcher_that_cannot_start_ends_the_child_at_once(self) -> None:
+        start = threading.Thread.start
+        start_child = child_process.Child._start
+        processes: list[subprocess.Popen] = []
+
+        def refuse_the_watcher(thread: threading.Thread) -> None:
+            if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        def kept(child: child_process.Child, argv, options) -> None:
+            try:
+                start_child(child, argv, options)
+            finally:
+                processes.append(child.process)
+
+        began = time.monotonic()
+        with (
+            mock.patch.object(threading.Thread, "start", refuse_the_watcher),
+            mock.patch.object(child_process.Child, "_start", kept),
+            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+        ):
+            with child_process.started(["sleep", "20"]):
+                self.fail("the block ran with no watcher")
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
+        # Stopped and reaped: SIGTERM, then SIGKILL at once.
+        self.assertIn(processes[0].returncode, (-signal.SIGTERM, -signal.SIGKILL))
+
     def test_the_group_is_never_signalled_once_the_child_is_reaped(self) -> None:
         # A reaped child's group id can name another group, so a signal to it
         # could stop processes that are not the script's.

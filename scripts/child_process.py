@@ -81,6 +81,9 @@ class Child:
         # The pipes that no thread of the `Child` reads or writes: the block
         # uses them on its own thread, and leaving the block closes them.
         self._pipes: list[io.IOBase] = []
+        # The threads whose work has not ended, each taken off by itself
+        # under `_wake_lock`; those still here once the block is left are
+        # left running.
         self._threads: list[threading.Thread] = []
         self._watcher: threading.Thread | None = None
         # The watcher, each thread as it ends, and the signal handler write a
@@ -155,7 +158,8 @@ class Child:
         self._reaping = True
         self.process.wait()
         self._reaped = True
-        self._watcher.join()
+        if self._watcher is not None:
+            self._watcher.join()
 
     def finish(self) -> None:
         """Ends what the block began: stops and reaps the group, closes the
@@ -173,12 +177,16 @@ class Child:
         received = self._received
         _step("joining")
         deadline = time.monotonic() + THREAD_GRACE_SECONDS
-        while any(thread.is_alive() for thread in self._threads):
+        while self._running():
             remaining = deadline - time.monotonic()
             if remaining <= 0 or self._received > received:
                 break
             self._sleep(remaining)
-        self._threads = [thread for thread in self._threads if thread.is_alive()]
+
+    def _running(self) -> bool:
+        """Whether a thread of the block has work that has not ended."""
+        with self._wake_lock:
+            return bool(self._threads)
 
     def _take_pipe(self, name: str) -> io.IOBase:
         pipe = getattr(self.process, name)
@@ -192,19 +200,36 @@ class Child:
             try:
                 target(*args)
             finally:
+                # Off the list before its wake, under the same lock, so a
+                # wait that the wake ends finds it gone; the thread itself
+                # can still be alive for a while after.
                 with self._wake_lock:
+                    self._threads.remove(thread)
                     if not self._wake_closed:
                         self._wake()
 
         thread = threading.Thread(target=run, daemon=True)
-        self._threads.append(thread)
-        thread.start()
+        with self._wake_lock:
+            self._threads.append(thread)
+        try:
+            thread.start()
+        except BaseException:
+            with self._wake_lock:
+                self._threads.remove(thread)
+            raise
 
     def _start(self, argv: Sequence[str | os.PathLike[str]], options: dict[str, object]) -> None:
         self.process = subprocess.Popen(argv, start_new_session=True, **options)
         self._pipes = [pipe for pipe in (self.process.stdin, self.process.stdout, self.process.stderr) if pipe is not None]
-        self._watcher = threading.Thread(target=self._watch, daemon=True)
-        self._watcher.start()
+        watcher = threading.Thread(target=self._watch, daemon=True)
+        try:
+            watcher.start()
+        except BaseException:
+            # Nothing would see the child end, so leaving the block does not
+            # wait for it: it kills the group at once and reaps the child.
+            self._exited = True
+            raise
+        self._watcher = watcher
         # A signal that came while the child started could not stop it yet.
         if self.signals:
             self._signal_group(signal.SIGTERM)
