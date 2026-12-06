@@ -54,7 +54,8 @@ import {
   tmuxArgv,
   tmuxAvailable,
   tmuxReportsServerGone,
-  tmuxShell,
+  tmuxShellCommand,
+  shellWord,
   tmuxStatus,
   turnSettled,
 } from "./tmux-helpers";
@@ -2483,10 +2484,10 @@ test("a test's tmux commands name a server of its own and never tmux's default",
   expect(TEST_TMUX_SERVER).toBe(`fx-e2e-${process.pid}`);
   expect(tmuxArgv(["list-sessions"])).toEqual(["tmux", "-L", TEST_TMUX_SERVER, "list-sessions"]);
   expect(tmuxArgv(["list-sessions"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "list-sessions"]);
-  expect(tmuxShell("fx own")).toBe("tmux -L 'fx own'");
+  expect(tmuxShellCommand(["list-sessions"], "fx own")).toBe("tmux -L 'fx own' 'list-sessions'");
   for (const server of ["default", ""]) {
     expect(() => tmuxArgv(["kill-server"], server)).toThrow("a test's tmux server needs a name of its own");
-    expect(() => tmuxShell(server)).toThrow("a test's tmux server needs a name of its own");
+    expect(() => tmuxShellCommand(["kill-server"], server)).toThrow("a test's tmux server needs a name of its own");
     expect(() => tmux(["kill-server"], { server })).toThrow("a test's tmux server needs a name of its own");
   }
 });
@@ -2583,6 +2584,35 @@ test("the helpers refuse a server that is not the caller's own, however a call n
   // start line.
   expect(tmuxArgv(["capture-pane", "-p", "-S", "-"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "capture-pane", "-p", "-S", "-"]);
   expect(tmuxArgv(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "/dev/null", "new-session", "-d"]);
+});
+
+test("a tmux shell command takes its whole command as words, and only its command's own words may be shell text", () => {
+  // tmuxShell() gave only the start of a command, so text after it could
+  // name another server (FXC-3282).
+  expect(tmuxShellCommand(["wait-for", "-S", "done"], "fx-own")).toBe("tmux -L 'fx-own' 'wait-for' '-S' 'done'");
+  expect(tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], "fx-own")).toBe(
+    `tmux -L 'fx-own' 'send-keys' '-t' "$target" '-H' "$@"`,
+  );
+  expect(tmuxShellCommand(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toBe("tmux -L 'fx-own' '-f' '/dev/null' 'new-session' '-d'");
+  for (const args of [
+    ["-L", "default", "list-sessions"],
+    ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+    [shellWord("-L default list-sessions")],
+    [shellWord("list-sessions")],
+    ["-f", "/dev/null", shellWord("-L default list-sessions")],
+    ["-uf", "/dev/null", shellWord("-L default list-sessions")],
+    ["-f", shellWord("$conf"), "list-sessions"],
+    ["--", shellWord("-L default list-sessions")],
+    [],
+  ]) {
+    expect(() => tmuxShellCommand(args), JSON.stringify(args)).toThrow();
+  }
+  // The shell runs the command on the helper's server: the words reach tmux
+  // as written.
+  const shown = execFileSync("/bin/sh", ["-c", `printf '%s\\n' ${tmuxShellCommand(["display-message", "-p", "#{pane_width}x#{pane_height}"], "fx own").slice("tmux ".length)}`], {
+    encoding: "utf8",
+  });
+  expect(shown.split("\n")).toEqual(["-L", "fx own", "display-message", "-p", "#{pane_width}x#{pane_height}", ""]);
 });
 
 test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.ts", () => {

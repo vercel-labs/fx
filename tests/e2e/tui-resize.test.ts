@@ -32,8 +32,9 @@ import {
   tmuxArgv,
   tmuxAvailable,
   tmuxRawPasteFlags,
-  tmuxShell,
+  tmuxShellCommand,
   shellQuote,
+  shellWord,
 } from "./tmux-helpers";
 import {
   findActiveFileApprovalBlock,
@@ -4577,7 +4578,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "  [ \"$attempt\" -ge 2000 ] && exit 124",
           "  sleep 0.005",
           "done",
-          `exec ${tmuxShell(session.server)} send-keys -t "$target" -H "$@"`,
+          `exec ${tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], session.server)}`,
         ].join("\n"),
         "inject-paste-start",
         "cursor_measure_requested protocol=private",
