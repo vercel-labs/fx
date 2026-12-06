@@ -2526,13 +2526,24 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
     'run("a && tmux wait-for done");',
     'TMUX_TMPDIR="$dir" tmux kill-server',
     "tmux -L x list-sessions",
+    // By path, with no command, after a pipe, command, or env, and by an
+    // alias or a prefix tmux takes.
+    'execFileSync("/usr/bin/tmux", ["list-sessions"]);',
+    'Bun.spawn(["/opt/homebrew/bin/tmux", "ls"]);',
+    'Bun.spawn(["tmux"]);',
+    'run("printf x | tmux load-buffer -");',
+    'run("command tmux ls");',
+    'run("env TMUX_TMPDIR=/tmp/x tmux kill-ser");',
+    "`tmux capturep -p -t ${name}`",
   ]) {
     expect(found(source), source).toEqual([1]);
   }
   expect(found('first();\nexecFileSync(\n  "tmux",\n  ["send-keys", "-t", name],\n);')).toEqual([2]);
   for (const source of [
-    // A version query reaches no server.
+    // A version query reaches no server, in each form.
     'execFileSync("tmux", ["-V"], { stdio: "ignore" });',
+    'execSync("tmux -V");',
+    'Bun.spawnSync(["tmux", "-V"]);',
     // The helpers name the test's own server.
     'tmux(["kill-server"], { server: socketName });',
     // A TERM value, a test's name, and prose.
@@ -2540,6 +2551,7 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
     'test("tmux path-source Vision approval names the image", () => {});',
     "// `tmux capture-pane` reads the whole pane.",
     'throw new Error("tmux session did not exit");',
+    'throw new Error("tmux has no clipboard here");',
   ]) {
     expect(found(source), source).toEqual([]);
   }
@@ -2550,7 +2562,26 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
 // the sockets under each file's own TMUX_TMPDIR.
 const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh"]);
 
-test("no file under tests/ runs tmux except through tmux-helpers.ts", () => {
+test("the helpers refuse a server that is not the caller's own, however a call names it", () => {
+  for (const server of ["", "default", "../tmux-1000/default", "/tmp/tmux-1000/default"]) {
+    expect(() => tmuxArgv(["list-sessions"], server), server).toThrow("needs a name of its own");
+  }
+  for (const args of [
+    ["-L", "default", "list-sessions"],
+    ["-S", "/tmp/tmux-1000/default", "list-sessions"],
+    ["-f", "/dev/null", "-Ldefault", "list-sessions"],
+    ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+  ]) {
+    expect(() => tmuxArgv(args), args.join(" ")).toThrow("server option");
+    expect(() => tmux(args, { stdio: "pipe" }), args.join(" ")).toThrow("server option");
+  }
+  // An option after the command is the command's own, such as capture-pane's
+  // start line.
+  expect(tmuxArgv(["capture-pane", "-p", "-S", "-"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "capture-pane", "-p", "-S", "-"]);
+  expect(tmuxArgv(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "/dev/null", "new-session", "-d"]);
+});
+
+test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.ts", () => {
   const found: string[] = [];
   const walk = (folder: string) => {
     for (const name of readdirSync(join(REPO_ROOT, folder))) {
@@ -2563,5 +2594,6 @@ test("no file under tests/ runs tmux except through tmux-helpers.ts", () => {
     }
   };
   walk("tests");
+  walk("benchmarks");
   expect(found).toEqual([]);
 });

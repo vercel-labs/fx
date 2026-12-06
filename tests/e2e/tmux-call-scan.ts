@@ -1,37 +1,58 @@
-// Finds tmux commands that a test file runs itself, for the check in
-// tmux-helpers.test.ts: every tmux command in tests/ goes through
-// tmux-helpers.ts (`tmux`, `tmuxArgv`, `tmuxShell`, `tmuxStatus`, or
-// `TmuxSession`), which names a server of the test's own, so no test reaches
-// the default server or the one TMUX names. It reads the source as text: a
-// call whose program is a variable, or a command split across strings, is
-// left to review. A line that starts a comment is skipped, so prose about
-// tmux commands can name them.
+// Finds tmux commands that a file runs itself, for the check in
+// tmux-helpers.test.ts: every tmux command in tests/ and benchmarks/ goes
+// through tmux-helpers.ts (`tmux`, `tmuxArgv`, `tmuxShell`, `tmuxStatus`, or
+// `TmuxSession`), which names a server of the caller's own, so nothing
+// reaches the default server or the one TMUX names. It reads the source as
+// text: a call whose program is a variable, or a command split across
+// strings, is left to review. A line that starts a comment is skipped, so
+// prose about tmux commands can name them.
 
-// tmux commands, by their full names, that a shell command line can run.
+// tmux's commands and their aliases, longest first, as
+// scripts/check_boundaries.py lists them. Aliases that are plain English
+// words, such as has, display, new, or set, are left out, so a message such
+// as "tmux has no clipboard here" is not a command; ls, attach, and run stay.
 const TMUX_COMMANDS = [
-  "attach-session", "bind-key", "capture-pane", "choose-tree", "clear-history", "copy-mode", "delete-buffer",
-  "detach-client", "display-message", "has-session", "kill-pane", "kill-server", "kill-session", "kill-window",
-  "list-buffers", "list-clients", "list-panes", "list-sessions", "list-windows", "load-buffer", "new-session",
-  "new-window", "paste-buffer", "pipe-pane", "refresh-client", "rename-session", "rename-window", "resize-pane",
-  "resize-window", "respawn-pane", "run-shell", "save-buffer", "select-pane", "select-window", "send-keys",
-  "set-buffer", "set-environment", "set-hook", "set-option", "show-buffer", "show-environment", "show-options",
-  "source-file", "split-window", "start-server", "switch-client", "unbind-key", "wait-for",
+  "show-window-options", "set-window-option", "show-environment", "display-message", "set-environment",
+  "attach-session", "refresh-client", "rename-session", "respawn-window", "clear-history", "delete-buffer",
+  "detach-client", "display-panes", "list-commands", "list-sessions", "rename-window", "resize-window",
+  "rotate-window", "select-layout", "select-window", "show-messages", "switch-client", "unlink-window",
+  "capture-pane", "kill-session", "list-buffers", "list-clients", "list-windows", "paste-buffer", "respawn-pane",
+  "show-options", "split-window", "start-server", "choose-tree", "find-window", "has-session", "kill-server",
+  "kill-window", "last-window", "link-window", "load-buffer", "lock-server", "move-window", "new-session",
+  "resize-pane", "save-buffer", "select-pane", "show-buffer", "source-file", "break-pane", "list-panes",
+  "new-window", "set-buffer", "set-option", "unbind-key", "clearhist", "copy-mode", "join-pane", "kill-pane",
+  "last-pane", "list-keys", "move-pane", "pipe-pane", "run-shell", "send-keys", "bind-key", "capturep", "displayp",
+  "respawnp", "respawnw", "set-hook", "showmsgs", "wait-for", "deleteb", "renamew", "resizep", "resizew", "rotatew",
+  "selectl", "selectp", "selectw", "showenv", "switchc", "unlinkw", "attach", "breakp", "pasteb", "setenv", "splitw",
+  "findw", "joinp", "killp", "killw", "lastp", "linkw", "loadb", "movep", "movew", "pipep", "saveb", "showb",
+  "showw", "lscm", "neww", "setb", "setw", "lsb", "lsc", "lsk", "lsp", "lsw", "run", "ls",
 ];
 
-const PROGRAM = String.raw`["'\x60]tmux["'\x60]`;
-const VERSION_ONLY = String.raw`\s*,\s*\[\s*["'\x60]-V["'\x60]\s*\]`;
+// The first words of the commands with a dash: tmux also takes a unique
+// prefix of such a name, such as kill-ser.
+const COMMAND_HEADS = [...new Set(TMUX_COMMANDS.filter((name) => name.includes("-")).map((name) => name.split("-")[0]))];
+
+// A command's whole name, or a prefix of one with a dash.
+const COMMAND = String.raw`(?:${TMUX_COMMANDS.join("|")}|(?:${COMMAND_HEADS.join("|")})-[a-z]*)(?=[^\w-]|$)`;
+
+// tmux as a quoted program, by name or by path, such as "/usr/bin/tmux".
+const PROGRAM = String.raw`["'\x60](?:[\w.-]*\/)*tmux["'\x60]`;
+
+// A version query, -V, reaches no server.
+const NOT_VERSION_ARGV = String.raw`(?!\s*["'\x60]-V["'\x60]\s*\])`;
+const NOT_VERSION_ARGS = String.raw`(?!\s*,\s*\[\s*["'\x60]-V["'\x60]\s*\])`;
 
 const PATTERNS = [
-  // tmux as the program a call starts, such as execFileSync("tmux", ...). A
-  // version query, ["-V"], reaches no server.
-  new RegExp(String.raw`\b(?:execFileSync|execFile|execSync|exec|spawnSync|spawn)\s*\(\s*${PROGRAM}(?!${VERSION_ONLY})`, "g"),
+  // tmux as the program a call starts, such as execFileSync("tmux", ...).
+  new RegExp(String.raw`\b(?:execFileSync|execFile|execSync|exec|spawnSync|spawn)\s*\(\s*${PROGRAM}${NOT_VERSION_ARGS}`, "g"),
   // tmux as the first word of an argv, such as Bun.spawn(["tmux", ...]).
-  new RegExp(String.raw`\[\s*${PROGRAM}\s*[,\]]`, "g"),
-  // tmux at the start of a shell command: on a line of its own, in a string,
-  // or after a shell operator, such as `tmux capture-pane ...`,
-  // "tmux -L x ls", or "a && tmux wait-for x".
+  new RegExp(String.raw`\[\s*${PROGRAM}\s*(?:\]|,${NOT_VERSION_ARGV})`, "g"),
+  // tmux at the start of a shell command, before a flag other than -V or one
+  // of its commands: on a line of its own, in a string, or after a shell
+  // operator, exec, command, or env, such as `tmux capture-pane ...`,
+  // "tmux -L x ls", "a && tmux wait-for x", or "env A=1 /usr/bin/tmux ls".
   new RegExp(
-    String.raw`(?:^|["'\x60]|&&|\|\||;|\$\()[ \t]*(?:exec[ \t]+)?tmux[ \t]+(?:-[A-Za-z]\b|(?:${TMUX_COMMANDS.join("|")})\b)`,
+    String.raw`(?:^|["'\x60]|&&|\|\|?|;|\$\()[ \t]*(?:(?:exec|command)[ \t]+|env(?:[ \t]+[A-Za-z_]\w*=\S*)*[ \t]+)?(?:[\w.-]*\/)*tmux[ \t]+(?:-(?!V\b)[A-Za-z]\b|${COMMAND})`,
     "gm",
   ),
 ];

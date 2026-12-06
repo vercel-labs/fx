@@ -68,17 +68,33 @@ export const TMUX_NO_CONFIG = ["-f", "/dev/null"] as const;
 /// not go through `tmux`, `tmuxArgv`, `tmuxShell`, or `TmuxSession`.
 export const TEST_TMUX_SERVER = `fx-e2e-${process.pid}`;
 
-/// `server`, refused when it is tmux's own server name, `default`.
+/// `server`, refused when it is tmux's own server name, `default`, or holds a
+/// slash, which `-L` would read as a path to another server's socket.
 function privateServer(server: string): string {
-  if (server === "" || server === "default") {
+  if (server === "" || server === "default" || server.includes("/")) {
     throw new Error(`a test's tmux server needs a name of its own, not ${JSON.stringify(server)}`);
   }
   return server;
 }
 
+// tmux's options before a command that take a value.
+const TMUX_OPTIONS_WITH_VALUE = new Set(["-c", "-f", "-L", "-S", "-T"]);
+
+/// `args`, refused when an option before its command names a server, `-L` or
+/// `-S`: the server comes only from `server`, so a call cannot reach another.
+function commandArgs(args: readonly string[]): readonly string[] {
+  for (let index = 0; index < args.length && args[index].startsWith("-"); index += 1) {
+    if (/^-[A-Za-z0-9]*[LS]/.test(args[index])) {
+      throw new Error(`a test names its tmux server with the server option, not with ${JSON.stringify(args[index])}`);
+    }
+    if (TMUX_OPTIONS_WITH_VALUE.has(args[index])) index += 1;
+  }
+  return args;
+}
+
 /// `-L server` before `args`.
 function tmuxServerArgs(args: readonly string[], server: string): string[] {
-  return ["-L", privateServer(server), ...args];
+  return ["-L", privateServer(server), ...commandArgs(args)];
 }
 
 export type TmuxRunOptions = ExecFileSyncOptions & { server?: string };
