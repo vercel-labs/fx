@@ -1,5 +1,5 @@
 //! The terminal app's side of an agent's `fx mcp call` capability
-//! (`src/core/tooling/mcp_call_capability.zig`). A command's call can come at
+//! (`src/core/tool_bridge/capability.zig`). A command's call can come at
 //! any moment, on a bridge thread, but the agent's state belongs to the app's
 //! thread, which can change or free it between turns, such as on a model
 //! switch. So a bridge thread asks here for the tool context of one request,
@@ -7,7 +7,7 @@
 //! next pass (`src/core/app/app_agent_runtime.zig` `serviceMcpCallBuilds`).
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
+const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
 
 const Allocator = std.mem.Allocator;
 

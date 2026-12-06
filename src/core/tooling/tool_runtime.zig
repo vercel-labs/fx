@@ -61,7 +61,7 @@ const compactor = @import("../compactor/compactor.zig");
 const file_mutation_execution = @import("file_mutation_execution.zig");
 const tool_mcp_registry = @import("tool_mcp_registry.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const model_tool_schema = @import("model_tool_schema.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const capability_retrieval = @import("capability_retrieval.zig");
@@ -1082,7 +1082,7 @@ fn executeRegisteredTool(
 
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
-/// (`AgentBridge`) (`mcp_call_capability.zig`).
+/// (`AgentBridge`) (`src/core/tool_bridge/capability.zig`).
 const McpCallBridgeState = struct {
     runtime: Context,
     /// No person can answer this agent's prompts now, but one can in a later
@@ -10003,9 +10003,9 @@ fn echoMcpSchema(_: *anyopaque, arena: Allocator, _: []const u8, _: types.Permis
     return .{ .selected = .{ .model_output = try arena.dupe(u8, "{\"description\":\"Echoes its text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}") } };
 }
 
-const mcp_call = @import("../mcp_host/mcp_call.zig");
+const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
-const mcp_call_wire = @import("../mcp_host/mcp_call_wire.zig");
+const mcp_call_wire = @import("../tool_bridge/tool_bridge.zig").wire;
 
 test "a command's fx mcp call is checked against the approvals its agent has when the call comes" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;

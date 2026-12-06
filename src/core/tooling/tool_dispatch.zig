@@ -32,7 +32,7 @@ const host = @import("../hosts/host.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const web_search_contract = @import("web_search_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -358,7 +358,7 @@ pub const DispatchContext = struct {
     mcp_call_options: tool_mcp_runtime.CallOptions = .{},
     mcp_execution_error_sink: ?*?anyerror = null,
     /// This tool call's own permission check and MCP call, valid while it
-    /// runs; `toolbox {run}` uses it (`mcp_call_capability.zig`).
+    /// runs; `toolbox {run}` uses it (`src/core/tool_bridge/capability.zig`).
     mcp_call_capability: ?mcp_call_capability.Capability = null,
     /// What the agent lends a command's `fx mcp call` for the command's life,
     /// and where this tool call shows the rows of those calls while it follows

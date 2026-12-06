@@ -1,12 +1,12 @@
 //! The `fx mcp call` bridge: the shell around the pure core in
-//! `mcp_call.zig`. A command that fx's shell tool runs can call the
+//! `core.zig`. A command that fx's shell tool runs can call the
 //! session's MCP tools through it, so a large result can go to a file
 //! instead of into the model's context.
 //!
 //! Each command the shell tool runs registers as an owner with its own token
 //! for as long as it runs. The agent that ran the command lends the bridge
 //! its permission check and MCP call for the command's whole life
-//! (`../tooling/mcp_call_capability.zig`), built from the agent's state at
+//! (`capability.zig`), built from the agent's state at
 //! each request, so a call meets the same rules, prompt, review, and access
 //! as a direct one by that agent at that moment, whether or not a shell call
 //! follows the command and whether or not a turn runs. A running call never
@@ -29,9 +29,9 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
-const mcp_call = @import("mcp_call.zig");
-const wire = @import("mcp_call_wire.zig");
+const capability_mod = @import("capability.zig");
+const mcp_call = @import("core.zig");
+const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
@@ -1341,7 +1341,7 @@ fn waitFor(flag: *const std.atomic.Value(bool)) !void {
     }
 }
 
-const client = @import("mcp_call_client.zig");
+const client = @import("../mcp_host/mcp_call_client.zig");
 
 fn endCommandAndUnfollow(registration: *Registration) void {
     commandEnded(commandId(registration));
