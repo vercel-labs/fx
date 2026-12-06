@@ -51,7 +51,8 @@ def _head(repo_root: pathlib.Path) -> str:
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
-        raise PgsoError(f"git rev-parse HEAD failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+        reason = os.fsdecode(result.stderr).strip()
+        raise PgsoError(f"git rev-parse HEAD failed in {repo_root}" + (f": {reason}" if reason else ""))
     return result.stdout.decode("ascii").strip()
 
 
@@ -66,7 +67,8 @@ def require_committed(repo_root: pathlib.Path) -> None:
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
     if result.returncode != 0:
-        raise PgsoError(f"git status failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+        reason = os.fsdecode(result.stderr).strip()
+        raise PgsoError(f"git status failed in {repo_root}" + (f": {reason}" if reason else ""))
     changed = []
     entries = iter(result.stdout.split(b"\0"))
     for entry in entries:

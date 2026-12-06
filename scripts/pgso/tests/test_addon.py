@@ -19,6 +19,7 @@ import warnings
 from unittest import mock
 
 from scripts.pgso import addon, qualify
+from scripts.pgso import repository_copy as repository_copy_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.toolchain import require_llvm_version
@@ -429,6 +430,22 @@ def commit(root: pathlib.Path) -> None:
 class RepositoryCopyTests(unittest.TestCase):
     """A candidate runs from a snapshot of the repository's HEAD; the
     repository's own installed addon is never touched (scripts/pgso/README.md)."""
+
+    def test_a_git_failure_with_no_message_gives_no_trailing_colon(self) -> None:
+        # The deep review of #4596: an empty stderr left ": " at the end, as
+        # the other scripts did before #4596.
+        root = pathlib.Path("/repo")
+        for name, call, what in (
+            ("rev-parse", repository_copy_module._head, "git rev-parse HEAD failed in /repo"),
+            ("status", repository_copy_module.require_committed, "git status failed in /repo"),
+        ):
+            for stderr, message in ((b"", what), (b"fatal: x\n", what + ": fatal: x")):
+                with self.subTest(name, stderr=stderr):
+                    done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+                    with mock.patch.object(repository_copy_module.child_process, "run", return_value=done):
+                        with self.assertRaises(PgsoError) as raised:
+                            call(root)
+                    self.assertEqual(message, str(raised.exception))
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
