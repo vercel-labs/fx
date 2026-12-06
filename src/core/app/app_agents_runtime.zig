@@ -39,6 +39,7 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -4925,26 +4926,43 @@ test "a slot thread's hand-off returns once the main loop takes it" {
     var post = Post{ .turn = undefined };
     var stopping = std.atomic.Value(bool).init(false);
     const Loop = struct {
-        fn take(box: *Handoffs, stop: *std.atomic.Value(bool)) void {
-            while (!stop.load(.acquire)) {
-                box.mutex.lockUncancelable(io_mod.getIo());
-                if (box.posts.pop()) |taken| {
-                    taken.settle(.taken);
-                    box.mutex.unlock(io_mod.getIo());
-                    return;
-                }
-                box.mutex.unlock(io_mod.getIo());
-                io_mod.sleep(std.time.ns_per_ms);
-            }
+        box: *Handoffs,
+        stop: *const std.atomic.Value(bool),
+
+        pub fn done(self: @This()) bool {
+            return self.stop.load(.acquire) or self.box.posts.items.len > 0;
+        }
+
+        /// Takes the post once `postAndWait` queues it, which broadcasts
+        /// `changed`. A post that never shows cancels the hand-off, so the
+        /// test fails instead of waiting forever.
+        fn take(box: *Handoffs, stop: *const std.atomic.Value(bool), give_up: *std.atomic.Value(bool)) void {
+            const io = io_mod.getIo();
+            box.mutex.lockUncancelable(io);
+            defer box.mutex.unlock(io);
+            const posted = cond_wait.waitUntil(io, &box.changed, &box.mutex, subagent_tool_host.test_wait_limit, @This(){ .box = box, .stop = stop }) catch false;
+            if (posted) if (box.posts.pop()) |taken| return taken.settle(.taken);
+            give_up.store(true, .seq_cst);
         }
     };
+    // The post goes in only once the loop waits, so the loop takes it only
+    // through the broadcast `postAndWait` sends with it.
+    var loop_waits: cond_wait.TestWaker = .{ .condition = &handoffs.changed, .mutex = &handoffs.mutex };
+    loop_waits.watch();
+    defer loop_waits.unwatch();
     // The loop thread joins once when this block ends, so a failing step below
-    // cannot leave it running; the loop waits for a post, so a failed post stops
-    // it before the join.
+    // cannot leave it running: a failed step sets `stopping` and wakes the
+    // loop's wait before the join.
     {
-        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping });
+        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping, &cancel });
         defer thread.join();
-        errdefer stopping.store(true, .release);
+        errdefer {
+            handoffs.mutex.lockUncancelable(io_mod.getIo());
+            stopping.store(true, .release);
+            handoffs.changed.broadcast(io_mod.getIo());
+            handoffs.mutex.unlock(io_mod.getIo());
+        }
+        loop_waits.waiting.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit) catch return error.LoopNeverWaited;
         try postAndWait(&handoffs, &post, &cancel);
     }
     try std.testing.expectEqual(Post.State.taken, post.state.load(.acquire));

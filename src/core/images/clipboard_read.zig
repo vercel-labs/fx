@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 
 const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;
@@ -167,12 +168,19 @@ pub const Runtime = struct {
     }
 
     /// Waits until no read runs, a started one having finished, or until
-    /// `deadline` passes. For a test that takes the read once it is done.
-    pub fn waitFinished(self: *Runtime, deadline: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+    /// `limit` passes, counted from this call. For a test that takes the
+    /// read once it is done.
+    pub fn waitFinished(self: *Runtime, limit: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        while (self.phase == .reading) try self.finished.waitTimeout(io, &self.mutex, deadline);
+        const NotReading = struct {
+            runtime: *const Runtime,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.phase != .reading;
+            }
+        };
+        if (!try cond_wait.waitUntil(io, &self.finished, &self.mutex, limit, NotReading{ .runtime = self })) return error.Timeout;
     }
 
     /// The finished read, once; null while one runs or none was started.
@@ -292,6 +300,20 @@ fn waitTake(runtime: *Runtime) !Finished {
 
 const agent_a: u8 = 'a';
 const agent_b: u8 = 'b';
+
+test "a wait for the read to finish counts its limit from the call, not from each wake" {
+    // A read that never finishes, and a waker that wakes the wait each time
+    // it waits again without finishing it. A limit counted from each wake
+    // would not run out while the wakes come.
+    var runtime: Runtime = .{ .phase = .reading };
+    defer runtime.phase = .idle;
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.finished, .mutex = &runtime.mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectError(error.Timeout, runtime.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
+}
 
 test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once with what it was started for" {
     var scripted: ScriptedLoader = .{};

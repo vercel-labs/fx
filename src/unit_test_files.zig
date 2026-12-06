@@ -496,6 +496,7 @@ test {
     _ = @import("core/shared/close_latch.zig");
     _ = @import("core/shared/cold_blob.zig");
     _ = @import("core/shared/collections.zig");
+    _ = @import("core/shared/cond_wait.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");

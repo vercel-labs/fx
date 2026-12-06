@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const durable_model = @import("../shared/durable_model.zig");
@@ -1911,17 +1912,26 @@ pub const WorkerRuntime = struct {
 
     /// As `waitForPostOrNudge`, but returns null once `timeout` passes with
     /// nothing to report, so the caller can recheck a flag that a signal
-    /// handler sets and cannot wake this for.
+    /// handler sets and cannot wake this for. `worker_cond` is broadcast for
+    /// changes that report nothing here, such as permissions and turn state,
+    /// so the limit counts from this call, not from each wake.
     pub fn waitForPostOrNudgeTimeout(self: *WorkerRuntime, timeout: std.Io.Timeout) ?PostWake {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        while (self.queued_prompts.items.len == 0) {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        const PostOrNudge = struct {
+            worker: *const WorkerRuntime,
+            pub fn done(ready: @This()) bool {
+                const worker = ready.worker;
+                return worker.queued_prompts.items.len > 0 or worker.worker_stop_requested or
+                    worker.worker_cancel_requested.load(.seq_cst) or worker.mail_nudged;
+            }
+        };
+        const woke = cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, PostOrNudge{ .worker = self }) catch return .stopped;
+        if (!woke) return null;
+        if (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) return self.takeNudgeLocked();
-            self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout) catch |err| return switch (err) {
-                error.Timeout => null,
-                else => .stopped,
-            };
+            return self.takeNudgeLocked();
         }
         self.mail_nudged = false;
         self.yield_nudged = false;
@@ -11825,6 +11835,22 @@ test "a cancelled restart takes back the nudge it made" {
     askRestartForTest(&runtime, &phase);
     cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
+}
+
+test "a wait for a post or a nudge counts its limit from the call, not from each wake" {
+    // `worker_cond` is broadcast for changes that report nothing to this
+    // wait, such as permissions, compaction, and turn state. Each such wake
+    // comes once the wait waits again. A limit counted from each wake would
+    // not run out while they come, so the wait would last until the waker
+    // gives up.
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.worker_cond, .mutex = &runtime.worker_mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(200)));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {
