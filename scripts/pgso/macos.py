@@ -936,7 +936,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header",)
+    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",)
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

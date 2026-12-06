@@ -4453,18 +4453,18 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     } else {
         capabilities = state.capability_resolver.available(state.selected_model, fallback);
     }
-    // A failed catalog lookup cannot name the supported set; the turn-time
-    // capability check remains the backstop.
-    if (state.capability_resolver.state == .failed) return true;
-
-    const rejection = model_capabilities.chosenEffortRejection(alloc, capabilities, effort, state.selected_model) catch {
+    // A failed catalog lookup cannot name the supported set, so the effort
+    // stands (`model_capabilities.effortVerdict`); the turn-time capability
+    // check remains the backstop.
+    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.state != .failed, effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
         });
         return false;
     };
-    if (rejection) |message| {
+    if (verdict == .unlisted) {
+        const message = verdict.unlisted;
         defer alloc.free(message);
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
