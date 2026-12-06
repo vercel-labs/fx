@@ -569,6 +569,7 @@ const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, 
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
+const StdioHungUpFn = *const fn () bool;
 const LoginProviderChoice = union(enum) {
     no_terminal,
     cancelled,
@@ -596,6 +597,8 @@ const RunDeps = struct {
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
+    /// Whether the terminal that stdout or stderr writes to hung up, asked before each `fx mod` change. Tests stand in for it.
+    stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
     pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
     stdout_is_tty: ?bool = null,
@@ -1324,6 +1327,50 @@ test "writeFdAll preserves InputOutput on a closed TestPty while open files keep
     try std.testing.expect(terminal_hangup.terminalGone(slave.handle, error.InputOutput));
 }
 
+/// Reads `expected.len` bytes from the non-blocking `fd`, waiting for each chunk, and checks they are `expected` in order.
+const PipeDrain = struct {
+    fd: std.posix.fd_t,
+    expected: []const u8,
+    matched: bool = false,
+
+    fn run(self: *PipeDrain) void {
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (got < self.expected.len) {
+            const n = std.c.read(self.fd, &buf, buf.len);
+            if (n < 0) {
+                if (std.posix.errno(n) != .AGAIN) return;
+                var ready = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.posix.poll(&ready, -1) catch return;
+                continue;
+            }
+            if (n == 0) return;
+            const len: usize = @intCast(n);
+            if (len > self.expected.len - got) return;
+            if (!std.mem.eql(u8, buf[0..len], self.expected[got..][0..len])) return;
+            got += len;
+        }
+        self.matched = true;
+    }
+};
+
+test "writeFdAll sends 1 MiB through a non-blocking pipe that a reader drains, every byte in order" {
+    const alloc = std.testing.allocator;
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(fds[0]);
+    const payload = try alloc.alloc(u8, 1 << 20);
+    defer alloc.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = @truncate(i);
+
+    var drain: PipeDrain = .{ .fd = fds[0], .expected = payload };
+    const reader = try std.Thread.spawn(.{}, PipeDrain.run, .{&drain});
+    const wrote = writeFdAll(fds[1], payload);
+    _ = std.c.close(fds[1]);
+    reader.join();
+    try wrote;
+    try std.testing.expect(drain.matched);
+}
+
 fn runNoConfigIfRequestedWithDeps(
     alloc: Allocator,
     args: []const [:0]const u8,
@@ -1822,9 +1869,11 @@ fn activateProviderSelectionFallible(
 
     var performed_login: ?model_provider.ProviderId = null;
     if (cfg.auth_mode == .local and prepared_credential == null and provider_catalog.find(target).subscription and caller == .provider_command) {
-        // As in `fx login`: a hung-up terminal ends the sign-in before any
-        // request (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`), and
-        // the sign-outs that earlier stopped logins kept are sent first.
+        // As in `fx login`, `failIfLoginTerminalHungUp` ends the sign-in on a
+        // hung-up terminal before any request (for `fx login`,
+        // `tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal exits
+        // 129 before it sends the sign-outs earlier logins kept"), and the
+        // sign-outs that earlier stopped logins kept are sent first.
         try failIfLoginTerminalHungUp();
         retryKeptSignOuts(alloc, cfg, deps, target);
         runProviderLogin(alloc, cfg, target) catch |err| {
@@ -2236,8 +2285,9 @@ fn runNonInteractiveWithDeps(
                 return if (saved) .handled_success else .handled_failure;
             }
             // A hung-up terminal still ends the login before any request
-            // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Then the
-            // sign-outs that earlier stopped logins or failed logouts kept are
+            // (`tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal
+            // exits 129 before it sends the sign-outs earlier logins kept").
+            // Then the sign-outs that earlier stopped logins or failed logouts kept are
             // sent first, so logins stopped one after another do not fill the
             // record past `pending_revocation.max_entries`, which drops the
             // oldest unrevoked. The trace starts before them, so it keeps
@@ -3830,6 +3880,14 @@ fn writeFdAll(fd: std.posix.fd_t, text: []const u8) !void {
         if (written <= 0) {
             // Preserve PIPE and IO so callers separate pipe closes and terminal hang-ups from generic write errors.
             if (written < 0) switch (std.posix.errno(written)) {
+                // A signal interrupted the write before it wrote anything: write again.
+                .INTR => continue,
+                // A full non-blocking descriptor: wait until it takes bytes, without spinning, then write again.
+                .AGAIN => {
+                    var ready = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                    _ = std.posix.poll(&ready, -1) catch return error.WriteFailed;
+                    continue;
+                },
                 .PIPE => return error.BrokenPipe,
                 .IO => return error.InputOutput,
                 else => {},
@@ -3988,6 +4046,23 @@ fn runTopLevelMcp(
     return runMcpVerbs(alloc, rest, cfg, deps);
 }
 
+/// Whether the terminal that stdout or stderr writes to hung up, checked now. A closed descriptor, a pipe, a file, or /dev/null never counts.
+fn stdioHungUpDefault() bool {
+    return terminal_hangup.terminalHungUp(std.posix.STDOUT_FILENO) or terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO);
+}
+
+/// What `fx mod` asks before each change (`verbs.HangUpProbe`): whether a write to stdout or stderr found a
+/// hang-up, or the active check says the terminal hung up now.
+const ModVerbsHangUp = struct {
+    err: *const DepsWriter,
+    deps: RunDeps,
+
+    fn check(ctx: *const anyopaque) bool {
+        const self: *const ModVerbsHangUp = @ptrCast(@alignCast(ctx));
+        return DepsWriter.hungUpProbe(self.err) or self.deps.stdio_hung_up();
+    }
+};
+
 fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !RunResult {
     if (comptime build_options.libfx) return .handled_failure;
     const home = io_mod.homeDir() orelse {
@@ -4006,16 +4081,17 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
     // An error message after stdout hung up would show after the hang-up.
     err.quiet_after = &out;
+    var hang_up: ModVerbsHangUp = .{ .err = &err, .deps = deps };
     const code = mod_verbs.run(.{
         .gpa = alloc,
         .out = &out.interface,
         .err = &err.interface,
         .surface = .cli,
         .home = home,
-        .err_hung_up = .{ .ctx = &err, .check = DepsWriter.hungUpProbe },
+        .stdio_hung_up = .{ .ctx = &hang_up, .check = ModVerbsHangUp.check },
     }, args);
-    // A stream that hung up ends the command as a hang-up, whatever the verb reported.
-    if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
+    // A stream that hung up, or a verb that stopped at a hang-up, ends the command as a hang-up, whatever the verb reported.
+    if (out.hungUp() or err.hungUp() or code == output_contracts.terminal_hung_up_exit_code) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
         1 => .handled_failure,
@@ -4104,10 +4180,10 @@ const DepsWriter = struct {
         return failure == error.TerminalHungUp;
     }
 
-    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream. A stream that
-    /// went quiet because its partner hung up counts too: the terminal is gone, so the verb writes and
-    /// installs nothing more (`tests/e2e/mods.test.ts` "fx mod on a terminal that hung up before the
-    /// command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    /// Whether a write found this stream's terminal, or its partner's, hung up, as a `verbs.HangUpProbe` check.
+    /// A stream that went quiet because its partner hung up counts too. The verb then changes no mod
+    /// (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`; `tests/e2e/mods.test.ts` "fx mod on a
+    /// terminal that hung up before the command"). The quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`.
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
         if (self.quiet_after) |other| if (other.hungUp()) return true;
@@ -4287,6 +4363,29 @@ test "a stderr deps writer whose partner broke with a broken pipe does not repor
 
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
     try std.testing.expect(!DepsWriter.hungUpProbe(&err));
+}
+
+fn stdioHungUpAlways() bool {
+    return true;
+}
+
+fn stdioHungUpNever() bool {
+    return false;
+}
+
+test "runModVerbs's hang-up probe asks the active check, so no write has to fail first" {
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    var out: DepsWriter = .init(.{}, .stdout, &out_buffer);
+    var err: DepsWriter = .init(.{}, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    var open: ModVerbsHangUp = .{ .err = &err, .deps = .{ .stdio_hung_up = stdioHungUpNever } };
+    try std.testing.expect(!ModVerbsHangUp.check(&open));
+    var gone: ModVerbsHangUp = .{ .err = &err, .deps = .{ .stdio_hung_up = stdioHungUpAlways } };
+    try std.testing.expect(ModVerbsHangUp.check(&gone));
+    try std.testing.expect(!err.hungUp());
+    try std.testing.expect(!out.hungUp());
 }
 
 const McpCliAuthorization = struct {
