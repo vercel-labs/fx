@@ -4,7 +4,6 @@
 //
 //   node --experimental-wasm-jspi sdk/tests/test-durable.mjs [memory|local] [native|wasm]
 import { strict as assert } from "node:assert";
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -15,6 +14,7 @@ import { createFxAgent, createFxEngine, memory } from "../node.js";
 import { createFxEngine as createWasmEngine } from "../fx-sdk.js";
 import { foldSessionLog } from "../durable.js";
 import { holdWrites } from "./hold-writes.mjs";
+import { startNodeChild } from "./node-child.mjs";
 import { slowChunkWrites } from "./ui-order-fixtures.mjs";
 import { testHooks } from "./hooks-fixture.mjs";
 
@@ -1526,21 +1526,17 @@ if (durabilityKind !== "memory") {
     test(`a crash during ${tool} ${tool === "send" ? "never sends twice, and the turn goes on" : "reruns the idempotent call under the same execution id"}`, async () => {
       const dir = await mkdtemp(join(tmpdir(), "libfx-durable-crash-"));
       dirs.push(dir);
-      const child = spawn(process.execPath, [
-        ...process.execArgv,
-        fileURLToPath(import.meta.url),
-        durabilityKind,
-        engineBackend,
-        "--child",
-        dir,
-        tool,
-      ], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env } });
-      let output = "";
-      child.stdout.on("data", (chunk) => { output += chunk; });
-      await until(() => output.includes("\n"), "the child to start its tool", 30_000);
-      const { sessionId, executionId } = JSON.parse(output.trim().split("\n")[0]);
-      child.kill("SIGKILL");
-      await new Promise((exited) => child.once("exit", exited));
+      const child = startNodeChild([...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, tool], {
+        label: `the ${tool} child`,
+        waitMs: 30_000,
+      });
+      let started;
+      try {
+        started = await child.jsonLine((message) => message.sessionId, "that it started its tool");
+      } finally {
+        await child.stop();
+      }
+      const { sessionId, executionId } = started;
       const runsBefore = runs.filter(([name]) => name === tool).length;
       const agent = createFxAgent(agentOptions(await durabilityAt(dir)));
       const session = agent.session(sessionId);
@@ -1580,21 +1576,19 @@ if (durabilityKind !== "memory") {
       test(`a crash during a turn ${kind === "image" ? "an image" : "a text"} steer started on a queue that outlives the process goes on once on another worker, by ${takeover === "redelivery" ? "the steer delivered again" : "a resume"}`, async () => {
         const dir = await mkdtemp(join(tmpdir(), "libfx-durable-steer-crash-"));
         dirs.push(dir);
-        const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "steer", kind], {
-          stdio: ["ignore", "pipe", "inherit"], env: { ...process.env },
+        // Within the test's own timeout, so a child that never gets there
+        // fails here and is stopped.
+        const child = startNodeChild([...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "steer", kind], {
+          label: "the steer child",
+          waitMs: testTimeoutMs / 2,
         });
-        const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
-        let output = "";
-        child.stdout.on("data", (chunk) => { output += chunk; });
+        let started;
         try {
-          // Within the test's own timeout, so a child that never gets there
-          // fails here and is stopped.
-          await until(() => output.includes("\n"), "the child to start its tool", testTimeoutMs / 2);
+          started = await child.jsonLine((message) => message.sessionId, "that it started its tool");
         } finally {
-          child.kill("SIGKILL");
-          await exited;
+          await child.stop();
         }
-        const { sessionId, executionId } = JSON.parse(output.trim().split("\n")[0]);
+        const { sessionId, executionId } = started;
         const runsBefore = runs.filter(([name]) => name === "lookup").length;
         const errors = [];
         const agent = createFxAgent(agentOptions(await queueDurableAt(dir), {
@@ -1623,15 +1617,16 @@ if (durabilityKind === "local") {
   test("a worker that dies frees its session a lease after its last renewal, not at its deadline", async () => {
     const dir = await mkdtemp(join(tmpdir(), "libfx-durable-leased-"));
     dirs.push(dir);
-    const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "send", "leased"], {
-      stdio: ["ignore", "pipe", "inherit"], env: { ...process.env },
+    const child = startNodeChild([...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "send", "leased"], {
+      label: "the leased child",
+      waitMs: 30_000,
     });
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
-    await until(() => output.includes("\n"), "the child to start its tool", 30_000);
-    const { sessionId } = JSON.parse(output.trim().split("\n")[0]);
-    child.kill("SIGKILL");
-    await new Promise((exited) => child.once("exit", exited));
+    let sessionId;
+    try {
+      ({ sessionId } = await child.jsonLine((message) => message.sessionId, "that it started its tool"));
+    } finally {
+      await child.stop();
+    }
     const killedAt = Date.now();
     const sendsBefore = runs.filter(([name]) => name === "send").length;
     const agent = createFxAgent(agentOptions(await leasedAt(dir)));
@@ -1723,13 +1718,18 @@ if (durabilityKind !== "memory") {
   test("a prompt accepted just before a crash still runs", async () => {
     const dir = await mkdtemp(join(tmpdir(), "libfx-durable-accepted-"));
     dirs.push(dir);
-    const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "accepted"], {
-      stdio: ["ignore", "pipe", "inherit"], env: { ...process.env },
+    // The child kills itself once the prompt is accepted.
+    const child = startNodeChild([...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "accepted"], {
+      label: "the accepted child",
+      waitMs: testTimeoutMs / 2,
     });
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
-    await new Promise((exited) => child.once("exit", exited));
-    const { sessionId } = JSON.parse(output.trim().split("\n")[0]);
+    let sessionId;
+    try {
+      ({ sessionId } = await child.jsonLine((message) => message.sessionId, "the accepted prompt's session"));
+      await child.exited;
+    } finally {
+      await child.stop();
+    }
     const agent = createFxAgent(agentOptions(await durabilityAt(dir)));
     const { text, result } = await collect(agent.session(sessionId).resume());
     assert.equal(result.stopReason, "end_turn", "the accepted prompt was in the log");
@@ -1746,19 +1746,16 @@ if (durabilityKind === "world") {
   test("a crash mid-turn, then a World that recovers its runs at startup: the session is not failed, and its turn ends", async () => {
     const dir = await mkdtemp(join(tmpdir(), "libfx-durable-recovery-"));
     dirs.push(dir);
-    const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "lookup"], {
-      stdio: ["ignore", "pipe", "inherit"], env: { ...process.env },
+    const child = startNodeChild([...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "lookup"], {
+      label: "the lookup child",
+      waitMs: testTimeoutMs / 2,
     });
-    const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
+    let sessionId;
     try {
-      await until(() => output.includes("\n"), "the child to start its tool", testTimeoutMs / 2);
+      ({ sessionId } = await child.jsonLine((message) => message.sessionId, "that it started its tool"));
     } finally {
-      child.kill("SIGKILL");
-      await exited;
+      await child.stop();
     }
-    const { sessionId } = JSON.parse(output.trim().split("\n")[0]);
     const restarted = await restartedWorldAt(dir);
     try {
       const agent = createFxAgent(agentOptions(restarted.durability));
