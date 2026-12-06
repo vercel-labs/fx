@@ -193,12 +193,12 @@ const long_label_seed: [800]u8 = blk: {
     break :blk bytes;
 };
 
-/// Whatever the bytes, the stored label fits its buffer and is valid UTF-8
-/// with no control bytes. The input runs past the secret search, so that
-/// limit is fuzzed too.
 /// The longest input `fuzzCallLabel` reads: past the longest label it masks.
 const fuzz_call_label_bytes = max_masked_label_bytes + 256;
 
+/// Whatever the bytes, the stored label fits its buffer and is valid UTF-8
+/// with no control bytes. The input runs past the secret search, so that
+/// limit is fuzzed too.
 fn fuzzCallLabel(_: void, smith: *std.testing.Smith) !void {
     var buffer: [fuzz_call_label_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));

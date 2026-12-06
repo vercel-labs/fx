@@ -3133,11 +3133,12 @@ const fuzz_spawn_bytes = 4096;
 const fuzz_finish_bytes = 512;
 
 /// A spawn line as `spawnData` writes it with every part it can hold: a
-/// profile, its report rule, a purpose, an admission and what the profile
-/// set. `fuzzFoldedChild` lists its child fx wrote from it, so each run
-/// reads them back (`savedAdmission`, `savedStartedWith`).
+/// profile with a name of its own, a report rule that is not the default, a
+/// purpose, an admission and what the profile set. `fuzzFoldedChild` lists
+/// its child fx wrote from it, so each run reads them back (`savedAdmission`,
+/// `savedStartedWith`).
 fn fuzzFullSpawn(comptime agent: []const u8) []const u8 {
-    return "{\"agent\":\"" ++ agent ++ "\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"profile\":\"" ++ agent ++ "\",\"report\":\"final\",\"by\":null,\"purpose\":\"Review src/stats.js.\",\"permission_mode\":\"ask\",\"root_user_intent_context\":\"The user wants a review.\",\"root_user_messages\":[\"Review the parser.\"],\"root_user_evidence_complete\":true,\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}}";
+    return "{\"agent\":\"" ++ agent ++ "\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"profile\":\"" ++ agent ++ "-profile\",\"report\":\"every_turn\",\"by\":null,\"purpose\":\"Review src/stats.js.\",\"permission_mode\":\"ask\",\"root_user_intent_context\":\"The user wants a review.\",\"root_user_messages\":[\"Review the parser.\"],\"root_user_evidence_complete\":true,\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}}";
 }
 
 /// The outcome a listed child shows for each saved one, written out here so
@@ -3175,14 +3176,22 @@ fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
     // The writer keeps all that its line saved.
     const writer = registry.children[0];
     try std.testing.expectEqualStrings("writer", writer.agentName().?);
-    try std.testing.expectEqualStrings("writer", writer.profile.?);
+    try std.testing.expectEqualStrings("writer-profile", writer.profile.?);
+    try std.testing.expectEqual(reports.Rule.every_turn, writer.report_rule);
     try std.testing.expectEqualStrings("Review src/stats.js.", writer.purpose.?);
     try std.testing.expectEqual(types.PermissionMode.ask, writer.last_admission.?.permission_mode);
     try std.testing.expectEqualStrings("The user wants a review.", writer.last_admission.?.root_user_intent_context);
     try std.testing.expectEqual(@as(usize, 1), writer.last_admission.?.root_user_messages.len);
     try std.testing.expectEqualStrings("Review the parser.", writer.last_admission.?.root_user_messages[0]);
     try std.testing.expect(writer.last_admission.?.root_user_evidence_complete);
-    try std.testing.expectEqual(@as(usize, 2), writer.started_with.?.tools.?.len);
+    const started = writer.started_with.?;
+    try std.testing.expectEqual(profiles.Source.home, started.source);
+    try std.testing.expectEqual(types.PermissionMode.auto, started.permission_mode.?);
+    try std.testing.expectEqual(@as(usize, 2), started.tools.?.len);
+    try std.testing.expectEqualStrings("read_file", started.tools.?[0]);
+    try std.testing.expectEqualStrings("!shell", started.tools.?[1]);
+    try std.testing.expectEqual(@as(usize, 1), started.mcp_servers.?.len);
+    try std.testing.expectEqualStrings("github", started.mcp_servers.?[0]);
     if (foldedClosed(fuzzed)) {
         try std.testing.expectEqual(@as(usize, 1), registry.children.len);
         try std.testing.expectEqual(@as(usize, 0), unread.items.len);
@@ -3252,7 +3261,23 @@ test "a parent's load of a child with fuzzed saved lines keeps the other child, 
         fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"Bad Profile!\"}" }, no, Seed.outcome(.ok) }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzFoldedChild, seeds[1..]);
+    // Each outcome read gives that outcome back, read as the target reads it.
+    const values = comptime std.enums.values(session_adapter.ChildOutcome);
+    inline for (values) |value| {
+        var smith: std.testing.Smith = .{ .in = comptime fuzz_seed.encode(&.{Seed.outcome(value)}) };
+        try std.testing.expectEqual(value, values[smith.index(values.len)]);
+    }
     try std.testing.fuzz({}, fuzzFoldedChild, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subagent_folded_child.*) });
+}
+
+test "the full spawn line of the folded child fuzz target is the line fx writes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" }, .mcp_servers = &.{"github"} };
+    var requests = [_][]u8{try arena.dupe(u8, "Review the parser.")};
+    const work: ActiveWork = .{ .id = @constCast("w1"), .message = @constCast("m"), .root_user_intent_context = try arena.dupe(u8, "The user wants a review."), .root_user_messages = &requests, .root_user_evidence_complete = true, .permission_mode = .ask, .created_at_ms = 1 };
+    try std.testing.expectEqualStrings(fuzzFullSpawn("writer"), try spawnData(arena, "writer", text_utils.repeat("ab", 32), "writer-profile", .every_turn, .parent, "Review src/stats.js.", started, work));
 }
 
 test "every saved input of the subagent_folded_child fuzz target starts with the length of a spawn line that fits its buffer" {
