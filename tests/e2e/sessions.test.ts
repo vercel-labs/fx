@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -46,6 +46,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -218,7 +219,7 @@ async function waitForSettledChild(fixture: Fixture, id: string, children: numbe
 }
 
 function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.workspace) {
-  const child = spawn(FX_BIN, ["ask", "--json", "--auto", ...args], {
+  const child = spawnFx(["ask", "--json", "--auto", ...args], {
     cwd,
     env: fxChildEnv({ ...env(fixture, gateway), FX_SOUND: "0" }) as Record<string, string>,
     stdio: "ignore",
@@ -624,7 +625,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
     return new Promise<Response>(() => {});
   });
   try {
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "Before the kill."], {
+    const child = spawnFx(["ask", "--json", "--auto", "Before the kill."], {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release }) as Record<string, string>,
       stdio: "ignore",
@@ -1537,7 +1538,7 @@ test("fx ask killed in the middle of a turn resumes with that turn interrupted",
     expect(created.code).toBe(0);
     const id = JSON.parse(created.stdout).session_id;
 
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
+    const child = spawnFx(["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
       cwd: fixture.workspace,
       env: fxChildEnv(env(fixture, gateway)) as Record<string, string>,
       stdio: "ignore",
@@ -3993,14 +3994,14 @@ class AcpRpc {
 
   constructor(fixture: Fixture, gateway: any, extraEnv: Record<string, string | undefined> = {}, limitBlocks?: number) {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
-    const [command, args] = limitBlocks === undefined
-      ? [FX_BIN, ["acp"]]
-      : ["/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"]];
-    this.proc = spawn(command, args, {
+    const options = {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    } satisfies SpawnOptions;
+    this.proc = limitBlocks === undefined
+      ? spawnFx(["acp"], options)
+      : spawn("/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"], options);
     this.exited = new Promise((resolve) => this.proc.on("exit", (code) => resolve(code)));
     this.proc.stdout!.on("data", (chunk: Buffer) => {
       this.buffer += chunk.toString();

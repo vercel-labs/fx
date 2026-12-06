@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import {
@@ -282,7 +283,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
   let terminal: TmuxSession | undefined;
   let passed = false;
   try {
-    const seed = Bun.spawn([bin, "ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { bin, cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;

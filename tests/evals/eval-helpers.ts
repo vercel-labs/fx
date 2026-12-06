@@ -731,6 +731,26 @@ export const DEFAULT_UNSET_ENV_KEYS = [
 
 process.env[RUNNER_CANARY_ENV_KEY] = "1";
 
+/// Throws when `env`, which `door` (such as "TmuxSession") was given for fx,
+/// carries `RUNNER_CANARY_ENV_KEY` at the value `inherited` holds. Only a copy
+/// of this process's environment, such as `{ ...process.env }`, carries it,
+/// since no test sets it. A door does not unset a name the test sets, so the
+/// copy would hand fx every name on `DEFAULT_UNSET_ENV_KEYS` that the
+/// developer's or the runner's shell holds. A test's own value of such a name
+/// passes, even when the shell holds the same value.
+export function refuseCopiedEnv(
+  door: string,
+  env: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined> = process.env,
+): void {
+  const canary = inherited[RUNNER_CANARY_ENV_KEY];
+  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
+  throw new Error(
+    `${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
+      "Build it with fxChildEnv(...), or set only the names the test needs.",
+  );
+}
+
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
 /// key the caller sets, even one on that list, reaches fx as given, and a key
@@ -800,6 +820,7 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
+  refuseCopiedEnv("runFx", opts.env ?? {});
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
   }

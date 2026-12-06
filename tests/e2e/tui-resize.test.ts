@@ -42,6 +42,7 @@ import {
 } from "./tui-render-assertions";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
+import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -2232,7 +2233,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             expect(responses).toEqual([oldResponse, laterResponse]);
           });
           check("recording replay", () => {
-            const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--json"], {
+            const replay = bunSpawnFxSync(["replay", tapePath, "--json"], {
               cwd: workspace, env: { ...env, FX_RECORD: undefined, FX_TRACE_LOG: undefined },
             });
             writeFileSync(join(root, "replay.json"), replay.stdout);
@@ -2557,7 +2558,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       const replay = JSON.parse(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }),
+        execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }),
       ) as { resize_count: number };
       expect(replay.resize_count).toBe(1);
       expect(active.paneStatus()).toEqual({ dead: false, status: null });
@@ -2814,7 +2815,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
       expectEmptyStderr(stderrPath);
 
-      const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--json"], {
+      const replay = bunSpawnFxSync(["replay", tapePath, "--json"], {
         cwd: workspace,
         env: fxChildEnv({ HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0" }),
       });
@@ -4335,7 +4336,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(resizeFrameIndex).toBeGreaterThanOrEqual(0);
       expect(inputFrameIndex).toBeGreaterThanOrEqual(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", replayDir], {
+      execFxSync(["replay", tapePath, "--frames-dir", replayDir], {
         cwd: workspace,
         stdio: "pipe",
       });

@@ -29,6 +29,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
+import { bunSpawnFx } from "./fx-spawn";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -1659,7 +1660,7 @@ async function startFxOnPty(answer?: (body: string) => Response | Promise<Respon
     : startFakeGateway([fakeGatewayFinalText("clipboard image received")], options);
 
   ptyOutput = "";
-  ptyFx = Bun.spawn([FX_BIN], {
+  ptyFx = bunSpawnFx([], {
     cwd: workspace,
     env: fxChildEnv({
       HOME: home,

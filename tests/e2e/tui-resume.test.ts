@@ -57,6 +57,7 @@ import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const UPGRADE_TIMEOUT = TIMEOUT * 2;
@@ -7314,7 +7315,8 @@ test("manual upgrade keeps the running build and names it when the stable releas
 
   try {
     const version = (await runFx(["--version"])).stdout.trim().split(/[\s-]/)[0];
-    const upgrade = Bun.spawn([installedFx, "upgrade"], {
+    const upgrade = bunSpawnFx(["upgrade"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: `http://127.0.0.1:${release.port}` }),
       stdout: "pipe",
       stderr: "pipe",
@@ -7344,7 +7346,8 @@ test("manual upgrade output links stable notes and dev changes", async () => {
   chmodSync(installedFx, 0o755);
 
   try {
-    const stable = Bun.spawn([installedFx, "upgrade", "--channel", "stable"], {
+    const stable = bunSpawnFx(["upgrade", "--channel", "stable"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
@@ -7357,7 +7360,8 @@ test("manual upgrade output links stable notes and dev changes", async () => {
 
     copyFileSync(FX_BIN, installedFx);
     chmodSync(installedFx, 0o755);
-    const dev = Bun.spawn([installedFx, "upgrade", "--channel", "dev"], {
+    const dev = bunSpawnFx(["upgrade", "--channel", "dev"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
@@ -7388,7 +7392,8 @@ test("update runs the manual upgrade", async () => {
   chmodSync(installedFx, 0o755);
 
   try {
-    const update = Bun.spawn([installedFx, "update", "--channel", "stable"], {
+    const update = bunSpawnFx(["update", "--channel", "stable"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
@@ -8699,7 +8704,7 @@ function replayPaneBytes(
   const tapePath = join(root, `${name}.fxtape`);
   const gridPath = join(root, `${name}.grid.txt`);
   writeFileSync(tapePath, Buffer.concat([header, frame, bytes]));
-  const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--golden", gridPath], {
+  const replay = bunSpawnFxSync(["replay", tapePath, "--golden", gridPath], {
     env: fxChildEnv({ HOME: home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }),
     stdout: "pipe",
     stderr: "pipe",
@@ -17121,7 +17126,7 @@ async function resumeLongHistory(options: DrainCase) {
   let terminal: TmuxSession | undefined;
   let passed = false;
   try {
-    const seed = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
     expect(code).toBe(0);
     seeding = false;
@@ -17327,7 +17332,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       });
     };
     try {
-      const seed = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
       expect(code).toBe(0);
       const sessionId = JSON.parse(out).session_id;

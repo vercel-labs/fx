@@ -27,6 +27,7 @@ import {
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
+import { bunSpawnFx, bunSpawnFxSync, execFxSync, fxProcessEnv, spawnFx, spawnFxSync } from "./fx-spawn";
 import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -1911,6 +1912,71 @@ test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChild
   expect(child.stdout.trim(), child.stderr).toBe("1");
   expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
   expect(fxChildEnv()).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+});
+
+test("each fx-spawn door and runFx refuse a copy of process.env before they start fx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-door-copy-"));
+  const bin = join(dir, "fx");
+  const ran = join(dir, "ran");
+  writeFileSync(bin, `#!/bin/sh\ntouch ${shellQuote(ran)}\n`, { mode: 0o755 });
+  const copy = { ...process.env };
+  const refused = (door: string) => `${door} env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.`;
+  try {
+    expect(() => spawnFx(["--version"], { bin, env: copy })).toThrow(refused("spawnFx"));
+    expect(() => spawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("spawnFxSync"));
+    expect(() => execFxSync(["--version"], { bin, env: copy })).toThrow(refused("execFxSync"));
+    expect(() => bunSpawnFx(["--version"], { bin, env: copy })).toThrow(refused("bunSpawnFx"));
+    expect(() => bunSpawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("bunSpawnFxSync"));
+    await expect(runFx(["--version"], { env: copy })).rejects.toThrow(refused("runFx"));
+    expect(spawnSync(bin).status).toBe(0);
+    expect(existsSync(ran)).toBe(true);
+    rmSync(ran);
+    expect(() => spawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("spawnFxSync"));
+    expect(existsSync(ran)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fxProcessEnv gives fx fxChildEnv() without an env, and a test's env as it built it", () => {
+  const inherited = {
+    PATH: "/usr/bin",
+    AI_GATEWAY_API_KEY: "runner-key",
+    FX_MODEL: "runner/model",
+    FX_TEST_RUNNER_CANARY: "1",
+  };
+  const built = fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited });
+  expect(fxProcessEnv("spawnFx", { env: built }, inherited)).toBe(built);
+  const own = { PATH: "/usr/bin", FX_MODEL: "runner/model" };
+  expect(fxProcessEnv("spawnFx", { env: own }, inherited)).toBe(own);
+  expect(() => fxProcessEnv("spawnFx", { env: { ...inherited, HOME: "/tmp/fx-home" } }, inherited)).toThrow(
+    "spawnFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+  );
+
+  const plain = fxProcessEnv("spawnFx", {}, inherited);
+  expect(plain).toEqual(fxChildEnv({}, { inherited }));
+  expect(plain).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+  expect(plain).not.toHaveProperty("AI_GATEWAY_API_KEY");
+  expect(plain.FX_SOUND).toBe("0");
+  const withKey = fxProcessEnv("spawnFx", { keepCredentials: true }, inherited);
+  expect(withKey.AI_GATEWAY_API_KEY).toBe("runner-key");
+  expect(withKey).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
+});
+
+test.skipIf(!existsSync(FX_BIN))("each fx-spawn door starts FX_BIN with the env it builds", async () => {
+  const version = (await runFx(["--version"])).stdout.trim();
+  expect(version).not.toBe("");
+  expect(execFxSync(["--version"], { encoding: "utf8" }).trim()).toBe(version);
+  expect(spawnFxSync(["--version"], { env: fxChildEnv(), encoding: "utf8" }).stdout.trim()).toBe(version);
+  expect(bunSpawnFxSync(["--version"]).stdout.toString().trim()).toBe(version);
+  const bun = bunSpawnFx(["--version"], { stdout: "pipe" });
+  expect(await new Response(bun.stdout).text()).toBe(`${version}\n`);
+  expect(await bun.exited).toBe(0);
+  const node = spawnFx(["--version"], { stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  node.stdout!.on("data", (chunk: Buffer) => (out += chunk.toString()));
+  expect(await new Promise((resolve) => node.on("close", resolve))).toBe(0);
+  expect(out.trim()).toBe(version);
 });
 
 tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
