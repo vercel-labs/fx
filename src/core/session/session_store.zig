@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -75,7 +76,8 @@ pub const LiveAgent = store_types.LiveAgent;
 pub const LiveSession = store_types.LiveSession;
 pub const LiveSessionList = store_types.LiveSessionList;
 pub const session_list_default_limit: usize = 100;
-pub const session_list_max_limit: usize = 100;
+/// The most sessions one page returns, as `fx sessions --limit` takes it.
+pub const session_list_max_limit: usize = builtin_commands.sessions_limit_max;
 const automatic_legacy_max_bytes = store_types.automatic_legacy_max_bytes;
 const StoreContext = store_types.StoreContext;
 
