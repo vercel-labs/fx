@@ -525,7 +525,12 @@ const WorkflowOptions = struct {
 };
 
 /// An agent-run flag given a value it can't take, such as `--effort lots`.
-const BadAgentValue = struct { flag: []const u8, value: []const u8 };
+const BadAgentValue = struct {
+    flag: []const u8,
+    value: []const u8,
+    /// `agent_run_flags.valueRule` of the flag.
+    rule: ?[]const u8,
+};
 
 /// Applies one agent-run flag `match` from `docs`, noting a value the flag
 /// can't take in `bad`.
@@ -540,7 +545,7 @@ fn applyAgentFlag(
     const value = match.value orelse "";
     agent.apply(alloc, flag, value) catch |err| switch (err) {
         error.InvalidAgentRunValue => {
-            bad.* = .{ .flag = cli_flags.flagName(docs.flag(match.index)), .value = value };
+            bad.* = .{ .flag = cli_flags.flagName(docs.flag(match.index)), .value = value, .rule = agent_run_flags.valueRule(flag) };
             return err;
         },
         else => |other| return other,
@@ -548,7 +553,10 @@ fn applyAgentFlag(
 }
 
 fn writeBadAgentValue(alloc: Allocator, deps: RunDeps, command: []const u8, bad: BadAgentValue) !void {
-    const message = try alloc.print("fx {s}: invalid value for {s}: {f}\n", .{ command, bad.flag, text_utils.terminalSafe(bad.value) });
+    const message = if (bad.rule) |rule|
+        try alloc.print("fx {s}: {s}\n", .{ command, rule })
+    else
+        try alloc.print("fx {s}: invalid value for {s}: {f}\n", .{ command, bad.flag, text_utils.terminalSafe(bad.value) });
     defer alloc.free(message);
     try writeStderr(deps, message);
 }
@@ -5714,9 +5722,9 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
-        error.InvalidProviderValue => "--provider accepts " ++ provider_catalog.provider_name_list ++ ", or a configured provider name",
-        error.InvalidProviderOrderValue => "--provider-order accepts " ++ provider_order.text_rule,
-        error.InvalidPermissionModeValue => "--permission-mode accepts " ++ types.PermissionMode.names,
+        error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
+        error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
+        error.InvalidPermissionModeValue => agent_run_flags.valueRule(.permission_mode),
         error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox or <tool>=direct",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
         error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox or direct",

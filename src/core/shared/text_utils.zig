@@ -526,6 +526,30 @@ pub fn appendTerminalSafeLine(
     }
 }
 
+/// Points `slot`, an optional text its owner frees, at a copy of `value`,
+/// and frees the text it held. It copies first, so when the copy fails the
+/// slot keeps its old text, and its owner frees that text once.
+pub fn replaceOwned(alloc: std.mem.Allocator, slot: anytype, value: []const u8) error{OutOfMemory}!void {
+    const copy = try alloc.dupe(u8, value);
+    if (slot.*) |old| alloc.free(old);
+    slot.* = copy;
+}
+
+fn replaceOwnedForAllocationFailures(alloc: std.mem.Allocator) !void {
+    var slot: ?[]const u8 = try alloc.dupe(u8, "old");
+    defer if (slot) |text| alloc.free(text);
+    try replaceOwned(alloc, &slot, "new");
+    try std.testing.expectEqualStrings("new", slot.?);
+}
+
+test "replaceOwned keeps the old text when its copy fails, so the owner frees it once" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, replaceOwnedForAllocationFailures, .{});
+    var slot: ?[]u8 = null;
+    try replaceOwned(std.testing.allocator, &slot, "first");
+    defer std.testing.allocator.free(slot.?);
+    try std.testing.expectEqualStrings("first", slot.?);
+}
+
 /// A copy of `raw` that is valid UTF-8. Each byte outside a valid sequence
 /// becomes the `\xNN` escape `encodeTerminalSafe` writes for it; everything
 /// else, control bytes included, is kept for the renderer to handle. Caller

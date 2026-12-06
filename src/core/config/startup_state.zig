@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const agent_steps = @import("agent_steps.zig");
 const env_settings = @import("env_settings.zig");
 const config_runtime = @import("config_runtime.zig");
@@ -163,10 +164,7 @@ pub const StartupState = struct {
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
-        if (self.provider_order.len > 0) {
-            for (self.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.provider_order);
-        }
+        provider_order.free(alloc, self.provider_order);
         self.permission_rules.deinit(alloc);
         if (self.config_diagnostics.len > 0) {
             for (self.config_diagnostics) |*diagnostic| diagnostic.deinit(alloc);
@@ -305,10 +303,7 @@ pub const StartupState = struct {
                 owned[index] = try alloc.dupe(u8, slug);
                 filled += 1;
             }
-            if (self.provider_order.len > 0) {
-                for (self.provider_order) |slug| alloc.free(@constCast(slug));
-                alloc.free(self.provider_order);
-            }
+            provider_order.free(alloc, self.provider_order);
             self.provider_order = owned;
         }
         if (strict) |value| self.provider_strict = value;

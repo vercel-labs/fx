@@ -5,6 +5,7 @@ const auth_transition = @import("../auth/auth_transition.zig");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const types = @import("../shared/types.zig");
@@ -410,7 +411,7 @@ pub const Task = struct {
         const account_id: ?[]u8 = if (init.account_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (account_id) |value| alloc.free(value);
         const gateway_order = try copyOrder(alloc, init.gateway_routing.order);
-        errdefer freeOrder(alloc, gateway_order);
+        errdefer provider_order.free(alloc, gateway_order);
 
         const task = try alloc.create(Task);
         task.* = .{
@@ -434,15 +435,9 @@ pub const Task = struct {
         if (order.len == 0) return &.{};
         const slugs = try alloc.alloc([]const u8, order.len);
         @memset(slugs, "");
-        errdefer freeOrder(alloc, slugs);
+        errdefer provider_order.free(alloc, slugs);
         for (order, slugs) |slug, *slot| slot.* = try alloc.dupe(u8, slug);
         return slugs;
-    }
-
-    fn freeOrder(alloc: Allocator, order: []const []const u8) void {
-        if (order.len == 0) return;
-        for (order) |slug| if (slug.len > 0) alloc.free(slug);
-        alloc.free(order);
     }
 
     pub fn spawn(self: *Task) !void {
@@ -518,7 +513,7 @@ pub const Task = struct {
         }
         if (self.gateway_team) |team| alloc.free(team);
         if (self.account_id) |id| alloc.free(id);
-        freeOrder(alloc, self.gateway_order);
+        provider_order.free(alloc, self.gateway_order);
         if (self.title) |title| alloc.free(title);
         alloc.destroy(self);
     }
