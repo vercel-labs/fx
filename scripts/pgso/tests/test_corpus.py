@@ -112,6 +112,10 @@ VERIFICATION_E2E_TESTS = (
     "tui-reply-screen.test.ts",
     "cancelled-wait-hosts.test.ts",
     "tui-joiner.test.ts",
+    "tui-card-source.test.ts",
+    "tui-row-escapes.test.ts",
+    "tui-saved-cards.test.ts",
+    "tui-nested-rows.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -446,7 +450,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(94, len(corpus.candidate_scenarios))
+        self.assertEqual(98, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,

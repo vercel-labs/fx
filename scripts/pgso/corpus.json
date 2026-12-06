@@ -164,6 +164,10 @@
     {"name": "verify-tui-turn-screen", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-turn-screen.test.ts"], "test_file": "tui-turn-screen.test.ts"},
     {"name": "verify-tui-reply-screen", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-reply-screen.test.ts"], "test_file": "tui-reply-screen.test.ts"},
     {"name": "verify-cancelled-wait-hosts", "argv": ["bun", "test", "--max-concurrency", "1", "./cancelled-wait-hosts.test.ts"], "test_file": "cancelled-wait-hosts.test.ts"},
-    {"name": "verify-tui-joiner", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-joiner.test.ts"], "test_file": "tui-joiner.test.ts"}
+    {"name": "verify-tui-joiner", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-joiner.test.ts"], "test_file": "tui-joiner.test.ts"},
+    {"name": "verify-tui-card-source", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-card-source.test.ts"], "test_file": "tui-card-source.test.ts"},
+    {"name": "verify-tui-row-escapes", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-row-escapes.test.ts"], "test_file": "tui-row-escapes.test.ts"},
+    {"name": "verify-tui-saved-cards", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-saved-cards.test.ts"], "test_file": "tui-saved-cards.test.ts"},
+    {"name": "verify-tui-nested-rows", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-nested-rows.test.ts"], "test_file": "tui-nested-rows.test.ts"}
   ]
 }
