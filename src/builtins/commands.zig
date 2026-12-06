@@ -727,7 +727,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)",
+        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ saved_choice,
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -739,11 +739,11 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--model <id>",
-        .description = "Override the model for an interactive session",
+        .description = "Override the model for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--effort <level>",
-        .description = "Override the reasoning effort for an interactive session",
+        .description = "Override the reasoning effort for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--profile <name>",
@@ -755,11 +755,11 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--fast, --no-fast",
-        .description = "Turn Fast mode on or off for an interactive session",
+        .description = "Turn Fast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--ultrafast, --no-ultrafast",
-        .description = "Request Ultrafast mode on or off for an interactive session",
+        .description = "Request Ultrafast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--permission-mode <mode>",

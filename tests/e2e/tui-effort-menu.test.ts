@@ -87,13 +87,19 @@ async function launch(options: {
   /// Waits for the catalog before the first prompt; true unless set.
   awaitCatalog?: boolean;
   traceScopes?: string;
+  /// Starts fx again in the profile and workspace of an earlier launch.
+  reuse?: Pick<Shell, "root" | "home">;
+  /// Changes to fx's environment, such as `FX_MODEL: undefined`.
+  env?: Record<string, string | undefined>;
 } = {}): Promise<Shell> {
-  const root = mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
-  roots.push(root);
+  const root = options.reuse?.root ?? mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
-  mkdirSync(home);
-  mkdirSync(workspace);
+  if (!options.reuse) {
+    roots.push(root);
+    mkdirSync(home);
+    mkdirSync(workspace);
+  }
   options.prepare?.(workspace);
   if (options.settings) {
     mkdirSync(join(home, ".fx"));
@@ -107,9 +113,10 @@ async function launch(options: {
       return answer;
     },
   });
-  const tape = join(root, "session.fxtape");
-  const trace = join(root, "trace.log");
-  const stderrPath = join(root, "stderr.log");
+  const run = options.reuse ? `-${Date.now()}` : "";
+  const tape = join(root, `session${run}.fxtape`);
+  const trace = join(root, `trace${run}.log`);
+  const stderrPath = join(root, `stderr${run}.log`);
   const session = await TmuxSession.create({
     cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
     cwd: workspace,
@@ -133,6 +140,7 @@ async function launch(options: {
       FX_RECORD_INPUT: "1",
       FX_TRACE_LOG: trace,
       FX_TRACE_SCOPES: options.traceScopes ?? "input",
+      ...options.env,
     },
   });
   shell = { session, gateway, root, home, tape, trace, stderrPath };
@@ -497,6 +505,83 @@ test.skipIf(!tmuxAvailable())("a launch --effort the model lists goes out with t
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
+
+/// Launches fx with `args`, sends one prompt, and quits. Returns the shell
+/// and the model and effort the prompt's request carried.
+async function askOnce(
+  args: string,
+  env: Record<string, string | undefined>,
+  reuse?: Shell,
+  catalogFor?: typeof catalog,
+  prepare?: (workspace: string) => void,
+) {
+  const current = await launch({ args, env, reuse, catalog: catalogFor, prepare });
+  await current.session.sendText("question");
+  await current.session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await current.session.waitForComposer(10_000);
+  const request = current.gateway.requests.at(-1)!;
+  const body = JSON.parse(request.body) as { reasoning?: string };
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  return { current, model: request.headers.get("ai-language-model-id"), reasoning: body.reasoning ?? "default" };
+}
+
+// A flag on any launch is the person's choice for its session from then on,
+// as fx ask's are (`session_codec.runChoices`): a later resume with no flag
+// goes on with it, and a flag on a resume replaces it.
+test.skipIf(!tmuxAvailable())("a launch's --model and --effort stay the session's on a resume with no flags, and a flag on a resume replaces them", async () => {
+  const env = { FX_MODEL: undefined };
+  const first = await askOnce(`--model ${MODEL} --effort low`, env);
+  expect([first.model, first.reasoning]).toEqual([MODEL, "low"]);
+  const resumed = await askOnce("--resume last", env, first.current);
+  expect([resumed.model, resumed.reasoning]).toEqual([MODEL, "low"]);
+  const changed = await askOnce("--resume last --effort high", env, first.current);
+  expect([changed.model, changed.reasoning]).toEqual([MODEL, "high"]);
+  const kept = await askOnce("--resume last", env, first.current);
+  expect([kept.model, kept.reasoning]).toEqual([MODEL, "high"]);
+  const plain = await askOnce(`--resume last --model ${PLAIN_MODEL}`, env, first.current);
+  expect(plain.model).toBe(PLAIN_MODEL);
+  const plainKept = await askOnce("--resume last", env, first.current);
+  expect(plainKept.model).toBe(PLAIN_MODEL);
+}, TIMEOUT * 3);
+
+// An environment value applies to every run of its shell, so the session
+// does not keep it.
+test.skipIf(!tmuxAvailable())("FX_MODEL chooses the model for its launch only, and a resume without it does not keep it", async () => {
+  const first = await askOnce("", { FX_MODEL: MODEL });
+  expect(first.model).toBe(MODEL);
+  const resumed = await askOnce("--resume last", { FX_MODEL: undefined }, first.current);
+  expect(resumed.model).not.toBe(MODEL);
+}, TIMEOUT * 2);
+
+// A launch profile is a settings source: its model and effort apply while it
+// is active, and the session keeps only what it keeps without one.
+test.skipIf(!tmuxAvailable())("a launch profile's model and effort apply while it is active, and the session does not keep them", async () => {
+  const env = { FX_MODEL: undefined };
+  const profile = (workspace: string) => {
+    const dir = join(workspace, "..", "home", ".fx", "agents", "picky");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "profile.json"), JSON.stringify({ description: "picky", model: MODEL, effort: "low" }));
+  };
+  const first = await askOnce("--profile picky", env, undefined, undefined, profile);
+  expect([first.model, first.reasoning]).toEqual([MODEL, "low"]);
+  const resumed = await askOnce("--resume last", env, first.current);
+  expect(resumed.model).not.toBe(MODEL);
+  expect(resumed.reasoning).toBe("default");
+  const again = await askOnce("--resume last --profile picky", env, first.current);
+  expect([again.model, again.reasoning]).toEqual([MODEL, "low"]);
+}, TIMEOUT * 3);
+
+// A launch --effort is the session's only once a turn's check accepts it: one
+// the model does not list runs the turn at the session's effort, and no
+// session keeps it.
+test.skipIf(!tmuxAvailable())("a launch --effort the model does not list is not kept by the session", async () => {
+  const env = { FX_MODEL: undefined };
+  const first = await askOnce(`--model ${MODEL} --effort xhigh`, env, undefined, threeLevels());
+  expect([first.model, first.reasoning]).toEqual([MODEL, "default"]);
+  const resumed = await askOnce("--resume last", env, first.current, threeLevels());
+  expect([resumed.model, resumed.reasoning]).toEqual([MODEL, "default"]);
+}, TIMEOUT * 2);
 
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
   // GPT-6 drops its whole prompt cache when the request's own effort changes
