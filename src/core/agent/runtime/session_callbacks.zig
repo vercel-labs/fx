@@ -270,7 +270,7 @@ test "no host writes a turn's facts to a session log past these callbacks" {
         const source = try src.readFileAllocOptions(io, entry.path, alloc, .limited(64 << 20), .of(u8), 0);
         defer alloc.free(source);
         const named = for (log_writes) |write| {
-            if (std.mem.indexOf(u8, source, write) != null) break true;
+            if (std.mem.find(u8, source, write) != null) break true;
         } else false;
         if (!named) continue;
         found.clearRetainingCapacity();
