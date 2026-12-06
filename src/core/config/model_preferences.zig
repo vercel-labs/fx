@@ -1,5 +1,5 @@
 const std = @import("std");
-const model_provider = @import("../model/model.zig").model_provider;
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 
 pub const max_preferences = 35;
 pub const Preferences = struct {

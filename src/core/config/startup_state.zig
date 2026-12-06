@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("shared").io;
-const agent_steps = @import("../model/model.zig").agent_steps;
+const agent_steps = @import("../../libfx/model/model.zig").agent_steps;
 const env_settings = @import("env_settings.zig");
 const config_runtime = @import("config_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
@@ -14,7 +14,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const host = @import("../../libfx/lib.zig").host;
 const oauth_transport = @import("../auth/oauth_transport.zig");
-const model_provider = @import("../model/model.zig").model_provider;
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
 const theme_loading = @import("../../host/theme/theme_loading.zig");
@@ -42,7 +42,7 @@ pub const StartupState = struct {
     credential_onboarding_skipped: bool = false,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
-    configured_providers: @import("../model/model.zig").configured_provider.Registry = .{},
+    configured_providers: @import("../../libfx/model/model.zig").configured_provider.Registry = .{},
     model_requests_blocked: bool = false,
     provider: model_provider.ProviderId = .gateway,
     selected_model: []u8 = &.{},
@@ -515,7 +515,7 @@ pub fn loadStartupStatusWithAuthMode(
         );
     errdefer auth_status.deinit(alloc);
 
-    const definitions: @import("../model/model.zig").configured_provider.Registry = settings.providers orelse .{};
+    const definitions: @import("../../libfx/model/model.zig").configured_provider.Registry = settings.providers orelse .{};
     const result = StartupStatus{
         .workspace_root = workspace_root,
         .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition| try alloc.dupe(u8, definition.base_url) else null,

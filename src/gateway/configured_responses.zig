@@ -1,15 +1,15 @@
 //! The OpenAI Responses protocol for a custom model connection whose
 //! settings say `"protocol": "openai-responses"`
-//! (`src/core/model/configured_provider.zig`): the request body and the
+//! (`src/libfx/model/configured_provider.zig`): the request body and the
 //! streamed reply. The wire format is `responses_protocol.zig`'s, which the
 //! ChatGPT and Grok adapters share; `configured_transport.zig` sends it.
 const std = @import("std");
 const responses_protocol = @import("responses_protocol.zig");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const types = @import("shared").types;
-const configured_provider = @import("../core/model/model.zig").configured_provider;
-const request_fragment = @import("../core/model/model.zig").request_fragment;
-const model_provider = @import("../core/model/model.zig").model_provider;
+const configured_provider = @import("../libfx/model/model.zig").configured_provider;
+const request_fragment = @import("../libfx/model/model.zig").request_fragment;
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const debug_trace = @import("shared").debug_trace;

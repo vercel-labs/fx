@@ -4,7 +4,7 @@
 //! contracts and provides the production `Ops` backed by `src/core/shared/io.zig`.
 
 const std = @import("std");
-const configured_provider = @import("../model/model.zig").configured_provider;
+const configured_provider = @import("../../libfx/model/model.zig").configured_provider;
 const io_mod = @import("shared").io;
 const bounded_process = @import("shared").bounded_process;
 const debug_trace = @import("shared").debug_trace;

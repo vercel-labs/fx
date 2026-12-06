@@ -1,5 +1,5 @@
 {
-  "about": "Planted bugs. Each one breaks one guard, and the named property must fail. Spec mutations edit spec/ImageRoute.tla and run TLC on MCImageRoute.cfg. Code mutations edit a copy of src/core/model/image_route.zig, rebuild the harness from it, and run both driver directions. Each find string must occur exactly once.",
+  "about": "Planted bugs. Each one breaks one guard, and the named property must fail. Spec mutations edit spec/ImageRoute.tla and run TLC on MCImageRoute.cfg. Code mutations edit a copy of src/libfx/model/image_route.zig, rebuild the harness from it, and run both driver directions. Each find string must occur exactly once.",
   "spec": [
     {
       "id": "S1",

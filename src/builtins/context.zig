@@ -12,7 +12,7 @@ const session_runtime = @import("../libfx/session/session.zig");
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
 const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
-const context_limits = @import("../core/model/model.zig").context_limits;
+const context_limits = @import("../libfx/model/model.zig").context_limits;
 const prompt_policy_contract = @import("../core/config/prompt_policy.zig");
 
 const Allocator = std.mem.Allocator;

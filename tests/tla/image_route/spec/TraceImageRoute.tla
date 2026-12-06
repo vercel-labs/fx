@@ -4,7 +4,7 @@
 (*                                                                         *)
 (* tests/tla/drivers/image_route/code-to-spec.ts runs event sequences,     *)
 (* with crashes, duplicates, stale replies, and catalog outages, through   *)
-(* the harness around src/core/model/image_route.zig and writes each run   *)
+(* the harness around src/libfx/model/image_route.zig and writes each run  *)
 (* as one sequence of states into TraceData.tla. Each state is what the    *)
 (* core showed (abstract(state) and the effects of the step) plus the      *)
 (* event the driver sent.                                                  *)

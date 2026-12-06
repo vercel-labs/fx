@@ -4,7 +4,7 @@
 //   1. the pinned TLC and the Java that runs it;
 //   2. TLC on ImageRoute.tla with MCImageRoute.cfg, which also writes the
 //      state graph;
-//   3. the harness, built from the real src/core/model/image_route.zig;
+//   3. the harness, built from the real src/libfx/model/image_route.zig;
 //   4. spec to code: every graph edge replayed against the real core;
 //   5. code to spec: scripted and random traces with faults, checked by TLC;
 //   6. binary to spec: `fx ask` turns of the built binary, a matrix and
@@ -59,7 +59,7 @@ try {
 
   at = performance.now();
   const bin = buildHarness(join(out, "harness"));
-  stage("harness", true, `built from src/core/model/image_route.zig in ${elapsed(at)}`);
+  stage("harness", true, `built from src/libfx/model/image_route.zig in ${elapsed(at)}`);
 
   at = performance.now();
   const sweep = await specToCode(bin, graphPath);

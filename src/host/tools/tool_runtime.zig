@@ -49,7 +49,7 @@ const session_child_store = @import("../../libfx/session/session.zig").session_c
 const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
 const session_store = @import("../../libfx/session/session.zig").session_store;
 const text_utils = @import("shared").text_utils;
-const model_capabilities = @import("../../core/model/model.zig").model_capabilities;
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const mcp_access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 const tool_admission = @import("tool_admission.zig");
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
@@ -76,7 +76,7 @@ const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
 const types = @import("shared").types;
-const model_provider = @import("../../core/model/model.zig").model_provider;
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const credential_authority = @import("../../core/auth/credential_authority.zig");
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
@@ -112,7 +112,7 @@ const helpers = struct {
 };
 
 const parseToolArgsObject = helpers.parseToolArgsObject;
-const context_limits = @import("../../core/model/model.zig").context_limits;
+const context_limits = @import("../../libfx/model/model.zig").context_limits;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const host_capabilities = @import("../../libfx/lib.zig").host;
 const terminal_client_runtime = @import("../../core/terminal/client.zig");

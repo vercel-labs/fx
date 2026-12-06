@@ -1,6 +1,6 @@
 const std = @import("std");
 const fuzzy_match = @import("shared").fuzzy_match;
-const model_capabilities = @import("../model/model.zig").model_capabilities;
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const types = @import("shared").types;
 
 pub const Category = enum {

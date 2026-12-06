@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const key_chord = @import("chord.zig");
-const model_provider = @import("../model/model.zig").model_provider;
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const durable_model = @import("shared").durable_model;
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;

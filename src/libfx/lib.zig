@@ -54,7 +54,7 @@ pub const workspace = @import("workspace/workspace.zig");
 pub const profiles = @import("profiles/profiles.zig");
 /// The model tables: providers and models, their limits and capabilities,
 /// how images reach them, and custom model connections.
-pub const model = @import("../core/model/model.zig");
+pub const model = @import("model/model.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;

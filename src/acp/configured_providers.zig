@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const configured_provider = @import("../core/model/model.zig").configured_provider;
+const configured_provider = @import("../libfx/model/model.zig").configured_provider;
 const provider_set = @import("../core/gateway/provider_set.zig");
 
 pub const List = struct {

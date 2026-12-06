@@ -8,7 +8,7 @@ const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
-const context_limits = @import("../../core/model/model.zig").context_limits;
+const context_limits = @import("../../libfx/model/model.zig").context_limits;
 const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;

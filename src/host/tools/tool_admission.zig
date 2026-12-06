@@ -41,7 +41,7 @@ else
     struct {};
 const types = @import("shared").types;
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
-const context_limits = @import("../../core/model/model.zig").context_limits;
+const context_limits = @import("../../libfx/model/model.zig").context_limits;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const current_branch = @import("../../core/workspace/current_branch.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");

@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const host_target = @import("shared").target;
-const model_provider = @import("../model/model.zig").model_provider;
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const provider_catalog = @import("provider_catalog.zig");
 const types = @import("shared").types;
 

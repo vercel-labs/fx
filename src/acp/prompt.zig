@@ -10,7 +10,7 @@ const command_admission = @import("../libfx/permissions/permissions.zig").comman
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
-const model_provider = @import("../core/model/model.zig").model_provider;
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const host_module = @import("../libfx/lib.zig").host;
 const host_target = @import("shared").target;
 const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
@@ -91,7 +91,7 @@ const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const skill_invocation = @import("../libfx/skills/skills.zig").skill_invocation;
 const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const config_runtime = @import("../core/config/config_runtime.zig");
-const model_capabilities = @import("../core/model/model.zig").model_capabilities;
+const model_capabilities = @import("../libfx/model/model.zig").model_capabilities;
 const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const debug_trace = @import("shared").debug_trace;
@@ -7155,7 +7155,7 @@ const ProviderProfileFixture = struct {
         return self.seen_id[0..self.seen_len];
     }
 
-    fn noteDefinition(raw: ?*anyopaque, definition: *const @import("../core/model/model.zig").configured_provider.Definition) provider_set.Bundle {
+    fn noteDefinition(raw: ?*anyopaque, definition: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
         const self: *ProviderProfileFixture = @ptrCast(@alignCast(raw.?));
         const len = @min(definition.id.len, self.seen_id.len);
         @memcpy(self.seen_id[0..len], definition.id[0..len]);
@@ -7300,7 +7300,7 @@ const TurnReader = struct {
 
     /// Reads the definition it is handed, as a custom provider's factory does,
     /// for a provider whose catalog answers at once.
-    fn readDefinition(_: ?*anyopaque, definition: *const @import("../core/model/model.zig").configured_provider.Definition) provider_set.Bundle {
+    fn readDefinition(_: ?*anyopaque, definition: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
         var sum: u8 = 0;
         for (definition.id) |byte| sum +%= byte;
         std.mem.doNotOptimizeAway(sum);
