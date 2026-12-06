@@ -875,9 +875,11 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
         if (c.surface == .shell) {
             try c.out.writeAll(preview_text);
         } else {
-            // A closed stderr loses only the preview: the install still runs unless the terminal hung up
-            // before it, and the check before the install stops that (`tests/e2e/mods.test.ts` "fx mod on a
-            // terminal that hung up before the command").
+            // A hung-up terminal on stdout or stderr ends the install before its preview is written, so nothing shows
+            // and nothing installs (`tests/e2e/mods.test.ts` "fx mod on a terminal that hung up before the command").
+            // Then a closed stderr loses only the preview, and the install still runs. The check before the install
+            // covers a hang-up during the preview.
+            try failIfStdioHungUp(c);
             c.err.writeAll(preview_text) catch {};
             // Flush now, so a terminal shows the preview before the buffered result line.
             c.err.flush() catch {};
@@ -1009,9 +1011,11 @@ noinline fn runSingleUpdate(
                     if (c.surface == .shell) {
                         try writeUpdatePreview(c.out, preview_text, diff);
                     } else {
-                        // A closed stderr loses only the preview: the update still runs unless the terminal hung up
-                        // before it, and the check before the update stops that (`tests/e2e/mods.test.ts` "fx mod on a
-                        // terminal that hung up before the command").
+                        // A hung-up terminal on stdout or stderr ends the update before its preview is written, so nothing
+                        // shows and nothing changes (`tests/e2e/mods.test.ts` "fx mod on a terminal that hung up before the
+                        // command"). Then a closed stderr loses only the preview, and the update still runs. The check before
+                        // the update covers a hang-up during the preview.
+                        try failIfStdioHungUp(c);
                         writeUpdatePreview(c.err, preview_text, diff) catch {};
                         // Flush now, so a terminal shows the preview before the buffered result line.
                         c.err.flush() catch {};

@@ -526,7 +526,26 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       const result = await runFxAfterHangUp(f, "add-yes-stderr-file", ["mod", "add", "--yes", folder]);
       expect(result.exited).toBe(true);
       expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
       expect(isModLink(f, "glm")).toBe(false);
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod update --yes that shows a preview, with stdout on a hung-up terminal and stderr in a file, ends with 129, writes no preview, and keeps the version", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      const folder = makeModFolder(f, "glm", glmManifest(base, ["bin/auth-v1"], "1.0.0"), { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      // A changed sign-in command shows a preview before the update.
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest(base, ["bin/auth-v2"], "2.0.0")));
+      const result = await runFxAfterHangUp(f, "update-preview-yes", ["mod", "update", "glm", "--yes"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
     } finally {
       f.close();
     }
