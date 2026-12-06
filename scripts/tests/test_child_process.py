@@ -220,6 +220,27 @@ class ChildProcessTests(Scratch):
         with self.assertRaises(TypeError):
             child_process.run(["true"])
 
+    def test_text_read_from_one_child_goes_to_another_unchanged(self) -> None:
+        # The deep review of #4577: `read` kept the byte as a surrogate, but
+        # `feed` encoded with the pipe's strict errors and raised
+        # UnicodeEncodeError.
+        read = child_process.run(["sh", "-c", r"printf 'bad \377\n'"], timeout_s=10, text=True).stdout
+        self.assertEqual("bad \udcff\n", read)
+        fed = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read)
+        self.assertEqual(["62", "61", "64", "20", "ff", "0a"], fed.stdout.split())
+        # A caller that names its own `errors` keeps them for the input too.
+        named = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read, errors="replace")
+        self.assertEqual(["62", "61", "64", "20", "3f", "0a"], named.stdout.split())
+
+    def test_an_empty_errors_name_is_the_caller_s_as_subprocess_takes_it(self) -> None:
+        # The deep review of #4577: "" counted as no name, so the output was
+        # decoded with "surrogateescape" where `subprocess` refuses the name.
+        argv = ["sh", "-c", r"printf 'bad \377\n'"]
+        with self.assertRaises(LookupError):
+            subprocess.run(argv, capture_output=True, text=True, errors="", timeout=10)
+        with self.assertRaises(LookupError):
+            child_process.run(argv, timeout_s=10, text=True, errors="")
+
     def test_a_time_limit_stops_a_grandchild_that_holds_the_pipes(self) -> None:
         pid_file = self.folder / "pid"
         began = time.monotonic()

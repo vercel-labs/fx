@@ -267,7 +267,7 @@ class Child:
         on the block's thread: text for a pipe in text mode, with line ends as
         `subprocess` gives them, else bytes."""
         pipe = self._take_pipe(name)
-        self._readers[name] = _Reader(pipe, take, self._decode_errors)
+        self._readers[name] = _Reader(pipe, take, self._text_errors)
         self._selector.register(pipe.fileno(), selectors.EVENT_READ, functools.partial(self._read_some, name))
 
     def collect(self, name: str) -> Callable[[], str | bytes]:
@@ -286,7 +286,7 @@ class Child:
             raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
         pipe = self._take_pipe("stdin")
         if isinstance(data, str):
-            data = data.encode(pipe.encoding, pipe.errors)
+            data = data.encode(pipe.encoding, self._text_errors)
         self._input = memoryview(data)
         if not self._input:
             self._close_pipe("stdin")
@@ -410,12 +410,16 @@ class Child:
                     _off_main[id(self)] = self
 
     def _start(self, argv: Sequence[str | os.PathLike[str]], options: dict[str, object]) -> None:
-        # How `read` decodes a pipe in text mode: with the block's `errors`,
-        # or, when it named none, with "surrogateescape". A child's output is
-        # outside text, and a strict decode would fail at the first byte that
-        # is not UTF-8 and lose the rest; this way the bytes stay, and
-        # `display` in `scripts/zig_imports.py` shows them as \\xNN.
-        self._decode_errors = str(options.get("errors") or "surrogateescape")
+        # How `read` decodes and `feed` encodes a pipe in text mode: with the
+        # block's `errors`, or, when it named none, with "surrogateescape". A
+        # child's output is outside text, and a strict decode would fail at
+        # the first byte that is not UTF-8 and lose the rest; this way the
+        # bytes stay, `display` in `scripts/zig_imports.py` shows them as
+        # \\xNN, and text read from one child goes to another unchanged. A
+        # name the block gives is its own, even an empty one, as `subprocess`
+        # takes it.
+        errors = options.get("errors")
+        self._text_errors = "surrogateescape" if errors is None else str(errors)
         self.process = subprocess.Popen(argv, start_new_session=True, **options)
         self._pipes = {name: pipe for name in ("stdin", "stdout", "stderr") if (pipe := getattr(self.process, name)) is not None}
         try:

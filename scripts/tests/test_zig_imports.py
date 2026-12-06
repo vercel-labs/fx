@@ -775,6 +775,24 @@ class ToolBuildTests(unittest.TestCase):
                 zig_facts.tool()
         self.assertIn(f"cannot run {zig} env: ", str(raised.exception))
 
+    def test_a_zig_failure_with_no_message_gives_its_status_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        def failing(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
+            if command[1] == "env":
+                return self.fake_zig(command, seconds, **options)
+            return subprocess.CompletedProcess(command, 1, b"", b" \n")
+
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", failing):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertEqual(f"zig build-exe {zig_facts.SOURCE.name} failed with status 1", str(raised.exception))
+        env = subprocess.CompletedProcess(["zig", "env"], 3, b"", b"")
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", return_value=env):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertEqual("zig env failed with status 3", str(raised.exception))
+        self.assertEqual("x failed with status 2: why", zig_facts.failed("x", 2, b"why\n"))
+
     def test_a_tool_that_cannot_start_fails_with_the_reason(self) -> None:
         # The gate of #4490: a file at the key without its exec bit ended the
         # check with a PermissionError traceback and exit 1.

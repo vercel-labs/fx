@@ -4,11 +4,12 @@ import os
 import json
 import pathlib
 import shlex
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from scripts.pgso import macos
+from scripts.pgso import macos, toolchain
 from scripts.pgso.model import PgsoError
 from scripts.pgso.toolchain import IR_SIZE_SCRIPT, Toolchain
 
@@ -267,6 +268,16 @@ esac""",
 
         with self.assertRaisesRegex(PgsoError, "missing executable: llvm-split"):
             self.discover()
+
+    def test_a_query_that_fails_with_no_message_gives_its_exit_code_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        for stderr, message in (("\n", "could not query zig: exit code 3"), ("bad\n", "could not query zig: exit code 3: bad")):
+            with self.subTest(stderr=stderr):
+                done = subprocess.CompletedProcess(["zig"], 3, "", stderr)
+                with mock.patch.object(toolchain.child_process, "run", return_value=done):
+                    with self.assertRaises(PgsoError) as raised:
+                        toolchain._capture(("zig", "version"), "zig")
+                self.assertEqual(message, str(raised.exception))
 
 
 if __name__ == "__main__":

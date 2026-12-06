@@ -589,6 +589,12 @@ class UnreadableResultTests(unittest.TestCase):
             "reproducer as a number": json.dumps(
                 {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
             ).encode(),
+            # The deep review of #4577: JSON's true and false load as bool,
+            # which isinstance counts as int.
+            "rounds as true": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": True}).encode(),
+            "timeout as false": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": False}
+            ).encode(),
         }
         for case, data in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
@@ -601,6 +607,16 @@ class UnreadableResultTests(unittest.TestCase):
                 action, calls = opened_issue(result)
                 self.assertEqual("opened an issue", action)
                 self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_result_that_cannot_be_read_from_disk_opens_an_issue_that_says_so(self) -> None:
+        # The deep review of #4577: an OSError from the read, such as a
+        # permission error, ended the report with a traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "result.json").write_text("{}")
+            denied = PermissionError(13, "Permission denied")
+            with mock.patch.object(pathlib.Path, "read_bytes", side_effect=denied):
+                result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        self.assertEqual(("sse_framing", "setup", True), (result["target"], result["status"], result.get("unreadable")))
 
     def test_a_missing_result_does_not_say_it_could_not_be_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
