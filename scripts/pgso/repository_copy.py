@@ -32,6 +32,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import emit_progress
+from scripts.zig_imports import display
 
 GIT_TIMEOUT_S = 600
 
@@ -45,13 +46,24 @@ def placed_parts(relative: str) -> tuple[str, ...]:
     return parts
 
 
+def _reason(stderr: bytes) -> str:
+    """Git's message, made safe to print: it is outside text, such as a path
+    or a value from the repository's config, so its control bytes and its
+    bytes that are not UTF-8 are written as \\xNN and cannot drive the
+    terminal. Its line breaks and tabs stay, so a message of several lines,
+    such as the safe.directory advice, stays readable; a carriage return is
+    escaped, so no line can write over another."""
+    lines = os.fsdecode(stderr).strip().split("\n")
+    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in lines)
+
+
 def _head(repo_root: pathlib.Path) -> str:
     try:
         result = child_process.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
-        reason = os.fsdecode(result.stderr).strip()
+        reason = _reason(result.stderr)
         raise PgsoError(f"git rev-parse HEAD failed in {repo_root}" + (f": {reason}" if reason else ""))
     return result.stdout.decode("ascii").strip()
 
@@ -67,7 +79,7 @@ def require_committed(repo_root: pathlib.Path) -> None:
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
     if result.returncode != 0:
-        reason = os.fsdecode(result.stderr).strip()
+        reason = _reason(result.stderr)
         raise PgsoError(f"git status failed in {repo_root}" + (f": {reason}" if reason else ""))
     changed = []
     entries = iter(result.stdout.split(b"\0"))
@@ -114,7 +126,7 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             raise PgsoError(f"could not write the snapshot of {commit}: git archive did not end in {GIT_TIMEOUT_S} s")
         archive.finish()
         status = archive.process.returncode
-        reason = os.fsdecode(errors()).strip()
+        reason = _reason(errors())
         if status != 0 and reason:
             raise PgsoError(f"git archive {commit} failed: {reason}") from read_error
         if read_error is not None:
