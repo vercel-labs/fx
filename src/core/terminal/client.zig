@@ -1719,8 +1719,8 @@ test "a terminal's command sees the start's variables, and its end notice comes 
 
     const session_id = try fixture.startInShellWith(
         "/bin/bash",
-        "printf 'VAR:%s:\\n' \"$FX_TEST_BRIDGE_VALUE\"; IFS= read -r line",
-        &.{.{ .name = "FX_TEST_BRIDGE_VALUE", .value = "a b'c" }},
+        "printf 'VAR:%s:\\n' \"$TERMINAL_START_VALUE\"; IFS= read -r line",
+        &.{.{ .name = "TERMINAL_START_VALUE", .value = "a b'c" }},
     );
     defer alloc.free(session_id);
     try fixture.waitForMatch(session_id, "VAR:a b'c:");
