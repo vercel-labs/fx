@@ -450,11 +450,15 @@ pub const Guard = struct {
         self.start_window = window;
         self.start_steps = self.seen_steps;
         self.start_child_starts = self.seen_child_starts;
+        // Nothing differs from the record: the look writes nothing, and the first check, off the input path, takes the
+        // writer claim (`RULES.md` R2.2).
+        var differs = false;
         for (items.all, 0..) |item, index| {
             const slot = &self.slots[index];
             const recorded = if (saved) |value| value[index] else null;
             var now = if (item == .mods) try self.readModsAtStart(recorded) else try observe.read(self.gpa, item, slot.path);
             const entries = recorded orelse {
+                differs = true;
                 slot.replaceAccepted(now);
                 continue;
             };
@@ -463,11 +467,12 @@ pub const Guard = struct {
                 slot.replaceAccepted(now);
                 continue;
             }
+            differs = true;
             slot.replaceAccepted(try fromEntries(self.gpa, entries));
             try self.carryOut(arena, out, item, &now, result, window, 0);
         }
         self.forgetPastIfAnswered();
-        self.saveRecord();
+        if (differs) self.saveRecord();
     }
 
     /// The mod links as they are, each with the tree digest the record has for it while it points to the same tree:
@@ -916,6 +921,16 @@ pub const Guard = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        if (self.unverifiedMod(name) != null and self.start_window == .after_clean_exit and !self.agentActedSinceStart()) {
+            // After a clean exit, a tree changed since the record is accepted, as the start would accept it: while the
+            // link points where the record says, the load only counts the tree's entries for the cap, and the next
+            // full check takes its digest (`RULES.md` R2.2).
+            const link = (observe.readModLinkTarget(arena, slot.path, name) catch return false) orelse return true;
+            if (findEntry(slot.accepted.?.entries, name)) |before| if (link.kind == .link and sameTarget(before.bytes, link.bytes)) {
+                const over = observe.modTreeOverCap(arena, slot.path, name) catch return false;
+                return if (over) self.holdMod(arena, name, .over_cap) else true;
+            };
+        }
         const now = (observe.readModLink(arena, slot.path, name) catch return false) orelse return true;
         // A tree fx cannot check is never loaded, whatever was accepted (6.8).
         if (observe.overCap(now)) return self.holdMod(arena, name, .over_cap);
@@ -1127,6 +1142,11 @@ fn findEntry(entries: []const observe.Entry, rel: []const u8) ?observe.Entry {
 }
 
 /// An observation that holds `entries` as they were recorded. The caller frees it.
+/// Whether a mod link's entry bytes (`<target>\n<digest>`) name `target`.
+fn sameTarget(entry_bytes: []const u8, target: []const u8) bool {
+    return entry_bytes.len > target.len and std.mem.startsWith(u8, entry_bytes, target) and entry_bytes[target.len] == '\n';
+}
+
 fn sameModEntry(entries: []const observe.Entry, name: []const u8, now: observe.Entry) bool {
     const before = findEntry(entries, name) orelse return false;
     return before.kind == now.kind and std.mem.eql(u8, before.bytes, now.bytes);
@@ -1545,8 +1565,8 @@ test "settings the agent left as no JSON, as a write cut short does, go back who
     try std.testing.expect(guard.mayLoad(.settings));
 }
 
-/// A mod `name` linked into the store, with `files` files in its tree.
-fn makeTestMod(tmp: *std.testing.TmpDir, name: []const u8, files: usize) !void {
+/// A mod `name` linked into the store, with files `from` to `to` in its tree. The link is made with the first files.
+fn makeTestMod(tmp: *std.testing.TmpDir, name: []const u8, from: usize, to: usize) !void {
     const io = io_mod.getIo();
     var path_buffer: [128]u8 = undefined;
     const tree = try std.mem.print(&path_buffer, "home/.fx/mods/.store/{s}-abc", .{name});
@@ -1554,20 +1574,21 @@ fn makeTestMod(tmp: *std.testing.TmpDir, name: []const u8, files: usize) !void {
     var dir = try tmp.dir.openDir(io, tree, .{});
     defer dir.close(io);
     var file_buffer: [32]u8 = undefined;
-    for (0..files) |index| {
+    for (from..to) |index| {
         const file = try dir.createFile(io, try std.mem.print(&file_buffer, "f{d}", .{index}), .{});
         file.close(io);
     }
+    if (from > 0) return;
     var target_buffer: [64]u8 = undefined;
     var link_buffer: [64]u8 = undefined;
     try tmp.dir.symLink(io, try std.mem.print(&target_buffer, ".store/{s}-abc", .{name}), try std.mem.print(&link_buffer, "home/.fx/mods/{s}", .{name}), .{ .is_directory = true });
 }
 
-test "a mod whose tree is past the entry cap is never loaded, and its notice names the cap" {
+test "a mod whose tree grew past the entry cap between runs is never loaded, and its notice names the cap" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try makeTestMod(&tmp, "big", 50_001);
+    try makeTestMod(&tmp, "big", 0, 3);
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
     const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
@@ -1575,8 +1596,15 @@ test "a mod whose tree is past the entry cap is never loaded, and its notice nam
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // The tree grew past the cap before this run, and the last run ended cleanly: the change itself is accepted, but
-    // fx cannot check such a tree, so the mod stays out.
+    {
+        const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        try std.testing.expect(first.mayLoadMod("big"));
+        first.deinit();
+    }
+    // The person grows the tree past the cap, and the last run ended cleanly: the change itself is accepted, but fx
+    // cannot check such a tree, so the mod stays out.
+    try makeTestMod(&tmp, "big", 3, 50_001);
     const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
     defer guard.deinit();
     try guard.checkAndKeep(arena);
@@ -1586,6 +1614,67 @@ test "a mod whose tree is past the entry cap is never loaded, and its notice nam
     try std.testing.expectEqual(NoticeAction.held, outcome.notices[0].action);
     try std.testing.expect(std.mem.find(u8, outcome.notices[0].text, "50,000") != null);
     try std.testing.expect(!guard.mayLoadMod("big"));
+}
+
+test "the start walks no mod tree: after a clean exit a changed tree loads, and the first check takes its digest" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try makeTestMod(&tmp, "m", 0, 2);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        first.deinit();
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-abc/f0", .data = "changed between runs" });
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    try std.testing.expectEqual(@as(usize, 1), guard.unverified_mods.items.len);
+    try std.testing.expect(guard.mayLoadMod("m"));
+    const outcome = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+    try std.testing.expectEqual(@as(usize, 0), guard.unverified_mods.items.len);
+    try std.testing.expect(guard.mayLoadMod("m"));
+    try std.testing.expect(guard.allAsAccepted());
+}
+
+test "after an unclean exit a mod tree changed since is held at its load, in words for outside the session" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try makeTestMod(&tmp, "m", 0, 2);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 5 });
+    defer alloc.free(stale);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-abc/f0", .data = "changed by a leftover process" });
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    try std.testing.expect(!guard.mayLoadMod("m"));
+    const outcome = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expect(std.mem.find(u8, outcome.notices[0].text, "outside this session") != null);
 }
 
 test "a person's step is accepted only as it wrote the file: an agent's write right after it is put back" {

@@ -194,6 +194,11 @@ fn knownDigest(known: ?[]const Entry, name: []const u8, target: []const u8) ?[]c
     return null;
 }
 
+/// The mod link `root/name` with its target only, no tree digest: a stat and a `readlink`.
+pub fn readModLinkTarget(arena: std.mem.Allocator, root: []const u8, name: []const u8) std.mem.Allocator.Error!?Entry {
+    return readEntry(arena, root, name);
+}
+
 /// The mod link `root/name`. A link into the store also holds a digest of the tree it points to, after a newline, so a
 /// file changed inside the tree changes the entry too (`tests/tla/control_files/ControlGuard.tla` mutant-stop-no-compare).
 pub fn readModLink(arena: std.mem.Allocator, root: []const u8, name: []const u8) std.mem.Allocator.Error!?Entry {
@@ -266,15 +271,15 @@ fn treeDigest(arena: std.mem.Allocator, tree: []const u8) std.mem.Allocator.Erro
     for (paths.items) |rel| {
         hasher.update(rel);
         hasher.update("\x00");
-        const full = try std.Io.Dir.path.join(arena, &.{ tree, rel });
-        const key = lstat(full) orelse continue;
+        // Relative to the open tree, so no path is joined or walked again from the root.
+        const key = statKey(io_mod.statFile(dir, rel, .{ .follow_symlinks = false }) catch continue);
         hasher.update(@tagName(key.kind));
         hasher.update(std.mem.asBytes(&key.inode));
         hasher.update(std.mem.asBytes(&key.size));
         hasher.update(std.mem.asBytes(&key.mtime.nanoseconds));
         hasher.update(std.mem.asBytes(&key.ctime.nanoseconds));
         if (key.kind == .sym_link) {
-            const target_len = std.Io.Dir.cwd().readLink(io, full, &buffer) catch continue;
+            const target_len = dir.readLink(io, rel, &buffer) catch continue;
             hasher.update(buffer[0..target_len]);
         }
     }
