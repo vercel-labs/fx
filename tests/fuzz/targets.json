@@ -31,6 +31,7 @@
     {"name": "queue_placement", "module": "fx", "test": "queue placement delivers each message once and in order on fuzzed sequences", "iterations": 200000},
     {"name": "pending_reports", "module": "fx", "test": "pending reports keep their laws on fuzzed report lines", "iterations": 500000},
     {"name": "subagent_report_row", "module": "fx", "test": "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes", "iterations": 500000},
+    {"name": "subagent_report_sender", "module": "fx", "test": "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes", "iterations": 500000},
     {"name": "subagent_purpose", "module": "fx", "test": "a purpose stays one short line of whole characters for fuzzed text", "iterations": 2000000},
     {"name": "subagent_child_data", "module": "fx", "test": "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same", "iterations": 500000},
     {"name": "subagent_folded_child", "module": "fx", "test": "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it", "iterations": 400000},
