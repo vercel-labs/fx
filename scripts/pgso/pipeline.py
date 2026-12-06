@@ -348,8 +348,31 @@ def _decode_llvm_identifier(value: str) -> str:
         raise PgsoError("invalid UTF-8 in LLVM function name") from error
 
 
+def _find_llvm_function_at(line: str) -> int:
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if character == '"':
+            index += 1
+            while index < length and line[index] != '"':
+                if line[index] == "\\":
+                    index += 2
+                else:
+                    index += 1
+            if index >= length:
+                raise PgsoError("invalid LLVM function definition")
+            index += 1
+        elif character == "@":
+            return index
+        else:
+            index += 1
+    raise PgsoError("invalid LLVM function definition")
+
+
 def parse_llvm_function_name(line: str) -> str:
-    match = _LLVM_FUNCTION_NAME.search(line)
+    at_index = _find_llvm_function_at(line)
+    match = _LLVM_FUNCTION_NAME.match(line, at_index)
     if match is None:
         raise PgsoError("invalid LLVM function definition")
     return _decode_llvm_identifier(match.group(1))

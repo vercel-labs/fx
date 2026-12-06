@@ -154,6 +154,18 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertEqual(expected, parse_llvm_function_name(ir_line))
         self.assertEqual("plain.name_1$2", parse_llvm_function_name("define void @plain.name_1$2() {\n"))
         self.assertEqual("dash-name", parse_llvm_function_name("define void @dash-name() {\n"))
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"core.Wrap(@import(\\22std\\22))" @actual_target() #0 {\n'
+            ),
+        )
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"trailing\\\\" @actual_target() #0 {\n'
+            ),
+        )
 
         ir = self.root / "escaped-profile-use.ll"
         ir.write_text(
@@ -175,6 +187,8 @@ class PgsoPipelineTests(unittest.TestCase):
         for bad_line in (
             "define void @() {\n",
             'define void @"bad\\ZZ"() {\n',
+            'define void @"bad\\ZZ"() section "@fake(" #0 {\n',
+            'define void () section "@fake(" #0 {\n',
             'define void @"dangling\\"() {\n',
             'define void @"bad_utf8_\\8D\\FF"() {\n',
         ):
@@ -199,7 +213,13 @@ class PgsoPipelineTests(unittest.TestCase):
         )
         src_ll = self.root / "roundtrip.ll"
         bc = self.root / "roundtrip.bc"
-        src_ll.write_text(f'define internal void @"{encoded}"() {{\n  ret void\n}}\n', encoding="utf-8")
+        src_ll.write_text(
+            '%"core.Wrap(@import(\\22std\\22))" = type { i8 }\n'
+            f'define internal %"core.Wrap(@import(\\22std\\22))" @"{encoded}"() {{\n'
+            '  ret %"core.Wrap(@import(\\22std\\22))" zeroinitializer\n'
+            "}\n",
+            encoding="utf-8",
+        )
         subprocess.run([str(llvm_as), str(src_ll), "-o", str(bc)], check=True)
         disassembled = subprocess.run(
             [str(llvm_dis), str(bc), "-o", "-"],
