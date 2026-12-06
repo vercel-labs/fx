@@ -4,6 +4,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 
@@ -722,12 +723,13 @@ fn writeRedactedJsonValue(
                     std.mem.eql(u8, entry.key_ptr.*, "url") and
                     entry.value_ptr.* == .string)
                 {
-                    const display_url = try text_utils.redactUrlForDisplay(
-                        alloc,
-                        entry.value_ptr.string,
-                    );
+                    // The display rule is the whole mask here: a second
+                    // `maskSecrets` pass would cut a URL's tail after a
+                    // `key=` it sees (FXC-2944), so ACP, `fx ask` and
+                    // libfx show what `url_reader.writeDisplay` shows.
+                    const display_url = try url_reader.displayAlloc(alloc, entry.value_ptr.string);
                     defer alloc.free(display_url);
-                    try writeMaskedJsonString(alloc, writer, display_url);
+                    try text_utils.writeJsonCompact(display_url, writer);
                 } else {
                     try writeRedactedJsonValue(
                         alloc,
@@ -1023,7 +1025,8 @@ test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
     );
     defer alloc.free(redacted);
     try std.testing.expect(std.mem.find(u8, redacted, "SECRET") == null);
-    try std.testing.expect(std.mem.find(u8, redacted, "[redacted]@example.com/v1") != null);
+    // With no scheme, no reader finds one host, so none of it shows.
+    try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
 }
 
 test "redactToolArgumentsJson hides a web_fetch password that holds a '?' before its '@'" {
@@ -1035,7 +1038,30 @@ test "redactToolArgumentsJson hides a web_fetch password that holds a '?' before
     );
     defer alloc.free(redacted);
     try std.testing.expect(std.mem.find(u8, redacted, "pass") == null);
-    try std.testing.expect(std.mem.find(u8, redacted, "https://user:[redacted]?token=[redacted]") != null);
+    // "pass" reads as a port that is not a number, so none of the URL shows.
+    try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+}
+
+test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeDisplay does, with no tail cut" {
+    const alloc = std.testing.allocator;
+    const urls = [_][]const u8{
+        "https://example.com/p?a&token=tok_test_123&b=1#x&y",
+        "https://example.com:8443/p?email=a@b.example&token=tok_test_123",
+        "https://user:tok_test_123@example.com/p?q=zig",
+        "https://alice@corp.invalid:tok_test_123?token=x@host/",
+    };
+    for (urls) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
+        defer alloc.free(arguments);
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", arguments);
+        defer alloc.free(redacted);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, redacted, .{});
+        defer parsed.deinit();
+        const shown = try url_reader.displayAlloc(alloc, url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(shown, parsed.value.object.get("url").?.string);
+        try std.testing.expect(std.mem.find(u8, redacted, "tok_test_123") == null);
+    }
 }
 
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {

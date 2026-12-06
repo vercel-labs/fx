@@ -107,6 +107,7 @@
     {"name": "decided_open_length", "module": "fx", "test": "the decided part of an open line shows as the line does when it ends there", "iterations": 100000},
     {"name": "provisional_previews", "module": "fx", "test": "provisional previews keep committed output for fuzzed splits", "iterations": 100000},
     {"name": "url_policy", "module": "fx", "test": "url policy admits only URLs it reads back the same way", "iterations": 2400000},
+    {"name": "url_reader", "module": "fx", "test": "url_reader shows no marked secret and only the host fx fetches, on fuzzed URLs", "iterations": 200000},
     {"name": "http_response", "module": "fx", "test": "web_fetch response parser reads a response the same however it is split", "iterations": 1500000},
     {"name": "acp_jsonrpc", "module": "fx", "test": "ACP frames stay one parseable line and read the same however they are split", "iterations": 400000},
     {"name": "trace_record_text", "module": "fx", "test": "trace records stay one valid JSON line for fuzzed text", "iterations": 12000},
