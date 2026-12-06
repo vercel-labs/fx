@@ -96,19 +96,12 @@ pub const PendingFold = struct {
             },
             .finished => |finished| {
                 const started = self.takeStarted(finished.child, finished.work_id);
-                const repaired = finished.outcome == .interrupted or finished.outcome == .lost;
-                const owed = child_state.finishOwesFlag(finished.data) orelse (started != null and repaired);
-                var end = child_state.finishEndFacts(finished.data);
-                // Repair writes no fx data, so who started the work is read
-                // from its spawn, and the report still names the user's turn.
-                if (finished.data == null) if (started) |by| {
-                    end.started_by = by;
-                };
-                if (owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
+                const owed = child_state.finishOwed(finished.data, finished.outcome, started);
+                if (owed.owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
                     .child_id = finished.child,
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
-                    .end = end,
+                    .end = owed.end,
                     .failure = child_state.finishFailure(finished.data),
                 });
             },
