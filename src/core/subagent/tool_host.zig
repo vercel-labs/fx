@@ -15093,10 +15093,13 @@ fn expectCancelBeforeRefusal(end: enum { stop, close }) !void {
 
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "ask" } }, "call-1", null);
     const child_id = try reviewerId(runtime, arena);
-    for (0..5000) |_| {
+    const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+    while (true) {
+        const seen = runtime.approvals.pendingRevision();
         if (try runtime.approvals.firstPendingForChild(arena, child_id) != null) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+        runtime.approvals.waitForPendingChange(seen, deadline) catch
+            return waitRanOut(error.ApprovalNeverPending, "the child asked its parent to approve its call");
+    }
 
     CancelFirstProbe.arm(runtime);
     defer CancelFirstProbe.clear();
