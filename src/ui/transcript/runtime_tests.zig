@@ -147,6 +147,11 @@ fn installStableAnchorWithOriginForTest(
     errdefer target_cache.deinit(alloc);
     try target_cache.appendSlice(alloc, flow);
     var transition = transcript_runtime.TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
             runtime.layout.rows,
             runtime.owned_top_row,
@@ -16342,6 +16347,7 @@ test "recovery growth does not release rows past the finality floor" {
         .layout = transcriptTestLayout(20, 8, 4),
         .owned_top_row = 1,
         .transcript_commit_state = .{ .recovering = .{
+            .normal_buffer_recovery_pending = false,
             .accepted_visual_offset = 4,
             .accepted_history_visual_offset = 4,
             .attempt_visual_offset = 4,
@@ -17231,6 +17237,8 @@ test "rewrite publication keeps the frozen prefix when a finished turn holds a h
     var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
     defer source.deinit(alloc);
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, source.bytes),
         .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
         .visual_offset = 0,

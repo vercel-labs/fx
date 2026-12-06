@@ -6,6 +6,7 @@
 //! (`src/core/app/app_monitor_runtime.zig`).
 
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -58,7 +59,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor start requires a command") }
         else if (command.len > monitor.saved.max_command_bytes)
             // A restart note holds the whole command, so a longer one belongs in a script.
-            return .{ .failure = try ctx.allocator.print("monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) },
+            return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) },
         .stop => if (id.len == 0)
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor stop requires the id that start returned") },
         .list => {},
@@ -101,7 +102,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 
 fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (registry.count() >= monitor.max_monitors) return .{
-        .failure = try ctx.allocator.print("monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
+        .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
     // A monitor is a shell run that returns at once and keeps running, so a
     // cancel of this turn leaves it running (`shell.zig` `withoutSteeringYield`).
@@ -142,11 +143,12 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 stopQuietly(ctx, id);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.TooManyMonitors => .{ .failure = try ctx.allocator.print("monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
+                    error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
                 };
             };
             debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ id, input.command.len });
-            return .{ .success = try ctx.allocator.print(
+            return .{ .success = try fmt_rt.allocPrint(
+                ctx.allocator,
                 "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds. While you are busy or blocked on a prompt, the newest {d} wait and older ones are dropped, so read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
                 .{ id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.event.max_held, id },
             ) };
@@ -210,18 +212,20 @@ fn endedAtOnce(alloc: Allocator, scratch: Allocator, body: []const u8) Allocator
 /// would show it. Caller frees it.
 fn endedText(alloc: Allocator, output: []const u8, ended: monitor.event.Ended) Allocator.Error![]u8 {
     const how = switch (ended) {
-        .exit_code => |code| try alloc.print("it exited with code {d}", .{code}),
-        .signal => |number| try alloc.print("it was killed by signal {d}", .{number}),
+        .exit_code => |code| try fmt_rt.allocPrint(alloc, "it exited with code {d}", .{code}),
+        .signal => |number| try fmt_rt.allocPrint(alloc, "it was killed by signal {d}", .{number}),
         .unknown => try alloc.dupe(u8, "it is no longer running"),
     };
     defer alloc.free(how);
     const composed = try monitor.event.compose(alloc, output);
     defer composed.deinit(alloc);
-    if (composed.text.len == 0) return alloc.print(
+    if (composed.text.len == 0) return fmt_rt.allocPrint(
+        alloc,
         "monitor not started: the command ended within {d} seconds and printed nothing; {s}. Fix the command, or run it with the shell tool to see why.",
         .{ @divTrunc(first_look_ms, 1000), how },
     );
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "monitor not started: the command ended within {d} seconds; {s}. Its output:\n{s}",
         .{ @divTrunc(first_look_ms, 1000), how, composed.text },
     );
@@ -233,7 +237,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
     // Out of the registry first, so the stop sends no end event: this call
     // is its answer. A stop that fails puts the monitor back.
     const kept = registry.removeKeeping(input.id) orelse return .{
-        .failure = try ctx.allocator.print("No monitor has id {s}. Use action=list to see them.", .{input.id}),
+        .failure = try fmt_rt.allocPrint(ctx.allocator, "No monitor has id {s}. Use action=list to see them.", .{input.id}),
     };
     const stopped = runShell(ctx, shell_args) catch |err| {
         registry.restore(input.id, kept);
@@ -244,7 +248,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             ctx.allocator.free(body);
             registry.freeCopy(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
-            return .{ .success = try ctx.allocator.print("Monitor {s} stopped.", .{input.id}) };
+            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
         .failure, .rich => {
             // The stop kills the command before it reads the result, so a
@@ -257,7 +261,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             stopped.deinit(ctx.allocator);
             registry.freeCopy(kept);
             debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
-            return .{ .success = try ctx.allocator.print("Monitor {s} stopped.", .{input.id}) };
+            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
     }
 }

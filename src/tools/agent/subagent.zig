@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const model_contract = @import("../../core/subagent/model_contract.zig");
 const refusal = @import("../../core/subagent/refusal.zig");
 const tool_provider = @import("../../core/subagent/tool_provider.zig");
@@ -123,9 +124,9 @@ fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.E
         else
             "message needs agent and message.",
         error.UnknownField => if (problem.action.len == 0)
-            try arena.print("{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
+            try fmt_rt.allocPrint(arena, "{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
         else
-            try arena.print("{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
+            try fmt_rt.allocPrint(arena, "{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
         error.ConflictingFields => "close takes either agent or agents, not both.",
         error.InvalidFieldType => if (problem.field.len == 0)
             "subagent arguments must be a JSON object."
@@ -134,7 +135,7 @@ fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.E
         else if (std.mem.eql(u8, problem.field, "agents"))
             "agents must be a list of strings."
         else
-            try arena.print("{s} must be a string.", .{problem.field}),
+            try fmt_rt.allocPrint(arena, "{s} must be a string.", .{problem.field}),
     };
 }
 
@@ -380,7 +381,7 @@ fn expectDecodeFailure(args_json: []const u8, code: []const u8) !void {
         },
         .failure => |message| {
             defer alloc.free(message);
-            const needle = try alloc.print("\"error_code\":\"{s}\"", .{code});
+            const needle = try fmt_rt.allocPrint(alloc, "\"error_code\":\"{s}\"", .{code});
             defer alloc.free(needle);
             try std.testing.expect(std.mem.find(u8, message, needle) != null);
         },

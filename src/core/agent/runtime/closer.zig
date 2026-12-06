@@ -127,6 +127,9 @@ pub fn saveAndStop() usize {
     // From here on no child starts: the process door holds on the latch
     // that `closeActive` sets.
     const saved = request_recovery.RequestRecovery.closeActive();
+    // Before the first mark, so no session takes an unfinished end from here
+    // on, also one the marks skip (`Session.admit`).
+    close_latch.beginMarks();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
     stopEveryProcess();

@@ -670,6 +670,7 @@ pub fn Runtime(comptime App: type) type {
                     try app.alloc.dupe(u8, selected_model);
             }
             agent.session_persistence.process_effort_override = effort_process_override;
+            agent.session_persistence.process_effort_checked = false;
             agent.session_persistence.process_fast_override = fast_process_override;
             agent.session_persistence.process_ultrafast_override = ultrafast_process_override;
             agent.session_persistence.process_provider_override = provider_process_override;
@@ -3657,7 +3658,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves a finished turn to v2 with v1's failure modes. Returning
         /// cleanly means the caller commits the turn in memory: it was saved,
-        /// or its failure was recorded and shown.
+        /// a close held its end back, or its failure was recorded and shown.
         fn commitV2HistoryTurn(
             app: *App,
             agent: *AppAgent,
@@ -3686,6 +3687,12 @@ pub fn Runtime(comptime App: type) type {
                 captures.committed(capture_token);
                 return null;
             };
+            // A close held the turn's end back (`Session.admit`): the turn
+            // stays open for the next launch, so nothing failed to save. This
+            // is the one place a finished turn's save becomes a save failure,
+            // so no notice, deferred notice, or shutdown failure ever carries
+            // it (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+            if (failure == error.TurnEndHeld) return null;
             switch (mode) {
                 .strict => return failure,
                 .finished_prompt => {
@@ -17040,6 +17047,48 @@ test "a save failure that finishes while a session switch waits shows once after
     try Runtime(SwitchSaveNoticeApp).cancelPendingLiveSessionForTimeout(&app, app.agent());
     try std.testing.expectEqual(before + 1, countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "a turn end that a close held back is no save failure: a waiting switch still shows the earlier real one once" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+    const Bindings = app_callbacks.Bindings(SwitchSaveNoticeApp);
+    const v2 = app.agent().session_persistence.v2.?;
+
+    // The turn's pieces are saved, and then the close marks its session, so
+    // the session holds back the turn's cancelled end.
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    try v2.appendProgress(user, .{}, .{});
+    _ = session_adapter.closeOpenTurns();
+    // /new waits for the turn, and a real save failure finished first.
+    app.agent().session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig }) == .committed);
+    var prepared: types.HistoryTurn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } };
+    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, 0, true);
+    // A deferred notice goes to the turn's presentation, as the pacer
+    // carries it.
+    if (failure) |held| try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = held }) == .committed);
+    try Runtime(SwitchSaveNoticeApp).settlePendingLiveSessionTransition(&app, app.agent());
+
+    try std.testing.expectEqual(@as(?anyerror, null), failure);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expectEqual(@as(?anyerror, null), app.agent().session_persistence.shutdown_failure);
 }
 
 test "a save failure whose notice no frame painted yet shows once after a switch that starts later" {

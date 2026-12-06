@@ -137,12 +137,14 @@ def _named_tests_in(text: str) -> list[str]:
 
 
 # The characters that Python's str.splitlines() takes as a line break and Zig
-# accepts in a comment or a string. Every script here reads src/ through
-# scripts/zig_text.py, which cuts lines only at a line feed; `check` keeps
-# these out of src/ too, so a reader that used str.splitlines() or read_text()
-# would still number its lines as Zig does. Zig itself rejects the others that
-# str.splitlines() breaks at, a vertical tab, a form feed, and \x1c to \x1e,
-# anywhere, and a carriage return in a comment or a string.
+# accepts in a comment or a string. Every Python script here reads src/
+# through scripts/zig_text.py, which cuts lines only at a line feed. `check`
+# keeps these out of src/ anyway, for the readers outside these scripts that
+# break lines at some of them too, such as JavaScript (U+2028 and U+2029),
+# editors, and review tools, and would number the lines after them unlike
+# Zig. Zig itself rejects the others that str.splitlines() breaks at, a
+# vertical tab, a form feed, and \x1c to \x1e, anywhere, and a carriage
+# return in a comment or a string.
 _NOT_ZIG_LINE_BREAKS = {
     "\u0085": "a next line character (U+0085)",
     "\u2028": "a line separator (U+2028)",
@@ -333,9 +335,11 @@ _ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$
 
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
-    """Lists what is wrong with src/unit_test_files.zig: an import that is not
-    one of its list lines, a file with named tests that it leaves out, or a
-    listed file that is gone or has no named tests.
+    """Lists what is wrong with src/unit_test_files.zig, the one answer every
+    caller reads, `check` and the PGSO unit test shards alike: an import that
+    is not one of its list lines, a file with named tests that it leaves out,
+    or a listed file that is gone or has no named tests. Zig reads the imports
+    in any order, so their order is not checked.
     The module boundary checks skip this file, so it may import only files
     with tests of their own. `files` is `test_files(src)` when the caller has
     it already."""

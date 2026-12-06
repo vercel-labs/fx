@@ -823,8 +823,9 @@ pub fn Runtime(comptime App: type) type {
         /// issuer can take seconds, so it runs off the input loop, and a
         /// failure is reported when `collectRemoteRevocationFacts` sees it.
         /// Takes `pending`, leaving null so the caller's release skips it.
-        /// `kept` says whether its tokens are kept to revoke later.
-        fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: bool) !void {
+        /// `kept` is this fx's lease on its tokens, kept to revoke later, or
+        /// null when they are not kept.
+        fn startRemoteRevocation(app: *App, pending: *?auth_runtime.RemoteRevocation, kept: ?pending_revocation.Lease) !void {
             var revocation = pending.* orelse return;
             pending.* = null;
             if (comptime !@hasDecl(@TypeOf(app.auth), "beginRemoteRevocation")) {
@@ -833,7 +834,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const source = revocation.source();
             if (!app.auth.beginRemoteRevocation(revocation, kept)) {
-                try writeRemoteRevocationWarning(app, source, kept);
+                try writeRemoteRevocationWarning(app, source, kept != null);
             }
         }
 
@@ -2533,6 +2534,9 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team list dropped reason=picker_closed", .{});
                 var dropped = loaded;
                 if (dropped) |*selection| selection.deinit(app.alloc) else |_| {}
+                // `teamListLoading` is true for any team list, so an open `/provider`
+                // may still show its loading line; redraw it now that the list is gone.
+                if (provider_picker_runtime.Runtime(App).hasQuery(app)) app.shell.render_requests.request(.footer);
                 return;
             }
             try finishTeamPicker(app, loaded);
@@ -4099,7 +4103,7 @@ const TestAuth = struct {
         return self.logout_changed;
     }
 
-    pub fn beginRemoteRevocation(self: *TestAuth, target: auth_runtime.RemoteRevocation, _: bool) bool {
+    pub fn beginRemoteRevocation(self: *TestAuth, target: auth_runtime.RemoteRevocation, _: ?pending_revocation.Lease) bool {
         var owned = target;
         owned.deinit();
         self.remote_revocation_count += 1;
@@ -4200,7 +4204,7 @@ const LogoutCommandArgs = struct {
 };
 
 const LogoutCommandFlag = enum { disconnect };
-const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, &builtin_commands.google_logout_options);
+const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, builtin_commands.google_logout_options);
 
 fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutCommandArgs {
     var tokens: std.ArrayList([:0]const u8) = .empty;
@@ -4215,7 +4219,7 @@ fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutComm
     }
     var parsed: LogoutCommandArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.google_logout_options, tokens.items);
+    var parser: cli_flags.Parser = .init(builtin_commands.google_logout_options, tokens.items);
     while (parser.next() catch return error.InvalidLogoutArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLogoutArgs;
@@ -5278,6 +5282,21 @@ test "a session whose custom connection changed says what to do instead of offer
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "custom connection changed") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "retry") == null);
+}
+
+test "a resumed session whose custom connection changed or was removed names that, not a refresh failure" {
+    const alloc = std.testing.allocator;
+    const failures = [_]anyerror{ error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved };
+    for (failures) |err| {
+        const text = try Runtime(TestApp).credentialFailureText(alloc, .{ .source = .configured, .err = err });
+        defer alloc.free(text);
+        const want = switch (err) {
+            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.",
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(want, text);
+    }
 }
 
 test "manual compaction credential failure leaves feedback to its lifecycle owner" {

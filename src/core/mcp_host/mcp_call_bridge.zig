@@ -22,6 +22,7 @@
 //! core has one writer. `tests/tla/mcp_call/` checks the core against its
 //! model.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -185,6 +186,9 @@ const Bridge = struct {
     request_allocator: Allocator = gpa,
     /// Requests that started to wait for a turn in this run. A test waits for one.
     turn_waits: u32 = 0,
+    /// Passes of `agentEnded`'s wait for the agent's requests in this run. A
+    /// test waits for one.
+    agent_end_waits: u32 = 0,
     /// Core steps in this run. A test counts them.
     steps: u64 = 0,
 };
@@ -252,6 +256,7 @@ pub fn follow(id: u64, agent_id: u32, row: ?capability_mod.RowTarget) ?*Registra
     }
     registration.followed = true;
     registration.row = row;
+    debug_trace.logf("mcp-call", "a shell call follows command owner={d}; its calls' rows show in its group", .{id});
     return registration;
 }
 
@@ -316,7 +321,9 @@ pub fn commandEnded(id: u64) void {
 /// as an ACP session that closes leaves its commands running: each of their
 /// registrations ends as at its command's end, so their waiting requests are
 /// let go, a running call is cancelled, and later requests are refused. It
-/// returns once no request uses the agent, so the agent's state can go.
+/// returns once no request uses the agent, so the agent's state can go: also
+/// a request of a command that ended before, whose registration a follower's
+/// `unfollow` or the command's own `commandEnded` still finishes.
 pub fn agentEnded(agent_id: u32) void {
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
@@ -327,15 +334,29 @@ pub fn agentEnded(agent_id: u32) void {
         debug_trace.logf("mcp-call", "agent={d} ended before its command owner={d}; its requests are let go", .{ agent_id, @backingInt(registration.owner) });
         registration.command_running = false;
         stepNamed(.{ .owner_removed = registration.owner }, "agent_ended");
-        if (registration.followed) {
-            // The follower's `unfollow` frees it; its requests end first.
-            while (registration.in_use > 0) bridge.changed.waitUncancelable(io, &bridge.mutex);
-            continue;
-        }
+        // The follower's `unfollow` frees a followed one; the wait below
+        // covers its requests.
+        if (registration.followed) continue;
         finishLocked(io, registration);
         bridge.mutex.lockUncancelable(io);
     }
+    // Another task's `finishLocked` frees a registration once its requests
+    // end, while this wait lets go of the mutex, so each pass reads the list
+    // again and holds no registration across the wait.
+    while (agentInUseLocked(agent_id)) {
+        bridge.agent_end_waits += 1;
+        bridge.changed.waitUncancelable(io, &bridge.mutex);
+    }
     bridge.mutex.unlock(io);
+}
+
+/// Whether a request of a command of agent `agent_id` still uses the agent's
+/// capability. Called with `bridge.mutex` held.
+fn agentInUseLocked(agent_id: u32) bool {
+    for (bridge.registrations.items) |item| {
+        if (item.agent.id == agent_id and item.in_use > 0) return true;
+    }
+    return false;
 }
 
 fn findLocked(id: u64) ?*Registration {
@@ -369,6 +390,7 @@ fn finishLocked(io: std.Io, registration: *Registration) void {
     }
     bridge.mutex.unlock(io);
     gpa.free(registration.root_user_intent_context);
+    registration.* = undefined;
     gpa.destroy(registration);
     if (!last) return;
     // The wake byte ends the accept loop's wait at once; after it ends nothing adds
@@ -403,9 +425,9 @@ fn startLocked(io: std.Io) !void {
     const tmp = std.mem.trimEnd(u8, io_mod.getenv("TMPDIR") orelse "/tmp", "/");
     // A Unix socket path is at most 104 bytes on macOS.
     const base = if (tmp.len + 40 < 100) tmp else "/tmp";
-    const dir_path = try gpa.print("{s}/fx-mcp-{s}", .{ base, &hex });
+    const dir_path = try fmt_rt.allocPrint(gpa, "{s}/fx-mcp-{s}", .{ base, &hex });
     errdefer gpa.free(dir_path);
-    const socket_path = try gpa.print("{s}/s", .{dir_path});
+    const socket_path = try fmt_rt.allocPrint(gpa, "{s}/s", .{dir_path});
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
@@ -431,6 +453,7 @@ fn startLocked(io: std.Io) !void {
     bridge.accept_waits = 0;
     bridge.request_polls = 0;
     bridge.turn_waits = 0;
+    bridge.agent_end_waits = 0;
     bridge.steps = 0;
     bridge.stop.store(false, .release);
     bridge.accept_task = std.Io.concurrent(io, acceptLoop, .{}) catch |err| {
@@ -787,28 +810,6 @@ fn peekClient(fd: posix.socket_t, revents: i16) Peek {
     return .bytes;
 }
 
-/// Whether a waiting request's client has left, so the request ends without
-/// a reply. A poll or peek that fails ends it too. Logs which happened.
-fn waitingClientGone(fd: posix.socket_t) bool {
-    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    const ready = posix.poll(&fds, 0) catch |err| {
-        debug_trace.logf("mcp-call", "waiting request dropped: its client could not be polled err={s}", .{@errorName(err)});
-        return true;
-    };
-    if (ready == 0) return false;
-    switch (peekClient(fd, fds[0].revents)) {
-        .quiet, .bytes => return false,
-        .gone => {
-            debug_trace.logf("mcp-call", "waiting request dropped: its client disconnected before a shell call followed", .{});
-            return true;
-        },
-        .failed => |err| {
-            debug_trace.logf("mcp-call", "waiting request dropped: its client could not be peeked err={s}", .{@tagName(err)});
-            return true;
-        },
-    }
-}
-
 /// Watches a served connection and reports its client leaving.
 const Watch = struct {
     fd: posix.socket_t,
@@ -963,7 +964,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         closeWake(watch.wake);
     };
 
-    const request_id = arena.print("fx-mcp-call-{d}", .{@backingInt(work.id)}) catch "fx-mcp-call";
+    const request_id = fmt_rt.allocPrint(arena, "fx-mcp-call-{d}", .{@backingInt(work.id)}) catch "fx-mcp-call";
     var kept: ?KeptOutcome = null;
     defer if (kept) |outcome| outcome.deinit();
     const wait_ms = roomWaitMs();
@@ -1090,7 +1091,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
 /// What a request that waited its full time in the queue is told.
 fn queueFullText(arena: Allocator, wait_ms: u32) []const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
-    text.writer.print("fx already runs {d} fx mcp call requests at once in this process, and this one waited ", .{mcp_call.default_capacity}) catch return queue_full_fallback;
+    fmt_rt.print(&text.writer, "fx already runs {d} fx mcp call requests at once in this process, and this one waited ", .{mcp_call.default_capacity}) catch return queue_full_fallback;
     capability_mod.formatWait(wait_ms, &text.writer) catch return queue_full_fallback;
     text.writer.writeAll(" for one to finish. Nothing ran; run it again when they finish.") catch return queue_full_fallback;
     return text.written();
@@ -1150,7 +1151,7 @@ const Check = struct {
             .authorization = .{ .deny = if (err == error.AgentEnded)
                 agent_ended_text
             else
-                arena.print("fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
+                fmt_rt.allocPrint(arena, "fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
         };
         return .{ .capability = capability, .authorization = switch (operation) {
             .call => |value| blk: {
@@ -1199,7 +1200,7 @@ fn runKeepingOutcome(
     defer work_state.deinit();
     const work = work_state.allocator();
     const outcome = runOperation(work, capability, request_id, operation, allowed, cancel) catch |err|
-        capability_mod.CallOutcome{ .status = .failed, .bytes = work.print("The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
+        capability_mod.CallOutcome{ .status = .failed, .bytes = fmt_rt.allocPrint(work, "The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
     const bytes = bridge.request_allocator.dupe(u8, outcome.bytes) catch {
         debug_trace.logf("mcp-call", "request={s} dropped=result bytes={d} reason=no memory to keep it for the reply", .{ request_id, outcome.bytes.len });
         return .{ .status = .failed, .bytes = "fx could not keep the result: out of memory.", .owned = false };
@@ -1273,7 +1274,7 @@ const FakeTool = struct {
     fn lookup(raw: *anyopaque, arena: Allocator, question: capability_mod.Lookup, cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
         _ = .{ raw, cancel };
         return switch (question) {
-            .list, .search, .help => |text| .{ .status = .ok, .bytes = try arena.print("{s} {s}\n", .{ @tagName(question), text }) },
+            .list, .search, .help => |text| .{ .status = .ok, .bytes = try fmt_rt.allocPrint(arena, "{s} {s}\n", .{ @tagName(question), text }) },
         };
     }
 
@@ -1328,7 +1329,7 @@ const FakeTool = struct {
             @memset(result, 'r');
             return .{ .status = .ok, .bytes = result };
         }
-        return .{ .status = .ok, .bytes = try arena.print("{s} {s}\n", .{ tool, arguments_json }) };
+        return .{ .status = .ok, .bytes = try fmt_rt.allocPrint(arena, "{s} {s}\n", .{ tool, arguments_json }) };
     }
 };
 
@@ -1960,6 +1961,110 @@ test "an agent that ends before its commands lets their requests go, refuses lat
     // Another agent's command still runs its calls.
     const kept = try client.call(arena, io, socket_path, wire.parseToken(keeper.environment()[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.ok, kept.header.status);
+}
+
+/// Calls `agentEnded` on its own thread, and says when it returned.
+const AgentEnder = struct {
+    agent_id: u32,
+    returned: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *AgentEnder) void {
+        agentEnded(self.agent_id);
+        const io = io_mod.getIo();
+        bridge.mutex.lockUncancelable(io);
+        defer bridge.mutex.unlock(io);
+        self.returned.store(true, .release);
+        bridge.changed.broadcast(io);
+    }
+
+    fn returnedOrWaits(self: *AgentEnder) bool {
+        return self.returned.load(.acquire) or bridge.agent_end_waits > 0;
+    }
+
+    /// Waits until it returned, for at most 5 s, and says whether it did.
+    fn awaitReturn(self: *AgentEnder) bool {
+        waitOnBridge(self, struct {
+            fn done(ender: *AgentEnder) bool {
+                return ender.returned.load(.acquire);
+            }
+        }.done) catch |err| {
+            // A wait that times out leaves `returned` unset, which the caller
+            // asserts; it then leaves the stuck thread unjoined.
+            std.debug.assert(err == error.TestTimedOut or err == error.Canceled);
+        };
+        return self.returned.load(.acquire);
+    }
+};
+
+test "an agent that ends while a request of its ended command is in its check returns only after that request ends" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{ .agent_id = 9 };
+    tool.gate.store(true, .release);
+    const registration = try register(tool.agentCapability(), null, "");
+    var calls: [1]PendingCall = undefined;
+    var threads: [1]std.Thread = undefined;
+    try startCalls(&calls, &threads, registration);
+    defer finishCalls(&calls, &threads);
+    try waitFor(&tool.authorizing);
+    // The command ends while its shell call still follows it: its registration
+    // stays, no longer running, with the request inside its check.
+    commandEnded(commandId(registration));
+    var ender: AgentEnder = .{ .agent_id = tool.agent_id };
+    const thread = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
+    const seen = waitOnBridge(&ender, AgentEnder.returnedOrWaits);
+    const returned_early = ender.returned.load(.acquire);
+    tool.gate.store(false, .release);
+    const returned = ender.awaitReturn();
+    if (returned) thread.join();
+    unfollow(registration);
+    try seen;
+    // It must not return while the request still uses the agent, whose state
+    // its caller frees next.
+    try std.testing.expect(!returned_early);
+    try std.testing.expect(returned);
+    try std.testing.expectEqual(@as(u32, 1), tool.checks.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "an agent that ends while a shell call follows its command waits for the command's request without holding the registration the follower frees" {
+    if (!supported) return error.SkipZigTest;
+    // Which of the two waiters wakes first is the scheduler's choice, so the
+    // race runs many times.
+    for (0..20) |_| {
+        var tool: FakeTool = .{ .agent_id = 10 };
+        tool.gate.store(true, .release);
+        const registration = try register(tool.agentCapability(), null, "");
+        var calls: [1]PendingCall = undefined;
+        var threads: [1]std.Thread = undefined;
+        try startCalls(&calls, &threads, registration);
+        defer finishCalls(&calls, &threads);
+        try waitFor(&tool.authorizing);
+        var ender: AgentEnder = .{ .agent_id = tool.agent_id };
+        const ending = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
+        // Under the mutex, a registration no longer running means `agentEnded`
+        // waits: it holds the mutex from that change until its wait.
+        try waitOnBridge(registration, struct {
+            fn done(value: *Registration) bool {
+                return !value.command_running;
+            }
+        }.done);
+        var unfollower: Unfollower = .{ .registration = registration };
+        const leaving = try std.Thread.spawn(.{}, Unfollower.run, .{&unfollower});
+        // The same holds for the follower: once it no longer follows, its
+        // `finishLocked` waits for the request, and frees the registration then.
+        try waitOnBridge(registration, struct {
+            fn done(value: *Registration) bool {
+                return !value.followed;
+            }
+        }.done);
+        tool.gate.store(false, .release);
+        const returned = ender.awaitReturn();
+        leaving.join();
+        if (!returned) return error.TestUnexpectedResult;
+        ending.join();
+        try std.testing.expect(unfollower.returned.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), tool.checks.load(.acquire));
+    }
 }
 
 test "each check of a command's request is given the user's requests that its shell call saw" {

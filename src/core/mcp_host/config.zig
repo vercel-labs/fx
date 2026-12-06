@@ -3,6 +3,8 @@
 //! `mcp.engine.Config`, or is held back with the reason, which fx shows.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
@@ -144,8 +146,8 @@ pub fn resolve(
 ) Allocator.Error!Resolved {
     const servers = try arena.alloc(Server, configs.len);
     const shared = try arena.alloc(bool, configs.len);
-    var engine: std.ArrayList(mcp.engine.Config) = .empty;
-    var engine_server: std.ArrayList(usize) = .empty;
+    var engine: collections.List(mcp.engine.Config) = .empty;
+    var engine_server: collections.List(usize) = .empty;
     for (configs, servers, shared, 0..) |*c, *s, *is_shared, i| {
         s.* = .{
             .name = try arena.dupe(u8, c.name),
@@ -202,7 +204,7 @@ pub fn resolve(
             // Slack's tokens are for its origin with a trailing slash; the engine
             // takes it only if it is the server's own.
             if (auth.resource == null) if (s.url) |url| {
-                auth.resource = try arena.print("{s}/", .{origin(url)});
+                auth.resource = try fmt_rt.allocPrint(arena, "{s}/", .{origin(url)});
             };
         }
         // Where fx keeps logins, it decides each refresh.
@@ -301,7 +303,7 @@ fn transportFor(
             return .{ .stdio = .{ .argv = argv, .environ_map = map, .cwd = cwd } };
         },
         .http => {
-            var headers: std.ArrayList(std.http.Header) = .empty;
+            var headers: collections.List(std.http.Header) = .empty;
             for (c.headers) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
             for (c.header_env) |h| {
                 const value = inherited.get(h.env) orelse return hold(arena, s, .missing_env, h.env);
@@ -310,7 +312,7 @@ fn transportFor(
             }
             if (c.bearer_token_env) |variable| {
                 const token = inherited.get(variable) orelse return hold(arena, s, .missing_env, variable);
-                try headers.append(arena, .{ .name = "Authorization", .value = try arena.print("Bearer {s}", .{token}) });
+                try headers.append(arena, .{ .name = "Authorization", .value = try fmt_rt.allocPrint(arena, "Bearer {s}", .{token}) });
                 if (!mcp.http_headers.sendable(headers.items[headers.items.len - 1 ..])) return hold(arena, s, .invalid_env, variable);
             }
             return .{ .http = .{ .url = s.url orelse return null, .headers = headers.items } };

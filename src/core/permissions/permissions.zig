@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -160,7 +161,7 @@ pub fn permissionTargetForCall(
         const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
         const source = try tool_args.requiredStringArg(args, "source");
         if (tool_args.optionalStringArg(args, "skill")) |skill| {
-            return arena.print("{s}#{s}", .{ source, skill });
+            return fmt_rt.allocPrint(arena, "{s}#{s}", .{ source, skill });
         }
         return arena.dupe(u8, source);
     }
@@ -180,7 +181,7 @@ pub fn permissionTargetForCall(
         .command_cwd => blk: {
             const command = try tool_args.requiredStringArg(args, "command");
             const cwd = try resolveCommandCwdFromArgs(arena, workspace_root, args);
-            break :blk arena.print("{s}::{s}", .{ cwd, command });
+            break :blk fmt_rt.allocPrint(arena, "{s}::{s}", .{ cwd, command });
         },
         .url => arena.dupe(u8, try tool_args.requiredStringArg(args, "url")),
         .path_optional_existing => blk: {
@@ -274,7 +275,7 @@ pub fn permissionTargetsForCall(
                 );
                 for (targets[0..index]) |previous| {
                     if (std.mem.eql(u8, previous.path, resolved)) {
-                        return error.InvalidToolArguments;
+                        return error.DuplicateVisionPath;
                     }
                 }
                 targets[index] = .{ .role = "image", .path = resolved };
@@ -313,7 +314,7 @@ pub fn permissionTargetForCallInScope(
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const command = try tool_args.requiredStringArg(args, "command");
     const cwd = try resolveCommandCwdFromArgsInScope(arena, scope, args);
-    return arena.print("{s}::{s}", .{ cwd, command });
+    return fmt_rt.allocPrint(arena, "{s}::{s}", .{ cwd, command });
 }
 
 /// Resolves the canonical requested path without requiring it to exist.
@@ -1881,7 +1882,12 @@ fn isGlobalTargetPattern(pattern: []const u8) bool {
     return true;
 }
 
-pub fn webFetchDomainTargetForUrl(alloc: std.mem.Allocator, url: []const u8) ![]u8 {
+/// The bytes `fetch_args.validate` trims from a `web_fetch` URL before it
+/// fetches, so a rule judges the URL that is fetched.
+const web_fetch_url_whitespace = " \t\r\n";
+
+pub fn webFetchDomainTargetForUrl(alloc: std.mem.Allocator, raw_url: []const u8) ![]u8 {
+    const url = std.mem.trim(u8, raw_url, web_fetch_url_whitespace);
     const scheme_end = std.mem.find(u8, url, "://") orelse return error.InvalidToolArguments;
     const scheme = url[0..scheme_end];
     // Matches `url_policy.normalize`, which fetches only these two schemes, in any case.
@@ -2288,7 +2294,7 @@ test "permissionTargetsForCall keeps the parsed Vision request out of the turn a
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
-test "permissionTargetsForCall rejects duplicate canonical Vision paths" {
+test "permissionTargetsForCall rejects duplicate canonical Vision paths with DuplicateVisionPath" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2306,7 +2312,7 @@ test "permissionTargetsForCall rejects duplicate canonical Vision paths" {
     defer alloc.free(arguments);
 
     try std.testing.expectError(
-        error.InvalidToolArguments,
+        error.DuplicateVisionPath,
         permissionTargetsForCall(alloc, workspace, .{
             .id = "vision_duplicate_paths",
             .name = "vision",
@@ -2681,6 +2687,33 @@ test "webFetchDomainTargetForUrl refuses a text before :// that is not http or h
     const upper = try webFetchDomainTargetForUrl(alloc, "HTTP://Host/x");
     defer alloc.free(upper);
     try std.testing.expectEqualStrings("domain:host", upper);
+}
+
+test "a web_fetch URL padded with the whitespace web_fetch trims names the same domain, so its deny and allow rules match" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain = try webFetchDomainTargetForUrl(arena, "https://example.com");
+    for ([_][]const u8{ " https://example.com ", "\t\r\nhttps://example.com\n", " \t https://example.com/x \r\n" }) |padded| {
+        try std.testing.expectEqualStrings(plain, try webFetchDomainTargetForUrl(arena, padded));
+    }
+
+    const target = try permissionTargetForCall(arena, "/tmp/workspace", .{
+        .id = "fetch-padded",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\" https://example.com/x \"}",
+    }, .none);
+    try std.testing.expectEqualStrings("domain:example.com", target);
+    for ([_]struct { action: types.PermissionAction, decision: RuleDecision }{
+        .{ .action = .deny, .decision = .deny },
+        .{ .action = .allow, .decision = .allow },
+    }) |case| {
+        var rules_buf = [_]types.PermissionRule{
+            .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = case.action },
+        };
+        try std.testing.expectEqual(case.decision, try ruleDecisionFor(arena, .{ .rules = &rules_buf }, "/tmp/workspace", "web_fetch", target, .none));
+    }
 }
 
 test "web_fetch permission target supports bracketed ipv6 literal urls" {

@@ -39,6 +39,7 @@ const js_host_clipboard = @import("core/hosts/js_host_clipboard.zig");
 const credentials = @import("core/auth/credentials.zig");
 const secret = @import("core/auth/secret.zig");
 const model_cache_runtime = @import("core/app/model_cache_runtime.zig");
+const launch_effort_runtime = @import("core/app/launch_effort_runtime.zig");
 const personal_shortcut_runtime = @import("core/app/personal_shortcut_runtime.zig");
 const usage = @import("usage/usage.zig");
 const usage_host = @import("core/app/usage_host.zig");
@@ -2899,6 +2900,15 @@ const App = struct {
         return self.model_cache.isFailed();
     }
 
+    pub fn isModelCacheReady(self: *App) bool {
+        return self.model_cache.isReady();
+    }
+
+    /// Checks the launch `--effort` before `agent`'s first prompt goes out.
+    pub fn checkLaunchEffort(self: *App, agent: *agents.Agent) !launch_effort_runtime.Outcome {
+        return launch_effort_runtime.Runtime(App).beforePrompt(self, agent, provider_runtime.modelOf(self, agent));
+    }
+
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
         return self.model_cache.downFailure();
     }
@@ -3526,6 +3536,10 @@ const App = struct {
             self.auth.apiKeyEntryActive() or
             !self.shell.has_committed_frame or
             !self.shell.footer_viewport.has_frame or
+            // After a frame a busy terminal cut, its cursor is not where the
+            // footer says until the recovery commits, so a probe would see a
+            // clear that never happened.
+            !self.shell.terminalHoldsCommittedFrame() or
             self.shell.footer_viewport.cursor.row == 0 or
             self.shell.layout.cols < cursor_probe.confirmation_tag_column or
             !shell_runtime.resizeLifecycleIdle(&self.shell) or
@@ -3659,11 +3673,14 @@ const App = struct {
             .pending => {},
             .position => |position| {
                 const expected_row = self.terminal_input_runtime.native_clear_probe.expectedRow();
-                const reset_visual_epoch = position.row != expected_row;
+                // A frame cut while the probe waited leaves the cursor away
+                // from the footer: the report says nothing about a clear.
+                const holds_frame = self.shell.terminalHoldsCommittedFrame();
+                const reset_visual_epoch = position.row != expected_row and holds_frame;
                 debug_trace.logf(
                     "native_clear",
                     "native_clear_probe {s} expected_row={d} observed_row={d}",
-                    .{ if (reset_visual_epoch) "mismatch" else "match", expected_row, position.row },
+                    .{ if (reset_visual_epoch) "mismatch" else if (position.row != expected_row) "ignored_after_cut" else "match", expected_row, position.row },
                 );
                 try self.finishNativeClearProbe(reset_visual_epoch);
             },
@@ -4990,11 +5007,13 @@ test "fx hook test uses early threaded io, and the other hook verbs do not" {
 
 test "every alias of an early threaded io command uses early threaded io" {
     const alloc = std.testing.allocator;
-    for (builtin_commands.top_level_specs) |spec| {
-        const token = try alloc.dupeSentinel(u8, spec.token, 0);
+    const registry = builtin_commands.top_level_registry;
+    for (registry.specs) |spec| {
+        const token = try alloc.dupeSentinel(u8, spec.token.slice(registry.blob), 0);
         defer alloc.free(token);
         if (!needsEarlyThreadedIo(&.{token})) continue;
-        for (spec.aliases) |alias| {
+        var aliases: command_specs.PackedWordIter = .{ .bytes = spec.aliases.slice(registry.blob) };
+        while (aliases.next()) |alias| {
             const alias_arg = try alloc.dupeSentinel(u8, alias, 0);
             defer alloc.free(alias_arg);
             try std.testing.expect(needsEarlyThreadedIo(&.{alias_arg}));
@@ -12138,10 +12157,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
-        std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
-        return err;
-    };
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = blk: {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12223,13 +12239,6 @@ const AnsweringReviewer = struct {
         return result.body;
     }
 
-    fn waitUntilHostQuiet(parent_host: *subagent_tool_host.Runtime) !void {
-        parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
-            std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
-            return err;
-        };
-    }
-
     fn id(arena: Allocator, parent_host: *subagent_tool_host.Runtime) ![]const u8 {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12250,7 +12259,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
 
     var app = App{ .alloc = alloc };
@@ -12283,7 +12292,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
 
     parent_host.endUserWork(child_id, work_id, .completed, "");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
 }
 
@@ -12309,7 +12318,7 @@ test "a message to a persistent subagent not opened in this process is refused w
     });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 
@@ -12319,12 +12328,12 @@ test "a message to a persistent subagent not opened in this process is refused w
     const refused = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
 
     App.AgentsAppRuntime.cancelYields(&app);
     const admitted = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-3");
     try std.testing.expect(std.mem.find(u8, admitted, "child_restarting") == null);
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
 }
 
 test "the hand-off wait waits for a report that can still join the turn, up to its bound" {

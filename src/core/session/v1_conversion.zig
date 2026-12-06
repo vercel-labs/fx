@@ -10,6 +10,7 @@
 //! this file never sees the session manager.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -193,7 +194,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
     complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    var roots: std.ArrayList(Root) = .empty;
+    var roots: collections.List(Root) = .empty;
     errdefer {
         for (roots.items) |root| root.deinit(alloc);
         roots.deinit(alloc);
@@ -214,7 +215,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
-                debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 var problem: Problem = .{};
                 kindProblem(&store, alloc, id, err, &problem) catch {};
                 roots.appendAssumeCapacity(.{ .id = id, .unreadable = try alloc.dupe(u8, problem.text()) });
@@ -258,7 +259,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
     complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    var strays: std.ArrayList(Stray) = .empty;
+    var strays: collections.List(Stray) = .empty;
     errdefer {
         for (strays.items) |stray| stray.deinit(alloc);
         strays.deinit(alloc);
@@ -330,7 +331,7 @@ pub fn rememberedId(alloc: Allocator, home: []const u8, workspace: []const u8) !
     return store.readRememberedSessionId(alloc) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
-            debug_trace.logf("convert", "action=RememberedUnreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("convert", "action=RememberedUnreadable err={t}", .{err});
             return error.RememberedSessionUnavailable;
         },
     };
@@ -364,7 +365,7 @@ fn appendUnreadableRoots(
         const kind = kindOf(store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 break :blk .root;
             },
         };
@@ -372,7 +373,7 @@ fn appendUnreadableRoots(
         const changed_ms: i64 = if (sessions.dir.statFile(io_mod.getIo(), id, .{ .follow_symlinks = false })) |stat|
             std.math.cast(i64, @divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms)) orelse 0
         else |err| blk: {
-            debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={t}", .{ id, err });
             break :blk 0;
         };
         const owned_id = try alloc.dupe(u8, id);
@@ -536,14 +537,14 @@ pub fn releaseLocked(alloc: Allocator, locked: *Locked) void {
 pub const Family = struct {
     alloc: Allocator,
     /// `members[0]` is the root.
-    members: std.ArrayList(Locked) = .empty,
+    members: collections.List(Locked) = .empty,
     /// The root's `subagent/children.json`, read under its lock; empty in
     /// schema 3, whose relationship index names children but keeps no
     /// registry.
     registry: child_state.Registry,
     /// The children the root names whose folder is gone: recorded lost
     /// (D33), and their staging swept with the family's.
-    absent: std.ArrayList([]u8) = .empty,
+    absent: collections.List([]u8) = .empty,
 
     pub fn release(family: *Family) void {
         for (family.members.items) |*member| releaseLocked(family.alloc, member);
@@ -576,7 +577,7 @@ pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []cons
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var child_ids: std.ArrayList([]const u8) = .empty;
+    var child_ids: collections.List([]const u8) = .empty;
     if (try readRegistry(alloc, a, &family.members.items[0].dir, root_id, problem)) |registry| {
         family.registry.deinit(alloc);
         family.registry = registry;
@@ -607,7 +608,7 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
 /// The children schema 3's relationship index names, read only when the
 /// root has no `children.json`, with v1's own codec. That format keeps no
 /// registry beside it, so v1 itself has no child lines for them. In `a`.
-fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *std.ArrayList([]const u8), problem: *Problem) !void {
+fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *collections.List([]const u8), problem: *Problem) !void {
     var subagent = (try io_mod.openRealDirIfPresent(root, subagent_dir)) orelse return;
     defer subagent.close();
     const index_file = session_child_store.subagent_relationship_index_file;
@@ -949,17 +950,17 @@ const FrameReader = struct {
     id: []const u8,
     problem: *Problem,
     builder: session_log.ConversationTurnBuilder,
-    steps: std.ArrayList(Step) = .empty,
+    steps: collections.List(Step) = .empty,
     /// The seq of each written turn's last frame, for compaction coverage.
-    turn_last_seq: std.ArrayList(u64) = .empty,
+    turn_last_seq: collections.List(u64) = .empty,
     /// Where each written turn's step sits in `steps`.
-    turn_steps: std.ArrayList(usize) = .empty,
+    turn_steps: collections.List(usize) = .empty,
     /// The open turn's events and their seqs, and the compactions inside
     /// it, which go before it (`Compacted.keep_from`).
-    open: std.ArrayList(Event) = .empty,
-    open_seqs: std.ArrayList(u64) = .empty,
+    open: collections.List(Event) = .empty,
+    open_seqs: collections.List(u64) = .empty,
     open_user_seq: ?u64 = null,
-    deferred: std.ArrayList(Step) = .empty,
+    deferred: collections.List(Step) = .empty,
     compactions: usize = 0,
     last_seq: u64 = 0,
     last_ts: u64 = 0,
@@ -1221,8 +1222,8 @@ fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSession
     if (!try state.archive_legacy_recovery(a) and state.recovery_checkpoint != null)
         debug_trace.logf("convert", "action=RecoveryDropped session={s} reason=older_format", .{locked.id});
     _ = try session_log.discardEmptyLegacyFileEvidence(a, state.history);
-    var stored: std.ArrayList(Stored) = .empty;
-    var steps: std.ArrayList(Step) = .empty;
+    var stored: collections.List(Stored) = .empty;
+    var steps: collections.List(Step) = .empty;
     const ts_floor: u64 = member.created_ms;
     var last_ts: u64 = ts_floor;
     for (state.history, 1..) |*turn, number| {
@@ -1276,7 +1277,7 @@ fn requireKeepable(a: Allocator, turn: types.HistoryTurn, file: []const u8, numb
 /// inline result goes to a side file under v1's handle and is marked
 /// truncated, so v1's next load shows its preview wrapped with that handle;
 /// each result gets its preview. In `a`.
-fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *std.ArrayList(Stored)) !void {
+fn storeInline(a: Allocator, execution: *types.ExecutionMemory, stored: *collections.List(Stored)) !void {
     for (execution.tool_steps) |*step| for (step.tool_results) |*result| {
         if (result.output_handle == null) {
             const handle = try result_store.makeHandle(a, result.tool_call_id, result.tool_name, result.output);
@@ -1305,7 +1306,8 @@ fn turnTime(turn: types.HistoryTurn) u64 {
 /// stays. One the oldest format saved as only its file's path is captured
 /// from that file, or left out (D82). In `a`.
 fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem) ![]types.ImageAttachment {
-    var kept: std.ArrayList(types.ImageAttachment) = try .initCapacity(a, images.len);
+    var kept: collections.List(types.ImageAttachment) = .empty;
+    try kept.ensureTotalCapacity(a, images.len);
     for (images) |source| {
         var image = source;
         if (image.inline_data == null and image.snapshot_path == null) {
@@ -1381,7 +1383,7 @@ const not_content = [_][]const u8{ lock_file, "owner.live", "recovery.asked", "c
 /// top-level files but `not_content`, its registry and its client files.
 pub fn fingerprintOf(a: Allocator, dir: *io_mod.VerifiedDir) ![64]u8 {
     const io = io_mod.getIo();
-    var names: std.ArrayList([]const u8) = .empty;
+    var names: collections.List([]const u8) = .empty;
     var it = dir.dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
@@ -1464,7 +1466,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
         return;
     }) orelse return;
     defer trash.close();
-    var names: std.ArrayList([]u8) = .empty;
+    var names: collections.List([]u8) = .empty;
     defer {
         for (names.items) |name| alloc.free(name);
         names.deinit(alloc);

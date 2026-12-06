@@ -7186,12 +7186,16 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   // The test writes go in the turn's last step, so the call asks after the
   // turn ended, while no shell call follows the command. `answer` is the key
   // pressed in the box. Whether the box came is returned, so the test asserts
-  // it after the exit code.
-  const idleCallAsks = async (label: string, answer: "1" | "3", finalText: string) => {
+  // it after the exit code. With `twice` the command then makes the same call
+  // again, and whether a box shows for it is returned too.
+  const idleCallAsks = async (label: string, answer: "1" | "2" | "3", finalText: string, twice = false) => {
     const root = bridgeRoot(label, {}, { expectedElicitation: "both" });
     const stderrPath = join(root.root, "stderr.log");
     const codePath = join(root.workspace, "call.code");
-    const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo $? > call.code`;
+    const secondCodePath = join(root.workspace, "call2.code");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    const again = twice ? `; ${call} > out2.txt 2> err2.txt; echo $? > call2.code` : "";
+    const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
       () => {
@@ -7224,7 +7228,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const callsBeforeAnswer = toolCalls(root).length;
     if (asked) await tui.sendKeys(answer);
     const code = await waitForFileValue(codePath, 20_000);
-    return { root, asked, code, callsBeforeAnswer, stderrPath };
+    if (!twice) return { root, asked, code, callsBeforeAnswer, stderrPath, secondCode: "", askedAgain: false };
+    // The second call runs at once, or waits on a box of its own.
+    const secondCode = await waitForFileValue(secondCodePath, 15_000);
+    const askedAgain = (await tui.capturePane()).includes(mcpPrompt);
+    return { root, asked, code, callsBeforeAnswer, stderrPath, secondCode, askedAgain };
   };
 
   test.skipIf(!tmuxAvailable())(
@@ -7286,6 +7294,21 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       expect(run.callsBeforeAnswer).toBe(0);
       expect(run.code).toBe("0");
       expect(toolCalls(run.root)).toHaveLength(1);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, Allow for this session on a command's call after the turn ended lets the command's next call of the tool run with no box",
+    async () => {
+      const run = await idleCallAsks("bridge-tui-always-idle", "2", "IDLE_ALWAYS_DONE", true);
+      expect(run.asked).toBe(true);
+      expect(run.callsBeforeAnswer).toBe(0);
+      expect(run.code).toBe("0");
+      expect(run.askedAgain).toBe(false);
+      expect(run.secondCode).toBe("0");
+      expect(toolCalls(run.root)).toHaveLength(2);
       expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     },
     90_000,
@@ -7362,34 +7385,60 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     async () => {
       const root = bridgeRoot("bridge-tui-interact-group", {}, { expectedElicitation: "both" });
       const stderrPath = join(root.root, "stderr.log");
-      // The command makes its call once the interact sends it a line, so the
-      // call starts while the interact follows the command.
-      const command = `read go_line; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "call_exit=$?"`;
+      // The command makes its call once the file go is there. The test writes
+      // it only once the interact follows the command, which fx's trace says,
+      // so the call starts while the interact follows.
+      const command = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}' > out.txt 2> err.txt; echo "call_exit=$?"`;
+      let runResultText = "";
+      let interactResultText = "";
+      let goWritten = false;
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
         (body: string) => {
-          const runResult = JSON.parse(toolResultText(body, "run_call"));
+          runResultText = toolResultText(body, "run_call");
+          const runResult = JSON.parse(runResultText);
+          void waitForFileText(root.traceLogPath, "a shell call follows command", 30_000).then((follows) => {
+            if (!follows) return;
+            writeFileSync(join(root.workspace, "go"), "");
+            goWritten = true;
+          });
           return fakeGatewayToolCall("interact_call", "shell", {
             action: "interact",
             session_id: runResult.session_id,
-            chars: "go\n",
             yield_time_ms: 30_000,
           });
         },
-        fakeGatewayFinalText("INTERACT_GROUP_DONE"),
+        (body: string) => {
+          interactResultText = toolResultText(body, "interact_call");
+          return fakeGatewayFinalText("INTERACT_GROUP_DONE");
+        },
       ], {
         models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
       });
       gateway = activeGateway;
-      const env = { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" };
+      const env = { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access", FX_TRACE_SCOPES: "mcp,mcp-call" };
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath, env });
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Run the command.");
       await tui.waitForPane((pane) => pane.includes("INTERACT_GROUP_DONE") && turnSettled(pane), 60_000);
       await tui.waitForComposer(10_000);
+      // The run left the command waiting, and the interact that followed it
+      // waited for its end, after its call.
+      expect(JSON.parse(runResultText).session_id).toBeTruthy();
+      expect(goWritten).toBe(true);
+      expect(interactResultText).toContain("call_exit=0");
+      expect(interactResultText).not.toContain("invalid_shell_request");
       const live = await tui.captureFullScrollback();
       expect(live.split(`Used ${TOOL_ROW}`)).toHaveLength(2);
+      // The call's row closes the command's group, under the row that counts
+      // the run and the interact that followed it.
+      const callInGroup = (screen: string) => {
+        const rows = screen.split("\n").map((line) => line.trimEnd());
+        const used = rows.indexOf(`└ Used ${TOOL_ROW}`);
+        return used > 0 && /^├ Ran .* · 2 calls$/.test(rows[used - 1] ?? "");
+      };
+      expect(callInGroup(live)).toBe(true);
       expect(toolCalls(root)).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       await tui.sendText("/quit");
@@ -7410,6 +7459,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       await tui.waitForText("INTERACT_GROUP_DONE", 15_000);
       const resumed = await tui.captureFullScrollback();
       expect(resumed.split(`Used ${TOOL_ROW}`)).toHaveLength(2);
+      expect(callInGroup(resumed)).toBe(true);
       expect(activeGateway.requests).toHaveLength(3);
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);

@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("../../shared/types.zig");
 const durable_model = @import("../../shared/durable_model.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_decode = @import("../../shared/json_decode.zig");
 const session_codec = @import("../../session/session_codec.zig");
 
 const Allocator = std.mem.Allocator;
@@ -310,7 +311,7 @@ fn decodeJson(alloc: Allocator, json: []const u8, images: session_codec.ImageSou
     if (images.blobs) |blobs| {
         if (!blobs.consumedAll()) return error.InvalidCheckpoint;
     }
-    const usage = std.json.parseFromValueLeaky(types.Usage, alloc, usage_value, .{}) catch
+    const usage = json_decode.parseFromValueLeaky(types.Usage, alloc, usage_value, .{}) catch
         return error.InvalidCheckpoint;
     const meta = try decodeMeta(alloc, parsed.value.object.get("meta"));
     return .{ .history = history, .usage = usage, .meta = meta };

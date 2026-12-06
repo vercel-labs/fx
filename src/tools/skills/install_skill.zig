@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
@@ -72,7 +73,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const input = erased.as(Input);
     const output = executeFromSource(ctx.allocator, ctx.skills_dir, input.source, input.skill) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try ctx.allocator.print("install_skill failed: {s}", .{@errorName(err)}) },
+        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "install_skill failed: {s}", .{@errorName(err)}) },
     };
     return .{ .success = output };
 }
@@ -97,7 +98,7 @@ pub fn executeRunCommand(
 }
 
 pub fn execute(arena: Allocator, skills_dir: []const u8, args_json: []const u8) ![]u8 {
-    if (skills_dir.len == 0) return arena.print("Skill installation is unavailable in this runtime.", .{});
+    if (skills_dir.len == 0) return fmt_rt.allocPrint(arena, "Skill installation is unavailable in this runtime.", .{});
 
     const args = try tool_args.parseToolArgsObject(arena, args_json);
     const source = try tool_args.requiredStringArg(args, "source");
@@ -106,7 +107,7 @@ pub fn execute(arena: Allocator, skills_dir: []const u8, args_json: []const u8) 
 }
 
 pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
-    if (skills_dir.len == 0) return alloc.print("Skill installation is unavailable in this runtime.", .{});
+    if (skills_dir.len == 0) return fmt_rt.allocPrint(alloc, "Skill installation is unavailable in this runtime.", .{});
 
     var result = try builtin_skills.installFromSource(alloc, skills_dir, source, filter);
     defer result.deinit(alloc);
@@ -116,7 +117,7 @@ pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []con
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    try out.writer.print("Installed {d} skill(s) into fx.\n", .{result.installed.items.len});
+    try fmt_rt.print(&out.writer, "Installed {d} skill(s) into fx.\n", .{result.installed.items.len});
     for (result.installed.items) |name| {
         try out.writer.writeAll("- ");
         try model_context_encoding.writeScalar(&out.writer, name);

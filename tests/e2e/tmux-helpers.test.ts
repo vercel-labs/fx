@@ -60,7 +60,11 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DOCTOR_BEARER_UNSET",
+  "FX_TEST_HDR_MOD_UNSET",
+  "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -2049,12 +2053,280 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
   }
 });
 
+// The code on each line of a TypeScript source, with its comments taken out
+// and the text inside its strings blanked: block comments, also across
+// lines, and line comments go; the text of a string, a template literal, or a
+// regex literal becomes spaces, so a word or a comment marker in one is never
+// read as code. A template literal, and the code in its `${...}`, may span
+// lines and nest, and that code stays code. A `/` starts a regex literal
+// where a value can start: at the start of the code, after an operator or an
+// opening bracket, or after a keyword such as `return` or `else`. After
+// `x++`, `x--`, or a non-null `x!` a value ends, so a `/` there divides, and
+// a keyword after a `.` is a property name. A regex right after a control
+// statement's `)`, as in `if (x) /re/`, is read as a division: telling that
+// `)` from a call's needs a parser, and no file this scan reads has one.
+function codeLines(text: string): string[] {
+  let inBlock = false;
+  // The last code before here, across lines, to tell a regex from a division.
+  let last = "";
+  // Open template literals, and the brace depth of the code in each `${...}`.
+  const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
+  const regexMayStart = () => {
+    const before = last.trimEnd();
+    if (before === "") return true;
+    if (/(\+\+|--)$/.test(before) || /[\w$)\]]!$/.test(before)) return false;
+    return /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /(?<![.\w$])(return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(before);
+  };
+  return text.split("\n").map((line) => {
+    let code = "";
+    let quote: "'" | "\"" | null = null;
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i]!;
+      const next = line[i + 1];
+      const frame = frames.at(-1);
+      if (inBlock) {
+        if (c === "*" && next === "/") {
+          inBlock = false;
+          i += 1;
+          // The comment parts the code around it, as a space would.
+          code += " ";
+        }
+        continue;
+      }
+      if (quote !== null) {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === quote) {
+          code += c;
+          quote = null;
+        } else {
+          code += " ";
+        }
+        continue;
+      }
+      if (frame?.kind === "template") {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === "`") {
+          code += c;
+          frames.pop();
+        } else if (c === "$" && next === "{") {
+          code += "${";
+          i += 1;
+          frames.push({ kind: "expr", depth: 0 });
+        } else {
+          code += " ";
+        }
+        last = code;
+        continue;
+      }
+      if (c === "/" && next === "*") {
+        inBlock = true;
+        i += 1;
+        continue;
+      }
+      if (c === "/" && next === "/") break;
+      if (c === "/" && regexMayStart()) {
+        // A regex literal, to its closing slash outside a [...] class.
+        let inClass = false;
+        let end = i + 1;
+        for (; end < line.length; end += 1) {
+          const r = line[end]!;
+          if (r === "\\") end += 1;
+          else if (r === "[") inClass = true;
+          else if (r === "]") inClass = false;
+          else if (r === "/" && !inClass) break;
+        }
+        code += "/" + " ".repeat(Math.max(0, Math.min(end, line.length) - i - 1)) + (end < line.length ? "/" : "");
+        i = end;
+        last = code;
+        continue;
+      }
+      code += c;
+      if (c === "'" || c === "\"") quote = c;
+      else if (c === "`") frames.push({ kind: "template" });
+      else if (frame?.kind === "expr" && c === "{") frame.depth += 1;
+      else if (frame?.kind === "expr" && c === "}") {
+        if (frame.depth === 0) frames.pop();
+        else frame.depth -= 1;
+      }
+      if (c.trim() !== "") last = code;
+    }
+    if (code.trim() !== "") last = code;
+    return code;
+  });
+}
+
+// What is wrong with how one source file's test servers end the replies they
+// hold through `untilStopped`, and how many such servers it has. Each
+// `endPending(set)` must come right after its own `.stop(true)`: on its line
+// after any earlier `endPending`, or, when it is the line's first, on the
+// nearest code line above. It belongs to the nearest server of that set above
+// it, or to the first one when it comes before them all, as an `afterAll` can,
+// and every server must own one. A call whose set this cannot read, and an
+// import of `untilStopped` under another name, are problems too.
+function heldReplyProblems(relative: string, text: string): { problems: string[]; servers: number } {
+  const lines = codeLines(text);
+  const problems: string[] = [];
+  const sites: Array<{ name: string; line: number }> = [];
+  const ends: Array<{ name: string; line: number }> = [];
+  let calls = 0;
+  lines.forEach((line, index) => {
+    if (/\buntilStopped\s+as\b/.test(line)) problems.push(`${relative}:${index + 1}: imports untilStopped under another name`);
+    calls += [...line.matchAll(/\buntilStopped\s*\(/g)].length;
+    for (const match of line.matchAll(/\buntilStopped\s*\(\s*([\w.]+)\s*,/g)) sites.push({ name: match[1]!, line: index });
+    let after = 0;
+    for (const match of line.matchAll(/\bendPending\s*\(\s*([\w.]+)\s*\)/g)) {
+      let stopped = line.slice(after, match.index).includes(".stop(true)");
+      if (!stopped && after === 0) {
+        let above = index - 1;
+        while (above >= 0 && lines[above]!.trim() === "") above -= 1;
+        // Only the code after the line's last endPending: a stop before it
+        // is that endPending's own.
+        const aboveLine = lines[above] ?? "";
+        const aboveEnds = [...aboveLine.matchAll(/\bendPending\s*\(\s*[\w.]+\s*\)/g)];
+        const lastEnd = aboveEnds.at(-1);
+        const free = lastEnd === undefined ? aboveLine : aboveLine.slice(lastEnd.index! + lastEnd[0].length);
+        stopped = free.includes(".stop(true)");
+      }
+      after = match.index! + match[0].length;
+      if (stopped) ends.push({ name: match[1]!, line: index });
+      else problems.push(`${relative}:${index + 1}: endPending(${match[1]}) does not follow its own .stop(true)`);
+    }
+  });
+  if (calls > sites.length) {
+    problems.push(`${relative}: ${calls - sites.length} untilStopped call(s) whose pending set this check cannot read`);
+  }
+  const owned = new Set<{ name: string; line: number }>();
+  for (const end of ends) {
+    const own = sites.filter((site) => site.name === end.name && site.line <= end.line).at(-1)
+      ?? sites.find((site) => site.name === end.name);
+    if (own) owned.add(own);
+  }
+  for (const site of sites) {
+    if (!owned.has(site)) problems.push(`${relative}:${site.line + 1}: the server that holds replies in ${site.name} never ends them after a stop`);
+  }
+  return { problems, servers: sites.length };
+}
+
+// One fake source file for heldReplyProblems, from its lines.
+const heldSource = (...lines: string[]) => lines.join("\n");
+const serverWith = (set: string) => `const server = Bun.serve({ fetch: (req) => untilStopped(${set}, handle(req), "stopped") });`;
+
+test("heldReplyProblems accepts a server whose stop ends its set, also with comments, a same-line stop, and an afterAll above it", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "// the held replies go nowhere now", "", "endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true); endPending(pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("state.pending"), "server.stop(true);", "endPending(state.pending);")).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource("afterAll(() => {", "  for (const s of servers) s.stop(true);", "  endPending(pending);", "});", serverWith("pending"))).problems).toEqual([]);
+  expect(heldReplyProblems("a.ts", heldSource("/* untilStopped(pending, a, b) was here", "   and is gone */", "// untilStopped(pending, a, b)")).servers).toBe(0);
+});
+
+test("heldReplyProblems pairs each server with its own end, so a missing end hides behind no extra one", () => {
+  const twoServers = (firstEnds: number, secondEnds: number) => heldSource(
+    serverWith("pending"),
+    ...Array.from({ length: firstEnds }, () => "server.stop(true); endPending(pending);"),
+    serverWith("pending"),
+    ...Array.from({ length: secondEnds }, () => "server.stop(true); endPending(pending);"),
+  );
+  expect(heldReplyProblems("a.ts", twoServers(1, 1))).toEqual({ problems: [], servers: 2 });
+  expect(heldReplyProblems("a.ts", twoServers(0, 2)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems finds a server that never ends its set, and an end with no stop of its own", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("state.pending"), "server.stop(true);")).problems).toEqual(["a.ts:1: the server that holds replies in state.pending never ends them after a stop"]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "endPending(pending);", "server.stop(true);")).problems).toEqual([
+    "a.ts:2: endPending(pending) does not follow its own .stop(true)",
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  // Two ends after one stop on one line: only the first has a stop of its own.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a); endPending(b);")).problems).toEqual([
+    "a.ts:3: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  // A stop that is only in a comment is no stop.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(); // not .stop(true)", "endPending(pending);")).problems).toEqual([
+    "a.ts:3: endPending(pending) does not follow its own .stop(true)",
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  // A server after an inline comment is still a server.
+  expect(heldReplyProblems("a.ts", heldSource(`/* held */ ${serverWith("pending")}`)).problems).toEqual(["a.ts:1: the server that holds replies in pending never ends them after a stop"]);
+});
+
+test("heldReplyProblems reads a comment marker inside a string or a template literal as code", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const marker = "/* open";', serverWith("pending"))).problems).toEqual([
+    "a.ts:2: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("const text = `a /* b", "c`;", serverWith("pending"))).problems).toEqual([
+    "a.ts:3: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('const url = "http://127.0.0.1"; ' + serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // The words in a string are not code: neither a stop nor an end.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), 'log("server.stop(true); endPending(pending);");')).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+});
+
+test("heldReplyProblems reads a regex literal as one token, also with quotes, backticks, or comment markers in it", () => {
+  for (const regex of ['/"/', "/'/", "/`/", "/[/*]/", "/^\\/dev\\//"]) {
+    expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), `const r = ${regex}; // endPending(pending)`, "server.stop(true);")).problems).toEqual([
+      "a.ts:1: the server that holds replies in pending never ends them after a stop",
+    ]);
+    expect(heldReplyProblems("a.ts", heldSource(`const r = ${regex};`, serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  }
+  // A slash after a value is a division, not a regex.
+  expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // A regex after `else` or `do`, and a division after a non-null
+  // assertion, an increment, or a property named like a keyword.
+  for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
+    expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+  expect(heldReplyProblems("a.ts", heldSource("const half = count! / 2; i++ / 2; const x = a.of / 2; // endPending(pending)", serverWith("pending"))).problems).toEqual([
+    "a.ts:2: the server that holds replies in pending never ends them after a stop",
+  ]);
+});
+
+test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a);", "endPending(b);")).problems).toEqual([
+    "a.ts:4: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "first.stop(true); endPending(a); second.stop(true);", "endPending(b);")).problems).toEqual([]);
+});
+
+test("heldReplyProblems keeps the code on both sides of a block comment apart", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const f = (r) => { return/* held */untilStopped(pending, handle(r), "stopped"); };'))).toEqual({
+    problems: ["a.ts:1: the server that holds replies in pending never ends them after a stop"],
+    servers: 1,
+  });
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped/* alias */as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "return/* done */endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+});
+
+test("heldReplyProblems fails a call whose set it cannot read and an import under another name", () => {
+  expect(heldReplyProblems("a.ts", heldSource("Bun.serve({ fetch: (req) => untilStopped(", "  pending, handle(req), \"stopped\") });", "server.stop(true);", "endPending(pending);")).problems).toEqual([
+    "a.ts: 1 untilStopped call(s) whose pending set this check cannot read",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource("Bun.serve({ fetch: (req) => untilStopped (pending, handle(req), \"stopped\") });")).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+});
+
 // Every test server that holds its replies through `untilStopped` must end them
 // with `endPending` once it stops, or a reply a failed test held stays parked
 // (RULES.md R3.9). Most such servers live inside one test, where no runtime
-// test reaches them, so this checks their wiring in the source: each pending
-// set a file passes to `untilStopped` is ended, as many times, on the line
-// right after a `.stop(true)`.
+// test reaches them, so this checks their wiring in the source with
+// heldReplyProblems. A call through a name that does not say untilStopped,
+// such as a local alias, is not checked.
 test("every test server that holds replies through untilStopped ends them after its stop", () => {
   const testsRoot = join(REPO_ROOT, "tests");
   const skip = new Set([
@@ -2069,20 +2341,10 @@ test("every test server that holds replies through untilStopped ends them after 
     const path = join(testsRoot, relative);
     if (skip.has(path)) continue;
     const text = readFileSync(path, "utf8");
-    if (!text.includes("untilStopped(")) continue;
-    const lines = text.split("\n");
-    const held = new Map<string, number>();
-    for (const match of text.matchAll(/untilStopped\(\s*(\w+)\s*,/g)) held.set(match[1]!, (held.get(match[1]!) ?? 0) + 1);
-    for (const [name, count] of held) {
-      servers += count;
-      let ended = 0;
-      lines.forEach((line, index) => {
-        if (!line.includes(`endPending(${name})`)) return;
-        if ((lines[index - 1] ?? "").includes(".stop(true)")) ended += 1;
-        else problems.push(`${relative}:${index + 1}: endPending(${name}) does not follow a .stop(true)`);
-      });
-      if (ended < count) problems.push(`${relative}: ${count} servers hold replies in ${name}, but only ${ended} end them after a stop`);
-    }
+    if (!/\buntilStopped\b/.test(text)) continue;
+    const found = heldReplyProblems(relative, text);
+    problems.push(...found.problems);
+    servers += found.servers;
   }
   expect(problems).toEqual([]);
   expect(servers).toBeGreaterThanOrEqual(18);

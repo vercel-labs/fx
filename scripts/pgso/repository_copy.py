@@ -29,6 +29,7 @@ import tarfile
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import emit_progress
 
@@ -46,7 +47,7 @@ def placed_parts(relative: str) -> tuple[str, ...]:
 
 def _head(repo_root: pathlib.Path) -> str:
     try:
-        result = subprocess.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), cwd=repo_root, capture_output=True, timeout=GIT_TIMEOUT_S, check=False)
+        result = child_process.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
@@ -58,9 +59,9 @@ def require_committed(repo_root: pathlib.Path) -> None:
     """Refuses a repository whose tracked files differ from HEAD, naming them.
     `--no-optional-locks` keeps git from writing its index."""
     try:
-        result = subprocess.run(
+        result = child_process.run(
             ("git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
-            cwd=repo_root, capture_output=True, timeout=GIT_TIMEOUT_S, check=False,
+            timeout_s=GIT_TIMEOUT_S, cwd=repo_root,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
@@ -87,12 +88,17 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
     the PgsoError that the cancellation guard raises on SIGINT or SIGTERM.
     When git fails, it writes no tree or a cut one, so its own error names the
     cause, before the error of the read."""
-    try:
-        archive = subprocess.Popen(("git", "archive", "--format=tar", commit), cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except OSError as error:
-        raise PgsoError(f"could not start git archive: {error}") from error
-    # Leaving the block closes both pipes and waits for the child.
-    with archive:
+    with contextlib.ExitStack() as owned:
+        try:
+            archive = owned.enter_context(
+                child_process.started(("git", "archive", "--format=tar", commit), cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            )
+        except OSError as error:
+            raise PgsoError(f"could not start git archive: {error}") from error
+        # This function reads both pipes, so it closes them, before the
+        # group is stopped.
+        owned.callback(archive.stderr.close)
+        owned.callback(archive.stdout.close)
         read_error: OSError | tarfile.TarError | None = None
         try:
             try:
@@ -103,14 +109,10 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             except (OSError, tarfile.TarError) as error:
                 read_error = error
                 # A git still writing has nobody to read it now.
-                if archive.poll() is None:
-                    archive.kill()
+                child_process.stop(archive)
             status = archive.wait(timeout=GIT_TIMEOUT_S)
         except subprocess.TimeoutExpired as error:
             raise PgsoError(f"could not write the snapshot of {commit}: {error}") from error
-        finally:
-            if archive.poll() is None:
-                archive.kill()
         reason = os.fsdecode(archive.stderr.read()).strip() if archive.stderr else ""
         if status != 0 and reason:
             raise PgsoError(f"git archive {commit} failed: {reason}") from read_error

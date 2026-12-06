@@ -1,7 +1,7 @@
 //! Facts about Zig files, read with Zig's own parser, for the repository's
 //! Python checks. scripts/zig_facts.py builds and runs it:
 //!
-//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code]
+//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls]
 //!
 //! LIST holds the paths of the files to read, relative to ROOT, each ended
 //! by a NUL byte. OUTPUT gets one JSON line for each path, in the same
@@ -16,7 +16,10 @@
 //!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
+//!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
+//!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
+//!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
 //!      "code": HEX}                        only with --code
 //!
 //! `eql` holds each call of std.mem.eql, through any name the file gives
@@ -30,6 +33,20 @@
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
+//!
+//! `decls` holds each top-level declaration, in source order: its first and
+//! last lines, whether it is a test and whether it is `pub` (1 or 0), and the
+//! name it declares, or null for a test or a `comptime` block. `uses` holds
+//! each name the parser reads as a reference to something in scope, and that
+//! a top-level declaration of this file declares, with its line, in no
+//! order. A field's or a declaration's own name, an enum value, and a name
+//! after a dot are not references.
+//!
+//! `calls` holds every call, in source order: the line of its first token,
+//! the name of the innermost function it is in ("" outside one), and its
+//! callee and each argument as their tokens joined, without the spaces and
+//! comments between them, each cut to its first 256 bytes. A call that
+//! zig fmt splits over several lines is one call.
 //!
 //! `starts` holds each call that starts a process (`startsProcess`): a std
 //! spawn, run, exec, or fork, named through any constants as `eql` reads
@@ -48,14 +65,24 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code]\n";
+const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls]\n";
+
+/// Which facts beyond the default ones a run reports.
+const Wanted = struct {
+    code: bool = false,
+    calls: bool = false,
+};
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const code_wanted = args.len == 5 and std.mem.eql(u8, args[4], "--code");
-    if (args.len != 4 and !code_wanted) {
+    var wanted: Wanted = .{};
+    var flags_known = args.len >= 4;
+    if (flags_known) for (args[4..]) |flag| {
+        if (std.mem.eql(u8, flag, "--code")) wanted.code = true else if (std.mem.eql(u8, flag, "--calls")) wanted.calls = true else flags_known = false;
+    };
+    if (!flags_known) {
         var stderr_buffer: [256]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
         try stderr.interface.writeAll(usage);
@@ -65,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
     const cwd = std.Io.Dir.cwd();
     var root = try cwd.openDir(io, args[1], .{});
     defer root.close(io);
-    const list = try cwd.readFileAlloc(io, args[2], arena, .limited(1 << 30));
+    const list = try cwd.readFileAlloc(io, args[2], arena, .limited(max_file_bytes));
     var file = try cwd.createFile(io, args[3], .{});
     defer file.close(io);
     var buffer: [1 << 16]u8 = undefined;
@@ -87,7 +114,7 @@ pub fn main(init: std.process.Init) !void {
             try writeError(out, path, message);
             continue;
         };
-        try writeFacts(gpa, out, path, source, code_wanted);
+        try writeFacts(gpa, out, path, source, wanted);
     }
     try out.flush();
 }
@@ -192,11 +219,12 @@ const Source = struct {
         return false;
     }
 
-    fn resolve(source: *const Source, node: Ast.Node.Index, depth: u8) Allocator.Error!Value {
+    fn resolve(source: *const Source, written: Ast.Node.Index, depth: u8) Allocator.Error!Value {
         // A chain of constants this long, or one that names itself, is not
         // followed further.
         if (depth > 64) return .other;
         const tree = &source.tree;
+        const node = ungrouped(tree, written);
         switch (tree.nodeTag(node)) {
             .identifier => {
                 const token = tree.nodeMainToken(node);
@@ -215,10 +243,6 @@ const Source = struct {
                     },
                     else => return .other,
                 }
-            },
-            .grouped_expression => {
-                const inner, _ = tree.nodeData(node).node_and_token;
-                return source.resolve(inner, depth + 1);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                 if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
@@ -240,6 +264,14 @@ const Source = struct {
         }
     }
 };
+
+/// `node` without the parentheses around it: `((x))` is `x`. Every place
+/// that reads what kind of expression a value is reads it through this.
+fn ungrouped(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var inner = node;
+    while (tree.nodeTag(inner) == .grouped_expression) inner = tree.nodeData(inner).node_and_token[0];
+    return inner;
+}
 
 const ImportError = error{ OutOfMemory, NotOneString, BadEscape };
 
@@ -273,14 +305,15 @@ fn multilineText(source: *const Source, node: Ast.Node.Index) Allocator.Error![]
 
 /// Declares each `const` or `var` that the destructuring statement `node`
 /// names, in scope up to token `last`, with the element of the value it
-/// takes: the one at its place in a list `.{ a, b }` that has one element
-/// for each, and none otherwise, which reads as other.
+/// takes: the one at its place in a list `.{ a, b }`, in parentheses or
+/// not, that has one element for each, and none otherwise, which reads as
+/// other.
 fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenIndex) Allocator.Error!void {
     const tree = &source.tree;
     const destructure = tree.assignDestructure(node);
     const variables = destructure.ast.variables;
     var buffer: [2]Ast.Node.Index = undefined;
-    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, destructure.ast.value_expr)) |list| list.ast.elements else &.{};
+    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, ungrouped(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
@@ -306,7 +339,7 @@ fn nodeAt(i: usize) Ast.Node.Index {
     return @fromBackingInt(@as(u32, @intCast(i)));
 }
 
-fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8, code_wanted: bool) !void {
+fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8, wanted: Wanted) !void {
     var source: Source = .{
         .gpa = gpa,
         .tree = try Ast.parse(gpa, text, .{ .mode = .zig }),
@@ -460,13 +493,130 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         }
         try out.writeAll("]]");
     }
+    try out.writeAll("],\"decls\":[");
+    var top_names: std.StringHashMapUnmanaged(void) = .empty;
+    for (tree.rootDecls(), 0..) |decl, n| {
+        if (n > 0) try out.writeByte(',');
+        const named = declName(tree, decl);
+        try out.print("[{d},{d},{d},{d},", .{
+            source.line(tree.firstToken(decl)),
+            source.line(tree.lastToken(decl)),
+            @intFromBool(tree.nodeTag(decl) == .test_decl),
+            @intFromBool(named.public),
+        });
+        if (named.token) |token| {
+            try writeHex(out, tree.tokenSlice(token));
+            try top_names.put(gpa, tree.tokenSlice(token), {});
+        } else {
+            try out.writeAll("null");
+        }
+        try out.writeByte(']');
+    }
+    // In an enum or a union, a field written as a bare name, such as
+    // `enum { idle, wait }`, parses as the field's type, but it names the
+    // field, as AstGen reads it (`full.ContainerField.convertToNonTupleLike`).
+    var field_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        var buffer: [2]Ast.Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, node) orelse continue;
+        if (tree.nodeTag(node) == .root) continue;
+        switch (tree.tokenTag(container.ast.main_token)) {
+            .keyword_enum, .keyword_union => {},
+            else => continue,
+        }
+        for (container.ast.members) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            if (!field.ast.tuple_like) continue;
+            const type_expr = field.ast.type_expr.unwrap() orelse continue;
+            if (tree.nodeTag(type_expr) == .identifier) try field_names.put(gpa, type_expr, {});
+        }
+    }
+    try out.writeAll("],\"uses\":[");
+    var uses: usize = 0;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) != .identifier or field_names.contains(node)) continue;
+        const token = tree.nodeMainToken(node);
+        if (!top_names.contains(tree.tokenSlice(token))) continue;
+        if (uses > 0) try out.writeByte(',');
+        uses += 1;
+        try out.print("[{d},", .{source.line(token)});
+        try writeHex(out, tree.tokenSlice(token));
+        try out.writeByte(']');
+    }
     try out.writeByte(']');
     try writeStarts(gpa, out, &source);
-    if (code_wanted) {
+    if (wanted.calls) try writeCalls(gpa, out, &source);
+    if (wanted.code) {
         try out.writeAll(",\"code\":");
         try writeHex(out, try codeView(gpa, text));
     }
     try out.writeAll("}\n");
+}
+
+/// The name token of a top-level declaration and whether it is `pub`; no
+/// token for a test or a `comptime` block.
+fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIndex, public: bool } {
+    if (tree.fullVarDecl(decl)) |var_decl| return .{ .token = var_decl.ast.mut_token + 1, .public = var_decl.visib_token != null };
+    var buffer: [1]Ast.Node.Index = undefined;
+    if (tree.fullFnProto(&buffer, decl)) |proto| return .{ .token = proto.name_token, .public = proto.visib_token != null };
+    return .{ .token = null, .public = false };
+}
+
+/// How many bytes of a callee or an argument `calls` keeps.
+const max_call_text_bytes = 256;
+
+/// Writes `,"calls":[...]`: every call in source order, with the function
+/// it is in, its callee, and its arguments, as the file's comment says.
+fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    // Each function's name and token span, so a call finds the innermost.
+    const Function = struct { first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8 };
+    var functions: std.ArrayList(Function) = .empty;
+    var calls: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) == .fn_decl) {
+            var buffer: [1]Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buffer, node) orelse continue;
+            const name_token = proto.name_token orelse continue;
+            try functions.append(gpa, .{ .first = tree.firstToken(node), .last = tree.lastToken(node), .name = try source.name(name_token) });
+            continue;
+        }
+        var buffer: [1]Ast.Node.Index = undefined;
+        if (tree.fullCall(&buffer, node) == null) continue;
+        try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
+    }
+    std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
+            return a[0] < b[0] or (a[0] == b[0] and @backingInt(a[1]) < @backingInt(b[1]));
+        }
+    }.lessThan);
+    try out.writeAll(",\"calls\":[");
+    for (calls.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        const node = entry[1];
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node).?;
+        const at = tree.firstToken(node);
+        var inside: ?Function = null;
+        for (functions.items) |function| {
+            if (function.first > at or function.last < at) continue;
+            if (inside == null or function.first > inside.?.first) inside = function;
+        }
+        try out.print("[{d},", .{entry[0]});
+        try writeHex(out, if (inside) |function| function.name else "");
+        try out.writeByte(',');
+        try writeHex(out, try tokenText(gpa, tree, call.ast.fn_expr));
+        try out.writeAll(",[");
+        for (call.ast.params, 0..) |param, k| {
+            if (k > 0) try out.writeByte(',');
+            try writeHex(out, try tokenText(gpa, tree, param));
+        }
+        try out.writeAll("]]");
+    }
+    try out.writeByte(']');
 }
 
 /// Writes `"starts"`: each call that starts a process, through any name the
@@ -536,6 +686,18 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         try out.writeAll("]]");
     }
     try out.writeByte(']');
+}
+
+/// The tokens of `node` joined, without the spaces and comments between
+/// them, cut to `max_call_text_bytes`.
+fn tokenText(gpa: Allocator, tree: *const Ast, node: Ast.Node.Index) Allocator.Error![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var token = tree.firstToken(node);
+    const last = tree.lastToken(node);
+    while (token <= last and text.items.len < max_call_text_bytes) : (token += 1) {
+        try text.appendSlice(gpa, tree.tokenSlice(token));
+    }
+    return text.items[0..@min(text.items.len, max_call_text_bytes)];
 }
 
 /// Whether the std function that `parts` names starts a process: a spawn,

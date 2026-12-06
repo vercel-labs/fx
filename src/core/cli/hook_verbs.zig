@@ -86,7 +86,7 @@ fn writeUsage(ctx: Context) !void {
 
 /// What is wrong with the flags in `args`, or null when they are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, args: []const [:0]const u8) !?[]u8 {
-    const parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, args);
+    const parser: cli_flags.Parser = .init(builtin_commands.hook_parse_options, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -109,7 +109,7 @@ fn writeFlagProblem(alloc: Allocator, ctx: Context, args: []const [:0]const u8) 
 /// flag text is compared by hand.
 fn requestsJson(args: []const [:0]const u8) bool {
     for (args) |arg| {
-        var parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, &.{arg});
+        var parser: cli_flags.Parser = .init(builtin_commands.hook_parse_options, &.{arg});
         // A flag the parser rejects is reported by the full parse, so this look only skips the argument.
         const item = (parser.next() catch null) orelse continue;
         switch (item) {
@@ -152,7 +152,7 @@ const HookOptions = struct {
 };
 
 const HookFlag = enum { json, match, input, limit };
-const hook_flag_ids = cli_flags.idTable(HookFlag, &builtin_commands.hook_parse_options);
+const hook_flag_ids = cli_flags.idTable(HookFlag, builtin_commands.hook_parse_options);
 
 /// Reads the words after `fx hook`. `ls` names the list action, as `fx sessions ls` does.
 pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNeedsCommand, UnknownHookCommand, HookNeedsId, HookTrustTakesNoId, HookTestNeedsEvent, InvalidHookLimit, TooManyHookArgs }!HookOptions {
@@ -162,7 +162,7 @@ pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNee
     var match_value: ?[]const u8 = null;
     var input_value: ?[]const u8 = null;
     var limit_value: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.hook_parse_options, args);
     while (parser.next() catch return error.InvalidHookFlag) |item| switch (item) {
         .option => |found| switch (hook_flag_ids[found.index].?) {
             .json => json = true,
@@ -258,18 +258,28 @@ fn hookOutputKind(args: []const [:0]const u8) []const u8 {
     return "hook";
 }
 
+noinline fn concatText(alloc: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
+    return std.mem.concat(alloc, u8, parts);
+}
+
+noinline fn encodeSafe(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    return (try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize))).bytes;
+}
+
 /// The text of a `fx hook` usage error. The caller adds the `fx hook: ` prefix in text.
 fn hookUsageMessage(alloc: Allocator, args: []const [:0]const u8, err: anyerror) ![]u8 {
     return switch (err) {
         error.HookNeedsCommand => alloc.dupe(u8, "needs a command: list, show, trust, untrust, enable, disable, test, or log"),
         error.UnknownHookCommand => blk: {
             const word = firstHookWord(args) orelse "";
+            const shown = try encodeSafe(alloc, word);
+            defer alloc.free(shown);
             if (hookWordSuggestion(word)) |suggestion| {
-                break :blk alloc.print("unknown command {f} (did you mean {s}?)", .{ text_utils.terminalSafe(word), suggestion });
+                break :blk concatText(alloc, &.{ "unknown command ", shown, " (did you mean ", suggestion, "?)" });
             }
-            break :blk alloc.print("unknown command {f}", .{text_utils.terminalSafe(word)});
+            break :blk concatText(alloc, &.{ "unknown command ", shown });
         },
-        error.HookNeedsId => alloc.print("{s} needs the hook ID", .{firstHookWord(args) orelse "show"}),
+        error.HookNeedsId => concatText(alloc, &.{ firstHookWord(args) orelse "show", " needs the hook ID" }),
         error.HookTrustTakesNoId => alloc.dupe(u8, "trust takes no hook ID: it trusts every hook in this folder"),
         error.HookTestNeedsEvent => alloc.dupe(u8, "test needs an event name, such as PreToolUse"),
         error.InvalidHookLimit => alloc.dupe(u8, "--limit must be a positive whole number"),
@@ -347,7 +357,7 @@ pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace
         return .unavailable;
     };
     const summary = loadSummary(arena, enabled, home_path, workspace_root) catch |err| {
-        debug_trace.logf("hooks", "status did not read the hooks: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "status did not read the hooks: {t}", .{err});
         return .unavailable;
     };
     return .{ .summary = summary };
@@ -457,7 +467,8 @@ fn runHookTest(
 ) !u8 {
     const name = test_opts.event orelse {
         const events = try hookEventList(arena);
-        const message = try arena.print("fx hook test: unknown event \"{f}\". The events are: {s}", .{ text_utils.terminalSafe(test_opts.event_word), events });
+        const shown = try encodeSafe(arena, test_opts.event_word);
+        const message = try concatText(arena, &.{ "fx hook test: unknown event \"", shown, "\". The events are: ", events });
         _ = try writeHookFailure(alloc, ctx, json, "hook_test", "UnknownHookEvent", message);
         return exit_usage;
     };
@@ -550,7 +561,7 @@ fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]c
 
 /// Writes the failure for a run log that exists but cannot be read.
 fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror) !u8 {
-    const message = try arena.print("could not read the run log: {s}", .{@errorName(err)});
+    const message = try concatText(arena, &.{ "could not read the run log: ", @errorName(err) });
     return writeHookFailure(alloc, ctx, json, "hook_log", @errorName(err), message);
 }
 
@@ -686,7 +697,9 @@ fn writeHookFailure(alloc: Allocator, ctx: Context, json: bool, kind: []const u8
 
 /// Writes the unknown-hook failure. The text names the id; the JSON code is `UnknownHook`.
 fn writeUnknownHook(alloc: Allocator, ctx: Context, json: bool, kind: []const u8, id: []const u8) !u8 {
-    const message = try alloc.print("No hook with id \"{f}\" for this workspace.", .{text_utils.terminalSafe(id)});
+    const shown = try encodeSafe(alloc, id);
+    defer alloc.free(shown);
+    const message = try concatText(alloc, &.{ "No hook with id \"", shown, "\" for this workspace." });
     defer alloc.free(message);
     return writeHookFailure(alloc, ctx, json, kind, "UnknownHook", message);
 }
@@ -694,7 +707,11 @@ fn writeUnknownHook(alloc: Allocator, ctx: Context, json: bool, kind: []const u8
 /// The refusal text for a trust change: the trust file's own problem, worded as `fx hook list` shows it.
 fn trustRefusedMessage(alloc: Allocator, loaded: *const hooks_host.loader.Snapshot, trust_file: []const u8) ![]u8 {
     for (loaded.problems) |problem| {
-        if (std.mem.eql(u8, problem.path, trust_file)) return alloc.print("The trust file was refused: {f}", .{text_utils.terminalSafe(problem.message)});
+        if (std.mem.eql(u8, problem.path, trust_file)) {
+            const shown = try encodeSafe(alloc, problem.message);
+            defer alloc.free(shown);
+            return concatText(alloc, &.{ "The trust file was refused: ", shown });
+        }
     }
     return alloc.dupe(u8, "The trust file was refused.");
 }
@@ -720,7 +737,7 @@ fn lockTrustFile(
         if (err == error.TrustFileBusy) {
             return .{ .failed = try writeHookFailure(alloc, ctx, json, command, "TrustFileBusy", "the trust file is busy; try again") };
         }
-        const message = try arena.print("could not lock the trust file: {s}", .{@errorName(err)});
+        const message = try concatText(arena, &.{ "could not lock the trust file: ", @errorName(err) });
         return .{ .failed = try writeHookFailure(alloc, ctx, json, command, @errorName(err), message) };
     };
     return .{ .locked = lock };
@@ -730,10 +747,11 @@ fn lockTrustFile(
 fn trustSaveMessage(arena: Allocator, trust_file: []const u8, err: anyerror) ![]const u8 {
     if (err == error.NoFreeTempName) {
         const folder = std.Io.Dir.path.dirname(trust_file) orelse trust_file;
-        return arena.print("could not save the trust file: no free temporary name in {f}", .{text_utils.terminalSafe(folder)});
+        const shown = try encodeSafe(arena, folder);
+        return concatText(arena, &.{ "could not save the trust file: no free temporary name in ", shown });
     }
     var words: [128]u8 = undefined;
-    return arena.print("could not save the trust file: {s}", .{types.plainErrorText(@errorName(err), &words)});
+    return concatText(arena, &.{ "could not save the trust file: ", types.plainErrorText(@errorName(err), &words) });
 }
 
 /// The project MCP file that the trust step also covers, as `/trust` does.
@@ -759,7 +777,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
-                const message = try arena.print("trusted the hooks, but could not trust the servers in {s}: {s}", .{ project_mcp_file, @errorName(failure.err) });
+                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", @errorName(failure.err) });
                 return writeHookFailure(alloc, ctx, json, "hook_trust", "McpTrustNotSaved", message);
             },
             .outcome => {},
@@ -793,7 +811,7 @@ fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, 
     defer attempt.deinit(arena);
     const mcp = switch (attempt) {
         .failure => |failure| {
-            const message = try arena.print("took back the hooks' trust, but could not take back the servers in {s}: {s}", .{ project_mcp_file, @errorName(failure.err) });
+            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", @errorName(failure.err) });
             return writeHookFailure(alloc, ctx, json, "hook_untrust", "McpTrustNotSaved", message);
         },
         .outcome => |outcome| outcome != .unchanged,
@@ -1225,4 +1243,45 @@ test "the trust step refuses a trust file it cannot read before it trusts any .m
     try std.testing.expect(std.mem.find(u8, out.written(), "\"code\":\"TrustFileRefused\"") != null);
     // Nothing was trusted: no settings file, so no .mcp.json flag.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}));
+}
+
+test "golden byte-exact hook_verbs usage and error formatting" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const m1 = try hookUsageMessage(alloc, &.{"lst"}, error.UnknownHookCommand);
+    defer alloc.free(m1);
+    try std.testing.expectEqualStrings("unknown command lst (did you mean list?)", m1);
+
+    const m2 = try hookUsageMessage(alloc, &.{"  bad\tcmd  "}, error.UnknownHookCommand);
+    defer alloc.free(m2);
+    try std.testing.expectEqualStrings("unknown command   bad\\x09cmd  ", m2);
+
+    const m3 = try hookUsageMessage(alloc, &.{"show"}, error.HookNeedsId);
+    defer alloc.free(m3);
+    try std.testing.expectEqualStrings("show needs the hook ID", m3);
+
+    const m4 = try trustSaveMessage(arena, "/tmp/dir\x1b[31m/trust.json", error.NoFreeTempName);
+    try std.testing.expectEqualStrings("could not save the trust file: no free temporary name in /tmp/dir\\x1b[31m", m4);
+
+    const m5 = try trustSaveMessage(arena, "/tmp/trust.json", error.AccessDenied);
+    try std.testing.expectEqualStrings("could not save the trust file: permission denied", m5);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(alloc);
+    defer err_out.deinit();
+    const ctx: Context = .{
+        .gpa = alloc,
+        .out = &out.writer,
+        .err = &err_out.writer,
+        .home = "/tmp/h",
+        .workspace_root = "/tmp/w",
+        .hooks_enabled = true,
+        .agent_is_fx = false,
+    };
+    try std.testing.expectEqual(exit_failure, try writeUnknownHook(alloc, ctx, false, "hook_show", "bad\x1bid"));
+    try std.testing.expectEqualStrings("No hook with id \"bad\\x1bid\" for this workspace.\n", err_out.written());
 }

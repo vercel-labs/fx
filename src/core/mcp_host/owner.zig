@@ -16,6 +16,7 @@
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_decode = @import("../shared/json_decode.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
@@ -1172,7 +1173,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             };
         },
         .respond => |respond| {
-            const values = std.json.parseFromSliceLeaky([]const []const u8, a, respond.values, .{}) catch |err| {
+            const values = json_decode.parseFromSliceLeaky([]const []const u8, a, respond.values, .{}) catch |err| {
                 // The session's answer to a 2026 input request can't be read:
                 // end the call instead of leaving it waiting for input it will
                 // never get.

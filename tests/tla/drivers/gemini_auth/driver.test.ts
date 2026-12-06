@@ -6,7 +6,7 @@
 // kills is checked by TLC through tests/tla/gemini_auth/GeminiDpopRefreshTrace.tla,
 // Design A of tests/tla/gemini_auth/GeminiDpopRefresh.tla. Every real run must
 // be ACCEPTED.
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,33 @@ type RunResult = {
 
 const runs = new Map<string, { events: GeminiAuthEvent[]; config: TraceConfig; verdict: Verdict }>();
 
+// What withWorld started and has not cleaned up yet: each home, with its world
+// while that world runs. A test that times out never reaches withWorld's
+// finally, but Bun still runs afterEach, which stops each world before it
+// removes its home. Every home goes, also when a world's stop throws; the
+// first error is thrown after the last home.
+const live = new Map<string, FakeGoogleWorld | null>();
+function cleanupLive(): void {
+  const entries = [...live];
+  live.clear();
+  let failed = false;
+  let firstError: unknown;
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  };
+  for (const [home, world] of entries) {
+    attempt(() => world?.stop());
+    attempt(() => cleanupHome(home));
+  }
+  if (failed) throw firstError;
+}
+afterEach(cleanupLive);
+
 async function withWorld(
   name: string,
   opts: Omit<WorldOptions, "home">,
@@ -89,37 +116,75 @@ async function withWorld(
   fn: (world: FakeGoogleWorld) => Promise<void>,
 ): Promise<RunResult> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-gemini-auth-${name}-`));
-  const world = startFakeGoogleWorld({ home, ...opts });
-  let authExistsAtEnd = false;
-  let diskAtEnd: ReturnType<typeof readGoogleAuthDisk> = null;
+  live.set(home, null);
+  // The home goes when withWorld ends on any path: a start, a body, or a stop
+  // that throws, and the trace check. A timeout is left to afterEach.
   try {
-    await fn(world);
-    authExistsAtEnd = existsSync(googleAuthPath(home));
-    diskAtEnd = readGoogleAuthDisk(home);
-  } finally {
-    world.stop();
-  }
-  const seed: SeedLoginOptions = opts.seed ?? {};
-  const initAccess = seed.accessGen ?? 0;
-  const initRefresh = seed.refreshGen ?? 0;
-  const initNonce = seed.nonce === undefined ? 0 : (seed.nonce ?? -1);
-  const fullConfig: TraceConfig = {
-    ...traceConfig,
-    rotatesRefresh: opts.rotatesRefresh ?? true,
-    initAccess,
-    initRefresh,
-    initNonce,
-    serverNonce: opts.initialServerNonce ?? initNonce,
-  };
-  const events = [...world.events];
-  try {
+    const world = startFakeGoogleWorld({ home, ...opts });
+    live.set(home, world);
+    let authExistsAtEnd = false;
+    let diskAtEnd: ReturnType<typeof readGoogleAuthDisk> = null;
+    try {
+      await fn(world);
+      authExistsAtEnd = existsSync(googleAuthPath(home));
+      diskAtEnd = readGoogleAuthDisk(home);
+    } finally {
+      world.stop();
+      if (live.has(home)) live.set(home, null);
+    }
+    const seed: SeedLoginOptions = opts.seed ?? {};
+    const initAccess = seed.accessGen ?? 0;
+    const initRefresh = seed.refreshGen ?? 0;
+    const initNonce = seed.nonce === undefined ? 0 : (seed.nonce ?? -1);
+    const fullConfig: TraceConfig = {
+      ...traceConfig,
+      rotatesRefresh: opts.rotatesRefresh ?? true,
+      initAccess,
+      initRefresh,
+      initNonce,
+      serverNonce: opts.initialServerNonce ?? initNonce,
+    };
+    const events = [...world.events];
     const verdict = await checkTrace(events, fullConfig, join(artifacts, name));
     runs.set(name, { events, config: fullConfig, verdict });
     return { events, verdict, world, authExistsAtEnd, diskAtEnd };
   } finally {
     cleanupHome(home);
+    live.delete(home);
   }
 }
+
+// Bun cannot keep a test that times out on purpose, so this one does what Bun
+// does after a timeout: it calls the afterEach cleanup while withWorld's body
+// still waits.
+test("the cleanup after a timed-out withWorld stops its world and removes its home", async () => {
+  const started = Promise.withResolvers<FakeGoogleWorld>();
+  const release = Promise.withResolvers<void>();
+  const run = withWorld("held-for-timeout", {}, { procs: [] }, async (world) => {
+    started.resolve(world);
+    await release.promise;
+    throw new Error("released after the cleanup");
+  });
+  const world = await started.promise;
+  cleanupLive();
+  expect(await fetch(world.baseUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+  expect(existsSync(world.home)).toBe(false);
+  release.resolve();
+  await expect(run).rejects.toThrow("released after the cleanup");
+});
+
+test("the cleanup removes every home and stops every world, also when a world's stop throws", async () => {
+  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-stop-throws-"));
+  const after = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-after-"));
+  const world = startFakeGoogleWorld({ home: after });
+  live.set(throwing, { stop() { throw new Error("stop failed"); } } as unknown as FakeGoogleWorld);
+  live.set(after, world);
+  expect(() => cleanupLive()).toThrow("stop failed");
+  expect(existsSync(throwing)).toBe(false);
+  expect(existsSync(after)).toBe(false);
+  expect(live.size).toBe(0);
+  expect(await fetch(world.baseUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+});
 
 test(
   "expired-concurrent-2: two fx processes refreshing the same expired login share one refresh and the other adopts",

@@ -48,7 +48,7 @@ pub const Options = struct {
 };
 
 const ConfigFlag = enum { global, workspace, show_origin, json, project };
-const config_flag_ids = cli_flags.idTable(ConfigFlag, &builtin_commands.config_parse_options);
+const config_flag_ids = cli_flags.idTable(ConfigFlag, builtin_commands.config_parse_options);
 
 /// Parses `fx config [list|get <key>|set <key> <value>|unset <key>]` and its
 /// flags. On a key that names no setting, sets `unknown_key` to the part that
@@ -63,7 +63,7 @@ pub fn parseArgs(
     var options: Options = .{};
     var words: [3][]const u8 = undefined;
     var word_count: usize = 0;
-    var parser: cli_flags.Parser = .initDashOperands(&builtin_commands.config_parse_options, args);
+    var parser: cli_flags.Parser = .initDashOperands(builtin_commands.config_parse_options, args);
     while (parser.next() catch return error.InvalidConfigArgs) |item| switch (item) {
         .positional => |word| {
             if (word_count == words.len) return wordsProblem(problem, "takes at most a command, a key, and a value; quote a value with spaces");

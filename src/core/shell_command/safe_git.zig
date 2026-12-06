@@ -9,11 +9,13 @@
 //! TLA+ model: `tests/tla/shell_command/GitAdmission.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const indexer = @import("../indexer/indexer.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const repo_path = @import("../shared/repo_path.zig");
 
 const Allocator = std.mem.Allocator;
@@ -195,22 +197,59 @@ pub fn appendCommand(
     });
 }
 
+const prelude_args_src = [_][]const u8{
+    "--no-pager",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+};
+const prelude_args = packed_words.pack(prelude_args_src);
+
+const filter_programs_src = [_][]const u8{ "clean", "smudge", "process" };
+const filter_programs = packed_words.pack(filter_programs_src);
+
+const inherited_env_keys_src = [_][]const u8{
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+};
+const inherited_env_keys = packed_words.pack(inherited_env_keys_src);
+
+const trusted_executables_src = switch (builtin.target.os.tag) {
+    .windows => [_][]const u8{
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\bin\\git.exe",
+    },
+    else => [_][]const u8{
+        "/usr/bin/git",
+        "/bin/git",
+        "/usr/local/bin/git",
+        "/opt/homebrew/bin/git",
+        "/opt/local/bin/git",
+        "/run/current-system/sw/bin/git",
+    },
+};
+const trusted_executables = packed_words.pack(trusted_executables_src);
+
+fn appendPackedArgs(arena: Allocator, argv: *std.ArrayList([]const u8), args: []const u8) Allocator.Error!void {
+    var iter: packed_words.Iter = .{ .bytes = args };
+    while (iter.next()) |arg| try argv.append(arena, arg);
+}
+
 fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Ready) Allocator.Error!void {
-    try argv.appendSlice(arena, &.{
-        ready.executable,
-        "--no-pager",
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "log.showSignature=false",
-    });
+    try argv.append(arena, ready.executable);
+    try appendPackedArgs(arena, argv, &prelude_args);
     for (ready.filter_names) |name| {
-        for ([_][]const u8{ "clean", "smudge", "process" }) |program| {
+        var prog_iter: packed_words.Iter = .{ .bytes = &filter_programs };
+        while (prog_iter.next()) |program| {
             try argv.append(arena, "-c");
-            try argv.append(arena, try arena.print("filter.{s}.{s}=", .{ name, program }));
+            try argv.append(arena, try fmt_rt.allocPrint(arena, "filter.{s}.{s}=", .{ name, program }));
         }
     }
     try appendHooksOff(arena, argv, ready.hook_names);
@@ -245,7 +284,8 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try map.put("GIT_PAGER", "cat");
     try map.put("PAGER", "cat");
-    for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM" }) |key| {
+    var key_iter: packed_words.Iter = .{ .bytes = &inherited_env_keys };
+    while (key_iter.next()) |key| {
         if (io_mod.getenv(key)) |value| try map.put(key, value);
     }
     return map;
@@ -254,21 +294,8 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
 /// The first git found at a fixed system location. git from PATH is never
 /// used, because PATH can include directories a repository controls.
 fn trustedExecutable() ?[]const u8 {
-    const candidates = switch (builtin.target.os.tag) {
-        .windows => &[_][]const u8{
-            "C:\\Program Files\\Git\\cmd\\git.exe",
-            "C:\\Program Files\\Git\\bin\\git.exe",
-        },
-        else => &[_][]const u8{
-            "/usr/bin/git",
-            "/bin/git",
-            "/usr/local/bin/git",
-            "/opt/homebrew/bin/git",
-            "/opt/local/bin/git",
-            "/run/current-system/sw/bin/git",
-        },
-    };
-    for (candidates) |candidate| {
+    var iter: packed_words.Iter = .{ .bytes = &trusted_executables };
+    while (iter.next()) |candidate| {
         const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), candidate, .{ .follow_symlinks = true }) catch continue;
         if (stat.kind == .file) return candidate;
     }
@@ -477,7 +504,7 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
 fn appendHooksOff(arena: Allocator, argv: *std.ArrayList([]const u8), names: []const []const u8) Allocator.Error!void {
     for (names) |name| {
         try argv.append(arena, "-c");
-        try argv.append(arena, try arena.print("hook.{s}.enabled=false", .{name}));
+        try argv.append(arena, try fmt_rt.allocPrint(arena, "hook.{s}.enabled=false", .{name}));
     }
 }
 
@@ -870,7 +897,7 @@ fn runStoreWith(
                 try argv.appendSlice(arena, &.{ "-p", parent });
             }
             // The `@` form: git rejects a bare small number as an ambiguous date.
-            const date = try arena.print("@{d} +0000", .{commit.unix_seconds});
+            const date = try fmt_rt.allocPrint(arena, "@{d} +0000", .{commit.unix_seconds});
             try base.put("GIT_AUTHOR_DATE", date);
             try base.put("GIT_COMMITTER_DATE", date);
             try input.appendSlice(arena, commit.message);
@@ -956,7 +983,7 @@ fn runStoreWith(
         .gc => "--expire=now",
         // git prunes an object whose modification second is at or before
         // the expiry, so the second before the locks keeps every later one.
-        .gc_locked => |gc| try arena.print("--expire=@{d}", .{gc.locked_unix - 1}),
+        .gc_locked => |gc| try fmt_rt.allocPrint(arena, "--expire=@{d}", .{gc.locked_unix - 1}),
         else => null,
     };
     if (prune_expire != null and outcome.result == .ok) {
@@ -994,7 +1021,7 @@ fn listRepositoryWith(
         .tracked => &.{ "ls-files", "-z", "--full-name", "--stage", "-v", "--", ":/" },
         .untracked => &.{ "ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", ":/" },
     });
-    if (skip_folder) |folder| try argv.append(arena, try arena.print(":(top,literal,exclude){s}", .{folder}));
+    if (skip_folder) |folder| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,literal,exclude){s}", .{folder}));
     return runBounded(arena, argv.items, cwd, base, null, null, limits);
 }
 
@@ -1230,38 +1257,41 @@ const HeadCheck = union(enum) {
     failed: Failure,
 };
 
+const store_prelude_args_src = [_][]const u8{
+    "--no-pager",
+    "--no-optional-locks",
+    "--no-replace-objects",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    // Store commands never fetch: git before 2.45 ignores GIT_NO_LAZY_FETCH,
+    // and protocol.allow=never makes any fetch fail before it starts a
+    // transport.
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "core.logAllRefUpdates=false",
+    "-c",
+    "core.splitIndex=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "index.sparse=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "log.showSignature=false",
+};
+const store_prelude_args = packed_words.pack(store_prelude_args_src);
+
 fn appendStorePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: StoreReady, conversions: Conversions) Allocator.Error!void {
-    try argv.appendSlice(arena, &.{
-        ready.executable,
-        "--no-pager",
-        "--no-optional-locks",
-        "--no-replace-objects",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        // Store commands never fetch: git before 2.45 ignores GIT_NO_LAZY_FETCH,
-        // and protocol.allow=never makes any fetch fail before it starts a
-        // transport.
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "core.logAllRefUpdates=false",
-        "-c",
-        "core.splitIndex=false",
-        "-c",
-        "core.untrackedCache=false",
-        "-c",
-        "index.sparse=false",
-        "-c",
-        "gc.auto=0",
-        "-c",
-        "maintenance.auto=false",
-        "-c",
-        "commit.gpgSign=false",
-        "-c",
-        "log.showSignature=false",
-    });
+    try argv.append(arena, ready.executable);
+    try appendPackedArgs(arena, argv, &store_prelude_args);
     try appendHooksOff(arena, argv, ready.hook_names);
     if (conversions.file_mode) |value| try argv.appendSlice(arena, &.{ "-c", if (value) "core.fileMode=true" else "core.fileMode=false" });
     if (conversions.symlinks) |value| try argv.appendSlice(arena, &.{ "-c", if (value) "core.symlinks=true" else "core.symlinks=false" });
@@ -3299,5 +3329,21 @@ fn fuzzGitOutput(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expectEqual(a.mode, b.mode);
         try std.testing.expectEqual(a.assume_unchanged, b.assume_unchanged);
         try std.testing.expectEqual(a.skip_worktree, b.skip_worktree);
+    }
+}
+
+test "safe_git packed argument and path tables match source lists" {
+    const cases = .{
+        .{ prelude_args_src, &prelude_args },
+        .{ filter_programs_src, &filter_programs },
+        .{ inherited_env_keys_src, &inherited_env_keys },
+        .{ trusted_executables_src, &trusted_executables },
+        .{ store_prelude_args_src, &store_prelude_args },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectEqual(u8, @typeInfo(@TypeOf(case[1].*)).array.child);
+        var iter: packed_words.Iter = .{ .bytes = case[1] };
+        for (case[0]) |expected| try std.testing.expectEqualStrings(expected, iter.next().?);
+        try std.testing.expect(iter.next() == null);
     }
 }

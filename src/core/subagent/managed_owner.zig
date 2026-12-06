@@ -253,6 +253,13 @@ pub const Owner = struct {
     max_history_turns: usize = 8,
     mutex: std.Io.Mutex = .init,
     waiters_changed: std.Io.Condition = .init,
+    /// Counts each change of what `steer` reads of a work that has not begun
+    /// its turn: its worker attaches or detaches, the turn begins on that
+    /// worker (`WorkerRuntime.turn_begins`), a stop, an end, or the close,
+    /// and the host's own changes (`noteStartChange`). A message that waits
+    /// for a start reads it before it asks `steer`, then waits for it to move
+    /// (`awaitStartChange`), so a change after that read still ends the wait.
+    start_changes: std.atomic.Value(u32) = .init(0),
     slots: std.ArrayList(*Slot) = .empty,
     feedback: std.ArrayList(*Feedback) = .empty,
     closed: bool = false,
@@ -331,6 +338,28 @@ pub const Owner = struct {
             } else index += 1;
         }
         if (forgotten > 0) debug_trace.eventf("subagent", "feedback_forgotten", .{}, "child_id={s} count={d}", .{ child_id, forgotten });
+    }
+
+    /// The count of start changes, for a waiter to read before it looks at
+    /// the start it waits for (`start_changes`).
+    pub fn startChanges(self: *const Owner) u32 {
+        return self.start_changes.load(.acquire);
+    }
+
+    /// Adds one to `start_changes` and wakes every waiter, after a change of
+    /// what a waiting message reads.
+    pub fn noteStartChange(self: *Owner) void {
+        _ = self.start_changes.fetchAdd(1, .release);
+        io_mod.getIo().futexWake(u32, &self.start_changes.raw, std.math.maxInt(u32));
+    }
+
+    /// Waits until `start_changes` is no longer `seen`, or until `timeout`.
+    /// It can end early, so the caller looks at the start and the time again.
+    pub fn awaitStartChange(self: *Owner, seen: u32, timeout: std.Io.Timeout) void {
+        io_mod.getIo().futexWaitTimeout(u32, &self.start_changes.raw, seen, timeout) catch |err| switch (err) {
+            // The caller looks again either way.
+            error.Canceled => {},
+        };
     }
 
     pub fn steer(
@@ -769,7 +798,10 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion == .running) slot.stopped_by_user = true;
+            if (slot.completion == .running) {
+                slot.stopped_by_user = true;
+                self.noteStartChange();
+            }
             return;
         }
     }
@@ -1004,6 +1036,7 @@ pub const Owner = struct {
     pub fn deinit(self: *Owner) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         self.closed = true;
+        self.noteStartChange();
         for (self.slots.items) |slot| {
             slot.shutdown.store(true, .seq_cst);
             slot.cancel.store(true, .seq_cst);
@@ -1198,6 +1231,7 @@ const TeardownTest = struct {
         slot.completion = .unpublished;
         slot.done.set(io_mod.getIo());
         owner.waiters_changed.broadcast(io_mod.getIo());
+        owner.noteStartChange();
         owner.mutex.unlock(io_mod.getIo());
     }
 
@@ -1386,6 +1420,47 @@ test "a work whose turn has not begun answers starting until its worker processe
     // A work that has ended still leaves a message for the next turn.
     slot.completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
     try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
+}
+
+test "a turn that begins on a starting work's worker wakes a message waiting for it at once" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
+    try owner.slots.append(alloc, slot);
+    // Set as the attach sets it (`runSlot`), and cleared as the detach does.
+    worker.watchTurnBegins(&owner.start_changes);
+    defer {
+        worker.watchTurnBegins(null);
+        slot.worker = null;
+        worker.deinit(alloc);
+        owner.deinit();
+    }
+    const fingerprint: [32]u8 = @splat(1);
+    // A missed signal waits this long.
+    const limit_ms = 5_000;
+
+    // The waiter reads the count before it asks, as `Runtime.executeManaged`
+    // does, so a turn that begins after the ask still ends the wait.
+    const seen = owner.startChanges();
+    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
+    const Begin = struct {
+        fn run(on: *worker_runtime.WorkerRuntime) void {
+            _ = on.beginDirectProcessing(1);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Begin.run, .{&worker});
+    defer thread.join();
+    const asked_ms = io_mod.milliTimestamp();
+    owner.awaitStartChange(seen, .{ .duration = .{ .raw = .fromMilliseconds(limit_ms), .clock = .awake } });
+    const waited_ms = io_mod.milliTimestamp() - asked_ms;
+    if (waited_ms >= limit_ms / 2) {
+        std.debug.print("the wait for the turn's begin took {d} ms: nothing signalled it\n", .{waited_ms});
+        return error.TestUnexpectedResult;
+    }
+    // The count moves after the turn began, so the turn is there to join.
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
 }
 
 test "a work's start is in flight from the host's choice until its turn begins or its end is saved" {
@@ -1607,6 +1682,7 @@ fn slotMain(slot: *Slot) void {
         slot.done.set(io_mod.getIo());
         // A start that waited for this slot to finish goes on.
         owner.waiters_changed.broadcast(io_mod.getIo());
+        owner.noteStartChange();
         owner.mutex.unlock(io_mod.getIo());
         return;
     }
@@ -1696,6 +1772,9 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     // worker attaches (src/core/subagent/start_test_controls.zig).
     if (start_test_controls.armed()) start_test_controls.holdStart(slot.child_id, &slot.cancel);
     owner.mutex.lockUncancelable(io_mod.getIo());
+    // Before the work's message reaches the worker, so its turn's begin wakes
+    // a message that waits for it; `detachWorker` clears it.
+    turn.workerRuntime().watchTurnBegins(&owner.start_changes);
     slot.worker = turn.workerRuntime();
     // A slot runs its later works too: this run's route is open again, and the
     // last run's `detachWorker` waited for every reference it had.
@@ -1709,6 +1788,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     }
     slot.begun_messages = 0;
     slot.work_id = turn.active_work_id;
+    owner.noteStartChange();
     if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown);
     owner.mutex.unlock(io_mod.getIo());
     turn.approval_worker_route = workerRoute(slot);
@@ -2044,10 +2124,12 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
     }
     if (slot.worker) |worker| {
         keepLeftovers(owner.alloc, slot, worker, active);
+        worker.watchTurnBegins(null);
     }
     slot.worker = null;
     slot.hosted = false;
     slot.work_id = null;
+    owner.noteStartChange();
     owner.mutex.unlock(io_mod.getIo());
 }
 
@@ -2084,6 +2166,9 @@ fn hostedTurnTaken(raw: *anyopaque) void {
 /// instead.
 /// Call with the owner's lock held.
 fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
+    // Every stop changes what a message waiting for this work's start reads,
+    // a work with no worker yet too.
+    slot.owner.noteStartChange();
     const worker = slot.worker orelse return;
     // A stop or a cancel of the child's work is one the child's own log
     // keeps, so no later start continues the turn; a shutdown is not (D108).

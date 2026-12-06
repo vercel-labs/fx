@@ -554,11 +554,13 @@ describe("ultrafast fake Gateway", () => {
   );
 
   test(
-    "process-only Ultrafast overrides do not revive paid routing on a later resume",
+    "an --ultrafast flag stays its session's choice on a later resume, and FX_ULTRAFAST does not",
     async () => {
+      // A flag is the person's choice for the session, so a resume with no
+      // flag keeps it; an environment value applies only to its own run.
       for (const scenario of [
-        { name: "CLI", args: ["--ultrafast"], env: {} },
-        { name: "environment", args: [], env: { FX_ULTRAFAST: "1" } },
+        { name: "CLI", args: ["--ultrafast"], env: {}, resumeUltrafast: true },
+        { name: "environment", args: [], env: { FX_ULTRAFAST: "1" }, resumeUltrafast: false },
       ]) {
         const root = createIsolatedRoot({
           ultrafast_mode: false,
@@ -567,7 +569,9 @@ describe("ultrafast fake Gateway", () => {
         const gateway = startFakeGateway(
           [
             finishWithServiceTier(`${scenario.name} process override`, "ultrafast"),
-            fakeGatewayFinalText(`${scenario.name} resume uses the default tier`),
+            scenario.resumeUltrafast
+              ? finishWithServiceTier(`${scenario.name} resume keeps Ultrafast`, "ultrafast")
+              : fakeGatewayFinalText(`${scenario.name} resume uses the default tier`),
           ],
           { models: [ultrafastCatalogModel()] },
         );
@@ -597,7 +601,9 @@ describe("ultrafast fake Gateway", () => {
           expect(resumed.code, resumed.stderr).toBe(0);
           expect(resumed.stderr).toBe("");
           expect(gateway.requests).toHaveLength(2);
-          expectStandardRequest(gateway.requests[1]!.body);
+          if (scenario.resumeUltrafast) expectUltrafastRequest(gateway.requests[1]!.body);
+          else expectStandardRequest(gateway.requests[1]!.body);
+          // The profile's own setting stays as it was either way.
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
             .toMatchObject({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
         } finally {
