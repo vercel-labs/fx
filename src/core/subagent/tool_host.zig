@@ -5048,9 +5048,9 @@ fn waitForRuns(fixture: *MailboxFixture, count: usize) !void {
 }
 
 /// How long a test waits for the host or a fixture to reach a state: the
-/// limit of such waits here and in `src/main.zig`. The approval poll in
-/// `expectCancelBeforeRefusal`, the 30 s that `waitForSlotEnd` gives the
-/// owner's own wait, and `testing_event.setInTime`'s own 5 s are apart.
+/// limit of such waits here and in `src/main.zig`. The 30 s that
+/// `waitForSlotEnd` gives the owner's own wait, and `testing_event.setInTime`'s
+/// own 5 s are apart.
 pub const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
 /// How long a fixture thread that a test holds waits to be let go before it

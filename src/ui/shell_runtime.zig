@@ -126,7 +126,7 @@ pub const TerminalState = struct {
     tty_writer: ?TtyWriter = null,
     resize_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
 
-    pub const TtyWriter = struct {
+    const TtyWriter = struct {
         shell: *transcript_runtime.TranscriptRuntime,
         metrics: *types.Metrics,
     };

@@ -270,9 +270,15 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     try std.testing.expect(hosted.waitReleased(0));
     hosted.hold();
     try std.testing.expect(!hosted.waitReleased(20));
+    // That wait set `waiting`: the releaser lets go only once the next wait
+    // waits. Its own limit is longer than the waiter's, so a waiter that never
+    // says it waits fails the test at the waiter's limit.
+    hosted.waiting.reset();
     const Releaser = struct {
         fn run(target: *HostedRelease) void {
-            io_mod.sleep(10 * std.time.ns_per_ms);
+            // A timeout lets go anyway: by then the waiter's own, shorter
+            // limit has failed the test, and the release lets it end.
+            target.waiting.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
             target.release();
         }
     };

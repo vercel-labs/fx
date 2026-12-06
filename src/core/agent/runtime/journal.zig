@@ -29,6 +29,9 @@
 //!   model sees, so a crash before the next progress leaves it answered
 //! - `turn_resumed`: a crashed turn resumed, with the abrupt deaths libfx
 //!   counted for it, stored before the resume reruns or sends anything
+//! - `turn_cancelling`: the host cancelled the open turn. It comes before the
+//!   turn's end, so a load that finds the turn still open ends it as
+//!   cancelled and never continues it (D108)
 //!
 //! A `turn_progress` after the turn's first may carry only what is new since
 //! the one before it, named by its `seq` in `base`: `data` then leaves out
@@ -41,7 +44,9 @@
 //! An event that names an image instead of holding its bytes, one the host
 //! stored or one the session dropped, is version 3, so an fx that reads only
 //! up to version 2 refuses it as newer. A `turn_resumed` is version 5, so an
-//! fx that reads only up to version 4 reports it as newer too.
+//! fx that reads only up to version 4 reports it as newer too, and a
+//! `turn_cancelling` is version 6, so an fx that reads only up to version 5
+//! reports it as newer instead of skipping it and continuing the turn.
 //!
 //! A `turn_progress` event lists the inputs its model request carries for
 //! the first time in `inputs`, so placement is stored with the text it
@@ -62,7 +67,7 @@ const compactor = @import("../../compactor/compactor.zig");
 const Allocator = std.mem.Allocator;
 
 /// The newest event version this fx reads and writes.
-pub const version: u8 = resumed_version;
+pub const version: u8 = cancelling_version;
 /// The version of an event that needs none of the later additions.
 const plain_version: u8 = 1;
 /// The version of a `tool_result` and of a progress that extends another.
@@ -80,6 +85,9 @@ const notes_version: u8 = 4;
 /// The version of a `turn_resumed` event, so an fx that reads only up to
 /// version 4 reports a newer journal instead of an invalid one.
 const resumed_version: u8 = 5;
+/// The version of a `turn_cancelling` event, so an fx that reads only up to
+/// version 5 reports a newer journal instead of continuing a cancelled turn.
+const cancelling_version: u8 = 6;
 /// The most event bytes one load accepts, and the most bytes one snapshot
 /// holds: each travels as one host attachment, and an attachment holds at
 /// most one kernel checkpoint. Longer sessions need snapshots.
@@ -101,6 +109,7 @@ const EventType = enum {
     turn_yielded,
     tool_result,
     turn_resumed,
+    turn_cancelling,
 };
 
 const InputKind = enum { steer, follow_up };
@@ -159,6 +168,8 @@ pub const Event = union(EventType) {
     tool_result: ToolResult,
     /// The abrupt deaths counted for the open turn when libfx resumed it.
     turn_resumed: u8,
+    /// The host cancelled the open turn.
+    turn_cancelling,
 
     /// The version `Cursor.write` gives the event: `notes_version` when it
     /// holds a turn at execution schema 11 or later, and
@@ -170,6 +181,7 @@ pub const Event = union(EventType) {
         return switch (self) {
             .tool_result => delta_version,
             .turn_resumed => resumed_version,
+            .turn_cancelling => cancelling_version,
             .turn_progress => |progress| if (progress.delta != null) delta_version else plain_version,
             else => plain_version,
         };
@@ -281,6 +293,7 @@ pub const Cursor = struct {
                 try writer.writeByte('}');
             },
             .turn_resumed => |crashes| try fmt_rt.print(writer, ",\"data\":{{\"crashes\":{d}}}", .{crashes}),
+            .turn_cancelling => {},
         }
         try writer.writeByte('}');
         return .{
@@ -299,7 +312,7 @@ fn eventUsesNotesSchema(event: Event) bool {
         .history_replaced => |history| for (history) |turn| {
             if (session_codec.turnUsesNotesSchema(turn)) break true;
         } else false,
-        .tool_result, .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed => false,
+        .tool_result, .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed, .turn_cancelling => false,
     };
 }
 
@@ -315,7 +328,7 @@ fn eventNamesImages(event: Event, stored: ?*const session_codec.StoredImages) bo
             if (session_codec.turnNamesImages(turn, stored)) break true;
         } else false,
         .tool_result => |result| session_codec.toolImagesNameImages(result.images, stored),
-        .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed => false,
+        .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed, .turn_cancelling => false,
     };
 }
 
@@ -539,6 +552,10 @@ pub const Folded = struct {
     /// The abrupt deaths the newest `turn_resumed` counted for the open turn,
     /// or 0. A snapshot keeps it as the open turn's `crashes` key.
     open_crashes: u8 = 0,
+    /// The host cancelled the open turn (`turn_cancelling`): it ends as
+    /// cancelled and is never continued, even when it yielded after the
+    /// cancel. A snapshot never holds such a turn (libfx `Journal.yieldedQuiet`).
+    open_cancelled: bool = false,
     cursor: Cursor,
 
     pub fn deinit(self: *Folded, alloc: Allocator) void {
@@ -722,6 +739,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     var last_id: ?[]const u8 = base.last_turn_id;
     var yielded = false;
     var crashes: u8 = 0;
+    var cancelled = false;
     var cursor = base.cursor;
     if (base.open_turn) |text| {
         // The snapshot's turn stays open and yielded until the events after
@@ -756,6 +774,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                 };
                 open = null;
                 crashes = 0;
+                cancelled = false;
                 open_seq = null;
                 last_id = open_id;
                 open_id = null;
@@ -804,6 +823,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                 if (event.data != null) return error.InvalidJournal;
                 open = null;
                 crashes = 0;
+                cancelled = false;
                 open_seq = null;
                 last_id = open_id;
                 open_id = null;
@@ -857,6 +877,13 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                 // Only an open turn is resumed.
                 if (open == null) return error.InvalidJournal;
                 crashes = try crashesOf(data);
+            },
+            .turn_cancelling => {
+                if (event.data != null) return error.InvalidJournal;
+                // Only an open turn is cancelled. The mark stands until the
+                // turn ends, whatever the turn saved after it.
+                if (open == null) return error.InvalidJournal;
+                cancelled = true;
             },
             .history_replaced => {
                 const data = event.data orelse return error.InvalidJournal;
@@ -921,6 +948,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         .last_turn_id = last_turn_id,
         .yielded = yielded and open_turn != null,
         .open_crashes = crashes,
+        .open_cancelled = cancelled and open_turn != null,
         .cursor = cursor,
     };
 }
@@ -1583,6 +1611,98 @@ test "a journal turn that ends after a turn_resumed leaves the next turn at zero
     try std.testing.expectEqual(@as(u8, 0), after_clear.open_crashes);
 }
 
+test "a turn_cancelling event is version 6, which an fx that reads up to version 5 reports as newer (D108)" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+
+    const marked = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .turn_cancelling,
+    });
+    defer alloc.free(marked);
+    try std.testing.expect(std.mem.find(u8, marked, "{\"v\":6,\"seq\":2,\"turn\":1,\"type\":\"turn_cancelling\"}") != null);
+    // An fx that reads up to version 5 returns UnsupportedJournalVersion for
+    // it, which libfx reports as FxJournalVersionError, instead of skipping
+    // the mark and continuing the turn.
+    try std.testing.expect(cancelling_version > resumed_version);
+    try std.testing.expectEqual(cancelling_version, version);
+    var folded = try fold(alloc, marked);
+    defer folded.deinit(alloc);
+    try std.testing.expect(folded.open_turn != null);
+    try std.testing.expect(folded.open_cancelled);
+}
+
+test "a journal's cancel mark stands until the turn ends, whatever the turn saved after it" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "long task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+
+    // A progress, a result, or a yield after the cancel leaves the turn
+    // cancelled: a yield that raced the cancel is no reason to continue it.
+    const later = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .turn_cancelling,
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .turn_yielded,
+    });
+    defer alloc.free(later);
+    var raced = try fold(alloc, later);
+    defer raced.deinit(alloc);
+    try std.testing.expect(raced.open_turn != null);
+    try std.testing.expect(raced.open_cancelled);
+
+    // The turn's end clears it, so the next turn is not cancelled.
+    for ([_]Event{ .{ .turn_committed = turn }, .turn_progress_cleared }) |end| {
+        const ended = try testJournal(alloc, &.{
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .turn_cancelling,
+            end,
+            .{ .turn_progress = .{ .checkpoint = progress } },
+        });
+        defer alloc.free(ended);
+        var next = try fold(alloc, ended);
+        defer next.deinit(alloc);
+        try std.testing.expect(next.open_turn != null);
+        try std.testing.expect(!next.open_cancelled);
+    }
+
+    // A turn that never had the mark is not cancelled.
+    const plain = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
+    defer alloc.free(plain);
+    var unmarked = try fold(alloc, plain);
+    defer unmarked.deinit(alloc);
+    try std.testing.expect(!unmarked.open_cancelled);
+}
+
+test "a journal refuses a turn_cancelling event with no open turn or with data" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "long task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+
+    const orphan = try testJournal(alloc, &.{.turn_cancelling});
+    defer alloc.free(orphan);
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
+
+    const after_commit = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_committed = turn },
+        .turn_cancelling,
+    });
+    defer alloc.free(after_commit);
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, after_commit));
+
+    const progress_only = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
+    defer alloc.free(progress_only);
+    const with_data = try alloc.print("{s},{{\"v\":6,\"seq\":2,\"turn\":1,\"type\":\"turn_cancelling\",\"data\":{{}}}}]", .{progress_only[0 .. progress_only.len - 1]});
+    defer alloc.free(with_data);
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, with_data));
+}
+
 test "a journal without a turn_resumed event reads zero crashes" {
     const alloc = std.testing.allocator;
     var progress = try testProgress(alloc, "long task");
@@ -1647,7 +1767,7 @@ test "a journal from a newer fx or with a malformed event is rejected" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(
         error.UnsupportedJournalVersion,
-        fold(alloc, "[{\"v\":6,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]"),
+        fold(alloc, "[{\"v\":7,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]"),
     );
     const malformed = [_][]const u8{
         "{}",

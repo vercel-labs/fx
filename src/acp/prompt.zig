@@ -1359,7 +1359,16 @@ fn callHostToolWithSchemaTypes(
     defer arena_state.deinit();
     const sent = try hostToolArguments(arena_state.allocator(), state.host_tools.dynamic_tools, name, arguments_json);
     if (comptime host_target.is_wasm) {
-        return js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
+        const result = js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
+        // The web core reads no ACP message while a host tool runs, so it
+        // learns of a user cancel when the call comes back cancelled: the
+        // cancel's journal mark goes now, before the turn's end.
+        if (result) |_| {} else |err| {
+            if (err == error.Cancelled and js_host_steering.state() == .closed) {
+                if (state.active_session) |*session| server.markJournalCancel(state, session);
+            }
+        }
+        return result;
     }
     return callHostTool(raw_state, alloc, name, call_id, sent, max_result_bytes, cancel_flag);
 }
@@ -2360,6 +2369,12 @@ pub fn handlePromptWithInputId(
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
+    // A web host opens its steering before it sends the prompt, so a cancel
+    // that closes it before the turn's first pulse still reads as the user's,
+    // as one in a retry wait does (`cancelOnHostSteeringClosed`).
+    if (comptime host_target.is_wasm) {
+        if (js_host_steering.state() == .open) ctx.saw_host_steering_open = true;
+    }
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
@@ -2396,6 +2411,13 @@ pub fn handlePromptWithInputId(
         // A journaled libfx session resumes the turn its journal left open.
         const journal = &session.journal.?;
         const pending = journal.pending_resume orelse return noInterruptedTurn();
+        // A turn its host cancelled ends as cancelled, with no rerun and no
+        // model request, whether the journal holds the cancel or the host
+        // does (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
+        if (journal.cancel_marked or prompt_input.resume_cancelled) {
+            try endCancelledResume(alloc, state.alloc, session);
+            return .{ .stop_reason = .cancelled };
+        }
         // Inputs the crashed turn accepted and never placed go to the model
         // with the resume, and its first progress places them.
         const inputs = journal.takePendingInputs();
@@ -2475,9 +2497,12 @@ pub fn handlePromptWithInputId(
             },
         };
     } else if (session.journal) |*journal| {
-        // A new prompt instead of a resume ends the open turn as interrupted.
+        // A new prompt instead of a resume ends the open turn as interrupted,
+        // and a turn its host cancelled as cancelled.
         if (journal.pending_resume) |pending| {
-            try persistAcpHistoryTurn(alloc, session, pending.interruptedTurn(), null, null);
+            var turn = pending.interruptedTurn();
+            if (journal.cancel_marked) turn.interrupted.terminal_reason = .cancelled;
+            try persistAcpHistoryTurn(alloc, session, turn, null, null);
             journal.dropPendingResume(state.alloc);
         }
     }
@@ -3051,6 +3076,10 @@ const ParsedPromptInput = struct {
     /// A resume whose host stopped the turn itself, as a close or a deadline
     /// cut-off (`_meta.fx.hostStopped`).
     host_stopped: bool = false,
+    /// A resume of a turn its host cancelled (`_meta.fx.cancelled`), such as
+    /// a durable session whose stored cancel the engine never heard: it ends
+    /// the turn as cancelled and sends nothing.
+    resume_cancelled: bool = false,
     /// A resume whose host holds none of the turn's earlier output, such as
     /// an engine in a new process: the turn sends its saved reply again.
     fresh_output: bool = false,
@@ -3258,6 +3287,7 @@ fn parsePromptInputWithFirstImageId(
 
     const continue_recovery = acp_types.fxMetaBool(parsed.value.object, "continueRecovery") orelse false;
     const host_stopped = acp_types.fxMetaBool(parsed.value.object, "hostStopped") orelse false;
+    const resume_cancelled = continue_recovery and (acp_types.fxMetaBool(parsed.value.object, "cancelled") orelse false);
     const fresh_output = acp_types.fxMetaBool(parsed.value.object, "freshOutput") orelse false;
     const input_id: ?[]const u8 = if (acp_types.fxMetaField(parsed.value.object, "inputId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
@@ -3276,8 +3306,8 @@ fn parsePromptInputWithFirstImageId(
         null;
 
     const prompt_arr = parsed.value.object.get("prompt") orelse
-        return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .host_stopped = host_stopped, .fresh_output = fresh_output };
-    if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .host_stopped = host_stopped, .fresh_output = fresh_output };
+        return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .host_stopped = host_stopped, .resume_cancelled = resume_cancelled, .fresh_output = fresh_output };
+    if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .host_stopped = host_stopped, .resume_cancelled = resume_cancelled, .fresh_output = fresh_output };
 
     var text_buf: std.ArrayList(u8) = .empty;
     defer text_buf.deinit(alloc);
@@ -3407,6 +3437,7 @@ fn parsePromptInputWithFirstImageId(
         .text = try alloc.dupe(u8, text_buf.items),
         .continue_recovery = continue_recovery,
         .host_stopped = host_stopped,
+        .resume_cancelled = resume_cancelled,
         .fresh_output = fresh_output,
         .input_accepted = input_accepted,
         .yield_at_ms = yield_at_ms,
@@ -3606,6 +3637,12 @@ fn takeSteeringBoundary(
             _ = server.takeSteeringInterrupt(ctx.state);
             return .interrupt;
         }
+        // The host closed its steering for a user cancel, which the turn
+        // learns here or at a pulse: the cancel's journal mark goes before
+        // the turn's end, as the native reader writes it.
+        if (kind == .cancelled and host_steering == .closed and !ctx.closed_host_steering) {
+            if (ctx.state.active_session) |*session| server.markJournalCancel(ctx.state, session);
+        }
         const steered = kind == .cancelled and host_steering != .closed and
             server.takeSteeringInterrupt(ctx.state) != null;
         const taken = try js_host_steering.takeAll(arena);
@@ -3673,6 +3710,9 @@ fn takeSteeringBoundary(
 fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = if (ctx.state.active_session) |*active| active else return;
+    // The cancel's journal mark goes first, so the turn's end comes after it,
+    // as the native reader writes it (`server.markJournalCancel`).
+    server.markJournalCancel(ctx.state, session);
     session.turn_cancel.store(true, .seq_cst);
     if (session.cancel_flag.swap(true, .seq_cst)) return;
     debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
@@ -5079,6 +5119,27 @@ fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.A
         var unused = checkpoint;
         unused.deinit(session_alloc);
     }
+}
+
+/// Ends the turn a journal left open that its host cancelled, as a cancel
+/// ends a running turn: the steers it accepted and never placed go back to
+/// the host as withdrawn, and it commits as interrupted. Nothing reruns and
+/// no model request goes out. `session_alloc` owns the journal's state.
+fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
+    const journal = &session.journal.?;
+    {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        const inputs = journal.takePendingInputs();
+        defer journal_events.freePendingInputs(session_alloc, inputs);
+        for (inputs) |input| try journal.append(alloc, session.session_id, .{ .input_withdrawn = input.id });
+        if (inputs.len > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d} reason=cancelled_resume", .{inputs.len});
+    }
+    var turn = journal.pending_resume.?.interruptedTurn();
+    turn.interrupted.terminal_reason = .cancelled;
+    try persistAcpHistoryTurn(alloc, session, turn, null, null);
+    journal.dropPendingResume(session_alloc);
+    debug_trace.logf("session", "event=libfx_journal_cancelled_turn_ended session={s} sent=none", .{session.session_id});
 }
 
 /// Commits the turn whose barrier a cancel interrupted as interrupted, from
@@ -6663,6 +6724,22 @@ test "parsePromptInput reads whether the host stopped a resumed turn itself, as 
     var plain = try parsePromptInput(alloc, "{\"sessionId\":\"s1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}");
     defer plain.deinit(alloc);
     try std.testing.expect(!plain.host_stopped);
+}
+
+test "parsePromptInput reads a resume that ends its turn as cancelled, only on a resume" {
+    const alloc = std.testing.allocator;
+    var cancelled = try parsePromptInput(alloc, "{\"sessionId\":\"s1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true,\"cancelled\":true}}}");
+    defer cancelled.deinit(alloc);
+    try std.testing.expect(cancelled.continue_recovery);
+    try std.testing.expect(cancelled.resume_cancelled);
+    var plain = try parsePromptInput(alloc, "{\"sessionId\":\"s1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}");
+    defer plain.deinit(alloc);
+    try std.testing.expect(!plain.resume_cancelled);
+    // A new prompt is never a cancelled resume.
+    var fresh = try parsePromptInput(alloc, "{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}],\"_meta\":{\"fx\":{\"cancelled\":true}}}");
+    defer fresh.deinit(alloc);
+    try std.testing.expect(!fresh.continue_recovery);
+    try std.testing.expect(!fresh.resume_cancelled);
 }
 
 test "parsePromptInput keeps the call ids a resume runs again and drops the rest" {

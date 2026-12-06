@@ -28,6 +28,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
@@ -4001,9 +4002,15 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
         runtime.worker_mutex.lockUncancelable(io_mod.getIo());
         defer runtime.worker_mutex.unlock(io_mod.getIo());
-        while (runtime.worker_events.items.len == 0 and !worker.returned.load(.acquire)) {
-            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
-        }
+        const EventOrReturn = struct {
+            runtime: *const worker_runtime.WorkerRuntime,
+            worker: *const Worker,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned.load(.acquire);
+            }
+        };
+        const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
+        if (!woke) return error.TestExpectedCompactionEvent;
     }
     var batch = app.agent().worker.takeEvents();
     defer batch.deinit(std.heap.c_allocator);
@@ -4131,9 +4138,15 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
         runtime.worker_mutex.lockUncancelable(io_mod.getIo());
         defer runtime.worker_mutex.unlock(io_mod.getIo());
-        while (runtime.worker_events.items.len == 0 and !worker.returned) {
-            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
-        }
+        const EventOrReturn = struct {
+            runtime: *const worker_runtime.WorkerRuntime,
+            worker: *const Worker,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned;
+            }
+        };
+        const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
+        if (!woke) return error.TestExpectedCompactionEvent;
     }
     var batch = app.agent().worker.takeEvents();
     defer batch.deinit(std.heap.c_allocator);

@@ -578,7 +578,7 @@ fn clipSummary(
     if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
     if (cols == 0) return try alloc.dupe(u8, "");
     if (cols == 1) return try alloc.dupe(u8, "…");
-    const prefix = display_width.prefixByWidthIgnoringAnsi(text, cols - 1);
+    const prefix = display_width.cutPrefixIgnoringAnsi(text, cols - 1);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
     const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
@@ -3432,7 +3432,7 @@ fn combinedCommandSteps(scratch: std.mem.Allocator, records: []const *const Tool
     return .{ .steps = all.items[all.items.len - kept ..], .more = 0, .earlier = all.items.len - kept };
 }
 
-const link_close = "\x1b]8;;\x1b\\";
+const link_close = transcript_blocks.link_close;
 
 /// Writes `path` as the path of a file URL: every byte outside the unreserved
 /// set and "/" is percent-encoded, so the link carries no control bytes.
@@ -11381,6 +11381,11 @@ test "clipSummary closes only a link that its cut leaves open" {
         .{
             .text = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\and more text",
             .want = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\an\u{2026}\x1b[0m",
+        },
+        // A link that opens right at the cut is left out with its text.
+        .{
+            .text = "namenam\x1b]8;;file:///x\x1b\\e text\x1b]8;;\x1b\\",
+            .want = "namenam\u{2026}",
         },
         // A link still open at the cut closes before the marker.
         .{

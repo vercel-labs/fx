@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-checks DurableSession.tla, DurableHandOff.tla, PromptIntake.tla,
-# ImageStore.tla, DurableSteer.tla, AgentRouting.tla and UiStreamOrder.tla
-# with TLC, confirms each witness is violated, and writes the state graphs
+# ImageStore.tla, DurableSteer.tla, AgentRouting.tla, UiStreamOrder.tla and
+# CancelMark.tla with TLC, confirms each witness is violated, and writes the state graphs
 # the drivers in ../drivers/ walk against the code.
 #
 # Needs Java 11+ and tla2tools.jar:
@@ -304,5 +304,29 @@ tlc_verdicts <<'VERDICTS' || status=1
 QueueRecovery QueueRecovery -
 QueueRecovery QueueRecovery-NoNamespace LibfxRunsNotFailed
 QueueRecovery QueueRecovery-NoBareAck RecoveryAckedFirstTime
+VERDICTS
+
+# CancelMark.tla: once fx says a turn is cancelled, or its cancel is on
+# record, no start after that sends a model request for it, for the engine
+# with a host journal and for a durable session. Each planted bug breaks its
+# rule: NoMark is fx before the journal mark, ResumeIgnoresMark a resume
+# that continues a marked turn, ResumeThenCancel durable.js resuming and only
+# then cancelling, SnapshotDropsMark a snapshot taken while the mark stands,
+# ResultSkipsSettle a result that says cancelled before the mark is stored,
+# and SayAtYield a result that says cancelled for a turn the core kept open
+# at its yield. A run ends in a state with nothing left to do, so deadlock is
+# not checked.
+echo "== CancelMark"
+# Every CancelMark check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+CancelMark CancelMark-engine - -deadlock
+CancelMark CancelMark-durable - -deadlock
+CancelMark CancelMark-NoMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResumeIgnoresMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResumeThenCancel CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-SnapshotDropsMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResultSkipsSettle SaidAfterMark -deadlock
+CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
 VERDICTS
 exit "$status"

@@ -473,9 +473,18 @@ pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectio
 /// under "providers". `fx provider` and `fx ask --provider` both print it.
 pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
     return alloc.print(
-        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s}",
+        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s} or an installed mod",
         .{ name, profile_paths.displayText("~/.fx/settings.json") },
     );
+}
+
+/// Where a message about one custom connection says its auth is set: its mod
+/// when `definition` is known and came from one, settings.json when it came
+/// from there, and both when the definition is not known here. Caller owns the text.
+pub fn connectionAuthHome(alloc: Allocator, definition: ?*const configured_provider.Definition) Allocator.Error![]u8 {
+    const found = definition orelse return alloc.dupe(u8, profile_paths.displayText("~/.fx/settings.json or its mod"));
+    if (found.mod_name) |mod| return alloc.print("mod {s}", .{mod});
+    return alloc.dupe(u8, profile_paths.displayText("~/.fx/settings.json"));
 }
 
 /// User-facing guidance for a `ModelSelectionError`, or null for any other error.
@@ -5804,6 +5813,46 @@ test "two failed sign-in commands in settings name settings.json or its mod in t
     defer alloc.free(msg);
     try std.testing.expect(std.mem.find(u8, msg, "2 sign-in commands failed") != null);
     try std.testing.expect(std.mem.find(u8, msg, "Run each yourself to sign in, or fix auth.command in ~/.fx/settings.json or its mod") != null);
+}
+
+test "unknown provider names settings.json and installed mods, and FX_HOME moves the name" {
+    const alloc = std.testing.allocator;
+    const msg = try unknownProviderMessage(alloc, "remte");
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings(
+        "unknown provider remte; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.fx/settings.json or an installed mod",
+        msg,
+    );
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try unknownProviderMessage(alloc, "remte");
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings(
+        "unknown provider remte; expected gateway, google, codex, grok, or a name under \"providers\" in $FX_HOME/settings.json or an installed mod",
+        moved,
+    );
+}
+
+test "a connection's auth location names its mod, settings.json, or both when its source is not known" {
+    const alloc = std.testing.allocator;
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"settings_conn\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"mod_conn\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v2\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+
+    const from_mod = try connectionAuthHome(alloc, mod_registry.get("mod_conn"));
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("mod demo-kit", from_mod);
+    const from_settings = try connectionAuthHome(alloc, settings_registry.get("settings_conn"));
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("~/.fx/settings.json", from_settings);
+    const unknown = try connectionAuthHome(alloc, null);
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("~/.fx/settings.json or its mod", unknown);
 }
 
 test "configuredProviderMessage names failed sign-in command without arguments and explains limit" {

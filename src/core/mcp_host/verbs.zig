@@ -449,13 +449,20 @@ pub const Context = struct {
     kept_sign_outs: ?KeptSignOutRetry = null,
 };
 
+/// Asks whether the CLI's terminal hung up. The check may look at the
+/// terminal itself and record what it saw, so its context is mutable.
+const HangUpProbe = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) bool,
+};
+
 const KeptSignOutRetry = struct {
     transport: oauth_transport.Provider,
     /// Runs before the first revocation goes out.
     notice: ?auth_oauth.BeforeRevocation = null,
     /// The CLI's terminal hang-up, which also cancels `transport`'s requests.
-    /// Once it is set, the verb ends quietly after the retry.
-    hung_up: ?*const std.atomic.Value(bool) = null,
+    /// Once it reports one, the verb ends quietly after the retry.
+    hung_up: ?HangUpProbe = null,
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
@@ -468,19 +475,83 @@ const KeptSignOutRetry = struct {
         if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
             debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
-        if (r.hung_up) |hung_up| if (hung_up.load(.seq_cst)) {
+        tellDropped(r.hung_up, outcome.dropped, err) catch {
             // Nobody heard of the dropped count the retry took, so it goes
-            // back for the next retry to tell.
-            if (outcome.dropped != 0) kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
-            return error.TerminalHungUp;
-        };
-        if (outcome.dropped == 0) return;
-        const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = "MCP" };
-        err.print("fx: {f}\n", .{notice}) catch |write_err| {
-            debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported count={d} err={s}", .{ outcome.dropped, @errorName(write_err) });
+            // back for the next retry to tell. Only a hang-up ends the verb;
+            // a line that failed on a live terminal leaves it to go on.
+            kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            if (hungUp(r.hung_up)) return error.TerminalHungUp;
         };
     }
+
+    fn hungUp(hung_up: ?HangUpProbe) bool {
+        const probe = hung_up orelse return false;
+        return probe.check(probe.context);
+    }
+
+    /// Tells `err` how many MCP sign-outs fx dropped before it could revoke
+    /// them, and flushes it here, so a line that never reached the terminal
+    /// is known before the retry's count is gone. Fails when the terminal hung
+    /// up, or when the line could not be written or flushed. The CLI's `err`
+    /// empties its buffer before it writes, so a failed line is never written
+    /// later, and the stream takes the verb's next line as before.
+    fn tellDropped(hung_up: ?HangUpProbe, dropped: u32, err: *Writer) error{NotTold}!void {
+        if (hungUp(hung_up)) return error.NotTold;
+        if (dropped == 0) return;
+        const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
+        err.print("fx: {f}\n", .{notice}) catch return notTold(dropped);
+        err.flush() catch return notTold(dropped);
+    }
+
+    fn notTold(dropped: u32) error{NotTold} {
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d}", .{dropped});
+        return error.NotTold;
+    }
 };
+
+const TestHangUp = struct {
+    gone: bool,
+
+    fn probe(self: *TestHangUp) HangUpProbe {
+        return .{ .context = self, .check = check };
+    }
+
+    fn check(context: *anyopaque) bool {
+        const self: *TestHangUp = @ptrCast(@alignCast(context));
+        return self.gone;
+    }
+};
+
+/// A stream that takes a line into its buffer and fails when it is flushed,
+/// as the CLI's stderr does on a terminal that closed.
+fn failAtFlush(_: *Writer, _: []const []const u8, _: usize) Writer.Error!usize {
+    return error.WriteFailed;
+}
+
+test "the dropped MCP sign-outs are told and flushed on a working terminal, and kept back when they cannot be" {
+    const line = "fx: 3 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    var live: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var told: Writer = .fixed(&buffer);
+    try KeptSignOutRetry.tellDropped(live.probe(), 3, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+    // Nothing dropped: nothing to tell, and no probe set: no hang-up to see.
+    try KeptSignOutRetry.tellDropped(null, 0, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+
+    // The line fits the buffer, but its flush fails.
+    var held: [256]u8 = undefined;
+    var closed: Writer = .{ .vtable = &.{ .drain = failAtFlush }, .buffer = &held };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(live.probe(), 3, &closed));
+
+    // The terminal hung up: nothing is written, even with nothing dropped.
+    var gone: TestHangUp = .{ .gone = true };
+    var unused_buffer: [256]u8 = undefined;
+    var unused: Writer = .fixed(&unused_buffer);
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 3, &unused));
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 0, &unused));
+    try testing.expectEqual(@as(usize, 0), unused.buffered().len);
+}
 
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
 /// success, 1 for a failure, 2 for a usage mistake. `call` has more; see

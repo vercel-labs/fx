@@ -3,10 +3,12 @@ import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -2302,6 +2304,8 @@ describe("cli: closed terminal", () => {
    * Runs `fx <argv>` on a terminal against a local fake that holds the first
    * request to `heldPath`, closes the terminal once that request arrives, and
    * expects a quiet 129. Returns every path the fake was asked for, in order.
+   * With `answerOnClose`, the held request gets that answer the moment the
+   * terminal is closed, inside the stdout watch's poll interval.
    */
   async function expectQuietExitWhileHeld(opts: {
     argv: string[];
@@ -2309,6 +2313,7 @@ describe("cli: closed terminal", () => {
     heldPath: string;
     env: (base: string) => Record<string, string | undefined>;
     setup?: (base: string) => void;
+    answerOnClose?: () => Response;
   }): Promise<string[]> {
     const held = settleable();
     const asked = settleable();
@@ -2323,6 +2328,7 @@ describe("cli: closed terminal", () => {
           // The request waits while the terminal closes.
           asked.settle();
           await held.promise;
+          if (opts.answerOnClose) return opts.answerOnClose();
         }
         return new Response("not found", { status: 404 });
       },
@@ -2337,6 +2343,7 @@ describe("cli: closed terminal", () => {
         needle: "NEVER-PRINTED",
         stdinDevNull: true,
         closeWhen: asked.promise,
+        onPtyClosed: opts.answerOnClose ? () => held.settle() : undefined,
         env: opts.env(base),
       });
       const first = await Promise.race([asked.promise.then(() => "held"), run.then(() => "exit")]);
@@ -2609,6 +2616,323 @@ describe("cli: closed terminal", () => {
         expect(record.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-mcp-refresh"]);
         // Nobody was told of the dropped sign-outs, so the next retry still tells.
         expect(record.dropped).toBe(2);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The watch looks at stdout every 50 ms. In each test below the held request
+  // answers the moment the terminal closes, inside that interval: before the
+  // fix, fx took the normal path, wrote to stderr, and lost the dropped count.
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx slack install whose terminal closes just before its setup request fails exits 129 quietly",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-slack-pty-500-race-")));
+      try {
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["slack", "install"],
+          cwd: home,
+          heldPath: "/api/slack/install/config",
+          answerOnClose: () => new Response("boom", { status: 500 }),
+          env: (base) => ({ ...localSubscriptionEnv(home, base), FX_TEST_SLACK_ORIGIN: base }),
+        });
+        expect(paths).toEqual(["/api/slack/install/config"]);
+        expect(existsSync(join(home, ".fx", "slack", "installation.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout codex whose terminal closes just before its revocation is refused exits 129 quietly and keeps the sign-out",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-codex-pty-500-race-")));
+      try {
+        writeChatGptLogin(home);
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["logout", "codex"],
+          cwd: home,
+          heldPath: "/revoke",
+          answerOnClose: () => new Response("boom", { status: 500 }),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths).toEqual(["/revoke"]);
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
+        expect(readFileSync(join(home, ".fx", "chatgpt-revocations.json"), "utf8")).toContain("chatgpt-refresh");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login codex whose terminal closes just before a kept sign-out's revocation is confirmed exits 129 and keeps the dropped count",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-codex-pty-kept-race-")));
+      try {
+        const kept = writeKeptSignOuts(home, "chatgpt-revocations.json", { refresh_token: "kept-codex-refresh" }, 2);
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["login", "codex"],
+          cwd: home,
+          heldPath: "/revoke",
+          answerOnClose: () => new Response("", { status: 200 }),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        // The kept sign-out's revocation, and no sign-in after it.
+        expect(paths).toEqual(["/revoke"]);
+        const record = JSON.parse(readFileSync(kept, "utf8"));
+        // The confirmed sign-out is gone; nobody was told of the dropped ones.
+        expect(record.entries ?? []).toEqual([]);
+        expect(record.dropped).toBe(2);
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /** A kept MCP sign-out of the server `fixture` at the local fake `base`, with `dropped` untold, and that server's config. */
+  function writeKeptMcpSignOut(home: string, base: string, dropped: number): string {
+    const kept = writeKeptSignOuts(home, "mcp-revocations.json", {
+      refresh_token: "kept-mcp-refresh",
+      token_type_hint: "refresh_token",
+      revocation_endpoint: `${base}/revoke`,
+      client_id: "fx-mcp-test-client",
+      client_auth: "none",
+      server_url: `${base}/mcp`,
+    }, dropped);
+    writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+    writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "http", url: `${base}/mcp` } } }));
+    return kept;
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout whose terminal closes just before a kept sign-out's revocation is confirmed exits 129 and keeps the dropped count",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-pty-kept-race-")));
+      try {
+        let kept = "";
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          heldPath: "/revoke",
+          answerOnClose: () => new Response("", { status: 200 }),
+          setup: (base) => {
+            kept = writeKeptMcpSignOut(home, base, 2);
+          },
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths.filter((path) => path === "/revoke")).toEqual(["/revoke"]);
+        const record = JSON.parse(readFileSync(kept, "utf8"));
+        expect(record.entries ?? []).toEqual([]);
+        expect(record.dropped).toBe(2);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * Runs `fx <argv>` with stdout on a pipe and stderr on /dev/full, where
+   * every write fails, against a local fake that answers `/revoke` with 200.
+   */
+  async function runWithFullStderr(argv: string[], cwd: string, env: Record<string, string | undefined>): Promise<{ status: number; stdout: string }> {
+    const childEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(fxChildEnv(env))) {
+      if (v !== undefined) childEnv[k] = v;
+    }
+    const stderrFd = openSync("/dev/full", "w");
+    try {
+      const proc = Bun.spawn([FX_BIN, ...argv], { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
+      const stdout = await new Response(proc.stdout).text();
+      return { status: await proc.exited, stdout };
+    } finally {
+      closeSync(stderrFd);
+    }
+  }
+
+  /** A fake whose `/revoke` confirms every revocation at once. */
+  function startConfirmingRevoke(): { base: string; stop: () => void } {
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname === "/revoke") return new Response("", { status: 200 });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    return { base: `http://127.0.0.1:${fake.port}`, stop: () => fake.stop(true) };
+  }
+
+  test.skipIf(!existsSync("/dev/full"))(
+    "fx logout codex whose stderr cannot take the dropped kept sign-outs notice keeps the count and ends as usual",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-codex-full-stderr-")));
+      const fake = startConfirmingRevoke();
+      try {
+        const kept = writeKeptSignOuts(home, "chatgpt-revocations.json", { refresh_token: "kept-codex-refresh" }, 2);
+        const result = await runWithFullStderr(["logout", "codex"], home, localSubscriptionEnv(home, fake.base));
+        // No terminal hung up, so no 129: the logout ends as it would.
+        expect(result).toEqual({ status: 0, stdout: "No Codex login session found.\n" });
+        // Nobody read the notice, so the next retry tells it.
+        expect(JSON.parse(readFileSync(kept, "utf8")).dropped).toBe(2);
+      } finally {
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!existsSync("/dev/full"))(
+    "fx mcp logout whose stderr cannot take the dropped kept sign-outs notice keeps the count and ends as usual",
+    async () => {
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-full-stderr-")));
+      const fake = startConfirmingRevoke();
+      try {
+        const kept = writeKeptMcpSignOut(home, fake.base, 2);
+        const result = await runWithFullStderr(["mcp", "logout", "fixture"], home, localSubscriptionEnv(home, fake.base));
+        expect(result).toEqual({ status: 0, stdout: "fixture wasn't signed in.\n" });
+        expect(JSON.parse(readFileSync(kept, "utf8")).dropped).toBe(2);
+      } finally {
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * Runs `fx <argv>` on a working terminal, which stays open until fx exits,
+   * against a local fake that answers each request with `reply`.
+   */
+  async function runOnWorkingTerminal(opts: {
+    argv: string[];
+    cwd: string;
+    reply: (path: string) => Response;
+    env: (base: string) => Record<string, string | undefined>;
+    setup?: (base: string) => void;
+  }): Promise<{ result: { status: number; stderr: string }; paths: string[] }> {
+    const paths: string[] = [];
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        return opts.reply(path);
+      },
+    });
+    const base = `http://127.0.0.1:${fake.port}`;
+    try {
+      opts.setup?.(base);
+      const result = await runInPty({ mode: "open", argv: opts.argv, cwd: opts.cwd, stdinDevNull: true, env: opts.env(base) });
+      return { result, paths };
+    } finally {
+      fake.stop(true);
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx slack install on a working terminal whose setup request fails reports it and exits 1",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-slack-pty-open-500-")));
+      try {
+        const { result, paths } = await runOnWorkingTerminal({
+          argv: ["slack", "install"],
+          cwd: home,
+          reply: () => new Response("boom", { status: 500 }),
+          env: (base) => ({ ...localSubscriptionEnv(home, base), FX_TEST_SLACK_ORIGIN: base }),
+        });
+        expect(result).toEqual({ status: 1, stderr: "fx: slack request failed\n" });
+        expect(paths).toEqual(["/api/slack/install/config"]);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout codex on a working terminal whose revocation is refused warns and keeps the sign-out",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-codex-pty-open-500-")));
+      try {
+        writeChatGptLogin(home);
+        const { result, paths } = await runOnWorkingTerminal({
+          argv: ["logout", "codex"],
+          cwd: home,
+          reply: () => new Response("boom", { status: 500 }),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(result).toEqual({
+          status: 0,
+          stderr: "fx logout: local Codex session removed, but remote revocation could not be confirmed; fx will try again later\n",
+        });
+        expect(paths).toEqual(["/revoke"]);
+        expect(readFileSync(join(home, ".fx", "chatgpt-revocations.json"), "utf8")).toContain("chatgpt-refresh");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout codex on a working terminal tells the dropped kept sign-outs once and clears the count",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-codex-pty-open-kept-")));
+      try {
+        const kept = writeKeptSignOuts(home, "chatgpt-revocations.json", { refresh_token: "kept-codex-refresh" }, 2);
+        const { result, paths } = await runOnWorkingTerminal({
+          argv: ["logout", "codex"],
+          cwd: home,
+          reply: () => new Response("", { status: 200 }),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(result).toEqual({
+          status: 0,
+          stderr: "fx: 2 earlier Codex sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n",
+        });
+        expect(paths).toEqual(["/revoke"]);
+        expect(existsSync(kept)).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout on a working terminal tells the dropped kept sign-outs once and clears the count",
+    async () => {
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-pty-open-kept-")));
+      try {
+        let kept = "";
+        const { result, paths } = await runOnWorkingTerminal({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          reply: () => new Response("", { status: 200 }),
+          setup: (base) => {
+            kept = writeKeptMcpSignOut(home, base, 2);
+          },
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(result).toEqual({
+          status: 0,
+          stderr: "fx: 2 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n",
+        });
+        expect(paths.filter((path) => path === "/revoke")).toEqual(["/revoke"]);
+        expect(existsSync(kept)).toBe(false);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }

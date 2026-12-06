@@ -979,7 +979,7 @@ pub fn formatCompactCommandStatus(
             alloc.dupe(u8, line);
     }
 
-    const prefix = display_width.prefixByWidthIgnoringAnsi(line, cols - 1);
+    const prefix = display_width.cutPrefixIgnoringAnsi(line, cols - 1);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
@@ -4498,6 +4498,12 @@ test "compact tool status closes a link that its cut leaves open before the mark
         .{
             .text = "\x1b]8;id=1;https://example.com\x07aaaaaaaaaa",
             .want = "\x1b]8;id=1;https://example.com\x07aaaaa\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
+        // A style that starts right at the cut is left out with its text,
+        // so the marker is plain and needs no reset.
+        .{
+            .text = "aaaaa\x1b[1mbbbb",
+            .want = "aaaaa\u{2026}",
         },
         // The text closes its link before the cut, so no second close.
         .{

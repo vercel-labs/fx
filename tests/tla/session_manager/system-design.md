@@ -2578,6 +2578,18 @@ not drop the cached prompt):
     that ends it as closed; the hosts' side is
     `tests/tla/recovery/HeadlessClose.tla` `CancelKept`, `CloseKeepsCancel`,
     `NoCleanAfterCancel` and `LateCancelLoses`.
+  - **libfx journal:** a libfx session with a host journal records the same
+    fact in the journal, as the event `turn_cancelling` (journal version 6,
+    which an older libfx refuses as newer), sent from the ACP reader before
+    the turn's cancel flag is set, and only while a progress is on record.
+    fx does not wait for it, since after a cancel it refuses every request
+    to the host: the host stores events in order, and the turn's `result`
+    waits for every event the turn sent, so it says "cancelled" only once
+    the mark is stored. A resume of a marked turn, or one whose host holds
+    the cancel (`_meta.fx.cancelled`, a durable session's log), ends it as
+    cancelled with no model request. No snapshot is taken while the mark
+    stands. Model: `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`
+    and `SaidAfterMark`.
 
   **Why:** the turn's own end comes only when its thread reaches it, after
   the stream stops and the tools end, so a kill or a close before then left

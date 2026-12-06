@@ -49,6 +49,7 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
@@ -1920,11 +1921,14 @@ fn missingCredentialResult(
     options: RunOptions,
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
+    definitions: []const configured_provider.Definition,
 ) !PromptRunResult {
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
     };
-    const message = status.missingHelp(.cli).?;
+    const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
+    const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
+    defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
@@ -2089,7 +2093,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
-        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
+        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions);
     }
 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
@@ -2285,7 +2289,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                     preferred_source,
                 );
             if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source);
+                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions);
             }
             break :routed &routed_credential.?;
         };
@@ -6728,7 +6732,6 @@ test "fx ask refuses a refreshed login on another team" {
 }
 
 test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
-    const configured_provider = @import("../config/configured_provider.zig");
     const Reviewer = struct {
         var calls: usize = 0;
 

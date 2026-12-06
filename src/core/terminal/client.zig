@@ -478,6 +478,42 @@ pub const Runtime = struct {
         if (backend) |value| value.store.end_start(session_id);
     }
 
+    /// Gives terminal `session_id` the notice to send once when it ends, or at
+    /// once when it has ended. False when no such terminal is here, so the
+    /// caller ends what it holds for the terminal's command itself. Locks as
+    /// `endStart` does.
+    pub fn attachEndNotice(self: *Runtime, session_id: []const u8, notice: contracts.EndNotice) bool {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        const backend = self.backend;
+        self.backend_mutex.unlock(zio);
+        const value = backend orelse return false;
+        return value.registry.attachEndNotice(session_id, notice);
+    }
+
+    /// The id of the notice attached to terminal `session_id` while its
+    /// command runs.
+    pub fn endNoticeId(self: *Runtime, session_id: []const u8) ?u64 {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        const backend = self.backend;
+        self.backend_mutex.unlock(zio);
+        const value = backend orelse return null;
+        return value.registry.endNoticeId(session_id);
+    }
+
+    /// Sends the notice attached to terminal `session_id` now, whatever its
+    /// state, so a stop ends what the caller holds for its command even when
+    /// the stop cannot end the terminal.
+    pub fn sendEndNoticeNow(self: *Runtime, session_id: []const u8) void {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        const backend = self.backend;
+        self.backend_mutex.unlock(zio);
+        const value = backend orelse return;
+        value.registry.sendEndNoticeNow(session_id);
+    }
+
     /// Ends every terminal this runtime started, with no prompt, and refuses
     /// later requests. Running requests are cancelled. For process-exit paths
     /// that skip `deinit`; idempotent, and bounded by the registry's exit
@@ -1325,6 +1361,17 @@ const LiveTerminalFixture = struct {
         shell_path: []const u8,
         command: []const u8,
     ) ![]u8 {
+        return fixture.startInShellWith(shell_path, command, &.{});
+    }
+
+    /// Starts `command` in a clean `shell_path` whose shell also gets
+    /// `environment`, and returns its owned session id.
+    fn startInShellWith(
+        fixture: *LiveTerminalFixture,
+        shell_path: []const u8,
+        command: []const u8,
+        environment: []const contracts.EnvironmentVariable,
+    ) ![]u8 {
         const alloc = std.testing.allocator;
         try fixture.preparePersistence();
         var started = try fixture.run(.{ .start = .{
@@ -1335,6 +1382,7 @@ const LiveTerminalFixture = struct {
             .return_when = .started,
             .wait_ceiling_ms = 15_000,
             .persistence = fixture.persistence.?.view(),
+            .environment = environment,
         } });
         defer started.deinit(alloc);
         const value = switch (started.view()) {
@@ -1648,6 +1696,152 @@ test "in-process registry starts writes to and stops a real terminal" {
         contracts.Lifecycle.closed,
         try fixture.recordedLifecycle(sleeper),
     );
+}
+
+/// Records the end notices a test's terminals send.
+const EndNotices = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+    var last_id: std.atomic.Value(u64) = .init(0);
+    var sent: std.Io.Event = .unset;
+
+    fn reset() void {
+        count.store(0, .release);
+        last_id.store(0, .release);
+        sent.reset();
+    }
+
+    fn notify(id: u64) void {
+        last_id.store(id, .release);
+        _ = count.fetchAdd(1, .acq_rel);
+        sent.set(io_mod.getIo());
+    }
+
+    /// Waits for the first notice, for at most 10 s.
+    fn waitForOne() !void {
+        sent.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10_000) } }) catch
+            return error.TestEndNoticeNotSent;
+    }
+};
+
+test "a terminal's command sees the start's variables, and its end notice comes once when it exits, or at once when attached after" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+    EndNotices.reset();
+
+    const session_id = try fixture.startInShellWith(
+        "/bin/bash",
+        "printf 'VAR:%s:\\n' \"$TERMINAL_START_VALUE\"; IFS= read -r line",
+        &.{.{ .name = "TERMINAL_START_VALUE", .value = "a b'c" }},
+    );
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "VAR:a b'c:");
+    try std.testing.expect(fixture.runtime.attachEndNotice(session_id, .{ .id = 7, .notify = EndNotices.notify }));
+    try std.testing.expectEqual(@as(?u64, 7), fixture.runtime.endNoticeId(session_id));
+    try std.testing.expectEqual(@as(u32, 0), EndNotices.count.load(.acquire));
+
+    try fixture.write(session_id, .acquire, null);
+    try fixture.write(session_id, .use, .{ .text = "done\n" });
+    try fixture.write(session_id, .release, null);
+    try std.testing.expectEqual(contracts.ReturnOutcome{ .exited = 0 }, try fixture.waitForExit(session_id));
+    try EndNotices.waitForOne();
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 7), EndNotices.last_id.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), fixture.runtime.endNoticeId(session_id));
+
+    // A notice attached after the end is sent before the attach returns.
+    EndNotices.reset();
+    try std.testing.expect(fixture.runtime.attachEndNotice(session_id, .{ .id = 8, .notify = EndNotices.notify }));
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 8), EndNotices.last_id.load(.acquire));
+
+    try std.testing.expect(!fixture.runtime.attachEndNotice("no-such-terminal", .{ .id = 9, .notify = EndNotices.notify }));
+    try std.testing.expectEqual(@as(?u64, null), fixture.runtime.endNoticeId("no-such-terminal"));
+}
+
+test "a terminal stopped by close, or ended by fx's exit, sends its end notice once" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    EndNotices.reset();
+    const closed_id = try fixture.start("printf 'SLEEP%s\\n' ING; sleep 30");
+    defer alloc.free(closed_id);
+    try fixture.waitForMatch(closed_id, "SLEEPING");
+    try std.testing.expect(fixture.runtime.attachEndNotice(closed_id, .{ .id = 11, .notify = EndNotices.notify }));
+    var closed = try fixture.run(.{ .close = .{
+        .session_id = closed_id,
+        .policy = .force,
+        .authority = fixture.claim(),
+    } });
+    defer closed.deinit(alloc);
+    try std.testing.expect(closed.view() == .success);
+    try EndNotices.waitForOne();
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 11), EndNotices.last_id.load(.acquire));
+
+    EndNotices.reset();
+    const exiting_id = try fixture.start("printf 'SLEEP%s\\n' ING; sleep 30");
+    defer alloc.free(exiting_id);
+    try fixture.waitForMatch(exiting_id, "SLEEPING");
+    try std.testing.expect(fixture.runtime.attachEndNotice(exiting_id, .{ .id = 12, .notify = EndNotices.notify }));
+    fixture.runtime.closeOwnedTerminals();
+    try EndNotices.waitForOne();
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 12), EndNotices.last_id.load(.acquire));
+}
+
+test "a terminal's end notice goes when its command ends, though a child it left holds the terminal open" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+    EndNotices.reset();
+
+    var alive: LifeSignal = undefined;
+    try alive.init(fixture.home, LifeSignal.late_child);
+    defer alive.deinit();
+    try writeLateScript(&fixture);
+    // `late.py` leaves a child that leads its own process group, ignores the
+    // hangup, and holds the terminal for 30 s; the command then ends.
+    const session_id = try fixture.start("python3 ./late.py ./" ++ LifeSignal.late_child ++ "; exit 0");
+    defer alloc.free(session_id);
+    try alive.waitStarted(10_000);
+    const late = TestProcess.init(try readPid(&fixture, "late.pid"));
+    defer late.end();
+    try std.testing.expect(fixture.runtime.attachEndNotice(session_id, .{ .id = 31, .notify = EndNotices.notify }));
+    try EndNotices.waitForOne();
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 31), EndNotices.last_id.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), fixture.runtime.endNoticeId(session_id));
+}
+
+test "a stop's end notice goes before the terminal ends, and the terminal's end sends no second one" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+    EndNotices.reset();
+
+    const session_id = try fixture.start("printf 'SLEEP%s\\n' ING; sleep 30");
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "SLEEPING");
+    try std.testing.expect(fixture.runtime.attachEndNotice(session_id, .{ .id = 41, .notify = EndNotices.notify }));
+    fixture.runtime.sendEndNoticeNow(session_id);
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 41), EndNotices.last_id.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), fixture.runtime.endNoticeId(session_id));
+
+    var closed = try fixture.run(.{ .close = .{
+        .session_id = session_id,
+        .policy = .force,
+        .authority = fixture.claim(),
+    } });
+    defer closed.deinit(alloc);
+    try std.testing.expect(closed.view() == .success);
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
 }
 
 test "cancelling a start after its terminal launched closes that terminal" {
@@ -2526,6 +2720,64 @@ test "killing a terminal ends what a process outside its group started before it
         std.debug.print("a process the owner started outlived the kill: {s}\n", .{@errorName(err)});
         return err;
     };
+}
+
+/// Set by `landRootLate` once it has undone the kill's first stop.
+var root_stop_undone = false;
+
+/// The `native_session.test_after_stop` hook of the root late-stop test. It
+/// undoes the first stop the kill sends the terminal's root, as a stop that
+/// lands late does, so the root runs on while the kill lists the tree.
+fn landRootLate(root: std.posix.pid_t) void {
+    if (root_stop_undone) return;
+    root_stop_undone = true;
+    std.posix.kill(root, .CONT) catch return;
+}
+
+test "killing a terminal waits for its root's stop to land, also when nothing runs under the root" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal_host");
+    root_stop_undone = false;
+    native_session.test_after_stop = &landRootLate;
+    defer native_session.test_after_stop = null;
+
+    // The program takes the shell's place, so the root has no process under
+    // it and only the root's own stop keeps it from starting one.
+    const session_id = try fixture.start("printf 'ROOT_%s\\n' READY; exec sleep 30");
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "ROOT_READY");
+    var signaled = try fixture.run(.{ .signal = .{
+        .session_id = session_id,
+        .signal = .kill,
+        .authority = fixture.claim(),
+    } });
+    defer signaled.deinit(alloc);
+    if (signaled.view() != .success) {
+        std.debug.print("the kill did not succeed\n", .{});
+        return error.TestKillFailed;
+    }
+    if (!root_stop_undone) {
+        std.debug.print("the kill never reached its stop\n", .{});
+        return error.TestLateStopNotReached;
+    }
+    _ = try fixture.waitForExit(session_id);
+
+    // The first round waited for the root, which still ran, and said so; the
+    // next round's stop landed.
+    debug_trace.shutdown();
+    const trace = try fixture.tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    const count = std.mem.count(u8, trace, "1 of the processes it started had not stopped after 100 ms");
+    if (count != 1) std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expectEqual(@as(usize, 1), count);
 }
 
 test "closing owned terminals for exit ends a child the shell started after the process tree was recorded" {

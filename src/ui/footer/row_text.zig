@@ -5,6 +5,8 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const ui_render = @import("../render.zig");
 const render_request = @import("../render_request.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const render_engine = @import("../render_engine.zig");
+const transcript_blocks = render_engine.transcript_blocks;
 
 const Allocator = std.mem.Allocator;
 
@@ -21,36 +23,72 @@ pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     return row;
 }
 
+/// Appends `bytes` cut to `width` columns, each line break drawn as a space.
+/// An escape sequence goes with the character after it: when that character
+/// does not fit, the sequence stays out with it, unless it only turns styles
+/// off. A link that the drawn part leaves open is closed at the cut, so what
+/// the caller writes after it stays out of the link.
 pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, width: u16) !void {
     const width_usize: usize = width;
     if (width_usize == 0) return;
 
     var visible: usize = 0;
     var i: usize = 0;
+    // The escape sequences after the last drawn character start here.
+    var escapes_start: usize = 0;
     while (i < bytes.len) {
         if (bytes[i] == 0x1b) {
-            const end = display_width.ansiSequenceEnd(bytes, i);
-            try out.appendSlice(alloc, bytes[i..end]);
-            i = end;
+            i = display_width.ansiSequenceEnd(bytes, i);
             continue;
         }
-        if (bytes[i] == '\n' or bytes[i] == '\r') {
-            if (visible + 1 > width_usize) break;
-            try out.append(alloc, ' ');
-            visible += 1;
-            i += 1;
-            continue;
-        }
-
-        const unit = display_width.displayUnitAt(bytes, i);
+        const line_break = bytes[i] == '\n' or bytes[i] == '\r';
+        const unit: display_width.DisplayUnit = if (line_break)
+            .{ .byte_len = 1, .cell_width = 1 }
+        else
+            display_width.displayUnitAt(bytes, i);
         if (unit.byte_len == 0) break;
-        const cell_width = unit.cell_width;
-        if (visible + cell_width > width_usize) break;
+        if (visible + unit.cell_width > width_usize) break;
 
-        try out.appendSlice(alloc, bytes[i .. i + unit.byte_len]);
-        visible += cell_width;
+        try out.appendSlice(alloc, bytes[escapes_start..i]);
+        if (line_break) {
+            try out.append(alloc, ' ');
+        } else {
+            try out.appendSlice(alloc, bytes[i .. i + unit.byte_len]);
+        }
+        visible += unit.cell_width;
         i += unit.byte_len;
+        escapes_start = i;
     }
+    if (i >= bytes.len) return out.appendSlice(alloc, bytes[escapes_start..]);
+
+    try appendStylesOff(alloc, out, bytes[escapes_start..i]);
+    if (transcript_blocks.linkOpenAfter(bytes[0..escapes_start])) try out.appendSlice(alloc, transcript_blocks.link_close);
+}
+
+/// Appends the sequences in `escapes` that only turn styles off.
+fn appendStylesOff(alloc: Allocator, out: *std.ArrayList(u8), escapes: []const u8) !void {
+    var i: usize = 0;
+    while (i < escapes.len) {
+        const end = @max(display_width.ansiSequenceEnd(escapes, i), i + 1);
+        if (onlyTurnsStylesOff(escapes[i..end])) try out.appendSlice(alloc, escapes[i..end]);
+        i = end;
+    }
+}
+
+/// SGR parameters that turn a style off: all of them, then bold and dim,
+/// italic, underline, blink, inverse, hidden, strikethrough, the foreground,
+/// and the background.
+const style_off_parameters = [_][]const u8{ "", "0", "22", "23", "24", "25", "27", "28", "29", "39", "49" };
+
+fn onlyTurnsStylesOff(sequence: []const u8) bool {
+    if (sequence.len < 3 or !std.mem.startsWith(u8, sequence, "\x1b[") or sequence[sequence.len - 1] != 'm') return false;
+    var parameters = std.mem.splitScalar(u8, sequence[2 .. sequence.len - 1], ';');
+    while (parameters.next()) |parameter| {
+        for (style_off_parameters) |off| {
+            if (std.mem.eql(u8, parameter, off)) break;
+        } else return false;
+    }
+    return true;
 }
 
 const EllipsisPlacement = enum {
@@ -340,6 +378,58 @@ test "footer tiny widths clip prefixes and suppress content units" {
     try std.testing.expectEqualStrings("界\xcc\x81", two.items);
 }
 
+fn expectClipped(text: []const u8, width: u16, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    try appendClipped(alloc, &row, text, width);
+    try std.testing.expectEqualStrings(expected, row.items);
+}
+
+test "a cut leaves out the escapes of the character it leaves out" {
+    try expectClipped("abc\x1b[31mdef", 3, "abc");
+    try expectClipped("abc\x1b[0;1mdef", 3, "abc");
+    try expectClipped("abc\x1b]8;;https://fx.sh/a\x1b\\def\x1b]8;;\x1b\\", 3, "abc");
+    try expectClipped("abc\x1b[1m\ndef", 3, "abc");
+    try expectClipped("abc\x1b[7m界", 4, "abc");
+}
+
+test "a cut keeps the escapes after the drawn text that only turn styles off" {
+    try expectClipped("\x1b[1mabc\x1b[0mdef", 3, "\x1b[1mabc\x1b[0m");
+    try expectClipped("\x1b[1mabc\x1b[m\x1b[31mdef", 3, "\x1b[1mabc\x1b[m");
+    try expectClipped("\x1b[1mabc\x1b[22m\x1b[38;5;75mdef", 3, "\x1b[1mabc\x1b[22m");
+    try expectClipped("\x1b[4;31mabc\x1b[24;39m\x1b[2Gdef", 3, "\x1b[4;31mabc\x1b[24;39m");
+}
+
+test "a cut closes the link that the drawn text leaves open, once" {
+    const link_open = "\x1b]8;;https://fx.sh/a\x1b\\";
+    try expectClipped(link_open ++ "abcdef\x1b]8;;\x1b\\", 3, link_open ++ "abc" ++ transcript_blocks.link_close);
+    try expectClipped(link_open ++ "abc\x1b]8;;\x07def", 3, link_open ++ "abc" ++ transcript_blocks.link_close);
+    try expectClipped(link_open ++ "ab\x1b]8;;\x1b\\cdef", 3, link_open ++ "ab\x1b]8;;\x1b\\c");
+
+    // As `appendHintCut` in input_presentation.zig ends a cut, with its
+    // style and "…": the marker is out of the link, and out of the bold and
+    // inverse that open for the text left out.
+    const alloc = std.testing.allocator;
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    try appendClipped(alloc, &row, link_open ++ "abc\x1b[1;7mdef\x1b]8;;\x1b\\", 3);
+    try row.appendSlice(alloc, "\x1b[38;5;245m…");
+    var grid = try vt_emulator.Grid.init(alloc, 8, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+    try std.testing.expect(grid.cellAt(1, 3).?.style.hyperlink_id != 0);
+    const marker = grid.cellAt(1, 4).?;
+    try std.testing.expectEqual(@as(u21, 0x2026), marker.codepoint);
+    try std.testing.expect(marker.style.eql(.{ .fg = .{ .indexed = 245 } }));
+}
+
+test "text that fits keeps every escape, and a link the caller opened stays open" {
+    try expectClipped("\x1b[1mabc\x1b[0m\x1b]8;;\x1b\\", 3, "\x1b[1mabc\x1b[0m\x1b]8;;\x1b\\");
+    try expectClipped("\x1b]8;;https://fx.sh/a\x1b\\abc", 3, "\x1b]8;;https://fx.sh/a\x1b\\abc");
+    try expectClipped("abcdef", 3, "abc");
+}
+
 test "footer clipping never splits Unicode display units" {
     const alloc = std.testing.allocator;
     const emoji = "\u{1F469}\u{200D}\u{1F4BB}";
@@ -399,4 +489,20 @@ test "single line ellipsis projections preserve semantic tails" {
     defer zero.deinit(alloc);
     try appendSingleLineMiddleEllipsized(alloc, &zero, "abcdef", 0);
     try std.testing.expectEqual(@as(usize, 0), zero.items.len);
+}
+
+test "an ellipsized end never starts with the mark of a character the cut left out" {
+    const alloc = std.testing.allocator;
+    const accent = "\u{301}";
+    const Case = struct { text: []const u8, width: usize, placement: EllipsisPlacement, expected: []const u8 };
+    for ([_]Case{
+        .{ .text = "aaa漢" ++ accent, .width = 4, .placement = .middle, .expected = "aa…" },
+        .{ .text = "aaa漢" ++ accent ++ "x", .width = 4, .placement = .middle, .expected = "aa…x" },
+        .{ .text = "aaaa漢" ++ accent ++ "x", .width = 5, .placement = .prefix_biased, .expected = "aaa…x" },
+    }) |case| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendProjectedSingleLine(alloc, &row, case.text, case.width, case.placement);
+        try std.testing.expectEqualStrings(case.expected, row.items);
+    }
 }
