@@ -71,6 +71,7 @@ test {
     _ = @import("core/agent/runtime/resend_strategy.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
     _ = @import("core/agent/runtime/tests/finalization_flow.zig");
