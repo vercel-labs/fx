@@ -91,8 +91,6 @@ fn pollResultFromRevents(revents: i16) PollResult {
 
 pub const PollResult = struct {
     readable: bool = false,
-    /// The terminal has room again (`pollInputOrWritable`).
-    writable: bool = false,
     hung_up: bool = false,
     has_error: bool = false,
 
@@ -437,9 +435,9 @@ pub const TerminalState = struct {
             drainNonblockingPipe(wake_fd);
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
-        var result = pollResultFromRevents(fds[0].revents);
-        result.writable = fds[2].revents != 0;
-        return result;
+        // A wake for room needs no flag: the loop drains owed bytes after
+        // every poll (`drainOwedBytes`).
+        return pollResultFromRevents(fds[0].revents);
     }
 
     fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
@@ -1090,6 +1088,49 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     try std.testing.expect(terminal.resize_wake_pipe[0] >= 0 and terminal.resize_wake_pipe[1] >= 0);
     notifyResizeWakePipe();
     closeWakePipe(&terminal.resize_wake_pipe);
+}
+
+test "pollInputOrWritable wakes when the terminal has room again" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const output_pipe = try testNonblockingPipe();
+    defer closeTestPipe(output_pipe);
+
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const started_ms = io_mod.milliTimestamp();
+    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+
+    try std.testing.expect(!poll_result.readable);
+    try std.testing.expect(!poll_result.closed());
+    try std.testing.expect(elapsed_ms < @divTrunc(test_winch.poll_timeout_ms, 2));
+}
+
+test "a hang-up or error on the output leaves the input open" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const output_pipe = try testNonblockingPipe();
+    defer _ = std.c.close(output_pipe[1]);
+    // No reader: the output reports POLLERR or POLLHUP.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.close(output_pipe[0]));
+
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const started_ms = io_mod.milliTimestamp();
+    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+
+    try std.testing.expect(!poll_result.hung_up);
+    try std.testing.expect(!poll_result.has_error);
+    try std.testing.expect(elapsed_ms < @divTrunc(test_winch.poll_timeout_ms, 2));
+
+    // Input that closes still reports it.
+    const stdin_gone = try testNonblockingPipe();
+    defer _ = std.c.close(stdin_gone[0]);
+    _ = std.c.close(stdin_gone[1]);
+    const gone = TerminalState{ .stdin_fd = stdin_gone[0] };
+    try std.testing.expect((try gone.pollInputOrWritable(0, output_pipe[1])).closed());
 }
 
 test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
