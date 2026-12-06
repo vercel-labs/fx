@@ -2556,12 +2556,13 @@ fn check_owned_action_request_allocation_failures(alloc: Allocator) !void {
             },
             .proof = .{ .bytes = @splat(7) },
         },
-        .identity = .{ .session_id = "chat-1", .agent = "reviewer/helper", .parent_session_id = "outer-chat" },
+        .identity = .{ .session_id = "chat-1", .agent = "reviewer/helper", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
     } });
     defer request.deinit(alloc);
     try request.value.validate();
     try std.testing.expectEqualStrings("reviewer/helper", request.value.start.identity.agent.?);
     try std.testing.expectEqualStrings("outer-chat", request.value.start.identity.parent_session_id.?);
+    try std.testing.expectEqualStrings("/opt/fx/bin/fx", request.value.start.identity.executable.?);
 }
 
 test "owned action request cleans every allocation failure" {

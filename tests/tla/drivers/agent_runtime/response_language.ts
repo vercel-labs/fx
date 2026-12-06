@@ -15,7 +15,7 @@
 // It also runs every request of tests/fixtures/response-language/requests.json
 // once with a Korean reply, and reports how many of the English and of the
 // other-language requests fx guarded (replaced the Korean reply). --requests runs
-// only those and skips TLC, for comparing two binaries with FX_BIN.
+// only those and skips TLC, for comparing two binaries with FX_TLA_BIN.
 //
 // A request cannot carry a lead byte that claims more bytes than remain: fx ask and
 // a pasted prompt refuse text that is not UTF-8. The Zig tests and the fuzz target
@@ -32,7 +32,7 @@
 //   bun tests/tla/drivers/agent_runtime/response_language.ts
 //   bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
 //   bun tests/tla/drivers/agent_runtime/response_language.ts --depth 1 --random 200 --seed 7 --jobs 8
-//   FX_BIN=/path/to/fx bun tests/tla/drivers/agent_runtime/response_language.ts --requests
+//   FX_TLA_BIN=/path/to/fx bun tests/tla/drivers/agent_runtime/response_language.ts --requests
 //
 // Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
 // model cannot produce, 2 a toolchain, build, or harness failure.
