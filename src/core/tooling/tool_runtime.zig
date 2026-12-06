@@ -1426,7 +1426,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed, .busy => .failed,
+        .tool_error, .failed, .busy, .too_large => .failed,
     });
     return outcome;
 }
@@ -1572,6 +1572,7 @@ fn callBridgeToolWithin(
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
+        .too_large => .{ .status = .too_large, .bytes = result.model_output },
     };
 }
 
