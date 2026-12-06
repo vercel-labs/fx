@@ -260,7 +260,6 @@ fn writeQuestionRows(
     }
 }
 
-const hyperlink_open = "\x1b]8;";
 const hyperlink_close = "\x1b]8;;\x1b\\";
 
 /// Writes `row` cut to leave one column for an ellipsis, in the style the
@@ -299,9 +298,12 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
             index += 1;
         }
     }
+    // A link that the drawn text leaves open would take in the marker, so it
+    // closes first, as the transcript's cuts do. A link that closed before
+    // the cut, or opens after it, needs no close.
+    if (render_engine.transcript_blocks.linkOpenAfter(row[0..cut])) try writer.writeAll(hyperlink_close);
     try writer.writeAll("…");
     try writer.writeAll(ui_render.reset_style);
-    if (std.mem.find(u8, row, hyperlink_open) != null) try writer.writeAll(hyperlink_close);
 }
 
 /// Draws the cursor cell of a typed answer. The windowed panel finds the
@@ -1149,9 +1151,19 @@ test "a cut question row closes its link and keeps its indent" {
 
     try writeRowWithEllipsis(&out.writer, "  See \x1b]8;id=fx-1;https://fx.sh\x1b\\\x1b[4mthe long docs page\x1b[24m\x1b]8;;\x1b\\", 12);
     try std.testing.expectEqualStrings(
-        "  See \x1b]8;id=fx-1;https://fx.sh\x1b\\\x1b[4mthe l…" ++ ui_render.reset_style ++ hyperlink_close,
+        "  See \x1b]8;id=fx-1;https://fx.sh\x1b\\\x1b[4mthe l" ++ hyperlink_close ++ "…" ++ ui_render.reset_style,
         out.written(),
     );
+
+    // A link that closed before the cut gets no second close.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  See \x1b]8;;https://fx.sh\x1b\\docs\x1b]8;;\x1b\\ and the rest of it", 14);
+    try std.testing.expectEqualStrings("  See \x1b]8;;https://fx.sh\x1b\\docs\x1b]8;;\x1b\\ an…" ++ ui_render.reset_style, out.written());
+
+    // A link that opens after the cut draws nothing, so it needs no close.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  plain words first \x1b]8;;https://fx.sh\x1b\\link\x1b]8;;\x1b\\", 12);
+    try std.testing.expectEqualStrings("  plain wor…" ++ ui_render.reset_style, out.written());
 
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  short   ", 40);
