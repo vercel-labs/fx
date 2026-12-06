@@ -8541,17 +8541,23 @@ fn processQueuedPromptInner(
             };
         };
         const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, config.effort, job.model);
+        // The session's effort can be unlisted too, such as one equal to the
+        // launch effort, so the notice names the level its requests fit to.
+        const turn_effort = if (verdict == .unlisted)
+            model_capabilities.effectiveEffort(read.capabilities, if_unlisted)
+        else
+            config.effort;
         debug_trace.logf("effort", "launch effort checked effort={s} verdict={t} turn_effort={s}", .{
             config.effort.label(),
             std.meta.activeTag(verdict),
-            if (verdict == .unlisted) if_unlisted.label() else config.effort.label(),
+            turn_effort.label(),
         });
         if (verdict == .unlisted) {
             config.effort = if_unlisted;
             if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
                 .topic = "effort",
                 .tone = .warning,
-                .body = try model_capabilities.unlistedEffortNotice(arena, verdict.unlisted, if_unlisted),
+                .body = try model_capabilities.unlistedEffortNotice(arena, verdict.unlisted, turn_effort),
             });
         }
         config.effort_if_unlisted = null;

@@ -396,6 +396,30 @@ test.skipIf(!tmuxAvailable())("a launch --effort the model does not list sends t
   await quit(current);
 }, TIMEOUT);
 
+// A launch --effort equal to the saved one is still the person's choice for
+// this launch: the model does not list it, so the turn says so and names the
+// level the requests fit to. A saved effort alone fits without a notice.
+test.skipIf(!tmuxAvailable())("a launch --effort equal to a saved effort the model does not list says so once and names the level the requests fit to", async () => {
+  const current = await launch({ args: "--effort xhigh", settings: { effort: "xhigh" }, catalog: threeLevels(), width: 220, traceScopes: "input,effort" });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForText(`Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). fx uses high instead.`, 5_000);
+  await session.waitForComposer(10_000);
+  expect(requestEffort(current, "first question")).toEqual(["high"]);
+
+  await session.sendText("second question");
+  await session.waitForPane(() => current.gateway.requests.some((request) => request.body.includes("second question")), 10_000);
+  await session.waitForComposer(10_000);
+  expect(requestEffort(current, "second question")).toEqual(["high"]);
+  expect(count(await session.captureFullScrollback(), "is not available for model")).toBe(1);
+  expect(readFileSync(current.trace, "utf8")).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=high");
+  // The session keeps the saved wish, for the models that list it.
+  expect(savedEffort(current)).toBe("xhigh");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is still loading, so the first prompt meets the check", async () => {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));

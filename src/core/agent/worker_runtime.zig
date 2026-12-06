@@ -3789,9 +3789,10 @@ pub const WorkerRuntime = struct {
 
     /// Gives the next turns a launch `--effort` that no turn checked yet:
     /// the turn that starts with it checks it against the model, and runs at
-    /// `if_unlisted` when the model does not list it.
+    /// `if_unlisted` when the model does not list it, even when the two are
+    /// the same effort.
     pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: types.ReasoningEffort) void {
-        self.setQueuedPromptEffort(effort, if (effort.eql(if_unlisted)) null else if_unlisted);
+        self.setQueuedPromptEffort(effort, if_unlisted);
     }
 
     /// A turn checked the launch effort and runs at `effort`, so the turns
@@ -9696,9 +9697,10 @@ test "a launch effort rides with its mark until a turn settles it or the person 
     try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), runtime.agent_turn_settings.effort);
     try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), runtime.queued_prompts.items[0].agent_settings.effort);
 
-    // A launch effort equal to the session's has nothing to check.
-    runtime.syncQueuedPromptLaunchEffort(low, low);
-    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.agent_turn_settings.effort_if_unlisted);
+    // A launch effort equal to the session's is checked too: the model may
+    // not list it.
+    runtime.syncQueuedPromptLaunchEffort(xhigh, xhigh);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), runtime.agent_turn_settings.effort_if_unlisted);
 }
 
 const EnqueueThreadState = struct {

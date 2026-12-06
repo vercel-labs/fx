@@ -7210,8 +7210,9 @@ test "processQueuedPrompt prints no effort notice for an unlisted effort, whatev
 }
 
 /// One turn that starts with the launch effort `launch` and the mark to run
-/// at `low` when the model, which lists low, medium and high, does not list it.
-fn runLaunchEffortTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, launch: types.ReasoningEffort, catalog_read: bool) !void {
+/// at the session effort `session` when the model, which lists low, medium
+/// and high, does not list it.
+fn runLaunchEffortTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, launch: types.ReasoningEffort, session: types.ReasoningEffort, catalog_read: bool) !void {
     const effort = types.ReasoningEffort.literal;
     const levels = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
     const overrides = [_]ModelCapabilityOverride{.{
@@ -7224,7 +7225,7 @@ fn runLaunchEffortTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, laun
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.effort = launch;
-    config.effort_if_unlisted = effort("low");
+    config.effort_if_unlisted = session;
     var job = fixture.job();
     job.model = @constCast("provider/three-levels");
     try runFakePrompt(gateway, hooks, config, job);
@@ -7238,7 +7239,7 @@ test "a turn that starts with a launch effort the model does not list runs at th
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
 
-    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), true);
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("low"), true);
 
     try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
     try std.testing.expectEqual(@as(usize, 1), hooks.interactive_notices.items.len);
@@ -7249,6 +7250,26 @@ test "a turn that starts with a launch effort the model does not list runs at th
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("low")}, hooks.settled_launch_efforts.items);
 }
 
+test "a launch effort equal to an unlisted session effort says so and names the level its requests fit to" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("xhigh"), true);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 1), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "Reasoning effort \"xhigh\" is not available for model \"provider/three-levels\" (available: low, medium, high). fx uses high instead.",
+        hooks.interactive_notices.items[0].body,
+    );
+    // The session keeps its own effort; each request fits it to the model.
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
+}
+
 test "a turn that starts with a launch effort the model lists runs at it and settles it, without a notice" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
@@ -7257,7 +7278,7 @@ test "a turn that starts with a launch effort the model lists runs at it and set
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
 
-    try runLaunchEffortTurn(&gateway, &hooks, .literal("high"), true);
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("high"), .literal("low"), true);
 
     try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
     try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
@@ -7272,7 +7293,7 @@ test "a turn that starts with a launch effort keeps it when the catalog could no
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
 
-    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), false);
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("low"), false);
 
     try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
