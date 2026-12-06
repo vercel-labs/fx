@@ -674,14 +674,14 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     for source in sources:
         facts = tree.facts_of(source, code=rule.code_only)
         text = tree.text(source)
-        lines = text.split("\n")
+        lines = zig_text.lines(text)
         # The code view keeps every byte in its place, so its bytes and lines
         # are the file's.
         searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
         # Above the tests is every byte before the first top-level test, so
         # code on its line before it counts too.
         end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
-        above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
+        above = zig_text.lines(zig_text.decode(searched[:end]))
         hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
             hits |= {line for line, start in facts.globals if start < end}
@@ -708,7 +708,7 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
             }
         )
         if hits:
-            lines = tree.text(source).split("\n")
+            lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
     return found
 
@@ -738,7 +738,7 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
         calls = [call for call in tree.facts_of(source).eql if not call.in_test and any(names_constant(tree, source, value, rule) for value in call.values)]
         if not calls:
             continue
-        lines = tree.text(source).split("\n")
+        lines = zig_text.lines(tree.text(source))
         found += [f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}" for call in calls]
     return found
 
@@ -754,7 +754,7 @@ def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     tree.load(sources)
     found = []
     for source in sources:
-        lines = tree.text(source).split("\n")
+        lines = zig_text.lines(tree.text(source))
         for call in tree.facts_of(source).starts:
             if call.in_test or call.testing:
                 continue

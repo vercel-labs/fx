@@ -94,7 +94,8 @@ class Facts:
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
     # Each top-level declaration: its first and last lines, whether it is a
-    # test, whether it is `pub`, and its name, or None.
+    # test, whether code outside the file can reach it (`pub` or `export`),
+    # and its name, or None.
     decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
     # Each reference to a name that a top-level declaration declares, as its
     # line and the name; a field's name or a name after a dot is not one.
