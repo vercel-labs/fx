@@ -61,11 +61,17 @@ pub const StartupState = struct {
     /// settings files name, else AI Gateway, with its model from the
     /// settings files or its own default. Never a flag, an environment
     /// value or `--config`, which a session keeps only as the run's choices
-    /// (`session_codec.runChoices`). A provider with neither, such as Codex
-    /// with no saved model, gives AI Gateway and its default, since a
-    /// session keeps a provider only with a model of that provider.
+    /// (`session_codec.runChoices`). A provider with neither, such as a
+    /// custom connection with no saved model, gives that provider and no
+    /// model (`session_codec.no_model`), never AI Gateway's default.
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
+    /// The effort, Fast and Ultrafast a new session starts with: the
+    /// settings files' alone, never this run's `--config` values, flags or
+    /// environment values, which a session keeps only as the run's choices.
+    seed_effort: types.ReasoningEffort = .auto,
+    seed_fast_mode: bool = false,
+    seed_ultrafast_mode: bool = false,
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -721,10 +727,23 @@ fn loadStartupStateWithKeychainRead(
         const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
         break :durable try alloc.dupe(u8, selection.model);
     } else null;
-    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
-        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    // A provider the settings name with no model, which fx has none of its
+    // own for, starts a new session with that provider and no model
+    // (`session_codec.no_model`): never with this run's FX_MODEL, and never
+    // on another provider (R4.7).
+    const seed_provider = detailed.profile_provider orelse .gateway;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
+        model_provider.ProviderSelection{ .provider = seed_provider, .model = "" };
     state.seed_provider = seed.provider;
     state.seed_model = try alloc.dupe(u8, seed.model);
+    const seed_speeds: SeedSpeeds = .{
+        .effort = detailed.settings.effort orelse .auto,
+        .fast_mode = detailed.settings.fast_mode,
+        .fast_mode_source = detailed.sources.fast_mode,
+        .fast_mode_model_bound = detailed.settings.fast_mode_model_bound,
+        .fast_mode_model_bound_source = detailed.sources.fast_mode_model_bound,
+        .ultrafast_mode = detailed.settings.ultrafast_mode orelse false,
+    };
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
@@ -821,6 +840,9 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     try resolveSettings(alloc, &state, &detailed);
+    state.seed_effort = seed_speeds.effort;
+    state.seed_fast_mode = resolveStartupFastMode(state.model_source, seed_speeds.fast_mode, seed_speeds.fast_mode_source, seed_speeds.fast_mode_model_bound, seed_speeds.fast_mode_model_bound_source).enabled;
+    state.seed_ultrafast_mode = seed_speeds.ultrafast_mode;
 
     return state;
 }
@@ -829,6 +851,17 @@ fn loadStartupStateWithKeychainRead(
 /// overrides included. The session and `fx config get` both read settings
 /// through it, so the two can't disagree. Call it with `state.agent_step_limit`
 /// holding the default and `state.model_source` already set.
+/// The settings files' effort and speeds, read before a run's `--config`
+/// values join them (`StartupState.seed_effort`).
+const SeedSpeeds = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: ?bool,
+    fast_mode_source: config_runtime.ConfigSource,
+    fast_mode_model_bound: ?bool,
+    fast_mode_model_bound_source: config_runtime.ConfigSource,
+    ultrafast_mode: bool,
+};
+
 pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
     const settings = &detailed.settings;
     state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
