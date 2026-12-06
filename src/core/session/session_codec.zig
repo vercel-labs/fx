@@ -455,7 +455,7 @@ pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessio
 test "only a provider with no model of fx's own is saved with no model" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "codex", "grok" }) |name| {
-        const json = try std.fmt.allocPrint(alloc, "{{\"provider\":\"{s}\",\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}}", .{name});
+        const json = try alloc.print("{{\"provider\":\"{s}\",\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}}", .{name});
         defer alloc.free(json);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
         defer parsed.deinit();
