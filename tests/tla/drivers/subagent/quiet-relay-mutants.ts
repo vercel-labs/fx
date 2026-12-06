@@ -108,13 +108,13 @@ const commands: Array<{ name: string; argv: string[]; cwd: string }> = [
 ];
 
 const buildFile = join(REPO_ROOT, "build.zig");
-const buildAnchor = "    const run_exe_tests = b.addRunArtifact(exe_tests);\n";
+const buildAnchor = "    const run_exe_tests = runTests(b, exe_tests);\n";
 const unitStep = [
   "    const quiet_relay_tests = b.addTest(.{",
   "        .root_module = exe.root_module,",
   "        .filters = b.option([]const []const u8, \"quiet-relay-filter\", \"\") orelse &.{},",
   "    });",
-  "    b.step(\"quiet-relay-unit\", \"\").dependOn(&b.addRunArtifact(quiet_relay_tests).step);",
+  "    b.step(\"quiet-relay-unit\", \"\").dependOn(&runTests(b, quiet_relay_tests).step);",
   "",
 ].join("\n");
 
