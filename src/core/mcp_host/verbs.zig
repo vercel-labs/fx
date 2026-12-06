@@ -451,17 +451,27 @@ const KeptSignOutRetry = struct {
     transport: oauth_transport.Provider,
     /// Runs before the first revocation goes out.
     notice: ?auth_oauth.BeforeRevocation = null,
+    /// The CLI's terminal hang-up, which also cancels `transport`'s requests.
+    /// Once it is set, the verb ends quietly after the retry.
+    hung_up: ?*const std.atomic.Value(bool) = null,
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
     /// kept it already did. Sign-outs fx dropped before it could revoke them
-    /// get one line on `err`.
-    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) void {
+    /// get one line on `err`. A hang-up says nothing and ends the verb
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) error{TerminalHungUp}!void {
         const r = retry orelse return;
         const outcome = kept_sign_outs.retry(alloc, home, r.transport, r.notice);
         if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
             debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
+        if (r.hung_up) |hung_up| if (hung_up.load(.seq_cst)) {
+            // Nobody heard of the dropped count the retry took, so it goes
+            // back for the next retry to tell.
+            if (outcome.dropped != 0) kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            return error.TerminalHungUp;
+        };
         if (outcome.dropped == 0) return;
         const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = "MCP" };
         err.print("fx: {f}\n", .{notice}) catch |write_err| {
@@ -1078,7 +1088,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     }
     // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1291,7 +1301,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // The sign-out just kept is leased to this fx, so this retry leaves it
     // and sends only older ones.
     try c.out.flush();
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     return 0;
 }
 
@@ -1367,7 +1377,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
     }
     // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1436,7 +1446,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
                     try fmt_rt.print(c.out, "Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
                 } else try fmt_rt.print(c.out, "Signed in to {s}.\n", .{try safe(arena, name)});
                 try c.out.flush();
-                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+                try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
                 return 0;
             }
             try fmt_rt.print(c.err, "Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });
