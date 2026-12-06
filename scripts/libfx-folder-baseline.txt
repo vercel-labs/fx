@@ -67,7 +67,6 @@ src/libfx/lib.zig -> src/core/execution/command_contract.zig
 src/libfx/lib.zig -> src/core/gateway/gateway_provider.zig
 src/libfx/lib.zig -> src/core/gateway/model_catalog.zig
 src/libfx/lib.zig -> src/core/gateway/provider_set.zig
-src/libfx/lib.zig -> src/core/output/output_contracts.zig
 src/libfx/lib.zig -> src/gateway/google_gemini.zig
 src/libfx/lib.zig -> src/gateway/openai_codex.zig
 src/libfx/lib.zig -> src/gateway/vercel_model_policy.zig

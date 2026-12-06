@@ -75,6 +75,10 @@ pub const CreditsLookupInput = struct {
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
+/// What a credits lookup answers. libfx hosts name it here, since the
+/// output contracts it comes from are host code.
+pub const CreditsSnapshot = output_contracts.CreditsSnapshot;
+
 pub const FetchCreditsFn = *const fn (
     ?*anyopaque,
     Allocator,

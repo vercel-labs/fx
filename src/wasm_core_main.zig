@@ -20,7 +20,6 @@ const io_mod = libfx.io_mod;
 const model_catalog = libfx.model_catalog;
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = libfx.oauth_transport;
-const output_contracts = libfx.output_contracts;
 const builtin_gateway = @import("builtins/gateway.zig");
 const provider_catalog = libfx.provider_catalog;
 const vercel_model_policy = libfx.vercel_model_policy;
@@ -183,7 +182,7 @@ fn fetchCredits(
     _: ?*anyopaque,
     _: Allocator,
     _: gateway_provider.CreditsLookupInput,
-) output_contracts.CreditsSnapshot {
+) gateway_provider.CreditsSnapshot {
     return .{};
 }
 
