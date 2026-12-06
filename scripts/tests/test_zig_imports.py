@@ -9,6 +9,7 @@ clears CDPATH, and no check writes bytecode."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import pathlib
 import re
@@ -562,8 +563,47 @@ class ToolTests(unittest.TestCase):
             self.assertTrue(pathlib.Path(folder).resolve().is_relative_to(tool.resolve().parent), folder)
             told = [str(pathlib.Path(arguments[i + 1]).resolve()) for i, argument in enumerate(arguments[:-1]) if argument == "--global-cache-dir"]
             self.assertEqual([str(cache)], told)
+            # Built for any machine of its kind, as the cache is kept for any.
+            self.assertIn("-mcpu=baseline", arguments)
             self.assertEqual(["scripts"], sorted(path.name for path in repository.iterdir()))
             self.assertEqual(["rel-cache"], sorted(path.name for path in run.iterdir()))
+
+    def test_a_tool_that_an_older_check_built_for_its_own_cpu_is_never_run(self) -> None:
+        # FXC-3263: the key was the source and the Zig version only, so a
+        # tool built for the CPU of the machine that ran the check stayed
+        # the tool in a cache that CI restored on another machine, where it
+        # stopped with SIGILL.
+        with tempfile.TemporaryDirectory() as folder:
+            cache = pathlib.Path(folder) / "cache"
+            settings = subprocess.run([shutil.which("zig"), "env"], capture_output=True, timeout=60, check=True).stdout.decode()
+            version = zig_facts.zon_string(settings, "version")
+            old = cache / "fx-zig-facts" / hashlib.sha256(zig_facts.SOURCE.read_bytes() + b"\0" + version.encode()).hexdigest()[:16] / "zig_facts"
+            old.parent.mkdir(parents=True)
+            old.write_text("#!/bin/sh\nkill -ILL $$\n")
+            old.chmod(0o755)
+            run = zig_facts.zig_run
+            builds = []
+
+            def build(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess:
+                # A real build from nothing would take most of a minute, so
+                # the build writes a stand-in tool.
+                if command[1] != "build-exe":
+                    return run(command, seconds, **options)
+                builds.append(command)
+                out = pathlib.Path(next(argument.split("=", 1)[1] for argument in command if argument.startswith("-femit-bin=")))
+                out.write_text("#!/bin/sh\n")
+                out.chmod(0o755)
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+
+            with (
+                mock.patch.dict(os.environ, {"ZIG_GLOBAL_CACHE_DIR": str(cache)}),
+                mock.patch.object(zig_facts, "_tool", None),
+                mock.patch.object(zig_facts, "zig_run", build),
+            ):
+                tool = zig_facts.tool()
+            self.assertNotEqual(old, tool)
+            self.assertEqual(1, len(builds))
+            self.assertIn("-mcpu=baseline", builds[0])
 
     def test_a_path_that_is_not_a_regular_file_is_an_error_and_is_never_read(self) -> None:
         # The deep review of #4260: the tool read a named pipe, and waited on

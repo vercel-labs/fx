@@ -123,6 +123,11 @@ def zon_string(output: str, name: str) -> str | None:
 # waits, fails the check instead.
 ZIG_ENV_SECONDS = 60
 BUILD_SECONDS = 900
+# How the tool is built: for the CPU that every machine of its kind has, not
+# for the one that builds it. The build is kept in the global Zig cache, which
+# CI restores on other machines, and a build for a CPU with more features
+# stops with SIGILL on one with fewer.
+BUILD_OPTIONS = ("-O", "ReleaseSafe", "-mcpu=baseline")
 READ_SECONDS = 300
 
 
@@ -158,9 +163,14 @@ def tool() -> Path:
     # a build run elsewhere would read it from there instead.
     cache = Path(os.path.abspath(named))
     try:
-        key = hashlib.sha256(SOURCE.read_bytes() + b"\0" + version.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        source = SOURCE.read_bytes()
     except OSError as error:
         raise FactsError(f"cannot read {SOURCE}: {error.strerror or error}") from None
+    # The key names all that the build depends on, so a build kept with other
+    # options, such as one an older check built for its own CPU, is never
+    # taken for this one.
+    parts = [source, version.encode("utf-8", "surrogateescape"), *(option.encode() for option in BUILD_OPTIONS)]
+    key = hashlib.sha256(b"\0".join(parts)).hexdigest()[:16]
     binary = cache / "fx-zig-facts" / key / "zig_facts"
     if not binary.is_file():
         try:
@@ -175,8 +185,7 @@ def tool() -> Path:
                 command = [
                     zig,
                     "build-exe",
-                    "-O",
-                    "ReleaseSafe",
+                    *BUILD_OPTIONS,
                     str(SOURCE),
                     f"-femit-bin={built}",
                     "--global-cache-dir",
