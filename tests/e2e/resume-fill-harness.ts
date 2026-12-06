@@ -325,7 +325,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       switchTheme: () => {
         light = !light;
         const tmux = (args: string[], input?: Buffer) =>
-          execFileSync("tmux", ["-L", socketName, ...args], { input, stdio: ["pipe", "pipe", "pipe"] });
+          session.run(args, { input, stdio: ["pipe", "pipe", "pipe"] });
         tmux(["set-option", "-p", "-t", session.name, "window-style", light ? "bg=#ffffff" : "bg=#000000"]);
         const buffer = `${session.name}-theme`;
         tmux(["load-buffer", "-b", buffer, "-"], Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"));
@@ -338,7 +338,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     let stoppedTraceEnd = 0;
     let progressWhileStopped: { owed_reports: number; most_owed_progress: number; most_owed_bytes: number } | undefined;
     if (scenario.stopReader !== undefined) {
-      const tmux = (args: string[]) => execFileSync("tmux", ["-L", socketName, ...args], { encoding: "utf8" }).trim();
+      const tmux = (args: string[]) => terminal.run(args, { encoding: "utf8" }).trim();
       const serverPid = Number(tmux(["display-message", "-p", "#{pid}"]));
       const fxPid = Number(tmux(["display-message", "-p", "-t", terminal.name, "#{pane_pid}"]));
       const fxTty = tmux(["display-message", "-p", "-t", terminal.name, "#{pane_tty}"]);
@@ -444,7 +444,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // Once the turn has ended no frame moves the cursor, so the next key's
       // cursor check sees where the clear left it.
       const before = trace();
-      const tty = execFileSync("tmux", ["-L", socketName, "display-message", "-p", "-t", terminal.name, "#{pane_tty}"], { encoding: "utf8" }).trim();
+      const tty = terminal.run(["display-message", "-p", "-t", terminal.name, "#{pane_tty}"], { encoding: "utf8" }).trim();
       writeFileSync(tty, "\x1b[3J\x1b[2J\x1b[H");
       await terminal.sendLiteral("y");
       const after = () => trace().slice(before.length);

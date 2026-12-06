@@ -455,6 +455,13 @@ def _installed_training_binary(
                 raise PgsoError("canonical training binary hash mismatch after restoration")
 
 
+def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
+    """The tmux sockets under `tmux_dir`, one for each server started there."""
+    return sorted(
+        path for path in tmux_dir.glob("tmux-*/*") if path.is_socket() and not path.is_symlink()
+    )
+
+
 def _cleanup_tmux(
     environment: Mapping[str, str],
     tmux_dir: pathlib.Path,
@@ -466,18 +473,26 @@ def _cleanup_tmux(
     ):
         raise PgsoError(f"refusing to remove unowned tmux directory: {tmux_dir}")
 
+    # Each test process runs its own server (tests/e2e/tmux-helpers.ts
+    # TEST_TMUX_SERVER), with its socket under tmux_dir, so each socket there
+    # is stopped by its path, as tests/e2e/ci-run-files.sh reset_tmux does;
+    # then the default server of tmux_dir.
+    commands = [("tmux", "-S", str(socket), "kill-server") for socket in _tmux_sockets(tmux_dir)]
+    commands.append(("tmux", "kill-server"))
     cleanup_failure: tuple[str, BaseException] | None = None
-    try:
-        child_process.run(
-            ("tmux", "kill-server"),
-            timeout_s=15,
-            env=dict(environment),
-            text=True,
-        )
-    except FileNotFoundError as error:
-        cleanup_failure = ("tmux is required by the corpus scenario", error)
-    except subprocess.TimeoutExpired as error:
-        cleanup_failure = ("tmux cleanup timed out", error)
+    for command in commands:
+        try:
+            child_process.run(
+                command,
+                timeout_s=15,
+                env=dict(environment),
+                text=True,
+            )
+        except FileNotFoundError as error:
+            cleanup_failure = ("tmux is required by the corpus scenario", error)
+            break
+        except subprocess.TimeoutExpired as error:
+            cleanup_failure = cleanup_failure or ("tmux cleanup timed out", error)
 
     removal_failure: OSError | None = None
     try:

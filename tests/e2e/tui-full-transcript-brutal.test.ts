@@ -642,8 +642,7 @@ async function timeTransition(
 }
 
 function fxProcessId(session: TmuxSession): number {
-  const tty = execFileSync(
-    "tmux",
+  const tty = session.run(
     ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
     { encoding: "utf8" },
   ).trim().replace(/^\/dev\//, "");

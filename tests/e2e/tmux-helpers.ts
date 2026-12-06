@@ -6,7 +6,7 @@
  *
  * Requires: tmux installed and available in PATH.
  */
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import {
   FX_BIN,
   fxChildEnv,
   fxEnvChanges,
+  PANE_OWN_ENV_KEYS,
   REPO_ROOT,
   RUNNER_CANARY_ENV_KEY,
 } from "../evals/eval-helpers";
@@ -56,6 +57,74 @@ export function terminalFixtureShell(): string {
 /// tmux.conf cannot change a test's server. It acts only when the call starts
 /// the server: a server that already runs keeps the config it loaded.
 export const TMUX_NO_CONFIG = ["-f", "/dev/null"] as const;
+
+/// The tmux server of this test process. Every tmux command a test runs names
+/// a server of the test's own with `-L`, and tmux reads `TMUX` only for a
+/// command that names no server, so no test reaches the default server or
+/// the one `TMUX` names: a test never touches the developer's tmux. Each
+/// `TmuxSession` runs here unless it asks for a server of its own, and
+/// ci-run-files.sh keeps each file's servers under its own `TMUX_TMPDIR`.
+/// The tmux-helpers.test.ts check refuses a tmux command in `tests/` that does
+/// not go through `tmux`, `tmuxArgv`, `tmuxShell`, or `TmuxSession`.
+export const TEST_TMUX_SERVER = `fx-e2e-${process.pid}`;
+
+/// `server`, refused when it is tmux's own server name, `default`, or holds a
+/// slash, which `-L` would read as a path to another server's socket.
+function privateServer(server: string): string {
+  if (server === "" || server === "default" || server.includes("/")) {
+    throw new Error(`a test's tmux server needs a name of its own, not ${JSON.stringify(server)}`);
+  }
+  return server;
+}
+
+// tmux's options before a command that take a value.
+const TMUX_OPTIONS_WITH_VALUE = new Set(["-c", "-f", "-L", "-S", "-T"]);
+
+/// `args`, refused when an option before its command names a server, `-L` or
+/// `-S`: the server comes only from `server`, so a call cannot reach another.
+function commandArgs(args: readonly string[]): readonly string[] {
+  for (let index = 0; index < args.length && args[index].startsWith("-"); index += 1) {
+    if (/^-[A-Za-z0-9]*[LS]/.test(args[index])) {
+      throw new Error(`a test names its tmux server with the server option, not with ${JSON.stringify(args[index])}`);
+    }
+    if (TMUX_OPTIONS_WITH_VALUE.has(args[index])) index += 1;
+  }
+  return args;
+}
+
+/// `-L server` before `args`.
+function tmuxServerArgs(args: readonly string[], server: string): string[] {
+  return ["-L", privateServer(server), ...commandArgs(args)];
+}
+
+export type TmuxRunOptions = ExecFileSyncOptions & { server?: string };
+
+/// Runs tmux with `args` on `server`, this process's by default, and returns
+/// what `execFileSync` returns for `options`.
+export function tmux(args: readonly string[], options: TmuxRunOptions & { encoding: BufferEncoding }): string;
+export function tmux(args: readonly string[], options?: TmuxRunOptions): Buffer;
+export function tmux(args: readonly string[], options: TmuxRunOptions = {}): string | Buffer {
+  const { server = TEST_TMUX_SERVER, ...rest } = options;
+  return execFileSync("tmux", tmuxServerArgs(args, server), rest);
+}
+
+/// The exit status of tmux with `args` on `server`, or null when it did not
+/// exit, such as when tmux is missing.
+export function tmuxStatus(args: readonly string[], options: SpawnSyncOptions & { server?: string } = {}): number | null {
+  const { server = TEST_TMUX_SERVER, ...rest } = options;
+  return spawnSync("tmux", tmuxServerArgs(args, server), rest).status;
+}
+
+/// `tmux -L server args...` as an argv, for a spawn such as a client that
+/// attaches to a session.
+export function tmuxArgv(args: readonly string[], server: string = TEST_TMUX_SERVER): string[] {
+  return ["tmux", ...tmuxServerArgs(args, server)];
+}
+
+/// `tmux -L 'server'`, quoted for a shell command line.
+export function tmuxShell(server: string = TEST_TMUX_SERVER): string {
+  return `tmux -L ${shellQuote(privateServer(server))}`;
+}
 
 const TMUX_RAW_PASTE_FLAGS = (() => {
   try {
@@ -922,8 +991,9 @@ export function buildTmuxLaunchCommand(opts: {
   const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
     value === undefined ? ["-u", shellQuote(key)] : []
   );
+  // The pane keeps the TMUX and TMUX_PANE that its own server set.
   const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
-    Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
+    Object.prototype.hasOwnProperty.call(env, key) || PANE_OWN_ENV_KEYS.includes(key) ? [] : ["-u", shellQuote(key)]
   );
   const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
     value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
@@ -979,7 +1049,9 @@ export function buildTmuxLaunchCommand(opts: {
 
 export class TmuxSession {
   readonly name: string;
-  private readonly socketName?: string;
+  /// The tmux server the session runs on: `TEST_TMUX_SERVER`, or one of
+  /// its own for `isolated` or a given `socketName`.
+  readonly server: string;
   private readonly exitStatusPath: string;
   private readonly launchScriptPath: string;
   private readonly stderrPath?: string;
@@ -989,13 +1061,13 @@ export class TmuxSession {
     name: string,
     exitStatusPath: string,
     launchScriptPath: string,
-    socketName?: string,
+    server: string,
     stderrPath?: string,
   ) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
     this.launchScriptPath = launchScriptPath;
-    this.socketName = socketName;
+    this.server = server;
     this.stderrPath = stderrPath;
   }
 
@@ -1057,7 +1129,7 @@ export class TmuxSession {
     const name = `fx-test-${process.pid}-${sequence}`;
     const resolvedSocketName = socketName ?? (isolated
       ? `fx-e2e-${process.pid}-${sequence}-${Date.now()}`
-      : undefined);
+      : TEST_TMUX_SERVER);
     const startGate = `${name}-start`;
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
     const launchScriptPath = join(tmpdir(), `${name}.launch.sh`);
@@ -1078,7 +1150,7 @@ export class TmuxSession {
     // starts, which later panes start from, so it is muted as fx is.
     const processEnv = fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" });
 
-    const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
+    const tmuxPrefix = tmuxServerArgs(TMUX_NO_CONFIG, resolvedSocketName);
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
       try {
@@ -1890,14 +1962,19 @@ export class TmuxSession {
     }
   }
 
+  /// Runs tmux with `args` on the session's server.
+  run(args: readonly string[], options: ExecFileSyncOptions & { encoding: BufferEncoding }): string;
+  run(args: readonly string[], options?: ExecFileSyncOptions): Buffer;
+  run(args: readonly string[], options: ExecFileSyncOptions = {}): string | Buffer {
+    return tmux(args, { ...options, server: this.server });
+  }
+
   private tmuxArgs(args: string[]): string[] {
-    return this.socketName ? ["-L", this.socketName, ...args] : args;
+    return tmuxServerArgs(args, this.server);
   }
 
   private tmuxCommand(): string {
-    return this.socketName
-      ? `tmux -L ${shellQuote(this.socketName)}`
-      : "tmux";
+    return tmuxShell(this.server);
   }
 }
 
