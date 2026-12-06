@@ -236,7 +236,8 @@ pub const Session = struct {
     /// or read back on resume.
     created_ms: ?u64 = null,
     /// `ts` of the newest message (`isMessage`), never before `created_ms`;
-    /// 0 until the first message (D20, D110). Under `mutex`.
+    /// the created time from the publish until the first message, and 0
+    /// before the publish (D20, D110). Under `mutex`.
     updated_ms: u64 = 0,
     /// This handle wrote an activity line, or created the session with
     /// one: the host using it worked in it. An import's held lines do not
@@ -444,9 +445,18 @@ pub const Session = struct {
             session.observe(.mutex_releasing);
             const live = session.phase == .live;
             const starts = startsTurn(events);
-            const said = eventsHaveMessage(session.env.options.message_types, events);
-            const first_message = live and said and !starts and !session.turn_said;
-            if (starts) session.turn_said = said else if (said) session.turn_said = true;
+            // Walked in order, as a batch may end one turn and start the
+            // next; a held import's batches credit no host, so only a
+            // published session tracks it (D104, D110).
+            var first_message = false;
+            if (live) for (events) |event| switch (event) {
+                .turn_started => session.turn_said = false,
+                .item => |piece| if (!session.turn_said and isMessageType(session.env.options.message_types, piece.type)) {
+                    session.turn_said = true;
+                    if (!starts) first_message = true;
+                },
+                else => {},
+            };
             break :blk Appended{
                 .last_seq = last,
                 .published = was_held and live,
@@ -1299,14 +1309,6 @@ fn hasActivity(bodies: []const schema.Body) bool {
     return false;
 }
 
-fn eventsHaveMessage(message_types: []const []const u8, events: []const fold.Event) bool {
-    for (events) |event| switch (event) {
-        .item => |piece| if (isMessageType(message_types, piece.type)) return true,
-        else => {},
-    };
-    return false;
-}
-
 fn startsTurn(events: []const fold.Event) bool {
     for (events) |event| {
         if (event == .turn_started) return true;
@@ -1570,6 +1572,8 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     // The newest turn line, the time a session lists at when damage behind
     // its snapshot hides its last message.
     var activity_ms: ?u64 = null;
+    // Damage behind the snapshot ended the scan before it found a message.
+    var scan_cut = false;
     {
         var back = log_mod.BackwardReader.init(gpa, env.s, file, end);
         defer back.deinit();
@@ -1577,7 +1581,10 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
             const line = (back.next() catch |err| {
                 // Behind the snapshot, open never reads the log, so a damaged
                 // frame there only ends the search for the last message (D37).
-                if (snapshot != null and err == error.Corrupt) break;
+                if (snapshot != null and err == error.Corrupt) {
+                    scan_cut = true;
+                    break;
+                }
                 damaged_at.* = back.damaged_at orelse 0;
                 return mapRead(err);
             }) orelse break;
@@ -1643,7 +1650,9 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         .snapshot_end = if (snapshot) |snap| snap.end else 0,
         .created_ms = created_ms,
         // A fork's copied lines keep the source's older times (D20).
-        .updated_ms = @max(message_ms orelse activity_ms orelse created_ms, created_ms),
+        // A whole log with no message lists at its created time; only a scan
+        // that damage cut short falls back to the newest turn line (D110).
+        .updated_ms = @max(message_ms orelse (if (scan_cut) activity_ms orelse created_ms else created_ms), created_ms),
     };
 }
 

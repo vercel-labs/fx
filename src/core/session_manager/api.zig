@@ -607,6 +607,7 @@ pub const Session = struct {
         // finds the session a host worked in last even when fx dies before
         // the close and another window worked meanwhile (D104, R3.7). Its end
         // is written at once too, so the list's time and turn count are final
+        // without waiting for a close that a crash or a closed tab never
         // reaches (D107). A turn whose first message comes after its start
         // writes it once more then, so `-c` holds the message's time (D110).
         if (result.published or result.listing_changed or result.turn_started or result.turn_ended or result.first_message) s.updateIndex();
@@ -2386,6 +2387,107 @@ const api_tests = struct {
         const last = (try m.lastOpened(gpa, "/w", .app)).?;
         defer gpa.free(last);
         try testing.expectEqualStrings(first, last);
+    }
+
+    test "a whole log with turn lines and no message lists at its created time in every read (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const imported = "1786460757753-quiet1";
+        {
+            const s = try m.openImport(.{ .id = imported, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, tool_call_item, .turn_committed }, 2000);
+            try s.publishImport();
+            var st = try s.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 1000), st.updated_ms);
+        }
+        const live = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try live.append(&.{ .turn_started, tool_call_item });
+        try nextMillisecond();
+        _ = try live.append(&.{.turn_committed});
+        const live_id = try gpa.dupe(u8, live.id());
+        defer gpa.free(live_id);
+        var live_state = try live.state(gpa);
+        defer live_state.deinit(gpa);
+        try testing.expectEqual(live_state.created_ms, live_state.updated_ms);
+        live.release();
+        for (0..2) |pass| {
+            if (pass == 1) _ = try m.rebuild();
+            for ([_]struct { []const u8, u64 }{ .{ imported, 1000 }, .{ live_id, live_state.created_ms } }) |want| {
+                var peeked = try m.peek(gpa, want[0]);
+                defer peeked.deinit(gpa);
+                try testing.expectEqual(want[1], peeked.state.updated_ms);
+                var listed = try m.list(gpa, .all, null, 10);
+                defer listed.deinit();
+                for (listed.items) |item| {
+                    if (std.mem.eql(u8, item.id, want[0])) try testing.expectEqual(want[1], item.updated_ms);
+                }
+            }
+        }
+    }
+
+    test "a manager that names no message types reads every session at its created time (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const id = "1786460757753-said11";
+        {
+            const s = try f.manager.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2000);
+            try s.publishImport();
+        }
+        const blind = try api.Manager.init(gpa, io, .{ .root = f.root });
+        defer blind.deinit();
+        var peeked = try blind.peek(gpa, id);
+        defer peeked.deinit(gpa);
+        try testing.expectEqual(@as(u64, 1000), peeked.state.updated_ms);
+    }
+
+    test "a turn started in the batch that ends the last one still credits -c at its first message (D104, D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const a = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer a.release();
+        _ = try a.append(&.{ .turn_started, user_item });
+        // One batch ends that turn with its answer and starts the next one.
+        _ = try a.append(&.{ piece, .turn_committed, .turn_started });
+        try nextMillisecond();
+        // The app works in another session meanwhile.
+        {
+            const b = try m.openNew(.{ .workspace = "/w", .host = .app });
+            defer b.release();
+            _ = try b.append(&.{ .turn_started, user_item, piece, .turn_committed });
+        }
+        try nextMillisecond();
+        // The second turn's first message, and fx may die before its end.
+        _ = try a.append(&.{user_item});
+        const last = (try m.lastOpened(gpa, "/w", .app)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(last);
+        try testing.expectEqualStrings(a.id(), last);
+    }
+
+    test "an import's open turn credits -c when the host's message comes after the publish (D104, D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-openi1";
+        const s = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .turn_started, user_item }, 2000);
+        try s.publishImport();
+        // The import credits no host; the host's answer in that turn does.
+        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+        _ = try s.append(&.{piece});
+        const last = (try m.lastOpened(gpa, "/w", .app)) orelse return error.TestUnexpectedResult;
+        defer gpa.free(last);
+        try testing.expectEqualStrings(id, last);
     }
 
     test "a steering note is a message, and so is a person's message alone (D110)" {
