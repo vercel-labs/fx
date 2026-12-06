@@ -19,10 +19,13 @@
 (*               load together (a wake pipe the load writes), takes the    *)
 (*               load once it ends while no prompt runs, and sends one     *)
 (*               `config_option_update` when it changes what the client    *)
-(*               got. A prompt sent before that waits for the load first,  *)
-(*               unless its `session/cancel` or EOF ends the wait. While a *)
-(*               turn holds the follow-up, the reader waits for the turn's *)
-(*               end too, which the turn's thread writes to the same pipe. *)
+(*               got. A prompt sent before that waits for the load first.  *)
+(*               Its `session/cancel` or EOF ends the wait, and then the   *)
+(*               prompt is answered cancelled and its turn never starts.   *)
+(*               While subagents work, the prompt skips the wait and its   *)
+(*               turn holds the follow-up; the reader then waits for the   *)
+(*               turn's end too, which the turn's thread writes to the     *)
+(*               same pipe.                                                *)
 (*                                                                         *)
 (* Mutants of "update":                                                    *)
 (*   "load-thread-sends"   - the load's thread sends the update when it    *)
@@ -36,6 +39,10 @@
 (*                           wait for the load (`input_watch` before it).  *)
 (*   "no-wake-after-turn"  - the turn's end does not wake the reader, so   *)
 (*                           the update waits for the next line.           *)
+(*   "turn-after-wait-ended" - a prompt whose wait a cancel or EOF ended   *)
+(*                           starts its turn anyway (fx before it), which  *)
+(*                           can reach the model before the reader reads   *)
+(*                           the cancel.                                   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -43,19 +50,23 @@ CONSTANTS Design,   \* "current" | "update"
           Mutant    \* "none" | "load-thread-sends" | "unchanged"
                     \* | "send-on-failure" | "no-wake" | "adopt-during-prompt"
                     \* | "cancel-ignored" | "no-wake-after-turn"
+                    \* | "turn-after-wait-ended"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
           load,      \* "running" | "ok" | "failed"
           held,      \* what the reader took into the server's catalog
           followUp,  \* a setup reply waits for the load
-          prompt,    \* "none" | "running" | "done"
+          prompt,    \* "none" | "running" | "done" | "cancelled" (answered,
+                     \* no turn) | "running_after_wait_ended"
           rphase,    \* "reading" | "exited"
           log,       \* what fx wrote: replies and updates, in order
           shown,     \* the options the client last got
-          tookDuringPrompt
+          tookDuringPrompt,
+          subagentsBusy \* subagents work, so the prompt does not refresh
+                        \* the catalog (`mayRefreshCatalog`)
 
-vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt>>
+vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 Kinds == {"setup", "prompt", "cancel", "eof"}
 Options == {"none", "current", "full"}
@@ -70,11 +81,12 @@ TypeOK ==
     /\ load \in {"running", "ok", "failed"}
     /\ held \in {"none", "ok", "failed"}
     /\ followUp \in BOOLEAN
-    /\ prompt \in {"none", "running", "done"}
+    /\ prompt \in {"none", "running", "done", "cancelled", "running_after_wait_ended"}
     /\ rphase \in {"reading", "exited"}
     /\ \A i \in 1..Len(log) : log[i].kind \in {"reply", "update"} /\ log[i].options \in Options /\ log[i].before \in Options
     /\ shown \in Options
     /\ tookDuringPrompt \in BOOLEAN
+    /\ subagentsBusy \in BOOLEAN
 
 Init ==
     /\ pipe = <<>>
@@ -87,8 +99,10 @@ Init ==
     /\ log = <<>>
     /\ shown = "none"
     /\ tookDuringPrompt = FALSE
+    /\ subagentsBusy \in BOOLEAN
 
 Sent(k) == \E i \in 1..Len(sentKinds) : sentKinds[i] = k
+TurnRuns == prompt \in {"running", "running_after_wait_ended"}
 EofSent == Sent("eof")
 
 Write(kind, options) ==
@@ -106,7 +120,7 @@ Send(k) ==
        ELSE Sent("setup")
     /\ pipe' = Append(pipe, k)
     /\ sentKinds' = Append(sentKinds, k)
-    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt>>
+    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 LoadEnds(result) ==
     /\ load = "running"
@@ -114,7 +128,7 @@ LoadEnds(result) ==
     /\ IF Mutant = "load-thread-sends" /\ result = "ok"
        THEN Write("update", "full")
        ELSE UNCHANGED <<log, shown>>
-    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt>>
+    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy>>
 
 -----------------------------------------------------------------------------
 (* The reader's thread. *)
@@ -123,7 +137,7 @@ LoadEnds(result) ==
 \* client got (`sendLanded`).
 TakeLoad ==
     /\ held' = load
-    /\ tookDuringPrompt' = (tookDuringPrompt \/ prompt = "running")
+    /\ tookDuringPrompt' = (tookDuringPrompt \/ TurnRuns)
     /\ IF /\ Mutant /= "load-thread-sends"
           /\ \/ load = "ok" /\ (OptionsOf(load) /= shown \/ Mutant = "unchanged")
              \/ load = "failed" /\ Mutant = "send-on-failure"
@@ -144,7 +158,7 @@ HandleSetup ==
        ELSE /\ held' = IF load /= "running" THEN load ELSE held
             /\ Write("reply", OptionsOf(held'))
             /\ followUp' = (load = "running" \/ Mutant = "unchanged")
-    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt>>
+    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy>>
 
 \* The load a follow-up waits for ended. The reader wakes for it while it
 \* waits for input, or, with "no-wake", only when a line arrives.
@@ -153,45 +167,49 @@ HandleLanded ==
     /\ rphase = "reading"
     /\ followUp
     /\ load /= "running"
-    /\ prompt /= "running" \/ Mutant = "adopt-during-prompt"
+    /\ ~TurnRuns \/ Mutant = "adopt-during-prompt"
     /\ Mutant /= "no-wake" \/ pipe /= <<>>
     /\ Mutant /= "no-wake-after-turn" \/ prompt /= "done" \/ pipe /= <<>>
     /\ TakeLoad
     /\ followUp' = FALSE
-    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase>>
+    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy>>
 
 \* `beforePrompt`: a prompt sent while a follow-up waits takes the load
-\* first. Its `session/cancel` (`input_watch`) or EOF ends that wait, and
-\* the follow-up waits on after the turn.
+\* first. Its `session/cancel` (`input_watch`) or EOF ends that wait: the
+\* prompt is answered cancelled with no turn, and the follow-up waits on.
+\* While subagents work the refresh is skipped, so the turn starts and
+\* holds the follow-up.
 WaitEnds == EofSent \/ (Sent("cancel") /\ Mutant /= "cancel-ignored")
 
 HandlePrompt ==
     /\ rphase = "reading"
     /\ pipe /= <<>> /\ Head(pipe) = "prompt"
     /\ pipe' = Tail(pipe)
-    /\ prompt' = "running"
-    /\ IF Design = "update" /\ followUp
+    /\ IF Design = "update" /\ followUp /\ ~subagentsBusy
        THEN \/ /\ load /= "running"
                /\ TakeLoad
                /\ followUp' = FALSE
+               /\ prompt' = "running"
             \/ /\ load = "running" /\ WaitEnds
+               /\ prompt' = IF Mutant = "turn-after-wait-ended" THEN "running_after_wait_ended" ELSE "cancelled"
                /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
-       ELSE UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
-    /\ UNCHANGED <<sentKinds, load, rphase>>
+       ELSE /\ prompt' = "running"
+            /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
+    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy>>
 
 \* The reader reads the `session/cancel`; a running turn ends cancelled.
 ReadCancel ==
     /\ rphase = "reading"
     /\ pipe /= <<>> /\ Head(pipe) = "cancel"
     /\ pipe' = Tail(pipe)
-    /\ prompt' = IF prompt = "running" THEN "done" ELSE prompt
-    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt>>
+    /\ prompt' = IF TurnRuns THEN "done" ELSE prompt
+    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 \* The prompt's own thread.
 PromptEnds ==
-    /\ prompt = "running"
+    /\ TurnRuns
     /\ prompt' = "done"
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 \* The reader reads EOF, and fx ends.
 ReadEof ==
@@ -199,7 +217,7 @@ ReadEof ==
     /\ pipe /= <<>> /\ Head(pipe) = "eof"
     /\ pipe' = Tail(pipe)
     /\ rphase' = "exited"
-    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt>>
+    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy>>
 
 Done ==
     /\ rphase = "exited"
@@ -257,7 +275,11 @@ CatalogReachesClient ==
 
 \* A `session/cancel` of the prompt ends its turn, though the load never
 \* ends.
-CancelEndsPrompt == Sent("cancel") ~> (prompt = "done" \/ rphase = "exited")
+CancelEndsPrompt == Sent("cancel") ~> (prompt \in {"done", "cancelled"} \/ rphase = "exited")
+
+\* A prompt whose wait for the load a cancel or EOF ended never starts its
+\* turn, so it sends no model request after the cancel.
+NoTurnAfterWaitEnded == prompt /= "running_after_wait_ended"
 
 \* EOF ends fx, though the load never ends.
 EofEndsFx == EofSent ~> (rphase = "exited")
