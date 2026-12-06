@@ -95,9 +95,10 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
                 try payload.print(gpa, "{d}", .{ts});
             }
             try payload.append(gpa, ']');
-            // The log the entry was made from. An entry without it, such as
-            // one an older fx wrote, is repaired by the next list.
-            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d}", .{ p.log.len, p.log.mtime_ms });
+            // The log the entry was made from, and the rule its time
+            // follows. An entry without them, such as one an older fx
+            // wrote, is repaired by the next list (D107, D110).
+            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key });
         },
         .opened => |o| {
             try payload.appendSlice(gpa, "{\"op\":\"opened\",\"id\":");
@@ -112,6 +113,11 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
     }
     try log_mod.appendFramed(gpa, out, payload.items);
 }
+
+/// The rule a `put`'s `updated` follows: the newest message (D110). An entry
+/// that names no rule, or another one, is re-read from its log by the next
+/// list.
+const updated_key = "message";
 
 /// Parses one index line, newline included. Null for a line that fails
 /// its checksum or does not parse.
@@ -144,7 +150,14 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
         const log_len: ?u64 = f.opt(u64, "log") catch |err| return unreadable(err);
         const log_mtime: ?u64 = f.opt(u64, "log_mtime") catch |err| return unreadable(err);
         if ((log_len == null) != (log_mtime == null)) return null;
-        if (log_len) |len| summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
+        // An entry an older fx wrote holds the time of its newest activity
+        // line, not of its newest message, so its stamp proves nothing
+        // about its time: the next list repairs it, once (D110).
+        const key = f.opt([]const u8, "updated_key") catch |err| return unreadable(err);
+        const current_key = if (key) |name| std.mem.eql(u8, name, updated_key) else false;
+        if (log_len) |len| {
+            if (current_key) summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
+        }
         const opened = f.raw("opened") orelse return null;
         summary.opened_ms = plainTimes(opened) orelse blk: {
             const times = f.req([]const u64, "opened") catch |err| return unreadable(err);
@@ -889,6 +902,32 @@ test "records round trip" {
     try testing.expectEqual(@as(u64, 11), del.ts_ms);
 }
 
+test "a put names the rule of its time, and one that names no rule or another is re-read (D110)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var summary = sample("abc", 7);
+    summary.log = .{ .len = 40, .mtime_ms = 9 };
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = summary });
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"updated_key\":\"message\"") != null);
+    const written = (try decodeRecord(a, out.items)).?.put;
+    try testing.expectEqual(@as(u64, 40), written.log.len);
+    try testing.expectEqual(@as(u64, 9), written.log.mtime_ms);
+
+    // As an older fx wrote it: the same stamp, a time from its newest
+    // activity line, and no rule. Its stamp may match its log, but its time
+    // is not the newest message's, so the next list must read the log.
+    const prefix = "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":7,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9";
+    for ([_][]const u8{ "", ",\"updated_key\":\"activity\"" }) |rule| {
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try std.mem.concat(a, u8, &.{ prefix, rule }));
+        const put = (try decodeRecord(a, older.items)).?.put;
+        try testing.expectEqual(@as(u64, 7), put.updated_ms);
+        try testing.expect(!put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    }
+}
+
 test "the fold keeps the newest put, merges open times, and a tombstone is final" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1085,7 +1124,7 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
     // A whole stamp still decodes, so the rule costs no valid entry.
     var good: std.ArrayList(u8) = .empty;
     defer good.deinit(a);
-    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9");
+    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\"");
     const parsed = (try decodeRecord(a, good.items)).?;
     try testing.expectEqual(@as(u64, 7), parsed.put.log.len);
     try testing.expectEqual(@as(u64, 9), parsed.put.log.mtime_ms);
