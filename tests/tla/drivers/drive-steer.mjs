@@ -98,12 +98,46 @@ const until = async (check, ms = stepTimeoutMs) => {
   return true;
 };
 
+// The inputs a session writes from a cancel on stay out of every read of its
+// log while the driver holds them (`hold.active`, from Cancel until EndStop),
+// as before any worker has read them: the turn is cancelled and still runs,
+// as in the model, and a steer sent then (Late) lands after the cancel. Once
+// EndStop shows them, the worker reads the cancel and each later steer in
+// one read, so the core gets each such steer after the cancel.
+function heldInputs(events, hold) {
+  const decoder = new TextDecoder();
+  const isInput = (event) => {
+    if (event?.eventType !== "step_created" || !(event.eventData?.input instanceof Uint8Array)) return false;
+    try { return JSON.parse(decoder.decode(event.eventData.input))?.k === "input"; } catch { return false; }
+  };
+  return new Proxy(events, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (key === "create") {
+        return async (runId, event, ...rest) => {
+          const result = await value.call(target, runId, event, ...rest);
+          if (hold.active && isInput(event)) hold.hidden.add(String(result?.event?.eventId));
+          return result;
+        };
+      }
+      if (key === "list") {
+        return async (...listArgs) => {
+          const page = await value.call(target, ...listArgs);
+          if (hold.hidden.size === 0) return page;
+          return { ...page, data: page.data.filter((event) => !hold.hidden.has(String(event.eventId))) };
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 // The queue as the driver runs it. Each delivery waits until the driver lets
 // it run, as one does while the platform has not delivered it yet; every
 // input reaches the log when it is sent, before its delivery, so only when a
 // worker starts waits. A message the code asks to have delivered again later,
 // as a backstop, is not, so nothing runs that the driver did not start.
-function gatedDeliveries(durability, gate) {
+function gatedDeliveries(durability, gate, hold) {
   return {
     ...durability,
     async world() {
@@ -111,6 +145,7 @@ function gatedDeliveries(durability, gate) {
       return new Proxy(world, {
         get(target, key) {
           const value = Reflect.get(target, key);
+          if (key === "events") return heldInputs(value, hold);
           if (key !== "createQueueHandler") return typeof value === "function" ? value.bind(target) : value;
           return (prefix, handler) => value.call(target, prefix, async (...handlerArgs) => {
             await gate.wait();
@@ -143,8 +178,10 @@ async function harness() {
     wait() { return gate.open ? Promise.resolve() : new Promise((go) => gate.held.push(go)); },
     release() { for (const go of gate.held.splice(0)) go(); },
   };
+  // The inputs held out of the log's reads, by event id (see heldInputs).
+  const hold = { active: false, hidden: new Set() };
   const stored = durabilityKind === "world" ? await appWorldAt(dir) : local({ dir });
-  const durability = gatedDeliveries(stored, gate);
+  const durability = gatedDeliveries(stored, gate, hold);
   const agent = createFxAgent({
     ...(testHooks ? { hooks: testHooks } : {}),
     backend,
@@ -303,10 +340,15 @@ async function harness() {
     return seen;
   }
 
-  // What the user sends: a message, the same steer again, or a cancel.
+  // What the user sends: a message, the same steer again, a cancel, or a
+  // steer after the cancel (Late), which is sent like any other steer.
   async function performInput({ name, m }) {
     if (name === "Cancel") {
+      // The cancel is written but held out of the log's reads, so the turn
+      // runs on until EndStop.
+      hold.active = true;
       await session.cancel();
+      if (hold.hidden.size === 0) throw new Error("the cancel reached the log outside the driver's hold");
     } else if (m === "p") {
       session = agent.session();
       const turn = session.prompt(textOf("p"), { messageId: "p" });
@@ -321,8 +363,16 @@ async function harness() {
 
   // One step of the model, done to the code.
   async function perform({ name, m }) {
-    if (name === "Send" || name === "Retry" || name === "Cancel") {
+    if (name === "Send" || name === "Retry" || name === "Cancel" || name === "Late") {
       await performInput({ name, m });
+      await sleep(inputMs);
+      return;
+    }
+    if (name === "EndStop") {
+      // The worker reads the cancel and the steers after it, the turn stops,
+      // and what it hands back runs next.
+      hold.active = false;
+      hold.hidden.clear();
       await sleep(inputMs);
       return;
     }
@@ -366,6 +416,8 @@ async function harness() {
   }
 
   async function close() {
+    hold.active = false;
+    hold.hidden.clear();
     gate.open = true;
     gate.release();
     for (const entry of [...open]) {

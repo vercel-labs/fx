@@ -1655,21 +1655,21 @@ pub const FakeAgentRuntimeDeps = struct {
         return try arena.dupe(u8, value);
     }
 
-    fn describeAction(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeAction(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: bool) ![]const u8 {
         return if (display_target) |target|
             arena.print("start {s} {s}", .{ call.name, target })
         else
             arena.print("start {s}", .{call.name});
     }
 
-    fn describeCompleted(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeCompleted(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: bool) ![]const u8 {
         return if (display_target) |target|
             arena.print("done {s} {s}", .{ call.name, target })
         else
             arena.print("done {s}", .{call.name});
     }
 
-    fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
 

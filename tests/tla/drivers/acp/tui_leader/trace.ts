@@ -7,7 +7,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPEC_DIR, runTlc, sha256Text, writeJson } from "./tlc";
 
-export type Op = "start" | "listen" | "lock" | "record" | "read" | "connect" | "clear" | "unlock" | "exit" | "crash";
+export type Op =
+  | "start" | "listen" | "lock" | "record" | "read" | "connect" | "clear" | "unlock" | "exit" | "crash"
+  | "turn_start" | "turn_save" | "ask" | "join_load" | "join_answer";
 export type Who = "p1" | "p2" | "reader";
 export type Observation = { op: Op; who: Who; found: "none" | "record" | "-" };
 export type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";

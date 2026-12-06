@@ -51,6 +51,7 @@ const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const session_display_metadata = @import("../../libfx/lib.zig").session_display_metadata;
 const session_title_generation = @import("../../libfx/lib.zig").session_title_generation;
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+const app_session_leader_runtime = @import("app_session_leader_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("../../libfx/lib.zig").session_store;
 const session_catalog_cache = @import("../../libfx/lib.zig").session_catalog_cache;
@@ -969,6 +970,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            serveSession(app, agent);
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -2019,6 +2021,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            serveSession(app, agent);
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
@@ -2194,6 +2197,7 @@ pub fn Runtime(comptime App: type) type {
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
             v2_owned = false;
+            serveSession(app, agent);
             errdefer closeWritableSession(app, agent);
             // Before the replay: the resume projection copies the window's
             // retention, so the whole newest cycle comes back.
@@ -3658,12 +3662,20 @@ pub fn Runtime(comptime App: type) type {
                 return null;
             }
             // The turn's end capture was taken on its worker as the turn
-            // finished (`endWorkspaceCapture`); this commit, which may run on
-            // the UI thread, only writes what is held, and a retry reuses it.
+            // finished (`endWorkspaceCapture`); this commit runs on the UI
+            // thread, in the tick that drains the worker's events
+            // (`app_worker_runtime.zig` drainEvents) or in the shutdown settle,
+            // with no lock held before `write_mutex`. It only writes what is
+            // held, and a retry reuses it.
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+                // Lock order: `write_mutex`, the served session's audience, then the log's own lock.
+                const hold = holdServedCommit(app, agent, v2);
+                var committed = false;
+                defer hold.finish(committed);
                 const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
+                committed = save_failure == null;
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -5833,13 +5845,13 @@ pub fn Runtime(comptime App: type) type {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
             const call = try shownHistoricalCall(app, agent, action_arena.allocator(), model_call);
-            const action = try app.describeToolActionDeniedWithAdvertised(
+            const action = try app.describeToolActionDeniedWithFacts(
                 agent,
                 action_arena.allocator(),
                 call,
                 historicalSessionTarget(action_arena.allocator(), labels, call),
                 "Cancelled",
-                &.{},
+                false,
             );
             const entry_id = try writeCompletedToolStatus(sink, .cancelled, action);
             const replayed_output = try writeCommandReplay(
@@ -5904,7 +5916,7 @@ pub fn Runtime(comptime App: type) type {
                         &labels.saved_output_sources,
                     );
             const label = "Cancelled";
-            const action = try app.describeToolActionDeniedWithAdvertised(agent, arena, call, target, label, &.{});
+            const action = try app.describeToolActionDeniedWithFacts(agent, arena, call, target, label, false);
             if (std.mem.eql(u8, std.mem.trim(u8, action, " "), label)) return false;
             const entry_id = try writeCompletedToolStatus(sink, .cancelled, action);
             try sink.attachHistoricalCancelledCallDetail(entry_id, call);
@@ -6147,7 +6159,7 @@ pub fn Runtime(comptime App: type) type {
             const outcome_decision = command_decision orelse terminal_action_decision orelse
                 try tool_presentation.runningCommandDecision(action_arena.allocator(), call, result.output);
             const formatted_action_base = if (deferred)
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
@@ -6156,44 +6168,44 @@ pub fn Runtime(comptime App: type) type {
                         types.context_deferred_tool_status_label
                     else
                         types.deferred_tool_result_output,
-                    &.{},
+                    false,
                 )
             else if (permission_denial_reason) |reason|
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
                     tool_admission.permissionDeniedStatusLabel(reason),
-                    &.{},
+                    false,
                 )
             else if (outcome_decision) |decision|
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
                     decision.label,
-                    &.{},
+                    false,
                 )
             else if (try tooling_presentation.subagentStatusLine(action_arena.allocator(), call, result.output)) |line|
                 line
             else if (result.status == .success)
-                try app.describeToolActionCompletedWithAdvertised(
+                try app.describeToolActionCompletedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
-                    &.{},
+                    false,
                 )
             else
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
                     try tooling_presentation.subagentFailureLabel(call, result.output),
-                    &.{},
+                    false,
                 );
             // A failed MCP call's line says why, as it did live
             // (`tool_presentation.mcpFailureCause`).
@@ -6459,12 +6471,12 @@ pub fn Runtime(comptime App: type) type {
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
-            const base = try app.describeToolActionCompletedWithAdvertised(
+            const base = try app.describeToolActionCompletedWithFacts(
                 agent,
                 action_arena.allocator(),
                 call,
                 presentation.path,
-                &.{},
+                false,
             );
             const action = try tool_presentation.formatToolStatusWithStats(
                 action_arena.allocator(),
@@ -6790,9 +6802,34 @@ pub fn Runtime(comptime App: type) type {
                 agent.session.clearWebFetchArtifacts();
             }
             disableSubagentHost(app, agent);
-            v2.close();
+            if (retireServedSession(app, agent, v2) == .close_now) v2.close();
             agent.session_persistence.v2 = null;
             return handoff;
+        }
+
+        /// Serves `agent`'s session on the TUI's leader socket when `agent` is the first
+        /// instance (R-S14a3-served). Each open of a session calls it: a fresh one, a pick, a
+        /// resume.
+        fn serveSession(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "session_leader")) return;
+            if (agent != &app.main_agent) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            app.session_leader.publishSession(v2, app.workspace_root);
+        }
+
+        /// The audience hold of a save of the first instance's served session (G4).
+        fn holdServedCommit(app: *App, agent: *AppAgent, v2: *session_adapter.Session) app_session_leader_runtime.CommitHold {
+            if (comptime !@hasField(App, "session_leader")) return .{};
+            if (agent != &app.main_agent) return .{};
+            return app.session_leader.holdForCommit(v2);
+        }
+
+        /// Takes `v2` off the leader socket before it closes. `.kept` when a join holds it: the
+        /// last join closes it then.
+        fn retireServedSession(app: *App, agent: *AppAgent, v2: *session_adapter.Session) app_session_leader_runtime.Retire {
+            if (comptime !@hasField(App, "session_leader")) return .close_now;
+            if (agent != &app.main_agent) return .close_now;
+            return app.session_leader.retireSession(v2);
         }
 
         /// Subagents on v2 keep their state in the session's log (D22). A
@@ -8063,7 +8100,7 @@ const TestApp = struct {
         try self.replay_events.append(self.alloc, .command_output_summary_flush);
     }
 
-    fn describeToolActionCompletedWithAdvertised(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) ![]const u8 {
         if (self.action_description_allocates_scratch) {
             _ = try arena.dupe(u8, "temporary parsed arguments");
         }
@@ -8076,7 +8113,7 @@ const TestApp = struct {
         return arena.print("● Completed {s}", .{call.name});
     }
 
-    fn describeToolActionDeniedWithAdvertised(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, target: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         if (self.action_description_allocates_scratch) {
             _ = try arena.dupe(u8, "temporary parsed arguments");
         }
@@ -14728,10 +14765,10 @@ const Eb03SwitchApp = struct {
     fn appendAssistantTable(_: *Eb03SwitchApp, _: assistant_presentation.TablePayload) !void {}
     fn appendAssistantCodeBlock(_: *Eb03SwitchApp, _: assistant_presentation.CodeBlockPayload) !void {}
     fn appendAssistantThematicRule(_: *Eb03SwitchApp) !void {}
-    fn describeToolActionCompletedWithAdvertised(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
-    fn describeToolActionDeniedWithAdvertised(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
     fn toolRegistry(_: *const Eb03SwitchApp, _: anytype) tool_dispatch.Registry {
@@ -16322,10 +16359,10 @@ const SwitchSaveNoticeApp = struct {
     fn appendAssistantTable(_: *SwitchSaveNoticeApp, _: assistant_presentation.TablePayload) !void {}
     fn appendAssistantCodeBlock(_: *SwitchSaveNoticeApp, _: assistant_presentation.CodeBlockPayload) !void {}
     fn appendAssistantThematicRule(_: *SwitchSaveNoticeApp) !void {}
-    fn describeToolActionCompletedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
-    fn describeToolActionDeniedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
     fn toolRegistry(_: *const SwitchSaveNoticeApp, _: anytype) tool_dispatch.Registry {

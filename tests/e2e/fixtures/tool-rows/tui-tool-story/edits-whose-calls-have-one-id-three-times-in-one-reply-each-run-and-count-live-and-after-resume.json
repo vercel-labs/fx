@@ -1,0 +1,17 @@
+[
+  {
+    "fx_call_+0": [
+      "progress ● Editing\u001b[0m \u001b[38;5;245mg.tse\u001b[0m",
+      "end completed ● Edited\u001b[0m \u001b[38;5;245mg.tse\u001b[0m \u001b[38;5;252m+1\u001b[0m \u001b[38;5;245m/\u001b[0m \u001b[38;5;252m-7\u001b[0m"
+    ],
+    "fx_call_+1": [
+      "progress ● Editing\u001b[0m \u001b[38;5;245mg.tse\u001b[0m",
+      "end completed ● Edited\u001b[0m \u001b[38;5;245mg.tse\u001b[0m \u001b[38;5;252m+1\u001b[0m \u001b[38;5;245m/\u001b[0m \u001b[38;5;252m-7\u001b[0m"
+    ],
+    "same": [
+      "progress ● Editing\u001b[0m \u001b[38;5;245mg.tse\u001b[0m",
+      "end completed ● Edited\u001b[0m \u001b[38;5;245mg.tse\u001b[0m \u001b[38;5;252m+1\u001b[0m \u001b[38;5;245m/\u001b[0m \u001b[38;5;252m-7\u001b[0m"
+    ]
+  },
+  {}
+]

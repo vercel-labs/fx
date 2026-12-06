@@ -5,6 +5,7 @@
 const std = @import("std");
 const debug_trace = @import("shared").debug_trace;
 const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+const acp_types = @import("../protocol/acp/types.zig");
 const leader_mod = @import("leader.zig");
 const takeover_mod = @import("takeover.zig");
 
@@ -16,6 +17,16 @@ pub const LeaderInfo = struct {
     pid: i64,
     sessions: leader_mod.SessionList,
 };
+
+/// The `sh.fx/leader` entry of a socket's `initialize` answer: this process's pid and
+/// the sessions it leads, with the ids allocated in `arena`. Null when the sessions
+/// cannot be listed, so the caller answers with an error.
+pub fn leaderMeta(arena: Allocator, leader_info: LeaderInfo) error{OutOfMemory}!?acp_types.LeaderMeta {
+    const ids = leader_info.sessions.copy_ids(leader_info.sessions.context, arena) catch return null;
+    const view = try arena.alloc([]const u8, ids.len);
+    for (ids, view) |listed, *slot| slot.* = listed;
+    return .{ .pid = leader_info.pid, .sessions = view };
+}
 
 /// This process's leader info for `store`. The caller makes it readable before
 /// `start`, since a client may connect as soon as the socket listens.
