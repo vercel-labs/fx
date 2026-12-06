@@ -201,6 +201,7 @@
 #   bun ../drivers/acp/subagents/check-spec.ts
 #   bun ../drivers/acp/fork_rewind/check-spec.ts
 #   bun ../drivers/acp/session_readers/check-spec.ts
+#   bun ../drivers/acp/catalog_load/check-spec.ts   # AcpCatalogLoad: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/shared_input/check-spec.ts
 #   bun ../drivers/acp/shared_input/driver.ts   # the real fx acp with a follower's input, against AcpSharedInputTrace
 #   bun ../drivers/acp/approvals/check-spec.ts
@@ -369,6 +370,11 @@ AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once NoEarlyCold
 AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once-others -
 AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
 AcpCatalogLoad AcpCatalogLoad-witness-joiner WitnessJoinerWaits
+AcpCatalogLoad AcpCatalogLoad-host-fetch -
+AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load-others -
+AcpCatalogLoad AcpCatalogLoad-witness-joins-kept WitnessJoinsKept
+AcpCatalogLoad AcpCatalogLoad-witness-load-after-cancel WitnessLoadAfterCancel
 MCAcpTuiClient MCAcpTuiClient -
 MCAcpTuiClient AcpTuiClient-protocol -
 MCAcpTuiClient AcpTuiClientToday SameMessages

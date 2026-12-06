@@ -484,7 +484,8 @@ pub const CapabilityResolver = struct {
     /// made. A load whose thread could not start is run here, on the caller's
     /// thread, as the requester's own fetch. A cancelled wait leaves the load
     /// running for the next call, unless its provider does not report its
-    /// connection and no other request waits on it: then the load is left.
+    /// connection and no other request waits on it: then the load is left
+    /// (`tests/tla/acp/AcpCatalogLoad.tla` NoInheritedCancel).
     pub fn completeRefresh(
         self: *CapabilityResolver,
         alloc: Allocator,
