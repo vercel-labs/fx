@@ -121,14 +121,14 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 /// Returns only when no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
-        // The terminal's hang-up never reached a sign-in helper or git in a
-        // group of its own, and releasing the terminal next puts SIGHUP's
-        // default back, so stop every child first, each by how it stops, as
-        // a close does (`tests/tla/process_group/ProcessGroup.tla`
-        // `ForeignRestore`, `tests/tla/recovery/HeadlessClose.tla`
-        // StopsByKind). The terminals are left to the shutdown that follows,
-        // which ends each by its own stop once fx gave its own terminal back.
-        _ = process_group.stopEvery(process_group.stop_every_wait_ms, .{ .terminals = false });
+        // The terminal's hang-up never reached a sign-in helper, git, or a
+        // hook in a group of its own, nor a terminal's job-control command,
+        // and releasing the terminal next puts SIGHUP's default back. So the
+        // close's own stop runs first: no child starts from here on, and every
+        // one stops by how it stops, terminals included
+        // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
+        // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
+        _ = process_group.stopEvery(process_group.stop_every_wait_ms);
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
