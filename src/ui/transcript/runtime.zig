@@ -1043,13 +1043,24 @@ fn lifecycleTerminalLine(
     kind: types.ToolOutcomeKind,
     summary: []const u8,
 ) ![]u8 {
+    return lifecycleTerminalLineAsking(alloc, kind, summary, kind == .cancelled);
+}
+
+/// `lifecycleTerminalLine`, with the cancel's follow-up question only when
+/// `asks`. The caller owns the returned line.
+fn lifecycleTerminalLineAsking(
+    alloc: Allocator,
+    kind: types.ToolOutcomeKind,
+    summary: []const u8,
+    asks: bool,
+) ![]u8 {
     const marker = lifecycleMarker(kind);
     const prefix_end = leadingSgrPrefixEnd(summary);
     const has_marker = std.mem.startsWith(u8, summary[prefix_end..], "●");
     const cancelled = kind == .cancelled;
     const text_style = if (cancelled) ui_render.hint_style else "";
     const text_reset = if (cancelled) ui_render.reset_style else "";
-    const follow_up = if (cancelled) " · What can fx do differently?" else "";
+    const follow_up = if (asks) " · What can fx do differently?" else "";
     const normalized = if (has_marker)
         try alloc.print(
             "{s}{s}{s}{s}{s}{s}{s}{s}",
@@ -12924,7 +12935,9 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Changes `writeTurnCancelling`'s line to "Cancelled" in place while it
-    /// is still the last line, and writes "Cancelled" below otherwise.
+    /// is still the last line, and writes "Cancelled" below otherwise. One
+    /// cancel asks what fx can do differently once: below a later line, the
+    /// "Cancelling…" line above already asked.
     pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
         const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
         defer alloc.free(line);
@@ -12932,7 +12945,9 @@ pub const TranscriptRuntime = struct {
             try self.syncTranscriptWindow(alloc);
             return;
         }
-        try self.writeTurnCancellation(alloc, metrics, true);
+        const below = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", false);
+        defer alloc.free(below);
+        try transcript_writer.writeTranscriptClassified(self, alloc, metrics, below, true, .turn_cancellation);
     }
 
     /// Shows "Cancelling…" on the running tools' rows while the cancel's

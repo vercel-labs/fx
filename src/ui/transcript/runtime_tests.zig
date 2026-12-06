@@ -11274,6 +11274,9 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
     const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
     const cancelled_at = std.mem.find(u8, source.bytes, "Cancelled").?;
     try std.testing.expect(later_at < cancelled_at);
+    // One cancel asks what fx can do differently once, on its first line.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "What can fx do differently?"));
+    try std.testing.expect(std.mem.find(u8, source.bytes, "What can fx do differently?").? < later_at);
 }
 
 test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
