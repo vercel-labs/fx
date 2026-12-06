@@ -110,7 +110,7 @@ BENCHMARK_PLANS = (
         selector="ui_activity",
         profile_module="ui-activity-progress-bench",
         function_prefixes=(
-            "core.output.activity_runtime.",
+            "libfx.activity.activity_runtime.",
             "core.output.worker_status.",
             "ui.transcript.",
             "ui.render_engine.",
