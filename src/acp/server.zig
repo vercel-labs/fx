@@ -56,6 +56,7 @@ const turn_capture = @import("../core/workspace/turn_capture.zig");
 const session_runtime = @import("../core/session/session.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
 const worker_runtime = @import("../core/agent/worker_runtime.zig");
+pub const AgentTurnSettings = worker_runtime.AgentTurnSettings;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
 const subagent_tool_host = @import("../core/subagent/tool_host.zig");
 const subagent_reports = @import("../core/subagent/reports.zig");
@@ -280,11 +281,10 @@ pub const ActiveSessionState = struct {
     credential_refresh_after_ms: ?i64 = null,
     account_id: ?[]const u8 = null,
     agent_step_limit: usize,
-    max_tool_result_bytes: usize,
-    fast_mode: bool,
-    ultrafast_mode: bool = false,
-    effort: types.ReasoningEffort,
-    first_call_tool_choice: types.ToolChoice,
+    /// The settings this session's turns run with: the server's, with the
+    /// session's own speeds, effort, and folder limits. Its lists borrow the
+    /// server's, which outlive every session.
+    turn_settings: AgentTurnSettings,
     permission_mode: types.PermissionMode,
     permission_rules: types.PermissionRuleSet,
     /// Runtime-only "allow for this session" grants. Never persisted to
@@ -422,25 +422,14 @@ pub const ServerState = struct {
     permission_mode: types.PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
     agent_step_limit: usize = 0,
-    max_tool_result_bytes: usize = 64 * 1024,
-    auto_compact_percent: u8 = compactor.default_percent,
     context_limits: config_runtime.context_limits.Values = .{},
     /// The built-in tools offered through toolbox, fixed for the server.
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
-    fast_mode: bool = false,
-    ultrafast_mode: bool = false,
+    /// The turn settings startup resolved, owning its lists; each new
+    /// session starts from a copy.
+    turn_settings: AgentTurnSettings = .{},
     configured_ultrafast_mode: bool = false,
     process_ultrafast_override: ?bool = null,
-    effort: types.ReasoningEffort = .auto,
-    first_call_tool_choice: types.ToolChoice = .auto,
-    /// The profile's gateway provider routing, owned here. Each turn's
-    /// request and tool context read it on a gateway route
-    /// (`prompt.buildAgentConfig`, `AcpContext.toolContextWithSignIn`).
-    provider_order: [][]const u8 = &.{},
-    provider_strict: bool = false,
-    /// The profile's `review_model`, owned here; empty keeps the reviewer's
-    /// default.
-    review_model: []u8 = &.{},
     context_enabled: bool = true,
     session_titles: bool = true,
     cache_warming: bool = true,
@@ -565,8 +554,7 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
-        freeProviderOrder(self.alloc, self.provider_order);
-        if (self.review_model.len > 0) self.alloc.free(self.review_model);
+        self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
         self.context_snapshot.deinit(self.alloc);
@@ -592,11 +580,6 @@ pub const ServerState = struct {
         self.configured_providers.deinit(self.alloc);
     }
 };
-
-fn freeProviderOrder(alloc: Allocator, order: []const []const u8) void {
-    for (order) |slug| alloc.free(slug);
-    if (order.len > 0) alloc.free(order);
-}
 
 fn credentialMatchesProvider(
     source: ?types.CredentialSource,
@@ -1178,8 +1161,8 @@ fn postAcpReport(
     const state: *ServerState = @ptrCast(@alignCast(raw.?));
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
-        .report => |report| try subagent_reports.message(alloc, report, state.max_tool_result_bytes),
-        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, state.max_tool_result_bytes, null, message.user_typed),
+        .report => |report| try subagent_reports.message(alloc, report, state.turn_settings.max_tool_result_bytes),
+        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, state.turn_settings.max_tool_result_bytes, null, message.user_typed),
     };
     var owns_text = true;
     defer if (owns_text) alloc.free(text);
@@ -3543,7 +3526,7 @@ fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: conf
         .{ .credential = api_key, .credential_source = source, .tenant = state.gateway_team },
     );
     if (model_source != .compiled_default or state.process_model_override) return;
-    state.token_pass_start = .{ .fast_mode = state.fast_mode, .ultrafast_mode = state.ultrafast_mode };
+    state.token_pass_start = .{ .fast_mode = state.turn_settings.fast_mode, .ultrafast_mode = state.turn_settings.ultrafast_mode };
     applyTokenPassStartModel(state);
 }
 
@@ -3604,8 +3587,8 @@ fn applyTokenPassStartModel(state: *ServerState) void {
         state.selected_model = owned;
         debug_trace.logf("token_pass", "start model={s}", .{target});
     }
-    state.fast_mode = if (has_pass) false else profile.fast_mode;
-    state.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
+    state.turn_settings.fast_mode = if (has_pass) false else profile.fast_mode;
+    state.turn_settings.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
 }
 
 const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
@@ -3784,7 +3767,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     try fixture.init(std.testing.allocator, .fake);
     defer fixture.deinit();
     const state = &fixture.state;
-    state.fast_mode = true;
+    state.turn_settings.fast_mode = true;
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
     fixture.answer();
@@ -3793,7 +3776,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
     // Token Pass credit pays only for standard speed.
-    try std.testing.expect(!state.fast_mode);
+    try std.testing.expect(!state.turn_settings.fast_mode);
     try std.testing.expectEqual(token_pass.Answer.has_pass, @import("../core/gateway/token_pass_memory.zig").load(state.alloc, fixture.home_path, &fixture.check().named.saved_as.?).?);
 }
 
@@ -4024,7 +4007,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
 fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.StartupState) void {
     state.configured_ultrafast_mode = startup.configured_ultrafast_mode;
     state.process_ultrafast_override = state.cfg.ultrafast_override orelse startup.ultrafast_process_override;
-    state.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
+    state.turn_settings.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
 }
 
 fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -4217,24 +4200,18 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.permission_rules.deinit(state.alloc);
     state.permission_rules = startup.takePermissionRules();
     state.agent_step_limit = startup.agent_step_limit;
-    state.max_tool_result_bytes = startup.max_tool_result_bytes;
-    state.auto_compact_percent = startup.auto_compact_percent;
     state.context_limits = startup.context_limits;
     state.context_limits.applyCommandLine(state.cfg.context_limit_overrides);
     state.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, state.cfg.tool_placement_overrides);
-    state.fast_mode = startup.fast_mode and
+    const turn_settings = try AgentTurnSettings.fromStartup(&startup).clone(state.alloc);
+    state.turn_settings.deinit(state.alloc);
+    state.turn_settings = turn_settings;
+    state.turn_settings.fast_mode = startup.fast_mode and
         (state.cfg.model_override == null or startup.fast_mode_source != .compiled_default);
     configureUltrafastStartup(state, &startup);
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel()) startTokenPassCheck(state, alloc, startup.model_source);
     }
-    state.effort = startup.effort;
-    state.first_call_tool_choice = startup.first_call_tool_choice;
-    freeProviderOrder(state.alloc, state.provider_order);
-    state.provider_order = startup.takeProviderOrder();
-    state.provider_strict = startup.provider_strict;
-    if (state.review_model.len > 0) state.alloc.free(state.review_model);
-    state.review_model = startup.takeReviewModel();
     state.context_enabled = startup.context_enabled;
     state.session_titles = startup.session_title_generation;
     state.cache_warming = startup.cache_warming;
@@ -4277,7 +4254,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.cfg.fast_override) |fast| {
         if (!try applyFastOverride(state, alloc, msg, fast)) return;
     }
-    if (!try applyUltrafastOverride(state, alloc, msg, state.ultrafast_mode)) return;
+    if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode)) return;
 
     state.terminal_ui = request.terminal_ui;
     state.client_fs_read = request.client_fs_read;
@@ -4390,7 +4367,7 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
 /// reads the catalog: each does only for a value other than its default.
 fn startupChecksReadCatalog(state: *const ServerState) bool {
-    if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
+    if (state.turn_settings.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
     const raw = state.cfg.effort_override orelse return false;
     const effort = types.ReasoningEffort.parse(raw) orelse return false;
     return !effort.isDefault();
@@ -4438,7 +4415,7 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
 /// the override in place, matching turn-time capability fallback. Returns
 /// false after writing the rejection response.
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
-    state.effort = effort;
+    state.turn_settings.effort = effort;
     if (effort.isDefault()) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -4486,7 +4463,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// place, matching turn-time capability fallback. Disabling is always
 /// accepted. Returns false after writing the rejection response.
 fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, fast: bool) !bool {
-    state.fast_mode = fast;
+    state.turn_settings.fast_mode = fast;
     if (!fast) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -4558,7 +4535,7 @@ test "fastOverrideRejection names models without a fast path" {
 /// catalog failure cannot silently send an unverified ultrafast request.
 fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, ultrafast: bool) !bool {
     if (!ultrafast) {
-        state.ultrafast_mode = false;
+        state.turn_settings.ultrafast_mode = false;
         return true;
     }
     if (state.provider != .gateway) {
@@ -4575,7 +4552,7 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
         defer alloc.free(message);
         return writeUltrafastOverrideFailure(state, alloc, msg, message);
     }
-    state.ultrafast_mode = true;
+    state.turn_settings.ultrafast_mode = true;
     return true;
 }
 
@@ -4671,7 +4648,7 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
     // rather than after the lookup gives up.
     try std.testing.expect(elapsed_ms < 5_000);
     try std.testing.expect(capture.saw_catalog_failure);
-    try std.testing.expect(!state.ultrafast_mode);
+    try std.testing.expect(!state.turn_settings.ultrafast_mode);
 }
 
 test "ACP keeps its model catalog when a due refresh cannot connect" {
@@ -5282,7 +5259,7 @@ fn commitActiveSessionProvider(
     const staged_model = try alloc.dupe(u8, model);
     errdefer alloc.free(staged_model);
     if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, provider, model, session.effort);
+    try setStoredPreferences(alloc, session, provider, model, session.turn_settings.effort);
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
@@ -5303,7 +5280,7 @@ fn setStoredPreferences(
         .provider = provider,
         .model = @constCast(model),
         .effort = effort,
-        .fast_mode = session.fast_mode,
+        .fast_mode = session.turn_settings.fast_mode,
         .ultrafast_mode = durable.ultrafast_mode,
     });
 }
@@ -5318,7 +5295,7 @@ fn commitActiveSessionModel(
     if (session.sink.keeps(.preferences)) {
         const staged_model = try alloc.dupe(u8, value);
         errdefer alloc.free(staged_model);
-        try setStoredPreferences(alloc, session, session.provider, value, session.effort);
+        try setStoredPreferences(alloc, session, session.provider, value, session.turn_settings.effort);
         alloc.free(session.model);
         session.model = staged_model;
         return;
@@ -5332,10 +5309,10 @@ fn commitActiveSessionEffort(
     effort: types.ReasoningEffort,
 ) !void {
     if (host_target.is_wasm) {
-        const previous = session.effort;
-        session.effort = effort;
+        const previous = session.turn_settings.effort;
+        session.turn_settings.effort = effort;
         sessions.commitWasmSession(alloc, session) catch |err| {
-            session.effort = previous;
+            session.turn_settings.effort = previous;
             return err;
         };
         return;
@@ -5344,7 +5321,7 @@ fn commitActiveSessionEffort(
     defer session.session_write_mutex.unlock(io_mod.getIo());
     if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
     try setStoredPreferences(alloc, session, session.provider, session.model, effort);
-    session.effort = effort;
+    session.turn_settings.effort = effort;
 }
 
 fn parseConfigBool(value: []const u8) ?bool {
@@ -5365,7 +5342,7 @@ fn applyActiveSessionUltrafast(
     if (ultrafast) {
         if (!try requireUltrafastSupport(state, alloc, msg, session)) return false;
         // Fast and Ultrafast are exclusive, as in the CLI.
-        if (session.fast_mode and !try storeSessionFast(state, alloc, msg, session, false)) return false;
+        if (session.turn_settings.fast_mode and !try storeSessionFast(state, alloc, msg, session, false)) return false;
     }
     return storeSessionUltrafast(state, alloc, msg, session, ultrafast);
 }
@@ -5409,7 +5386,7 @@ fn storeSessionUltrafast(
     ultrafast: bool,
 ) !bool {
     if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
-        session.ultrafast_mode = ultrafast;
+        session.turn_settings.ultrafast_mode = ultrafast;
         return true;
     }
     commitActiveSessionUltrafast(alloc, session, ultrafast) catch {
@@ -5434,7 +5411,7 @@ fn applyActiveSessionFast(
 ) !bool {
     if (fast) {
         if (!try requireFastSupport(state, alloc, msg, session)) return false;
-        if (session.ultrafast_mode and !try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+        if (session.turn_settings.ultrafast_mode and !try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
     }
     return storeSessionFast(state, alloc, msg, session, fast);
 }
@@ -5471,7 +5448,7 @@ fn storeSessionFast(
     fast: bool,
 ) !bool {
     if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
-        session.fast_mode = fast;
+        session.turn_settings.fast_mode = fast;
         return true;
     }
     commitActiveSessionFast(alloc, session, fast) catch {
@@ -5486,10 +5463,10 @@ fn storeSessionFast(
 
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
     if (host_target.is_wasm) {
-        const previous = session.fast_mode;
-        session.fast_mode = fast;
+        const previous = session.turn_settings.fast_mode;
+        session.turn_settings.fast_mode = fast;
         sessions.commitWasmSession(alloc, session) catch |err| {
-            session.fast_mode = previous;
+            session.turn_settings.fast_mode = previous;
             return err;
         };
         return;
@@ -5501,7 +5478,7 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
     defer preferences.deinit(alloc);
     preferences.fast_mode = fast;
     try session.sink.preferencesChanged(preferences);
-    session.fast_mode = fast;
+    session.turn_settings.fast_mode = fast;
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
@@ -5557,16 +5534,16 @@ fn dropUnsupportedSpeeds(
 ) !bool {
     // The model switch's PreModelSwitch check already decided this change, so it asks no ConfigChange of its own.
     const kept = speedSupportedBy(
-        .{ .fast = session.fast_mode, .ultrafast = session.ultrafast_mode },
+        .{ .fast = session.turn_settings.fast_mode, .ultrafast = session.turn_settings.ultrafast_mode },
         session.provider,
         session.model,
         activeSessionCapabilities(state, session),
     );
-    if (session.ultrafast_mode and !kept.ultrafast) {
+    if (session.turn_settings.ultrafast_mode and !kept.ultrafast) {
         debug_trace.logf("acp", "ultrafast mode turned off: model={s} does not offer it", .{session.model});
         if (!try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
     }
-    if (session.fast_mode and !kept.fast) {
+    if (session.turn_settings.fast_mode and !kept.fast) {
         debug_trace.logf("acp", "fast mode turned off: model={s} does not offer it", .{session.model});
         if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
     }
@@ -5585,10 +5562,10 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     var active: ActiveSessionState = undefined;
     active.sink = .none;
     active.wasm_state = null;
-    active.ultrafast_mode = true;
+    active.turn_settings.ultrafast_mode = true;
     var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/set_config_option" };
     try std.testing.expect(try applyActiveSessionUltrafast(&state, std.testing.allocator, &msg, &active, false));
-    try std.testing.expect(!active.ultrafast_mode);
+    try std.testing.expect(!active.turn_settings.ultrafast_mode);
     try std.testing.expect(state.configured_ultrafast_mode);
     try std.testing.expectEqual(@as(?bool, true), state.process_ultrafast_override);
 }
@@ -5630,7 +5607,7 @@ fn commitActiveSessionUltrafast(
     defer preferences.deinit(alloc);
     preferences.ultrafast_mode = ultrafast;
     try session.sink.preferencesChanged(preferences);
-    session.ultrafast_mode = ultrafast;
+    session.turn_settings.ultrafast_mode = ultrafast;
 }
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in
@@ -5775,8 +5752,8 @@ fn settingChangeDecision(
 
 fn speedValue(session: *const ActiveSessionState, setting: settings_catalog.SettingId) bool {
     return switch (setting) {
-        .fast_mode => session.fast_mode,
-        .ultrafast_mode => session.ultrafast_mode,
+        .fast_mode => session.turn_settings.fast_mode,
+        .ultrafast_mode => session.turn_settings.ultrafast_mode,
         else => unreachable,
     };
 }
@@ -5851,7 +5828,7 @@ fn effortChangeAllowed(
     const current = blk: {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        break :blk session.effort;
+        break :blk session.turn_settings.effort;
     };
     if (std.mem.eql(u8, effort.label(), current.label())) return true;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5982,10 +5959,7 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .workspace_root = "/tmp/workspace",
         .api_key = "",
         .agent_step_limit = 0,
-        .max_tool_result_bytes = 0,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
@@ -6205,8 +6179,8 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     try std.testing.expect(state.configured_model.len > 0);
     try std.testing.expect(state.workspace_access.entries.len > 0);
     try std.testing.expect(state.permission_rules.rules.len > 0);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"azure"}), state.provider_order);
-    try std.testing.expectEqualStrings("openai/test-review-model", state.review_model);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"azure"}), state.turn_settings.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", state.turn_settings.review_model);
     try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
     try std.testing.expect(state.account_id == null);
     try std.testing.expect(state.gateway_team == null);
@@ -6490,10 +6464,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         .workspace_root = "/tmp/workspace",
         .api_key = "",
         .agent_step_limit = 0,
-        .max_tool_result_bytes = 0,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
@@ -6661,10 +6632,7 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
         .workspace_root = "/tmp/workspace",
         .api_key = "",
         .agent_step_limit = 0,
-        .max_tool_result_bytes = 0,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
@@ -6903,12 +6871,12 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
     active.provider = .gateway;
-    active.effort = .auto;
-    active.fast_mode = false;
-    active.ultrafast_mode = false;
+    active.turn_settings.effort = .auto;
+    active.turn_settings.fast_mode = false;
+    active.turn_settings.ultrafast_mode = false;
     try commitActiveSessionUltrafast(alloc, &active, true);
-    try std.testing.expect(active.ultrafast_mode);
-    active.ultrafast_mode = false;
+    try std.testing.expect(active.turn_settings.ultrafast_mode);
+    active.turn_settings.ultrafast_mode = false;
     try commitActiveSessionModel(alloc, &active, "new-model");
     try commitActiveSessionProvider(alloc, &active, .codex, "child-model");
     try commitActiveSessionEffort(alloc, &active, .literal("high"));
@@ -6922,7 +6890,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     }
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, commitActiveSessionUltrafast(failing.allocator(), &active, false));
-    try std.testing.expect(!active.ultrafast_mode);
+    try std.testing.expect(!active.turn_settings.ultrafast_mode);
     {
         var preferences = try v2.currentPreferences(alloc);
         defer preferences.deinit(alloc);
@@ -6932,7 +6900,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     var preferences = try v2.currentPreferences(alloc);
     defer preferences.deinit(alloc);
     try std.testing.expect(!preferences.ultrafast_mode);
-    try std.testing.expect(!active.ultrafast_mode);
+    try std.testing.expect(!active.turn_settings.ultrafast_mode);
 }
 
 test "ACP model commits honor the active session write boundary" {
@@ -7182,10 +7150,7 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
         .workspace_root = "/tmp",
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -7277,10 +7242,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
         .workspace_root = "/tmp",
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -7345,10 +7307,7 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
         .workspace_root = "/tmp",
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -7416,10 +7375,7 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks even when active
         .workspace_root = "/tmp",
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -7484,10 +7440,7 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
         .workspace_root = "/tmp",
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -7561,10 +7514,7 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
         .workspace_root = home,
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),

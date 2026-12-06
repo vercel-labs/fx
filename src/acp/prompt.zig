@@ -109,6 +109,7 @@ const types = @import("../core/shared/types.zig");
 const history_range = @import("../core/shared/history_range.zig");
 const recovery_rules = @import("../core/recovery/recovery.zig");
 const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const AgentTurnSettings = worker_runtime.AgentTurnSettings;
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
 const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
@@ -292,7 +293,7 @@ fn ultrafastPromptAllowed(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
 ) bool {
-    if (!session.ultrafast_mode) return true;
+    if (!session.turn_settings.ultrafast_mode) return true;
     const catalog_ready = state.capability_resolver.catalogEntries() != null;
     const bundle = state.cfg.provider_set.select(session.provider);
     const capabilities = state.capability_resolver.available(
@@ -441,9 +442,7 @@ const AgentTextEnd = enum {
 const RouteView = struct {
     provider: model_provider.ProviderId,
     model: []const u8,
-    effort: types.ReasoningEffort,
-    fast_mode: bool,
-    ultrafast_mode: bool,
+    turn_settings: AgentTurnSettings,
 };
 
 /// The sign-in one tool call sends. A refresh publishes a new credential and
@@ -469,9 +468,9 @@ const ToolSignIn = struct {
 const ModelRoute = struct {
     provider: model_provider.ProviderId,
     model: []u8,
-    effort: types.ReasoningEffort,
-    fast_mode: bool,
-    ultrafast_mode: bool,
+    /// The session's turn settings when the subagent's turn started; its
+    /// lists borrow the server's.
+    turn_settings: AgentTurnSettings,
     credential_source: ?types.CredentialSource,
     api_key: []u8,
     account_id: ?[]u8,
@@ -493,9 +492,7 @@ const ModelRoute = struct {
         return .{
             .provider = active.provider,
             .model = model,
-            .effort = active.effort,
-            .fast_mode = active.fast_mode,
-            .ultrafast_mode = active.ultrafast_mode,
+            .turn_settings = active.turn_settings,
             .credential_source = active.credential_source,
             .api_key = api_key,
             .account_id = account_id,
@@ -594,16 +591,12 @@ const AcpContext = struct {
         if (self.route) |route| return .{
             .provider = route.provider,
             .model = route.model,
-            .effort = route.effort,
-            .fast_mode = route.fast_mode,
-            .ultrafast_mode = route.ultrafast_mode,
+            .turn_settings = route.turn_settings,
         };
         return .{
             .provider = session.provider,
             .model = session.model,
-            .effort = session.effort,
-            .fast_mode = session.fast_mode,
-            .ultrafast_mode = session.ultrafast_mode,
+            .turn_settings = session.turn_settings,
         };
     }
 
@@ -1177,8 +1170,8 @@ const AcpContext = struct {
             .max_read_file_lines = self.state.cfg.max_read_file_lines,
             .max_read_file_line_len = self.state.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.state.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = session.max_tool_result_bytes,
-            .auto_compact_percent = self.state.auto_compact_percent,
+            .max_tool_result_bytes = route.turn_settings.max_tool_result_bytes,
+            .auto_compact_percent = route.turn_settings.auto_compact_percent,
             .api_key = sign_in.api_key,
             .agent_stream_provider = server.streamProviderFor(self.state, route.provider),
             .credential_source = sign_in.credential_source,
@@ -1189,17 +1182,17 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
-            .reviewer_model = self.state.review_model,
+            .reviewer_model = route.turn_settings.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
             .agent_step_limit = session.agent_step_limit,
-            .fast_mode = route.fast_mode,
-            .ultrafast_mode = route.ultrafast_mode,
-            .effort = route.effort,
-            .provider_order = if (route.provider == .gateway) self.state.provider_order else &.{},
-            .provider_strict = route.provider == .gateway and self.state.provider_strict,
-            .first_call_tool_choice = session.first_call_tool_choice,
+            .fast_mode = route.turn_settings.fast_mode,
+            .ultrafast_mode = route.turn_settings.ultrafast_mode,
+            .effort = route.turn_settings.effort,
+            .provider_order = if (route.provider == .gateway) route.turn_settings.provider_order else &.{},
+            .provider_strict = route.provider == .gateway and route.turn_settings.provider_strict,
+            .first_call_tool_choice = route.turn_settings.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
@@ -1684,11 +1677,11 @@ fn callHostTool(
         if (parsed.value.object.get("contentType")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
                 const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tool_content.zig").parseRichResult(alloc, content.string, @min(state.max_tool_result_bytes, max_result_bytes), failed);
+                return @import("../core/tooling/tool_content.zig").parseRichResult(alloc, content.string, @min(state.turn_settings.max_tool_result_bytes, max_result_bytes), failed);
             }
         }
     }
-    if (content != .string or content.string.len > @min(state.max_tool_result_bytes, max_result_bytes)) {
+    if (content != .string or content.string.len > @min(state.turn_settings.max_tool_result_bytes, max_result_bytes)) {
         return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
     }
     const owned = try alloc.dupe(u8, content.string);
@@ -2126,7 +2119,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, state.auto_compact_percent, session.model),
+            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -2445,7 +2438,7 @@ pub fn handlePromptWithInputId(
             _ = try libfx_journal.rerunCalls(alloc, &recovery_checkpoint.?, step, ResumeRerun{
                 .ctx = &ctx,
                 .cancel_flag = &session.cancel_flag,
-                .max_result_bytes = session.max_tool_result_bytes,
+                .max_result_bytes = session.turn_settings.max_tool_result_bytes,
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
@@ -2571,6 +2564,7 @@ pub fn handlePromptWithInputId(
         .model = session.model,
         .api_key = &.{},
         .provider = session.provider,
+        .agent_settings = session.turn_settings,
         .permission_mode = captured_permission_mode,
         .history = context_history,
         .unversioned_history_count = session.session_rt.unversionedHistoryEnd(),
@@ -2762,7 +2756,7 @@ fn maybeStartAcpTitleTask(
         .credential_source = session.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
-        .gateway_routing = .on(session.provider, state.provider_order, state.provider_strict),
+        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
     }) catch return;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -2990,15 +2984,15 @@ fn buildAgentConfig(
         .provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities,
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
-        .max_tool_result_bytes = session.max_tool_result_bytes,
-        .auto_compact_percent = state.auto_compact_percent,
+        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
+        .auto_compact_percent = session.turn_settings.auto_compact_percent,
         .cancel_flag = &session.cancel_flag,
-        .fast_mode = session.fast_mode,
-        .ultrafast_mode = session.ultrafast_mode,
-        .effort = session.effort,
-        .provider_order = if (session.provider == .gateway) state.provider_order else &.{},
-        .provider_strict = session.provider == .gateway and state.provider_strict,
-        .first_call_tool_choice = session.first_call_tool_choice,
+        .fast_mode = session.turn_settings.fast_mode,
+        .ultrafast_mode = session.turn_settings.ultrafast_mode,
+        .effort = session.turn_settings.effort,
+        .provider_order = if (session.provider == .gateway) session.turn_settings.provider_order else &.{},
+        .provider_strict = session.provider == .gateway and session.turn_settings.provider_strict,
+        .first_call_tool_choice = session.turn_settings.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -4765,10 +4759,7 @@ test "an ACP session's workspace captures watch its turn cancel, not the flag a 
         .workspace_root = "/tmp/workspace",
         .api_key = "",
         .agent_step_limit = 0,
-        .max_tool_result_bytes = 0,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
@@ -5319,9 +5310,9 @@ fn commitContextCompaction(
             ctx.alloc.free(next.preferences.model);
             next.preferences.model = model;
             next.preferences.provider = session.provider;
-            next.preferences.effort = session.effort;
-            next.preferences.fast_mode = session.fast_mode;
-            next.preferences.ultrafast_mode = session.ultrafast_mode;
+            next.preferences.effort = session.turn_settings.effort;
+            next.preferences.fast_mode = session.turn_settings.fast_mode;
+            next.preferences.ultrafast_mode = session.turn_settings.ultrafast_mode;
             const revision = try @import("../core/session/js_host_session_store.zig").commit(ctx.alloc, next, session.wasm_revision);
             if (session.wasm_revision) |old| ctx.alloc.free(old);
             base.deinit(ctx.alloc);
@@ -8007,16 +7998,19 @@ test "a subagent's tool context borrows the sign-in its run already owns" {
     try std.testing.expect(tool_ctx.api_key.ptr == sign_in.api_key.ptr);
 }
 
-test "a gateway turn's request and tool context carry the server's provider routing, and every tool context its review model" {
+test "a gateway turn's request and tool context carry the session's provider routing, and every tool context its review model" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .auto);
     defer state.deinit();
     const slugs = [_][]const u8{ "azure", "anthropic" };
-    state.provider_order = try alloc.alloc([]const u8, slugs.len);
-    @memset(state.provider_order, "");
-    for (state.provider_order, slugs) |*slot, slug| slot.* = try alloc.dupe(u8, slug);
-    state.provider_strict = true;
-    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    var settings = state.turn_settings;
+    settings.provider_order = &slugs;
+    settings.provider_strict = true;
+    settings.review_model = "openai/test-review-model";
+    state.turn_settings.deinit(alloc);
+    state.turn_settings = try settings.clone(alloc);
+    // A session starts from the server's settings.
+    state.active_session.?.turn_settings = state.turn_settings;
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
     const session = &state.active_session.?;
@@ -8156,10 +8150,7 @@ fn initTestAcpState(alloc: Allocator, workspace_root: []const u8, mode: Permissi
             .api_key = api_key,
             .credential_source = .ai_gateway_api_key,
             .agent_step_limit = 4,
-            .max_tool_result_bytes = 1024 * 1024,
-            .fast_mode = false,
-            .effort = .auto,
-            .first_call_tool_choice = .auto,
+            .turn_settings = .{ .max_tool_result_bytes = 1024 * 1024 },
             .permission_mode = mode,
             .permission_rules = .{},
             .session_rt = .{ .max_history_turns = 8 },
@@ -8595,8 +8586,8 @@ test "a subagent's model route is its own copy, which a switch of the session le
     session.credential_source = .chatgpt_subscription;
     session.api_key = first_key;
     session.account_id = first_account;
-    session.fast_mode = true;
-    session.effort = .auto;
+    session.turn_settings.fast_mode = true;
+    session.turn_settings.effort = .auto;
 
     var route = try ModelRoute.take(alloc, &state, session);
     defer route.deinit(alloc);
@@ -8610,7 +8601,7 @@ test "a subagent's model route is its own copy, which a switch of the session le
     session.credential_source = .ai_gateway_api_key;
     session.api_key = "second-key";
     session.account_id = null;
-    session.fast_mode = false;
+    session.turn_settings.fast_mode = false;
 
     var sign_in_arena = std.heap.ArenaAllocator.init(alloc);
     defer sign_in_arena.deinit();
@@ -8623,8 +8614,8 @@ test "a subagent's model route is its own copy, which a switch of the session le
     try std.testing.expectEqual(@as(?types.CredentialSource, .chatgpt_subscription), kept_sign_in.credential_source);
     try std.testing.expectEqualStrings(first_key, kept_sign_in.api_key);
     try std.testing.expectEqualStrings(first_account, kept_sign_in.account_id.?);
-    try std.testing.expect(kept.fast_mode);
-    try std.testing.expect(kept.effort == .auto);
+    try std.testing.expect(kept.turn_settings.fast_mode);
+    try std.testing.expect(kept.turn_settings.effort == .auto);
     try std.testing.expect(child.capabilityResolver() == &route.resolver);
 
     // A context without a copy, a prompt's own, reads the session as it is.
@@ -9021,7 +9012,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = session.max_tool_result_bytes,
+        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
     });
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,
@@ -9524,9 +9515,9 @@ test "ACP prompt agent config carries request options from active session" {
         .value = .{ .bytes = 17 },
         .source = .command_line,
     };
-    state.active_session.?.fast_mode = true;
-    state.active_session.?.ultrafast_mode = true;
-    state.active_session.?.effort = types.ReasoningEffort.literal("high");
+    state.active_session.?.turn_settings.fast_mode = true;
+    state.active_session.?.turn_settings.ultrafast_mode = true;
+    state.active_session.?.turn_settings.effort = types.ReasoningEffort.literal("high");
 
     const session = &state.active_session.?;
     const config = buildAgentConfig(&state, session, .{
@@ -10724,10 +10715,7 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
         .mode = "ask",
         .workspace_root = @constCast("/Users/example/work"),
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
