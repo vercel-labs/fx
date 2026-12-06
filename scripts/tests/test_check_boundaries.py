@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import check_boundaries
 
@@ -71,6 +72,21 @@ ODD_NAMES = (
     ("x:y.zig", "x:y.zig", "x:y.zig"),
     ("state\\xff.zig", "state\udcff.zig", "state\\xff.zig"),
 )
+
+
+# Each test runs git in a repository of its own; a GIT_DIR or GIT_WORK_TREE
+# from the developer's shell would point git elsewhere (the review of #4560).
+_PLAIN_GIT = mock.patch.dict(os.environ, {"LC_ALL": "C"})
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_INDEX_FILE"):
+        os.environ.pop(name, None)
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:

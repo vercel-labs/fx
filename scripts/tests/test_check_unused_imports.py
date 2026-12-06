@@ -153,6 +153,15 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertTrue(message.startswith("git ls-files failed with status 128: "), message)
         self.assertIn("not a git repository", message)
 
+    def test_a_git_that_cannot_start_is_named_safely(self) -> None:
+        # The review of #4560: the OSError text was the one message in the
+        # check that did not go through display.
+        failure = OSError(13, "Permission denied\x1b]52;c;aGk=\x07")
+        with mock.patch.object(check_unused_imports.child_process, "run", side_effect=failure):
+            with self.assertRaises(SystemExit) as raised:
+                check_unused_imports.tracked_zig_files(pathlib.Path("."))
+        self.assertEqual("cannot run git ls-files: Permission denied\\x1b]52;c;aGk=\\x07", raised.exception.code)
+
     def test_git_s_message_cannot_drive_the_terminal(self) -> None:
         # The deep review of #4540: git's message, such as a value from its
         # config or a path in .git, was printed raw, so its control bytes and
@@ -351,7 +360,9 @@ class CheckUnusedImportsTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def run_main(self, files: dict[str, bytes], delete: tuple[str, ...] = ()) -> tuple[int, str]:
-        with tempfile.TemporaryDirectory() as tmp:
+        # A GIT_DIR from the developer's shell would point git at another
+        # repository (the review of #4560).
+        with tempfile.TemporaryDirectory() as tmp, plain_git():
             root = pathlib.Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             for path, data in files.items():
