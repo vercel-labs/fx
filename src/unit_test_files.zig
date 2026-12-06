@@ -528,6 +528,7 @@ test {
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
     _ = @import("core/shared/packed_words.zig");
+    _ = @import("core/shared/pgso_inflate.zig");
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
