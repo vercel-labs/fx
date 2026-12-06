@@ -53,12 +53,32 @@ run_unit() {
   fi
 }
 
+# Stops every tmux server of the unit: each test process runs its own
+# (tests/e2e/tmux-helpers.ts TEST_TMUX_SERVER), and all of them keep their
+# sockets under the unit's TMUX_TMPDIR. -S names each socket, so no other
+# server is reached.
+reset_tmux() {
+  local folder socket
+  for folder in "$tmux_dir"/tmux-*; do
+    # A real folder and a real socket only: a link at either level could
+    # lead to a server outside the unit.
+    if [ ! -d "$folder" ] || [ -L "$folder" ]; then
+      continue
+    fi
+    for socket in "$folder"/*; do
+      if [ -S "$socket" ] && [ ! -L "$socket" ]; then
+        tmux -S "$socket" kill-server 2>/dev/null || true
+      fi
+    done
+  done
+}
+
 warn_retry() {
   printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$unit"
 }
 
 retry_whole_unit() {
-  TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
+  reset_tmux
   if run_unit; then
     warn_retry
   else
@@ -94,7 +114,7 @@ for unit in "$@"; do
       retry_filter="${retry_spec#*$'\n'}"
     fi
 
-    TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
+    reset_tmux
 
     if [ -n "$retry_filter" ] && [ "$retry_filter" != "$retry_spec" ]; then
       printf 'Retrying %s failed E2E test(s) after resetting tmux: %s\n' "$failed_count" "$unit"
@@ -120,7 +140,7 @@ for unit in "$@"; do
   fi
 
   rm -f "$log_file" "$retry_log"
-  TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
+  reset_tmux
   index=$((index + 1))
 done
 

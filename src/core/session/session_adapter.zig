@@ -264,6 +264,7 @@ pub const Store = struct {
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
             .root = root,
             .message_types = &message_item_types,
+            .continuation_types = &continuation_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
         const pid = processId();
@@ -392,12 +393,12 @@ pub const Store = struct {
 
     /// Finds folders outside the manager whose session is gone, except young
     /// ones (D36, D45), in both roots, and counts or removes them as
-    /// `orphans` says.
-    fn sweepFiles(store: *Store, alloc: Allocator, report: *Doctor, now_ms: i64, orphans: OrphanSweep) !void {
-        for (outside_folders) |root_name| try store.sweepRoot(alloc, root_name, report, now_ms, orphans);
+    /// `orphans` says. Once `halt` says so, it removes nothing more.
+    fn sweepFiles(store: *Store, alloc: Allocator, report: *Doctor, now_ms: i64, orphans: OrphanSweep, halt: ?sm.Stop) !void {
+        for (outside_folders) |root_name| try store.sweepRoot(alloc, root_name, report, now_ms, orphans, halt);
     }
 
-    fn sweepRoot(store: *Store, alloc: Allocator, root_name: []const u8, report: *Doctor, now_ms: i64, orphans: OrphanSweep) !void {
+    fn sweepRoot(store: *Store, alloc: Allocator, root_name: []const u8, report: *Doctor, now_ms: i64, orphans: OrphanSweep, halt: ?sm.Stop) !void {
         var files = try store.openProfileFolder(root_name) orelse return;
         defer files.close();
         var it = files.dir.iterate();
@@ -424,6 +425,10 @@ pub const Store = struct {
             if (orphans == .count) {
                 report.removable += 1;
                 continue;
+            }
+            if (sm.Stop.now(halt)) {
+                debug_trace.logf("session", "event=sessions_v2_files_kept session={s} root={s} why=halted", .{ entry.name, root_name });
+                return;
             }
             files.dir.deleteTree(io_mod.getIo(), entry.name) catch |err| {
                 debug_trace.logf("session", "event=sessions_v2_files_kept session={s} root={s} why=orphan err={s}", .{ entry.name, root_name, @errorName(err) });
@@ -1408,9 +1413,15 @@ fn finishFork(store: *Store, alloc: Allocator, source: []const u8, copy: sm.Sess
 /// The turn a fork at the source's current state keeps: the last turn that
 /// ended. An open turn ends the one before it, so 0 means before the first.
 fn latestForkTurn(state: sm.State) u64 {
-    if (state.committed + state.interrupted == 0) return 0;
+    if (state.committed == 0 and state.interrupted == 0) return 0;
     if (state.open_turn) |open| return if (open > 0) open - 1 else 0;
     return state.last_turn;
+}
+
+test "the latest fork turn reads counts at the top of the range without crashing (R3.1)" {
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u64, 5), latestForkTurn(.{ .committed = max, .interrupted = 1, .last_turn = 5 }));
+    try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
 }
 
 /// The fork's workspace: the source's own when it saved a non-empty one,
@@ -1526,6 +1537,11 @@ pub const DoctorOptions = struct {
     /// When it says stop, the session being checked and the ones after it
     /// are counted in `Doctor.unfinished`, not checked.
     stop: ?sm.Stop = null,
+    /// When it says halt, as after a hang-up or an ending signal, doctor
+    /// changes nothing more: the orphan sweep is skipped, or ends before its
+    /// next removal. Doctor's deadline sets `stop` but not `halt`, so
+    /// `--fix` past the deadline still removes.
+    halt: ?sm.Stop = null,
     /// Told before each session's check, with how many are done and how
     /// many will be checked, so a long check can show where it is.
     progress: ?Progress = null,
@@ -1610,7 +1626,11 @@ pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doct
     report.kept_children = try keptChildrenUntil(store, alloc, options.stop, &kept_complete);
     if (!kept_complete) report.v1_incomplete = true;
     for (report.kept_children) |child| report.keeps_left_out += @intFromBool(child.keeps);
-    try store.sweepFiles(alloc, &report, options.now_ms, options.orphans);
+    if (sm.Stop.now(options.halt)) {
+        debug_trace.logf("session", "event=sessions_v2_orphan_sweep_halted", .{});
+        return report;
+    }
+    try store.sweepFiles(alloc, &report, options.now_ms, options.orphans, options.halt);
     return report;
 }
 
@@ -2186,7 +2206,9 @@ pub fn closeOpenTurns() usize {
     var marked: usize = 0;
     var node = open_registry.first;
     while (node) |current| : (node = current.next) {
-        const session: *Session = @fieldParentPtr("open_node", current);
+        // The node is a `Session` field, so the session's alignment holds;
+        // on wasm32 the node alone has less.
+        const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
         if (session.markClosing()) marked += 1;
     }
     return marked;
@@ -2217,7 +2239,9 @@ fn markCancelledTurns() usize {
     var missing: usize = 0;
     var node = open_registry.first;
     while (node) |current| : (node = current.next) {
-        const session: *Session = @fieldParentPtr("open_node", current);
+        // The node is a `Session` field, so the session's alignment holds;
+        // on wasm32 the node alone has less.
+        const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
         if (session.markCancelled() == .busy) missing += 1;
     }
     return missing;
@@ -2275,6 +2299,10 @@ pub const Session = struct {
     /// turn. Atomic, because the cancel marker reads it before it takes this
     /// session's lock.
     cancel_intent: std.atomic.Value(?*const std.atomic.Value(bool)) = .init(null),
+    /// The host's flag that this session sets once the open turn's cancel
+    /// mark is synced, so the host may say "Cancelled"
+    /// (`watchCancelSynced`). Atomic, as `cancel_intent` is.
+    cancel_synced: std.atomic.Value(?*std.atomic.Value(bool)) = .init(null),
     /// This session holds the cancel marker (`watchCancel`) until it ends.
     watches_cancel: bool = false,
     /// The open turn carries its `turn_cancelling` mark, or the mark's
@@ -3564,6 +3592,15 @@ pub const Session = struct {
         }
     }
 
+    /// `watchCancel`, and the session sets `synced` once the cancel's mark
+    /// is synced, for a host that shows "Cancelling" until then
+    /// (`tests/tla/recovery/Resume.tla` ShownCancelKept). `synced` outlives
+    /// the session, and the host clears it before it opens the next turn.
+    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *std.atomic.Value(bool)) void {
+        self.cancel_synced.store(synced, .release);
+        self.watchCancel(flag);
+    }
+
     const MarkResult = enum { none, written, busy };
 
     /// For the cancel marker: writes the open turn's cancel mark when its
@@ -3628,6 +3665,7 @@ pub const Session = struct {
             return;
         };
         debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d}", .{ self.id(), self.last_turn });
+        if (self.cancel_synced.load(.acquire)) |synced| synced.store(true, .seq_cst);
         write_test_controls.noteCancelMarkSynced();
     }
 
@@ -5486,7 +5524,7 @@ pub const Session = struct {
     pub const Info = struct {
         /// The stored title, decoded; owned by the caller.
         title: ?[]u8,
-        /// The time of the newest line; 0 before the first turn.
+        /// The time of the newest message (D110); 0 before the publish.
         updated_ms: i64,
     };
 
@@ -8638,6 +8676,10 @@ const yielded_type = "turn_yielded";
 /// The first item of the turn that continues a yielded one; replay then
 /// drops the yielded turn, whose pieces this turn repeats.
 const continued_type = "turn_continued";
+/// The item types that mark a turn as continuing an earlier one. The list
+/// counts the earlier turn and not this one, so a turn a crash cut off and
+/// fx sent again counts once (D111).
+const continuation_item_types = [_][]const u8{continued_type};
 const continued_extends_data = "{\"extends\":true}";
 /// The mark the closer writes into an open turn when fx is closed (`closeOpenTurns`).
 /// A launch reads it as a close, not a death (`interruptedRequest`).
@@ -11581,6 +11623,22 @@ test "a cancel that came before its turn registered gets its mark when the turn 
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
 }
 
+test "the end of the session that watches a cancel stops the cancel marker it started (RULES R3.9)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    var cancelled = std.atomic.Value(bool).init(false);
+    s.watchCancel(&cancelled);
+    try testing.expect(cancel_marker.runningForTest());
+    // libfx's `destroyCore` ends its engine's sessions this way.
+    s.close();
+    try testing.expect(!cancel_marker.runningForTest());
+}
+
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {
     var t: TestHome = undefined;
     try t.init();
@@ -11595,6 +11653,35 @@ test "a close writes a cancelled turn's mark itself when the marker has not (D10
     try testing.expectEqual(@as(usize, 0), closeOpenTurns());
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), closing_type));
+}
+
+test "a subagent's cancelled turn gets its mark in the child's own log, and the host learns it is synced (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    const alloc = testing.allocator;
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    try parent.commitTurn(assistantTurn("delegate this", "delegated"), types.ConversationLanguage.default());
+    const child_id = "1786460757753-kid";
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }});
+    const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", testSeed(&model));
+    defer child.close();
+    try child.appendProgress(.{ .text = @constCast("child work") }, .{}, .{});
+    var cancelled = std.atomic.Value(bool).init(false);
+    var synced = std.atomic.Value(bool).init(false);
+    child.watchCancelSynced(&cancelled, &synced);
+    // A parent's stop of the child's work, or the person's Esc on its screen.
+    cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, child_id, .turn_cancelling));
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, parent.id(), .turn_cancelling));
+    // `tests/tla/recovery/Resume.tla` ShownCancelKept: the host may say
+    // "Cancelled" now.
+    try testing.expect(synced.load(.seq_cst));
 }
 
 test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {
@@ -20757,6 +20844,55 @@ test "doctor told to stop counts the sessions it did not finish, and reports its
     try testing.expectEqual(@as(usize, 0), whole.damaged.items.len);
 }
 
+test "doctor --fix told to halt removes no side folder after the halt, and one told only to stop still removes" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const io = io_mod.getIo();
+    for ([_][]const u8{ ".fx", ".fx/" ++ terminal_dir_name, ".fx/" ++ files_dir_name }) |dir| {
+        t.tmp.dir.createDir(io, dir, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+    }
+    // One orphan in each root; the sweep reads the terminal root first.
+    const terminal_orphan = ".fx/" ++ terminal_dir_name ++ "/OldOrphan0001";
+    const files_orphan = ".fx/" ++ files_dir_name ++ "/OldOrphan0002";
+    for ([_][]const u8{ terminal_orphan, files_orphan }) |dir| try t.tmp.dir.createDir(io, dir, .fromMode(0o700));
+    // Two days on, both are old enough to remove.
+    const later_ms = io_mod.milliTimestamp() + 2 * std.time.ms_per_day;
+    const Always = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var context: u8 = 0;
+    const always: sm.Stop = .{ .context = &context, .requested = Always.requested };
+
+    // Halted before the sweep, as after a hang-up: nothing is removed.
+    var halted = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = later_ms, .orphans = .remove, .blobs = .exists, .halt = always });
+    defer halted.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), halted.removed);
+    try t.tmp.dir.access(io, terminal_orphan, .{});
+    try t.tmp.dir.access(io, files_orphan, .{});
+
+    // Halted after the first removal: the look before the sweep and the one
+    // before the first removal pass, the one before the second does not.
+    var watch = CountingWatch{ .stop_after = 2 };
+    var cut = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = later_ms, .orphans = .remove, .blobs = .exists, .halt = .{ .context = &watch, .requested = CountingWatch.requested } });
+    defer cut.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), cut.removed);
+    try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, terminal_orphan, .{}));
+    try t.tmp.dir.access(io, files_orphan, .{});
+
+    // Told only to stop, as at doctor's deadline: `--fix` still removes.
+    var stopped = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = later_ms, .orphans = .remove, .blobs = .exists, .stop = always });
+    defer stopped.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), stopped.removed);
+    try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, files_orphan, .{}));
+}
+
 test "doctor counts sessions an older fx saved and names each that can't be converted with what recover copies (D73)" {
     const alloc = testing.allocator;
     var t: TestHome = undefined;
@@ -22432,6 +22568,36 @@ test "forkSession copies finished turns, marks title once, leaves source untouch
     const last = (try t.store.manager.lastOpened(alloc, "/w", .app)).?;
     defer alloc.free(last);
     try testing.expectEqualStrings(source_id, last);
+}
+
+test "holderPid names the process that has a session open, and is null when it cannot say" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const created = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    try created.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, created.id());
+    defer alloc.free(id);
+    created.close();
+
+    // Nobody has it open (`lockStatus` is `.free`).
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
+    // `lockStatus` fails: there is no such session.
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid("no-such-session"));
+
+    const holder = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+    defer holder.close();
+    try testing.expectEqual(@as(?i64, std.c.getpid()), t.store.holderPid(id));
+    // The holder's lock file names no PID (`lockStatus` is `.busy(null)`).
+    const lock_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "lock" });
+    defer alloc.free(lock_path);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = lock_path, .data = "not-a-pid" });
+    try testing.expect(try t.store.manager.isBusy(id));
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
 }
 
 test "forkSession forks a live session with an open turn without taking its lock" {

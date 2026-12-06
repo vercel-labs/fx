@@ -97,7 +97,7 @@ fn call(
     if (images.len > 0) return .{ .rich = .{ .text = body, .images = images, .is_error = status != .success } };
     return switch (status) {
         .success => .{ .success = body },
-        .tool_failure, .protocol_failure => .{ .failure = body },
+        .tool_failure, .protocol_failure, .too_large => .{ .failure = body },
     };
 }
 

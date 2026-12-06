@@ -193,15 +193,6 @@ pub fn buildGatewayRequiredToolRequestBodyWithOptionsAndBudget(
     );
 }
 
-pub fn buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(
-    alloc: std.mem.Allocator,
-    tools_json: []const u8,
-    messages: []const ChatMessage,
-    max_output_tokens: u32,
-) ![]u8 {
-    return buildGatewayRequestBodyWithSettings(alloc, tools_json, messages, .{}, "required", max_output_tokens);
-}
-
 /// `follow_up` holds the reviewer's own read turns. They follow the placeholder
 /// results for the pending call, and the whole history must still validate.
 pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
@@ -1944,7 +1935,7 @@ test "required gateway request serializes required tool choice and max output" {
         .{ .role = .user, .content = "question" },
     };
 
-    const body = try buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, "[]", &messages, 4096);
+    const body = try buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, 4096);
     defer alloc.free(body);
 
     try std.testing.expectEqualStrings(
@@ -1962,7 +1953,7 @@ test "required gateway request validates history" {
 
     try std.testing.expectError(
         error.InvalidGatewayHistory,
-        buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, "[]", &messages, 4096),
+        buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, 4096),
     );
 }
 

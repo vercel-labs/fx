@@ -1732,7 +1732,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         // Read before the composer changes, which can reset the flow.
                         const carried = app.input_runtime.picker.model_picker_effort_preselect;
                         try setModelComposerText(app, "/model {s} ", .{model});
-                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, target), target.worker.agent_turn_settings.ultrafast_mode, .effort);
+                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, target), target.worker.ultrafastMode(), .effort);
                         carryEffortPreselect(app, carried, effort_index);
                     } else {
                         try restoreModelPickerModelStage(app, model);
@@ -2262,9 +2262,11 @@ const ModelPickerTestAgent = struct {
     effort: types.ReasoningEffort = .auto,
     fast_mode: bool = false,
     worker: struct {
-        agent_turn_settings: struct {
-            ultrafast_mode: bool = false,
-        } = .{},
+        ultrafast_mode: bool = false,
+
+        pub fn ultrafastMode(self: *const @This()) bool {
+            return self.ultrafast_mode;
+        }
     } = .{},
     session_persistence: struct {
         session_preferences: ?session_codec.DurableSessionPreferences = null,
@@ -2456,13 +2458,13 @@ test "model picker step back from speed starts on the choice target's ultrafast 
     var app = ModelPickerCompletionTestApp{ .alloc = alloc };
     defer app.deinit();
     app.model_choice_target = &app.hidden_agent;
-    app.hidden_agent.worker.agent_turn_settings.ultrafast_mode = true;
+    app.hidden_agent.worker.ultrafast_mode = true;
     try openModelPickerSpeedStageForTest(rt, alloc, &app);
     try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_fast_index);
 
-    app.main_agent.worker.agent_turn_settings.ultrafast_mode = true;
-    app.hidden_agent.worker.agent_turn_settings.ultrafast_mode = false;
+    app.main_agent.worker.ultrafast_mode = true;
+    app.hidden_agent.worker.ultrafast_mode = false;
     try openModelPickerSpeedStageForTest(rt, alloc, &app);
     try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);

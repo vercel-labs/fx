@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing_listener = @import("../../shared/testing_listener.zig");
 const io_mod = @import("../../shared/io.zig");
+const cond_wait = @import("../../shared/cond_wait.zig");
 
 pub const max_recorded: usize = 8;
 pub const max_head: usize = 2048;
@@ -120,19 +121,23 @@ pub const Server = struct {
         return whole[0..(std.mem.find(u8, whole, "\r\n") orelse whole.len)];
     }
 
-    /// Waits until `count` requests are counted. Each count wakes the waiter. A request that does
-    /// not come within `served_wait_seconds` fails the wait, so a broken run fails its test instead
-    /// of hanging it (R2.3).
+    /// Waits until `count` requests are counted. Each count wakes the waiter. When they are not
+    /// all counted within `served_wait_seconds` of the call, the wait fails, so a broken run fails
+    /// its test instead of hanging it (R2.3).
     pub fn waitServed(self: *Server, count: usize) !void {
         const zio = self.io();
         self.served_lock.lockUncancelable(zio);
         defer self.served_lock.unlock(zio);
-        while (self.served < count) {
-            self.served_changed.waitTimeout(zio, &self.served_lock, .{ .duration = .{
-                .raw = .fromSeconds(served_wait_seconds),
-                .clock = .awake,
-            } }) catch return error.ServerDidNotAnswer;
-        }
+        const Served = struct {
+            server: *const Server,
+            count: usize,
+            pub fn done(ready: @This()) bool {
+                return ready.server.served >= ready.count;
+            }
+        };
+        const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(served_wait_seconds), .clock = .awake } };
+        const served = cond_wait.waitUntil(zio, &self.served_changed, &self.served_lock, limit, Served{ .server = self, .count = count }) catch false;
+        if (!served) return error.ServerDidNotAnswer;
     }
 
     /// The requests counted so far. The serve thread writes the count under `served_lock`, so a test

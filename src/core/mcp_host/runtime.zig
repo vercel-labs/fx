@@ -207,9 +207,14 @@ pub const CallResult = union(enum) {
     /// `data_cap`; null when it gave none, gave null, or the error is a -32042.
     failure: struct { code: i64, message: []const u8, data: ?[]const u8 = null },
     /// The call ended without an answer. `why`: the server's failure, when
-    /// the call ended because its start failed.
-    ended: struct { outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, why: ?[]const u8 = null },
+    /// the call ended because its start failed. `too_large`: the server
+    /// answered with more than fx reads in one message, so fx kept none of
+    /// it, and restarted a stdio server or dropped an HTTP reply.
+    ended: struct { outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, why: ?[]const u8 = null, too_large: ?TooLarge = null },
     unknown_server,
+
+    /// What fx did with a reply larger than it reads in one message.
+    pub const TooLarge = enum { restarted, dropped };
 };
 
 /// A question an MCP server asks during a call, for fx's question UI.
@@ -2036,6 +2041,7 @@ pub const Runtime = struct {
                     "its reply was larger than fx reads in one message, so fx restarted the server"
                 else
                     "its reply was larger than fx reads in one message, so fx dropped it";
+                result.ended.too_large = if (s.transport == .stdio) .restarted else .dropped;
             }
             if (result == .ended and result.ended.outcome == .transport_failed) {
                 const down = if (r.enginePhase(index)) |p| explainsFailure(p) else false;

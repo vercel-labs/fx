@@ -2065,9 +2065,24 @@ pub fn tcgetattr(fd: std.posix.fd_t) std.posix.TermiosGetError!std.posix.termios
     while (true) switch (tcgetattrErrno(fd, &term)) {
         .SUCCESS => return term,
         .INTR => continue,
-        .BADF, .NOTTY => return error.NotATerminal,
-        else => |err| return std.posix.unexpectedErrno(err),
+        else => |err| return tcgetattrError(err),
     };
+}
+
+/// Whether a failed `tcgetattr` or `tcsetattr` says the descriptor is no
+/// terminal, or no terminal any more: EBADF, ENOTTY, and ENOENT, which macOS
+/// answers for the terminal of a window that closed (a tmux window's kill).
+fn isNoTerminal(err: std.posix.E) bool {
+    return switch (err) {
+        .BADF, .NOTTY, .NOENT => true,
+        else => false,
+    };
+}
+
+/// The error of a failed `tcgetattr`.
+fn tcgetattrError(err: std.posix.E) std.posix.TermiosGetError {
+    if (isNoTerminal(err)) return error.NotATerminal;
+    return std.posix.unexpectedErrno(err);
 }
 
 /// Linux issues the kernel ioctl: libc there writes a larger termios than Zig's.
@@ -2090,22 +2105,23 @@ pub fn tcsetattr(
     };
 }
 
-/// The error of a failed `tcsetattr`. macOS answers ENOENT for the terminal
-/// of a window that closed (a tmux window's kill), so it is no terminal any
-/// more, as EBADF and ENOTTY are.
+/// The error of a failed `tcsetattr`.
 fn tcsetattrError(err: std.posix.E) std.posix.TermiosSetError {
+    if (isNoTerminal(err)) return error.NotATerminal;
     return switch (err) {
-        .BADF, .NOTTY, .NOENT => error.NotATerminal,
         .IO => error.ProcessOrphaned,
         .INVAL => error.Unexpected,
         else => std.posix.unexpectedErrno(err),
     };
 }
 
-test "a closed window's terminal is no terminal for tcsetattr, so nothing prints an unexpected errno" {
+test "a closed window's terminal is no terminal for tcgetattr and tcsetattr, so nothing prints an unexpected errno" {
     try std.testing.expectEqual(error.NotATerminal, tcsetattrError(.NOENT));
     try std.testing.expectEqual(error.NotATerminal, tcsetattrError(.NOTTY));
     try std.testing.expectEqual(error.ProcessOrphaned, tcsetattrError(.IO));
+    try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.NOENT));
+    try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.BADF));
+    try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.NOTTY));
 }
 
 fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.posix.termios) std.posix.E {

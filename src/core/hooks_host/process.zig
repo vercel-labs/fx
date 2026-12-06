@@ -63,7 +63,7 @@ pub fn run(
     try child_env.apply(&env, .{
         .session_id = request.session_id,
         .agent = request.agent,
-        .parent_session_id = session_layout.outerChat(),
+        .parent_session_id = session_layout.outerChat(base_env),
         .executable = self_exe.programPath(),
     });
     for (request.env) |entry| try env.put(entry.name, entry.value);
@@ -533,6 +533,36 @@ test "hook environment adds AI_AGENT and the request entries win" {
     defer freeResult(alloc, result);
 
     try std.testing.expectEqualStrings("PreToolUse:fx", result.exited.stdout);
+}
+
+test "a hook's outer chat comes from the environment it starts from" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const print_parent = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_PARENT_SESSION_ID-unset}\"" };
+    const cases = [_]struct { inherited: ?[]const u8, expected: []const u8 }{
+        .{ .inherited = "outer-chat-9", .expected = "outer-chat-9" },
+        // A value that is not a session id names no outer chat.
+        .{ .inherited = "bad/id", .expected = "unset" },
+        .{ .inherited = null, .expected = "unset" },
+    };
+    for (cases) |case| {
+        var env = try testEnv(alloc);
+        defer env.deinit();
+        try env.put("FX_PARENT_SESSION_ID", "stale-parent");
+        if (case.inherited) |id| try env.put("FX_SESSION_ID", id);
+        const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+            .argv = &print_parent,
+            .stdin = "",
+            .cwd = "/tmp",
+            .env = &.{},
+            .timeout_ms = 5000,
+            .stdout_limit = 1024 * 1024,
+            .stderr_limit = 64 * 1024,
+            .cancel = null,
+        });
+        defer freeResult(alloc, result);
+        try std.testing.expectEqualStrings(case.expected, result.exited.stdout);
+    }
 }
 
 test "a hook sees the chat and the subagent its event names, never ones fx inherited" {

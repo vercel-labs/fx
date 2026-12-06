@@ -965,6 +965,31 @@ describe("mod providers", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("a mod connection whose bearer variable is unset names its mod in fx ask, fx doctor, and fx status", async () => {
+    const f = fixture(() => completion(MODEL, "unused"));
+    try {
+      const manifest = glmManifest(f.settings.providers.local.base_url, null);
+      (manifest.providers as Record<string, Record<string, unknown>>).glm.auth = { type: "bearer", env: "GLM_TOKEN" };
+      const folder = makeModFolder(f, "glm", manifest);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const env = { ...f.env, GLM_TOKEN: undefined, FX_PROVIDER: "glm", FX_MODEL: MODEL };
+      const help = "The configured provider credential is unavailable. Check the connection's auth in mod glm; no other provider was selected.";
+
+      const ask = await runFx(["ask", "--no-save", "--provider", "glm", "--model", MODEL, "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(ask.code).toBe(1);
+      expect(ask.stderr).toBe(`fx ask: ${help}\n`);
+      expect(f.requests).toHaveLength(0);
+
+      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(doctor.stdout + doctor.stderr).toContain(help);
+      expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in mod glm");
+
+      const status = await runFx(["status", "--json"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(status.code, status.stderr).toBe(0);
+      expect(JSON.parse(status.stdout).auth_help).toBe(help);
+    } finally { f.close(); }
+  }, 60000);
+
   test("a mod's provider runs its sign-in program inside the mod and sends the token", async () => {
     const f = fixture(body => completion(body.model, "mod reply"));
     try {
@@ -2872,6 +2897,36 @@ describe("mod connections in fx models and fx provider", () => {
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
       expect(saved.provider).toBe("local");
       expect(saved.models).toEqual(before.models);
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider to a mod connection whose bearer variable is unset names its mod in the notice and changes neither the provider nor settings.json", async () => {
+    const f = fixture(() => completion(MODEL, "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      const manifest = glmManifest(f.settings.providers.local.base_url, null);
+      (manifest.providers as Record<string, Record<string, unknown>>).glm.auth = { type: "bearer", env: "GLM_TOKEN" };
+      const folder = makeModFolder(f, "glm", manifest);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const before = readFileSync(f.settingsPath, "utf8");
+
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: { ...f.env, GLM_TOKEN: undefined },
+        width: 200,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider glm");
+      await waitForPane(session, (text) => text.includes("/provider glm"), 10_000);
+      await session.sendKeys("Enter");
+      await session.waitForText("Configured provider authentication is unavailable. Check the connection's auth in mod glm. The current provider is unchanged.", TIMEOUT_MS);
+
+      expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
+      expect(f.requests).toHaveLength(0);
     } finally {
       if (session) await session.kill();
       f.close();

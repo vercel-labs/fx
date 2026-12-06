@@ -1961,6 +1961,45 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("ask --config values shape one run, and a new session started under them saves the settings' effort and Fast", async () => {
+    const root = createFixtureRoot("ask-config-seed");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ model: MODEL, effort: "low", fast_mode: false }) + "\n");
+    const gateway = startDynamicFakeGateway(
+      () => fakeGatewayFinalText("CONFIG_SEED_COMPLETE"),
+      {
+        models: [{
+          id: MODEL,
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          fast_options: [{ type: "toggle" }],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        }],
+      },
+    );
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_MODEL: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const ask = (flags: string[]) =>
+      runFx(["ask", "--json", "--auto", ...flags], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    try {
+      const configured = await ask(["--config", "effort=high", "--config", "fast_mode=on", "first"]);
+      expect(configured.code).toBe(0);
+      expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({ reasoning: "high", providerOptions: { gateway: { speed: "fast" } } });
+      // The resume runs with what the session saved: the settings' values.
+      const resumed = await ask(["--resume", "last", "second"]);
+      expect(resumed.code).toBe(0);
+      const second = JSON.parse(gateway.requests[1]!.body);
+      expect(second).toMatchObject({ reasoning: "low" });
+      expect(second).not.toHaveProperty("providerOptions.gateway.speed");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("issue applies the agent-run flags to the gateway request", async () => {
     const root = createFixtureRoot("issue-agent-run-flags");
     const tracePath = join(root.root, "trace.log");
@@ -13776,6 +13815,37 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(bodies[1]!.maxOutputTokens).toBe(32_768);
     expect(result.stderr).toContain("Asking the model to continue from where it stopped.");
     expect(trace).toContain("action=continue_text");
+  }, 40_000);
+
+  // Gemini through AI Gateway sends a tool call only once it is whole, so a
+  // reply cut while it wrote one shows only its short preamble; the usage
+  // counts the call's tokens as text.
+  const droppedCallReply = () => fakeGatewaySse([
+    { type: "reasoning-start", id: "r" },
+    { type: "reasoning-delta", id: "r", delta: "planning the file" },
+    { type: "reasoning-end", id: "r" },
+    { type: "text-delta", id: "preamble", delta: "I'll write numbers.txt in a single write_file call." },
+    {
+      type: "finish",
+      finishReason: { unified: "length", raw: "MAX_TOKENS" },
+      usage: { inputTokens: { total: 8_163 }, outputTokens: { total: 32_768, text: 24_132, reasoning: 8_636 } },
+    },
+  ]);
+
+  test("a reply cut while it wrote a tool call the provider dropped is asked for smaller steps, not to continue its text", async () => {
+    const { result, json, bodies, trace } = await askWithReplies("cut-dropped-call", [
+      droppedCallReply,
+      () => fakeGatewayFinalText("wrote it in parts"),
+    ], { context_window: 1_000_000, max_tokens: 1_000_000 });
+
+    expect(result.code).toBe(0);
+    expect(json.final_output).toBe("wrote it in parts");
+    expect(bodies).toHaveLength(2);
+    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 32768 tokens before its tool call was complete, so fx did not run it.");
+    expect(lastPromptOf(bodies[1]!)).not.toContain("Continue exactly where it stopped");
+    expect(result.stderr).toContain("The reply reached the output limit of 32768 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
+    expect(trace).toContain("action=ask_smaller_steps");
+    expect(trace).toContain("cut reply dropped a tool call");
   }, 40_000);
 
   test("a reply that spent its limit before a cut-off tool call is asked for again in smaller steps at low effort without running the call", async () => {

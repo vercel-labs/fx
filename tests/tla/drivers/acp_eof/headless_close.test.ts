@@ -305,6 +305,12 @@ test("a session/cancel after the close's save leaves the turn open, clean, and i
     const dropped = () => readText(trace).includes("event=cancel_dropped reason=close_taken");
     const holds = () => readText(trace).includes("event=close_hold step=turn_end");
     await within(waitFor(() => dropped() || holds() || turnEnd(readText(logPath)) !== null), "the cancel to be dropped, or the turn to end");
+    // The same cancel as a request gets its answer at once: an error that
+    // says fx is closing, never success for a cancel it did not take
+    // (CancelKept, planted bug late_cancel_acked).
+    acp.send({ jsonrpc: "2.0", id: 4, method: "session/cancel", params: { sessionId } });
+    const answer = await within(acp.response(4), "the cancel request's answer");
+    expect({ rule: "CancelKept", result: answer.result, code: answer.error?.code }).toEqual({ rule: "CancelKept", result: undefined, code: -32800 });
     const endAtHold = turnEnd(readText(logPath));
     writeFileSync(release, "");
     const end = await within(acp.exited, "fx acp to end once the closer goes on");

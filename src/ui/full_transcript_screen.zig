@@ -4,6 +4,8 @@ const display_width = @import("../core/shared/display_width.zig");
 const io_mod = @import("../core/shared/io.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const url_reader = @import("../core/shared/url_reader.zig");
+const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const command_replay_store = @import("../core/session/command_replay_store.zig");
@@ -4708,7 +4710,6 @@ const PagedLiteralCommandRecord = struct {
     row_width: u16 = 0,
     last_space_byte: ?usize = null,
     zero_width_run_bytes: usize = 0,
-    emitted_any: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4734,6 +4735,11 @@ const PagedLiteralCommandRecord = struct {
         var offset: usize = 0;
         while (offset < text.len) {
             const byte = text[offset];
+            if (byte == '\n') {
+                try self.finishLine(alloc);
+                offset += 1;
+                continue;
+            }
             if (byte == '\t') {
                 const absolute_col = self.gutterWidth() + self.row_width + 1;
                 const next_col = display_width.nextTabStopColumn(absolute_col, self.walker.cols);
@@ -4780,6 +4786,43 @@ const PagedLiteralCommandRecord = struct {
             if (!try self.walker.append(rendered)) return error.WindowFilled;
             return;
         }
+        // The rows it still holds end the record, even when nothing is held:
+        // after a final line break, or a tab that took no column there, the
+        // shared wrap still draws that last row.
+        const rendered = try self.renderHeldRows(alloc);
+        defer alloc.free(rendered);
+        if (!try self.walker.append(rendered)) return error.WindowFilled;
+    }
+
+    /// Ends the line at a line break as the shared wrap does: the rows it still
+    /// holds go through the shared renderer, which places the line's last
+    /// words, and the next line starts at its first column with nothing held.
+    fn finishLine(self: *PagedLiteralCommandRecord, alloc: Allocator) !void {
+        const rendered = try self.renderHeldRows(alloc);
+        defer alloc.free(rendered);
+        // A line break follows, so the shared wrap of the whole record frames
+        // the line's last row in the dim style even when it is empty, as an
+        // empty line with no gutter is, or a row after a space that did not
+        // fit. Rendered alone, that last row is left bare.
+        const bare_last_row = rendered.len == 1 or std.mem.endsWith(u8, rendered, "\n\n");
+        if (bare_last_row) {
+            if (!try self.walker.append(rendered[0 .. rendered.len - 1])) return error.WindowFilled;
+            if (!try self.walker.append(self.styles.dim_style)) return error.WindowFilled;
+            if (!try self.walker.append(self.styles.reset_style)) return error.WindowFilled;
+            if (!try self.walker.append("\n")) return error.WindowFilled;
+        } else if (!try self.walker.append(rendered)) return error.WindowFilled;
+        self.pending_row.clearRetainingCapacity();
+        self.pending_separator_spaces = 0;
+        self.pending_valid = false;
+        self.row.clearRetainingCapacity();
+        self.row_width = 0;
+        self.last_space_byte = null;
+        self.zero_width_run_bytes = 0;
+    }
+
+    /// The rows the record holds, through the shared renderer. The caller
+    /// owns the bytes.
+    fn renderHeldRows(self: *PagedLiteralCommandRecord, alloc: Allocator) ![]u8 {
         var tail: std.ArrayList(u8) = .empty;
         defer tail.deinit(alloc);
         if (self.pending_valid) {
@@ -4787,15 +4830,12 @@ const PagedLiteralCommandRecord = struct {
             try tail.appendNTimes(alloc, ' ', self.pending_separator_spaces);
         }
         try tail.appendSlice(alloc, self.row.items);
-        if (tail.items.len == 0 and self.emitted_any) return;
-        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+        return command_output_runtime.renderFullDetailCommandOutputRecord(
             alloc,
             self.styles,
             tail.items,
             self.walker.cols,
         );
-        defer alloc.free(rendered);
-        if (!try self.walker.append(rendered)) return error.WindowFilled;
     }
 
     fn reset(self: *PagedLiteralCommandRecord) void {
@@ -4808,7 +4848,6 @@ const PagedLiteralCommandRecord = struct {
         self.row_width = 0;
         self.last_space_byte = null;
         self.zero_width_run_bytes = 0;
-        self.emitted_any = false;
     }
 
     fn appendVisibleUnit(
@@ -4886,7 +4925,6 @@ const PagedLiteralCommandRecord = struct {
         try self.pending_row.appendSlice(alloc, content);
         self.pending_separator_spaces = separator_spaces;
         self.pending_valid = true;
-        self.emitted_any = true;
     }
 
     fn emitPendingRow(self: *PagedLiteralCommandRecord) !void {
@@ -4933,15 +4971,41 @@ test "paged command records match shared wrapping geometry" {
     var runs: std.ArrayList(u8) = .empty;
     defer runs.deinit(alloc);
     while (runs.items.len <= command_record_exact_bytes) try runs.appendSlice(alloc, "aaaa bbbb aaaa  bbbb aaaa   bbbb ");
-    const styles = transcript_blocks.Styles{
+    // Line breaks end a paged line as they end the shared wrap's: each line
+    // starts at its first column, so a tab that starts it stops where the
+    // shared wrap's does, an empty line still takes its row, and so does the
+    // end after a final break.
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(alloc);
+    while (lines.items.len <= command_record_exact_bytes) try lines.appendSlice(alloc, "aaaa bbbb\n");
+    var tabbed_lines: std.ArrayList(u8) = .empty;
+    defer tabbed_lines.deinit(alloc);
+    while (tabbed_lines.items.len <= command_record_exact_bytes) try tabbed_lines.appendSlice(alloc, "a\n\taa bb  cc\n\n\tdddd\n");
+    // A long line past the paged limit, then short lines and no final break.
+    var long_then_short: std.ArrayList(u8) = .empty;
+    defer long_then_short.deinit(alloc);
+    while (long_then_short.items.len <= command_record_exact_bytes) try long_then_short.appendSlice(alloc, "gggg hhhh ");
+    try long_then_short.appendSlice(alloc, "\nii jj\n\tkkkk llll mmmm");
+    // A tab after the final line break takes no column at 1 column, and the
+    // shared wrap still draws its row.
+    var trailing_tab: std.ArrayList(u8) = .empty;
+    defer trailing_tab.deinit(alloc);
+    try trailing_tab.appendSlice(alloc, lines.items);
+    try trailing_tab.append(alloc, '\t');
+    const plain = transcript_blocks.Styles{
         .system_notice_label_style = "",
         .system_notice_text_style = "",
         .reset_style = "",
         .dim_style = "",
         .red_style = "",
     };
+    // Each row is framed in these as the shared renderer frames it, an empty
+    // line before a break too. They are escapes, which take no column.
+    var dimmed = plain;
+    dimmed.dim_style = "\x1b[2m";
+    dimmed.reset_style = "\x1b[0m";
 
-    for ([_][]const u8{ tabbed, runs.items }) |text| {
+    for ([_]transcript_blocks.Styles{ plain, dimmed }) |styles| for ([_][]const u8{ tabbed, runs.items, lines.items, tabbed_lines.items, long_then_short.items, trailing_tab.items }) |text| {
         for ([_]u16{ 1, 2, 5, 7, 10, 16, 40, 80 }) |cols| {
             const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(
                 alloc,
@@ -4970,7 +5034,7 @@ test "paged command records match shared wrapping geometry" {
             defer alloc.free(actual);
             try std.testing.expectEqualStrings(expected, actual);
         }
-    }
+    };
 }
 
 const TaggedCommandByte = struct {
@@ -7167,6 +7231,32 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
+/// Puts the URL a fetch names in `arguments`, the call's own or the one its
+/// toolbox run carries, as `url_reader.writeDisplay` shows it, as the call's
+/// status line does (`tool_presentation.statusLabelValue`, RULES.md R4.8).
+/// The record keeps the call's own arguments. `scratch` owns what it puts
+/// there.
+fn showFetchUrl(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
+    if (std.mem.eql(u8, detail.tool_name, "web_fetch")) return showUrlField(scratch, arguments);
+    const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
+    if (!std.mem.eql(u8, run.name, "web_fetch")) return;
+    const carried = arguments.getPtr("arguments") orelse return;
+    const run_arguments = std.json.parseFromSliceLeaky(std.json.Value, scratch, run.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // carriedCall wrote these arguments as a JSON object, so they parse.
+        else => return,
+    };
+    if (run_arguments != .object) return;
+    try showUrlField(scratch, run_arguments.object);
+    carried.* = run_arguments;
+}
+
+fn showUrlField(scratch: Allocator, arguments: std.json.ObjectMap) Allocator.Error!void {
+    const url = arguments.getPtr("url") orelse return;
+    if (url.* != .string) return;
+    url.* = .{ .string = try url_reader.displayAlloc(scratch, url.string) };
+}
+
 fn appendFullSemanticArguments(
     writer: *std.Io.Writer,
     alloc: Allocator,
@@ -7214,6 +7304,10 @@ fn appendFullSemanticArguments(
             return true;
         },
     };
+
+    var shown_state = std.heap.ArenaAllocator.init(alloc);
+    defer shown_state.deinit();
+    try showFetchUrl(shown_state.allocator(), detail, object);
 
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
@@ -9968,4 +10062,45 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
     defer alloc.free(viewport);
     var lines = std.mem.splitScalar(u8, viewport, '\n');
     try std.testing.expect(std.mem.find(u8, lines.first(), "C3 000011") != null);
+}
+
+test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
+    const alloc = std.testing.allocator;
+    const url = "https://example.com/p?a&token=tok_test_123&b=1#x&y";
+    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: ?[]const u8 }{
+        // The heading names the URL, so it gets no row of its own.
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"" ++ url ++ "\"}", .row = null },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"}}", .row = "arguments: {\"url\":\"" ++ shown ++ "\"}" },
+    };
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    for (cases) |case| {
+        // Core's status names the URL without the token
+        // (`tool_presentation.statusLabelValue`); the record keeps the
+        // call's own arguments.
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .bytes = @constCast("⊘ Denied " ++ shown ++ "\n"),
+            .class = .tool_status,
+        } }};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = try alloc.dupe(u8, case.arguments_json),
+            .outcome = .denied,
+        }};
+        defer details[0].deinit(alloc);
+        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+        defer projection.deinit(alloc);
+        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+        defer alloc.free(painted);
+        errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool_name, painted });
+        try std.testing.expect(std.mem.find(u8, painted, "tok_test_123") == null);
+        try std.testing.expect(std.mem.find(u8, painted, "Denied " ++ shown) != null);
+        if (case.row) |row| try std.testing.expect(std.mem.find(u8, painted, row) != null);
+        try std.testing.expect(std.mem.find(u8, painted, "url: ") == null);
+        // The record still holds the call's own arguments.
+        try std.testing.expect(std.mem.find(u8, details[0].arguments_json.?, url) != null);
+    }
 }

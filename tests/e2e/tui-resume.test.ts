@@ -15461,8 +15461,7 @@ function enabledTtyFlags(sttyOutput: string): string[] {
 }
 
 function alternateScreenOn(session: TmuxSession): boolean {
-  const state = execFileSync(
-    "tmux",
+  const state = session.run(
     ["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"],
     { encoding: "utf8" },
   ).trim();
@@ -17887,17 +17886,18 @@ test.skipIf(!tmuxAvailable())(
       active = null;
 
       // The resumed request is in flight, and the catalog that does not list
-      // xhigh has loaded: the turn read the model's levels from it first.
+      // xhigh has loaded: the turn read the model's levels from it first,
+      // and refused the launch effort by them.
       const tracePath = join(fixture.root, "second-trace.log");
       const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
         FX_MODEL: model,
         FX_TRACE_LOG: tracePath,
-        FX_TRACE_SCOPES: "agent,worker,gateway",
+        FX_TRACE_SCOPES: "agent,worker,gateway,effort",
       });
       active = second.session;
       const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
       await waitForCondition(
-        () => resumedRequests > 0 && trace().includes(`interactive model catalog lookup outcome=ready_hit model=${model}`),
+        () => resumedRequests > 0 && trace().includes("launch effort checked effort=xhigh verdict=unlisted"),
         "the resumed request in flight after the catalog loaded",
       );
 
@@ -18085,6 +18085,88 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       releaseSummary?.();
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A launch --effort that the model refused is not tried again in the
+// sessions the launch opens later, also when it equals the effort the turn
+// ran at, as a saved effort equal to the flag is.
+test.skipIf(!tmuxAvailable())(
+  "a launch --effort the model refused, equal to the saved effort, is not checked again in a session /resume opens",
+  async () => {
+    const fixture = resumeFixture("fx-refused-launch-effort-resume-");
+    const model = "test/cap-model";
+    // Newest first: a resumed turn's request holds the seed prompt too.
+    const markers = ["AFTER_RESUME_4479", "FIRST_UNDER_FLAG_4479", "SEED_LOW_4479"];
+    // Each agent turn's request for a marker; a title request offers no tools.
+    const turns = new Map<string, string>();
+    const gateway = startDynamicFakeGateway((body) => {
+      const marker = markers.find((value) => body.includes(value));
+      if (!marker) return fakeGatewayFinalText("Local title");
+      const parsed = JSON.parse(body) as { tools?: unknown[] };
+      if (Array.isArray(parsed.tools) && parsed.tools.length > 0) turns.set(marker, body);
+      return fakeGatewayFinalText(`${marker}_REPLY`);
+    }, {
+      models: async () => [{
+        id: model,
+        type: "language",
+        tags: ["tool-use", "reasoning"],
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      }],
+    });
+    const settingsPath = join(fixture.home, ".fx", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    const effortOf = (marker: string) => (JSON.parse(turns.get(marker) ?? "{}") as { reasoning?: string }).reasoning ?? "default";
+    let active: TmuxSession | null = null;
+    try {
+      // A session saved at low.
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, effort: "low" }));
+      active = (await launchFx(fixture, gateway, "", "seed", { FX_MODEL: model })).session;
+      await active.sendText("SEED_LOW_4479");
+      await active.waitForReplyAndTurnEnd("SEED_LOW_4479_REPLY", TIMEOUT);
+      await active.sendText("/exit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active.kill();
+      active = null;
+      expect(effortOf("SEED_LOW_4479")).toBe("low");
+
+      // The saved effort is now xhigh, and the launch names it too; the
+      // model lists low, medium, and high, so the first turn refuses it.
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, effort: "xhigh" }));
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "--effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "effort",
+      }, { width: 220 });
+      active = second.session;
+      await active.sendText("FIRST_UNDER_FLAG_4479");
+      await active.waitForReplyAndTurnEnd("FIRST_UNDER_FLAG_4479_REPLY", TIMEOUT);
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}" (available: low, medium, high). fx uses high instead.`, TIMEOUT);
+      expect(effortOf("FIRST_UNDER_FLAG_4479")).toBe("high");
+
+      // The session saved at low resumes at low, with no second check.
+      await active.sendKeys("C-u");
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes("Sessions") && /\[(Current|All) workspaces?\]/.test(pane), TIMEOUT);
+      await active.sendLiteralText("SEED_LOW");
+      await active.waitForPane((pane) => pane.includes("Sessions 1"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("session resumed", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("AFTER_RESUME_4479");
+      await active.waitForReplyAndTurnEnd("AFTER_RESUME_4479_REPLY", TIMEOUT);
+      expect(effortOf("AFTER_RESUME_4479")).toBe("low");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.split("launch effort checked").length - 1).toBe(1);
+      expect(await active.capturePane()).not.toContain("is not available for model");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
       await active?.kill();
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });

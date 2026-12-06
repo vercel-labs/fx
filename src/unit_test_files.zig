@@ -9,7 +9,6 @@ test {
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
-    _ = @import("acp/libfx_journal.zig");
     _ = @import("acp/libfx_steering.zig");
     _ = @import("acp/mcp_call_lease.zig");
     _ = @import("acp/mcp_servers.zig");
@@ -72,6 +71,7 @@ test {
     _ = @import("core/agent/runtime/resend_strategy.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
     _ = @import("core/agent/runtime/tests/finalization_flow.zig");
@@ -457,6 +457,7 @@ test {
     _ = @import("core/session/history_snapshot.zig");
     _ = @import("core/session/js_host_prompt_history.zig");
     _ = @import("core/session/js_host_session_store.zig");
+    _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/session.zig");
@@ -496,6 +497,7 @@ test {
     _ = @import("core/shared/close_latch.zig");
     _ = @import("core/shared/cold_blob.zig");
     _ = @import("core/shared/collections.zig");
+    _ = @import("core/shared/cond_wait.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
@@ -532,6 +534,7 @@ test {
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
+    _ = @import("core/shared/provider_order.zig");
     _ = @import("core/shared/recovery_prompt.zig");
     _ = @import("core/shared/repo_path.zig");
     _ = @import("core/shared/select_watch.zig");
@@ -553,6 +556,7 @@ test {
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
+    _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");
