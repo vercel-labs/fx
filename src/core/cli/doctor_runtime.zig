@@ -213,6 +213,12 @@ fn appendConfigDiagnosticChecks(
             try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set FX_GATEWAY_BASE_URL to a loopback http:// address with a port, or unset it");
             continue;
         }
+        // fx refuses to start with such a value, so it fails the check.
+        if (refusedOverride(diagnostic.cause)) |override| {
+            const detail = try alloc.dupe(u8, override.rule);
+            try appendCheckPrintedFix(checks, alloc, "env", .fail, detail, "fix or unset {s}, then run fx doctor again", .{override.name});
+            continue;
+        }
         const file = switch (diagnostic.layer) {
             .user => profile_paths.displayText("~/.fx/settings.json"),
             .project => ".fx.json",
@@ -336,6 +342,17 @@ fn configLayerRejected(
     return false;
 }
 
+/// The `FX_*` setting override a cause names and what it accepts, or null for
+/// a cause that is not one.
+fn refusedOverride(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")) ?struct { name: []const u8, rule: []const u8 } {
+    return switch (cause) {
+        .invalid_provider_order_override => .{ .name = "FX_PROVIDER_ORDER", .rule = types.provider_order_override_rule },
+        .invalid_provider_strict_override => .{ .name = "FX_PROVIDER_STRICT", .rule = types.provider_strict_override_rule },
+        .invalid_review_model_override => .{ .name = "FX_REVIEW_MODEL", .rule = types.review_model_override_rule },
+        else => null,
+    };
+}
+
 /// Whether startup ignores the whole file for this cause.
 fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")) bool {
     {
@@ -361,6 +378,9 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
             => return false,
         }
     }
@@ -547,6 +567,7 @@ pub const StateOptions = struct {
     /// every blob.
     blobs: @FieldType(session_adapter.DoctorOptions, "blobs") = .hash,
     stop: @FieldType(session_adapter.DoctorOptions, "stop") = null,
+    halt: @FieldType(session_adapter.DoctorOptions, "halt") = null,
     progress: @FieldType(session_adapter.DoctorOptions, "progress") = null,
     /// The limit `stop` enforces, in milliseconds, for the report; null when
     /// there is none.
@@ -570,6 +591,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         .orphans = options.orphans,
         .blobs = options.blobs,
         .stop = options.stop,
+        .halt = options.halt,
         .progress = options.progress,
     }) catch |err| {
         try appendStateFailure(checks, alloc, .fail, err);
@@ -1570,6 +1592,20 @@ test "an ignored gateway base URL names the variable in doctor, not a settings f
     try std.testing.expectEqualStrings(&note, checks.items[0].detail);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "FX_GATEWAY_BASE_URL") != null);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
+}
+
+test "a refused FX_PROVIDER_ORDER fails doctor's env check and names the variable, not a settings file" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{.{ .layer = .user, .cause = .invalid_provider_order_override }});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("env", checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.fail, checks.items[0].status);
+    try std.testing.expectEqualStrings(types.provider_order_override_rule, checks.items[0].detail);
+    try std.testing.expectEqualStrings("fix or unset FX_PROVIDER_ORDER, then run fx doctor again", checks.items[0].fix.?);
+    // The settings file still applies.
+    try std.testing.expect(!configLayerRejected(&.{.{ .layer = .user, .cause = .invalid_provider_order_override }}, .user));
 }
 
 fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {

@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Sequence
 
 from scripts.pgso.model import PgsoError
+from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
 
@@ -51,11 +52,10 @@ def _ir_function_attributes(ir_text: str) -> dict[str, str]:
             continue
         if not line.startswith("define "):
             continue
-        name_match = re.search(r'@(?:"([^"]+)"|([^ (]+))\(', line)
+        name = parse_llvm_function_name(line)
         attribute_match = re.search(r" #(\d+)(?: [^{]*)? \{$", line)
-        if name_match is None or attribute_match is None:
+        if attribute_match is None:
             raise PgsoError("could not parse function definition in profile-use IR")
-        name = name_match.group(1) or name_match.group(2)
         definitions.append((name, attribute_match.group(1)))
 
     functions: dict[str, str] = {}

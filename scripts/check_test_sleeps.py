@@ -6,8 +6,8 @@ only go down.
 
 It counts the sleep calls in the test code of each Zig file under src/. Test
 code is each top-level test, and each top-level declaration that is not `pub`
-and that only test code uses, such as a fixture or a helper. Zig's own parser
-(scripts/zig_facts.py) gives the declarations and the uses of their names, so
+or `export` and that only test code uses, such as a fixture or a helper.
+Zig's own parser (scripts/zig_facts.py) gives the declarations and the uses of their names, so
 a field, a method, or an enum value with the same name is not a use, and the
 check reads each file in its code view, so a comment or a string does not
 count. A sleep call is a
@@ -39,7 +39,7 @@ import sys
 from collections import defaultdict
 
 from scripts import zig_facts
-from scripts.zig_imports import display
+from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASELINE = pathlib.Path("scripts") / "test_sleep_baseline.json"
@@ -49,8 +49,8 @@ DECLARATION = re.compile(r"\bfn\s+$")
 
 def parts_in_test_code(facts: zig_facts.Facts) -> list[tuple[int, int]]:
     """The first and last lines of each top-level declaration in one file that
-    is test code: a test, or a declaration that is not `pub` and that some
-    code uses and only test code uses. A use is a reference Zig's parser
+    is test code: a test, or a declaration that is not `pub` or `export` and
+    that some code uses and only test code uses. A use is a reference Zig's parser
     reads, so a field, a method, or an enum value of the same name is not one."""
     decls = facts.decls
     first_lines = [first for first, _, _, _, _ in decls]
@@ -99,11 +99,25 @@ def sleeps(root: pathlib.Path) -> dict[str, list[int]]:
     return dict(sorted(found.items()))
 
 
+class BaselineError(Exception):
+    """The baseline cannot be read, or holds something other than a count of
+    0 or more for each file."""
+
+
 def read_baseline(root: pathlib.Path) -> dict[str, int] | None:
     path = root / BASELINE
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        counts = json.loads(path.read_text(encoding="utf-8"))
+    # ValueError covers JSONDecodeError and a count with more digits than
+    # Python turns into an int; RecursionError, nesting deeper than the
+    # parser goes.
+    except (OSError, ValueError, RecursionError) as error:
+        raise BaselineError(f"cannot read {BASELINE}: {error}") from None
+    if not isinstance(counts, dict) or not all(isinstance(count, int) and not isinstance(count, bool) and count >= 0 for count in counts.values()):
+        raise BaselineError(f"{BASELINE} must hold an object with a count of 0 or more for each file")
+    return counts
 
 
 def write_baseline(root: pathlib.Path, counts: dict[str, int]) -> None:
@@ -150,8 +164,8 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         problems = check(REPO_ROOT, write=argv[1:] == ["--write"])
-    except zig_facts.FactsError as error:
-        print(f"check_test_sleeps: {error}", file=sys.stderr)
+    except (zig_facts.FactsError, BaselineError) as error:
+        show_error("check_test_sleeps", error)
         return 1
     for problem in problems:
         print(problem, file=sys.stderr)

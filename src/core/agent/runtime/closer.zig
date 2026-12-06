@@ -22,8 +22,6 @@ const build_options = @import("build_options");
 const request_recovery = @import("request_recovery.zig");
 const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
-const mcp_host = @import("../../mcp_host/host.zig");
-const terminal_client = @import("../../terminal/client.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
@@ -136,25 +134,20 @@ pub fn saveAndStop() usize {
     return saved;
 }
 
-/// How long the close waits for the children it stopped to be gone.
-const child_stop_wait_ms: u32 = 2_000;
-
-/// Stops every child fx started, through the process door's one list: each
-/// stops by the stop it was listed with, a command's supervisor by its force
-/// request, so nothing fx started acts after the close's save. It runs after
-/// the save, so nothing it ends can change what the close saved
-/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop,
-/// `tests/tla/process_group/ProcessGroup.tla` `OwnerStop`). Then the
-/// connections to the shared MCP owner end, so it stops the servers only
-/// this process held, and the terminals' records are marked ended. A process
-/// that left its session with setsid outside a command's supervisor is not
-/// fx's to find, and runs on.
+/// Stops every child fx started and every connection it holds, through the
+/// process door's one list and in one pass: each stops by how it was listed,
+/// a command's supervisor by its force request, a hook or a server by its
+/// group, a terminal by its own stop, and a connection to the shared MCP
+/// owner by its shutdown, so the owner stops the servers only this process
+/// held. Nothing fx started acts after the close's save. It runs after the
+/// save, so nothing it ends can change what the close saved
+/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop, StopsByKind,
+/// `tests/tla/process_group/ProcessGroup.tla` `OwnerStop`). A process that
+/// left its session with setsid outside a command's supervisor is not fx's
+/// to find, and runs on.
 fn stopEveryProcess() void {
     close_latch.stopProcesses();
-    process_group.beginStopForClose();
-    mcp_host.endOwnerConnectionsForClose();
-    terminal_client.closeEveryTerminal();
-    const left = process_group.waitReleased(child_stop_wait_ms);
+    const left = process_group.stopEvery(process_group.stop_every_wait_ms, .{});
     // Each command's supervisor stops it once fx is gone.
     if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }

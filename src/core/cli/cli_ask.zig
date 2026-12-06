@@ -70,6 +70,8 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_sink = @import("../session/session_sink.zig");
+const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
@@ -157,7 +159,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9). A
+        // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
+        // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
         // The session's cancel marker writes the turn's durable cancel
@@ -2254,13 +2258,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
                 .cancel_until_sent = true,
             };
-            routed_credential = try auth_runtime.prepareCredential(
-                alloc,
-                routed_transport.provider(),
-                cfg.secret_store,
-                ctx.provider,
-                preferred_source,
-            );
+            // Startup has usually just read this credential; preparing that
+            // read spares a second read of the store, a Keychain helper on macOS.
+            var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
+            routed_credential = if (startup_read) |*read|
+                try auth_runtime.prepareReadCredential(alloc, ctx.provider, read)
+            else
+                try auth_runtime.prepareCredential(
+                    alloc,
+                    routed_transport.provider(),
+                    cfg.secret_store,
+                    ctx.provider,
+                    preferred_source,
+                );
             if (routed_credential == null) {
                 return missingCredentialResult(alloc, options, ctx.provider, preferred_source);
             }
@@ -2872,13 +2882,13 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
-        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
+        .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
         .cancel_intent = if (ctx.v2 != null) ctx.cancelIntent() else null,
         .session_log_turns = ctx.v2 != null,
-        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
-        .record_usage = if (ctx.v2 != null) recordUsage else null,
-        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
+        .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
+        .record_usage = if (ctx.v2 != null) SessionCallbacks.replyUsage else null,
+        .save_prompt_images = if (ctx.v2 != null) SessionCallbacks.promptImages else null,
         .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
         .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
         .propagate_grant = propagateGrant,
@@ -3907,74 +3917,22 @@ fn commitContextCompaction(
     ctx.session.commitCompactedHistory(ctx.alloc, prepared);
 }
 
-/// Each completed piece is saved before the next request. A failed write
-/// goes back to the runtime, which decides, as on every host: a failed
-/// prompt write at the turn's start is left to the turn's later writes,
-/// and a failed write of a step's tool calls or of the record before a
-/// request ends the turn, so no tool runs and no request goes out without
-/// its saved fact (`src/core/agent/runtime/orchestrator.zig` test "running
-/// tool calls reach append_turn_piece before they run").
-fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    v2.appendProgressWithRecord(
-        progress.user,
-        progress.execution,
-        progress.saved_execution,
-        .{ .calls = progress.running_calls, .assistant = progress.running_assistant },
-        progress.recovery_record,
-    ) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ v2.id(), @errorName(err) });
-        return err;
-    };
-    // The log now refers to this prompt's images.
-    ctx.prompt_snapshot_committed = true;
-}
+/// The callbacks that save the turn's facts to the session log as the
+/// runtime reaches them, as on every host.
+const SessionCallbacks = session_callbacks.SessionCallbacks(AskContext, struct {
+    pub fn writeMutex(ctx: *AskContext) ?*std.Io.Mutex {
+        return &ctx.session_write_mutex;
+    }
 
-/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
-/// recovery checkpoint on an open turn so resumed runs keep retry state.
-fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return false;
-    return v2.saveRecovery(record);
-}
+    pub fn sink(ctx: *AskContext) session_sink.SessionSink {
+        return if (ctx.v2) |log| .{ .v2 = log } else .none;
+    }
 
-/// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
-/// log as it arrives, so a killed run keeps it (D92).
-fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    try v2.recordUsage(usage);
-}
-
-/// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
-/// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    try v2.saveModelRecovery(status);
-}
-
-/// The prompt's images become the session's blobs before its first request
-/// (D89). A failure leaves the rest inline, with no path, as the adapter
-/// does for one image the store refuses.
-fn savePromptImages(raw_ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    v2.savePromptImages(alloc, images) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ v2.id(), @errorName(err) });
-    };
-}
+    /// The log now refers to this prompt's images.
+    pub fn turnPieceSaved(ctx: *AskContext) void {
+        ctx.prompt_snapshot_committed = true;
+    }
+});
 
 fn startWorkspaceCapture(raw_ctx: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
@@ -9163,8 +9121,9 @@ fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
 }
 
 fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
-    // The job carries the run's settings, which the loop reads for its
-    // recovery checkpoint, and the turn's config is built from the same value.
+    // The job carries the run's settings, as the terminal's and fx acp's
+    // jobs do, and the turn's config is built from the same value. fx ask
+    // sets no recovery checkpoint, so the loop does not read them here.
     try expectRunTurnSettings(job.agent_settings);
     try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
     try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
@@ -12933,4 +12892,66 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
 
     try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
+}
+
+fn testProcessQueuedPromptAnswers(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
+    try testPushAssistantText(deps, "assistant text");
+}
+
+test "fx ask reads the fx login from the store once, and every later read still reaches it" {
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    // The run's own startup: the profile in HOME, the sign-in in the Keychain.
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
+    deps.process_queued_prompt = testProcessQueuedPromptAnswers;
+    const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
+    if (exit_code != 0) std.debug.print("fx ask stderr: {s}\n", .{stderr_capture.bytes.items});
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+
+    const cfg = testConfig();
+    const transport = cfg.gateway_provider.oauth_transport;
+    // A later preparation reads the store again.
+    var later = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
+    later.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), keychain.load_calls);
+
+    // So does the retry after the gateway rejected the token.
+    try std.testing.expect(try auth_runtime.refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "keychain-access") == null);
+    try std.testing.expectEqual(@as(usize, 3), keychain.load_calls);
+
+    // A login that fx writes is what the next read finds.
+    var next = try oauth_session.parse(alloc, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"next-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}");
+    defer next.deinit(alloc);
+    try oauth_session.saveNewSession(alloc, next);
+    const reads_before_login_read = keychain.load_calls;
+    var after_login = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
+    defer after_login.deinit(alloc);
+    try std.testing.expectEqualStrings("next-access", after_login.token);
+    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+
+    // After a logout deletes it, the next read finds none.
+    var logout = (try oauth_session.beginExistingMutation()).?;
+    _ = try logout.delete(alloc);
+    logout.deinit();
+    const reads_before_logout_read = keychain.load_calls;
+    try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null) == null);
+    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
 }

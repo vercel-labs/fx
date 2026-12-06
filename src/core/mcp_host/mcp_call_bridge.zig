@@ -687,9 +687,21 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
 /// the client left, or when the write went `replyStallMs` without progress
 /// (`tests/tla/mcp_call/spec/McpCall.tla` ReplyDone with `delivered` false).
 fn writeReply(stream: std.Io.net.Stream, status: wire.Status, reason: ?wire.Reason, bytes: []const u8) bool {
+    return writeReplyAs(stream, .{ .status = status, .reason = reason }, bytes);
+}
+
+/// A reply's header but its length, which its bytes give.
+const ReplyHead = struct {
+    status: wire.Status,
+    reason: ?wire.Reason = null,
+    too_large: bool = false,
+};
+
+/// `writeReply` with every header field.
+fn writeReplyAs(stream: std.Io.net.Stream, head: ReplyHead, bytes: []const u8) bool {
     var buffer: [256]u8 = undefined;
     var header: std.Io.Writer = .fixed(&buffer);
-    wire.writeHeader(&header, .{ .status = status, .reason = reason, .bytes = bytes.len }) catch return false;
+    wire.writeHeader(&header, .{ .status = head.status, .reason = head.reason, .too_large = head.too_large, .bytes = bytes.len }) catch return false;
     const fd = stream.socket.handle;
     // macOS can block a large `send` on a Unix socket whose client does not
     // read, even with MSG_DONTWAIT, so the stall limit needs a non-blocking socket.
@@ -1036,15 +1048,16 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             bridge.mutex.unlock(io);
             kept = runKeepingOutcome(capability.?, request_id, request.operation, authorization.allow, &live.cancel);
             bridge.mutex.lockUncancelable(io);
+            // A result too large holds no data, as a failed call's.
             _ = step(.{ .call_finished = .{ .id = work.id, .outcome = switch (kept.?.status) {
                 .ok => .ok,
                 .tool_error => .tool_error,
-                .failed => .failed,
+                .failed, .too_large => .failed,
                 .busy => .busy,
             } } });
             // The core logs a dropped result unless the call ran nothing, as a
             // cancelled call does, so that drop is logged here.
-            if (live.reply == null and kept.?.status == .failed) debug_trace.logf("mcp-call", "request={d} failed result dropped: its client or command ended first", .{@backingInt(work.id)});
+            if (live.reply == null and (kept.?.status == .failed or kept.?.status == .too_large)) debug_trace.logf("mcp-call", "request={d} failed result dropped: its client or command ended first", .{@backingInt(work.id)});
             break;
         }
         // Gone: its client left while it waited, so nothing ran and nothing is owed.
@@ -1072,17 +1085,18 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const reply_event = live.reply_event;
     bridge.mutex.unlock(io);
     const outcome = reply orelse return;
-    const answer: struct { status: wire.Status, reason: ?wire.Reason = null, bytes: []const u8 } = switch (outcome) {
+    const answer: struct { status: wire.Status, reason: ?wire.Reason = null, too_large: bool = false, bytes: []const u8 } = switch (outcome) {
         .ok => .{ .status = .ok, .bytes = kept.?.bytes },
         .tool_error => .{ .status = .tool_error, .bytes = kept.?.bytes },
-        .failed => .{ .status = .failed, .bytes = kept.?.bytes },
+        // A client from before `too_large` reads it as a failure with these words.
+        .failed => .{ .status = .failed, .too_large = kept.?.status == .too_large, .bytes = kept.?.bytes },
         .denied => .{ .status = .denied, .bytes = authorization.deny },
         // Its server had no room (the call's own words), or the queue's wait ran out.
         .busy => .{ .status = .refused, .reason = .busy, .bytes = if (kept) |value| value.bytes else queueFullText(arena, wait_ms) },
         .ended => .{ .status = .refused, .reason = .closed, .bytes = endedText(reply_event, waited_for) },
         .no_turn => .{ .status = .refused, .reason = .unauthorized, .bytes = noTurnText(arena, turn_wait_limit_ms) },
     };
-    const delivered = writeReply(stream, answer.status, answer.reason, answer.bytes);
+    const delivered = writeReplyAs(stream, .{ .status = answer.status, .reason = answer.reason, .too_large = answer.too_large }, answer.bytes);
     bridge.mutex.lockUncancelable(io);
     _ = step(.{ .reply_done = .{ .id = work.id, .delivery = if (delivered) .delivered else .lost } });
     bridge.mutex.unlock(io);

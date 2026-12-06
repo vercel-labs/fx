@@ -2,6 +2,7 @@ const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const secret = @import("../core/auth/secret.zig");
 const gateway_client = @import("client.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
@@ -352,6 +353,42 @@ pub fn readErrorBody(
     return readBody(alloc, transport, handle, max_error_body_bytes, request.cancel_flag, request.deadline, request.cooperative_pulse);
 }
 
+/// The failure for a request the provider refused, from the `body` that
+/// `readErrorBody` read, which this takes over. The body can quote the
+/// credential the request sent, so the detail masks it as the direct paths'
+/// details do, and the raw body goes back wiped. The result owns the detail.
+pub fn refusedFailure(alloc: Allocator, opened: OpenedPost, request: stream_provider.ModelRequest, body: []u8) Allocator.Error!stream_provider.Result {
+    const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body);
+    return .{ .failed = .{
+        .kind = kind,
+        .http_status = opened.status,
+        .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+        .retry_after_seconds = opened.retry_after_seconds,
+        .ownership = .owned,
+    } };
+}
+
+test "a refusal's detail masks the credential its body quotes, and the raw body goes back wiped" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    const request = fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription } });
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"token SECRET_MARK was refused\"}}",
+        "{\"error\":{\"message\":\"token \\u0053ECRET_MARK was refused\"}}",
+        "token SECRET_MARK was refused",
+    }) |raw| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try refusedFailure(alloc, .{ .handle = 1, .status = .unauthorized }, request, try alloc.dupe(u8, raw));
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "was refused") != null);
+        // Freed through the scan too: a detail that kept the token would count.
+        result.deinit(alloc);
+        try scan.expectWiped();
+    }
+}
+
 pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
 /// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
@@ -579,8 +616,12 @@ fn readBoundedBody(
     deadline: ?std.Io.Clock.Timestamp,
     cooperative_pulse: ?stream_provider.CooperativePulse,
 ) ![]u8 {
+    // A refusal's body can quote the key; each block it grows out of, and a
+    // partial body on an error, goes back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
+    errdefer out.deinit(wiped);
     var chunk: [4096]u8 = undefined;
     while (true) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -595,9 +636,9 @@ fn readBoundedBody(
         if (count == 0) break;
         const len: usize = @intCast(count);
         if (len > max_bytes - out.items.len) return error.ResponseTooLarge;
-        try out.appendSlice(alloc, chunk[0..len]);
+        try out.appendSlice(wiped, chunk[0..len]);
     }
-    return out.toOwnedSlice(alloc);
+    return out.toOwnedSlice(wiped);
 }
 
 /// Adapts one open host response into a `std.Io.Reader` that honors the
@@ -702,49 +743,66 @@ pub const HostStreamReader = struct {
     }
 };
 
+/// A host whose one response is a 500 with `body`.
+const ErrorBodyTransport = struct {
+    body: []const u8,
+    offset: usize = 0,
+
+    fn transport(self: *ErrorBodyTransport) Transport {
+        return .{ .context = self, .open_fn = open, .status_fn = status, .next_fn = next, .close_fn = close };
+    }
+
+    fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+        return 1;
+    }
+
+    fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+        status_out.* = 500;
+        return 1;
+    }
+
+    fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const len = @min(out.len, self.body.len - self.offset);
+        if (len == 0) return 0;
+        @memcpy(out[0..len], self.body[self.offset..][0..len]);
+        self.offset += len;
+        return @intCast(len);
+    }
+
+    fn close(_: ?*anyopaque, _: i32) void {}
+};
+
 test "error response bodies are bounded" {
-    const FakeTransport = struct {
-        body: []const u8,
-        offset: usize = 0,
-
-        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
-            return 1;
-        }
-
-        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
-            status_out.* = 500;
-            return 1;
-        }
-
-        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const len = @min(out.len, self.body.len - self.offset);
-            if (len == 0) return 0;
-            @memcpy(out[0..len], self.body[self.offset..][0..len]);
-            self.offset += len;
-            return @intCast(len);
-        }
-
-        fn close(_: ?*anyopaque, _: i32) void {}
-    };
-
     const body = try std.testing.allocator.alloc(u8, max_error_body_bytes + 1);
     defer std.testing.allocator.free(body);
     @memset(body, 'x');
-    var fake = FakeTransport{ .body = body };
-    const transport = Transport{
-        .context = &fake,
-        .open_fn = FakeTransport.open,
-        .status_fn = FakeTransport.status,
-        .next_fn = FakeTransport.next,
-        .close_fn = FakeTransport.close,
-    };
+    var fake = ErrorBodyTransport{ .body = body };
     var cancel_flag = std.atomic.Value(bool).init(false);
 
     try std.testing.expectError(
         error.HostStreamFailed,
-        readBody(std.testing.allocator, transport, 1, max_error_body_bytes, &cancel_flag, null, null),
+        readBody(std.testing.allocator, fake.transport(), 1, max_error_body_bytes, &cancel_flag, null, null),
     );
+}
+
+test "an error body read through the host is wiped as it grows, over the limit too" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    for ([_]usize{ 16 * 1024, max_error_body_bytes }) |pad| {
+        const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
+        defer std.testing.allocator.free(body);
+        var fake = ErrorBodyTransport{ .body = body };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        if (readBody(scan.allocator(), fake.transport(), 1, max_error_body_bytes, &cancel_flag, null, null)) |read| {
+            // The caller owns the body it read and frees it wiped.
+            try std.testing.expect(pad < max_error_body_bytes);
+            std.crypto.secureZero(u8, read);
+            std.testing.allocator.free(read);
+        } else |err| try std.testing.expectEqual(error.HostStreamFailed, err);
+        try scan.expectWiped();
+    }
 }
 
 /// A host that answers one GET as a test scripts it.

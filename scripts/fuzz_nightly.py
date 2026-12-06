@@ -39,6 +39,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from scripts import child_process
+from scripts.zig_imports import show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
@@ -153,6 +154,10 @@ def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Ou
         )
     except subprocess.TimeoutExpired as late:
         return Outcome(late.output or "", None)
+    except OSError as error:
+        # A tool that cannot start, such as one whose interpreter is missing,
+        # fails the run with the reason, not a traceback.
+        raise FuzzNightlyError(f"cannot run {command[0]}: {error.strerror or error}") from None
     return Outcome(done.stdout, done.returncode)
 
 
@@ -340,7 +345,7 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         STATUS_FAILURE: f"found an input that fails `{result['test']}`",
         STATUS_HANG: (
             f"found an input that hangs `{result['test']}`: a round ran past "
-            f"{int(result['round_timeout_seconds'])} seconds"
+            f"{int(result.get('round_timeout_seconds', 0))} seconds"
         ),
         STATUS_BUILD_ERROR: "could not build or start the fuzz target",
         STATUS_MISSING_TEST: (
@@ -393,6 +398,12 @@ def run_gh(args: Sequence[str], stdin: str | None) -> str:
         )
     except subprocess.TimeoutExpired:
         raise FuzzNightlyError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
+    except OSError as error:
+        raise FuzzNightlyError(f"cannot run gh {args[0]}: {error.strerror or error}") from None
+    except subprocess.CalledProcessError as error:
+        # main prints it through show_error, which makes gh's words safe.
+        reason = (error.stderr or "").strip()
+        raise FuzzNightlyError(f"gh {args[0]} failed with status {error.returncode}: {reason}") from None
     return completed.stdout
 
 
@@ -486,7 +497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(report(result, repo=args.repo, run_url=args.run_url, commit=args.commit))
         return 0
     except FuzzNightlyError as error:
-        print(f"error: {error}", file=sys.stderr)
+        show_error("error", error)
         return 2
 
 

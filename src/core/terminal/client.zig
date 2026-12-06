@@ -19,6 +19,7 @@ const native_session = @import("native_session.zig");
 const terminal_store = @import("store.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const process_provider_mod = @import(
     "../execution/process_provider.zig",
@@ -293,6 +294,9 @@ pub fn closeEveryTerminal() void {
 }
 
 fn listOpenBackend(backend: *Backend) void {
+    // The process door lists each terminal's launcher and ends the terminals
+    // by this stop, in a close's pass (`process_group.stopEvery`).
+    process_group.setTerminalStop(closeEveryTerminal);
     const zio = io_mod.getIo();
     open_backends.mutex.lockUncancelable(zio);
     defer open_backends.mutex.unlock(zio);

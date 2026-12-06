@@ -143,9 +143,14 @@ const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
 };
 
+/// The most turns `fx session --tail` shows. Its help, its parser, and the
+/// auto-mode check of `fx session current` read it from here.
+pub const session_tail_max_turns = 1_000;
+const session_tail_flag = std.fmt.comptimePrint("--tail <1-{d}>", .{session_tail_max_turns});
+
 const session_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--id <id>", .description = "Inspect a saved session by exact id" },
-    .{ .flag = "--tail <1-1000>", .description = "Show only the last turns, each under its own number" },
+    .{ .flag = session_tail_flag, .description = "Show only the last turns, each under its own number" },
     json_option,
 };
 
@@ -489,7 +494,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|current|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .usage = "session <last|current|id|id/agent>|--id <id> [" ++ session_tail_flag ++ "] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_option_docs,

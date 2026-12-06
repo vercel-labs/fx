@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { buildShardPlan, restrictToFiles, selectShard, shardUnits } from "./ci-shards";
 import { parsePart } from "./e2e-part";
+import { TMUX_NO_CONFIG, tmux, tmuxStatus } from "./tmux-helpers";
 
 const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
 
@@ -760,33 +761,31 @@ describe("parts of a split E2E file", () => {
 
   // Run from a developer's tmux pane, ci-run-files.sh inherits TMUX, which
   // makes tmux find the developer's server in place of the script's own: its
-  // kill-server stopped it (FXC-3256). A private server stands in for the
-  // developer's here, reached only by its socket.
+  // kill-server stopped it (FXC-3256). A private server, under a TMUX_TMPDIR
+  // of its own, stands in for the developer's here.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never reaches the tmux server that TMUX names", () => {
     const outer = mkdtempSync(join(tmpdir(), "fx-outer-tmux-"));
-    const socket = join(outer, "s");
-    const tmuxEnv: Record<string, string> = {};
+    const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
     for (const [key, value] of Object.entries(process.env)) {
-      if (value !== undefined && key !== "TMUX" && key !== "TMUX_PANE") tmuxEnv[key] = value;
+      if (value !== undefined && key !== "TMUX" && key !== "TMUX_PANE" && key !== "TMUX_TMPDIR") tmuxEnv[key] = value;
     }
-    const tmux = (...args: string[]) =>
-      Bun.spawnSync({ cmd: ["tmux", "-S", socket, "-f", "/dev/null", ...args], env: tmuxEnv, stdout: "pipe", stderr: "pipe" });
+    const outerServer = { server: `fx-outer-${process.pid}`, env: tmuxEnv, stdio: "pipe" as const };
+    const show = (format: string) => tmux(["display-message", "-p", format], { ...outerServer, encoding: "utf8" }).trim();
     try {
-      expect(tmux("new-session", "-d", "-s", "outer").exitCode).toBe(0);
-      const pid = tmux("display-message", "-p", "#{pid}").stdout.toString("utf8").trim();
+      expect(tmuxStatus([...TMUX_NO_CONFIG, "new-session", "-d", "-s", "outer"], outerServer)).toBe(0);
       // A failing first run makes the script reset its server, then reset it
       // again at the end.
       const run = runFiles(["probe.test.ts#1/2", "probe.test.ts"], {
         FAIL_ONCE: "1/2",
-        TMUX: `${socket},${pid},0`,
+        TMUX: `${show("#{socket_path}")},${show("#{pid}")},0`,
         TMUX_PANE: "%0",
       });
-      expect(tmux("has-session", "-t", "outer").exitCode).toBe(0);
+      expect(tmuxStatus(["has-session", "-t", "outer"], outerServer)).toBe(0);
       expect(run.exitCode).toBe(0);
       expect(run.seen).toEqual(["1/2", "1/2", null]);
       expect(run.tmuxSeen).toEqual([null, null, null]);
     } finally {
-      tmux("kill-server");
+      tmuxStatus(["kill-server"], outerServer);
       rmSync(outer, { recursive: true, force: true });
     }
   }, 60_000);

@@ -4,7 +4,7 @@
 (* input, reaches them in the middle of a turn, and what the next launch   *)
 (* can do with that turn.                                                  *)
 (*                                                                         *)
-(* Resume.tla models the interactive app across its exits. This model     *)
+(* Resume.tla models the interactive app across its exits. This model      *)
 (* takes its launch rule as given and checks the headless hosts' ends. A   *)
 (* launch, `fx --resume` or an ACP prompt with `continueRecovery`,         *)
 (* continues a turn the log left open. The turn's newest record decides    *)
@@ -23,6 +23,16 @@
 (* one action runs the next hook before each send and before the tools. A  *)
 (* running tool can send on its own, as web_fetch does, and a turn ends    *)
 (* where every host saves its end (`session_adapter` `Session.commitTurn`).*)
+(* The door lists each child with its owner, the turn whose hooks started  *)
+(* it or fx itself, and with how it stops. A terminal (a tty command's     *)
+(* shell, which runs on beside the turn) belongs to fx and stops by its    *)
+(* own stop: hang-up, grace, kill, record marked lost, and only then its   *)
+(* launcher. A launcher killed first loses its terminal, and nothing ends  *)
+(* the command. When fx dies, the launcher's watchdog kills the shell's    *)
+(* group. A start takes its slot in one step with the check that no        *)
+(* stop began, and the stop waits for the starts that took a slot. One     *)
+(* helper stands for the children fx starts beside the turn: git, a        *)
+(* sign-in helper, a server.                                               *)
 (* The process ends in one of these ways:                                  *)
 (* - Interrupt: SIGINT. In `fx ask` a Ctrl+C cancels the turn, as Esc      *)
 (*   does. `fx acp` has no terminal of its own, so a SIGINT comes from     *)
@@ -55,7 +65,7 @@
 (*   stopped its hook groups, and the end of its input cancels the running *)
 (*   turn. `fx acp` saves no record, so the crash guard never sees its     *)
 (*   deaths.                                                               *)
-(* - "design_a", this change: both hosts close on their close signals     *)
+(* - "design_a", this change: both hosts close on their close signals      *)
 (*   through the closer, `fx acp` closes on the end of its input while a   *)
 (*   turn runs, and `fx acp` saves the record with each send.              *)
 (* - "design_b", the smaller change: `fx ask` keeps its cancel path on     *)
@@ -80,7 +90,10 @@ Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "close_skips_stop", "stopped_tool_saves", "chain_skips_hold",
          "check_then_lock", "failed_end_skips_check",
          "no_cancel_mark", "close_ignores_cancel", "ack_before_durable",
-         "mark_not_synced", "late_cancel_marks"}
+         "mark_not_synced", "late_cancel_marks", "late_cancel_acked",
+         "close_kills_launcher",
+         "cancel_stops_process_entry", "reserve_then_check",
+         "wait_skips_reserved"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -110,6 +123,13 @@ VARIABLES
     procs,    \* the running tools' processes, such as a shell command:
               \* "none", "running", or "stopped" by the close
     stopRan,  \* the close stopped every process fx started
+    term,     \* a terminal's command, which belongs to fx: "none", "running",
+              \* "stopped" by the terminal's own stop or its watchdog, or
+              \* "lost": its launcher ended first, and the command runs on
+    helper,   \* a child fx starts beside the turn: "none", "reserved" (it
+              \* took its slot and spawns), "running", "stopped", "ended"
+    helperChecked, \* reserve_then_check only: the start passed its check and
+                   \* has not taken its slot yet
     flagged,  \* the closer marked the session (`Session.markClosing`): from
               \* then on the session refuses every end of a turn that did not
               \* complete, but the closer's own
@@ -137,7 +157,7 @@ marks == <<flagged, earlyEnd, checked>>
 Chain == 2
 
 \* The processes fx started, and the close's stop of them.
-processes == <<procs, stopRan>>
+processes == <<procs, stopRan, term, helper, helperChecked>>
 
 OldVars == <<phase, sent, turn, rec, closed, replayed, taken, claimed, closing,
              stepped, ended, endedIn, beside, processes, marks>>
@@ -186,6 +206,9 @@ TypeOK ==
     /\ reviewed \in BOOLEAN
     /\ procs \in {"none", "running", "stopped"}
     /\ stopRan \in BOOLEAN
+    /\ term \in {"none", "running", "stopped", "lost"}
+    /\ helper \in {"none", "reserved", "running", "stopped", "ended"}
+    /\ helperChecked \in BOOLEAN
     /\ flagged \in BOOLEAN
     /\ earlyEnd \in BOOLEAN
     /\ checked \in BOOLEAN
@@ -209,6 +232,9 @@ Init ==
     /\ reviewed = FALSE
     /\ procs = "none"
     /\ stopRan = FALSE
+    /\ term = "none"
+    /\ helper = "none"
+    /\ helperChecked = FALSE
     /\ flagged = FALSE
     /\ earlyEnd = FALSE
     /\ checked = FALSE
@@ -313,7 +339,8 @@ Respond ==
                    stepped, ended, endedIn, beside, processes, marks, cn>>
 
 \* The reply's tools start. Some run a process of their own, as a shell
-\* command does; others run in fx, as web_fetch does.
+\* command does; others run in fx, as web_fetch does. A tty command starts a
+\* terminal, which runs on beside the turn.
 StartTools ==
     /\ ended = "no"
     /\ ~Held
@@ -325,8 +352,9 @@ StartTools ==
     /\ hooked' = 0
     /\ reviewed' = FALSE
     /\ procs' \in {"none", "running"}
+    /\ term' \in IF term = "none" THEN {"none", "running"} ELSE {term}
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   ended, endedIn, stopRan, marks, cn>>
+                   ended, endedIn, stopRan, helper, helperChecked, marks, cn>>
 
 \* A running tool sends a request of its own: web_fetch resolves and
 \* connects past `net_proxy.open`, and each lookup and connect holds.
@@ -420,7 +448,8 @@ ToolsEnd ==
     /\ phase' = "tooldone"
     /\ procs' = IF procs = "running" THEN "none" ELSE procs
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside, stopRan, marks, cn>>
+                   stepped, ended, endedIn, beside, stopRan, term, helper,
+                   helperChecked, marks, cn>>
 
 \* The turn ends and is committed. A cancel wins over a turn that has not
 \* ended yet.
@@ -434,29 +463,46 @@ Finish ==
     /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing, stepped,
                    ended, endedIn, beside, processes, marks, cn>>
 
-End(how) ==
+\* The process ends, and its terminal with it: fx's exit ends the terminal
+\* by its own stop, and when fx dies, by a signal or a kill, the end of fx
+\* closes the launcher's pipe, and the launcher's watchdog kills the shell's
+\* group. A job the shell runs in a group of its own and that ignores the
+\* hang-up can outlive that, as `tests/tla/terminal/TerminalLifecycle.tla`
+\* says of a crash; the model's command is the shell's group. A lost
+\* terminal has no launcher left to end it.
+Ended(t) == IF t = "running" THEN "stopped" ELSE t
+
+\* fx's own end stops the children the door lists, by its signal forwarder
+\* or its exit hook (`tests/tla/process_group/ProcessGroup.tla`); a kill
+\* leaves them.
+HelperAtEnd(how) ==
+    IF how # "kill" /\ helper \in {"reserved", "running"} THEN "stopped" ELSE helper
+
+End(how, t) ==
     /\ ended' = how
     /\ endedIn' = phase
+    /\ term' = t
+    /\ helper' = HelperAtEnd(how)
     /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing, stepped,
-                   beside, processes, marks, cn>>
+                   beside, procs, stopRan, helperChecked, marks, cn>>
 
 \* The running turn is cancelled, as Esc does: it is committed `cancel`
 \* and its record is cleared.
 CancelEnd(how) ==
     /\ turn' = IF Running THEN "cancelled" ELSE turn
     /\ rec' = IF Running THEN "none" ELSE rec
-    /\ End(how)
+    /\ End(how, Ended(term))
 
 \* The process dies: the log stays as it was.
 DieEnd(how) ==
     /\ UNCHANGED <<turn, rec, marks>>
-    /\ End(how)
+    /\ End(how, Ended(term))
 
 \* design_b's `fx ask`: the cancel path, keeping the record marked clean.
 CancelKeepingRecordEnd(how) ==
     /\ turn' = IF Running THEN "cancelled" ELSE turn
     /\ rec' = IF InFlight THEN "clean" ELSE rec
-    /\ End(how)
+    /\ End(how, Ended(term))
 
 \* Whether the closer takes `how`: a close end in a host that has the
 \* closer. `fx acp`'s end of input closes only while a turn runs; with no
@@ -522,20 +568,32 @@ CloseMark ==
                    closing, stepped, ended, endedIn, beside, processes, earlyEnd,
                    checked, cn>>
 
-\* The closer's step after its marks: it stops every child the process door
-\* lists, the running tools' commands, terminals, hooks, servers, and helper
-\* groups, and waits for them to be gone (`closer.stopEveryProcess`).
-\* close_skips_stop plants fx before this change, where the stop reached
-\* only the helper groups fx lists, and a running shell command ran on.
+\* The closer's step after its marks: in one pass it stops every child the
+\* process door lists, each by how it stops: the running tools' commands,
+\* hooks, servers, and helper groups by signal, and terminals by their own
+\* stop; and it waits for them to be gone (`process_group.stopEvery`). It
+\* first waits for the starts that took a slot to list their child.
+\* close_skips_stop plants fx before #4350, where the stop reached only the
+\* helper groups fx lists, and a running shell command ran on.
+\* close_kills_launcher plants #4350's head, where the pass killed a
+\* terminal's launcher by its pid before the terminal's own stop, which then
+\* found the terminal lost or not, as the two raced (#4350's deep review,
+\* bug 1). wait_skips_reserved plants the wait that counted only listed
+\* children, so a start that took its slot was not waited for (bug 3).
 CloseStop ==
     /\ ended = "no"
     /\ Closing
     /\ flagged
     /\ ~stopRan
+    /\ (helper # "reserved" \/ Bug = "wait_skips_reserved")
     /\ stopRan' = TRUE
     /\ procs' = IF procs = "running" /\ Bug # "close_skips_stop" THEN "stopped" ELSE procs
+    /\ term' \in IF term # "running" THEN {term}
+                  ELSE IF Bug = "close_kills_launcher" THEN {"lost", "stopped"}
+                  ELSE {"stopped"}
+    /\ helper' = IF helper = "running" THEN "stopped" ELSE helper
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, stepped, ended, endedIn, beside, marks, cn>>
+                   closing, stepped, ended, endedIn, beside, helperChecked, marks, cn>>
 
 \* The closer's last step, after the stop: fx ends by the signal.
 CloseExit ==
@@ -553,13 +611,17 @@ CloseExit ==
 UnclaimedEofEnd ==
     /\ rec' = IF InFlight /\ SavesRecords THEN "clean" ELSE rec
     /\ UNCHANGED turn
-    /\ End("eof")
+    /\ End("eof", Ended(term))
 
 -----------------------------------------------------------------------------
 (* The person's cancel, from the ask to its end (design_a).               *)
 
 \* The person cancels: Esc, `session/cancel`, or `fx ask`'s Ctrl+C. fx has
-\* it in memory only. No new step starts from here.
+\* it in memory only. No new step starts from here. The cancel stops what
+\* the cancelled turn owns, its hooks, and leaves fx's own children to fx's
+\* exit. cancel_stops_process_entry plants #4350's head, where `fx ask`'s
+\* SIGINT killed every listed child, a terminal's launcher included, so the
+\* terminal was lost (#4350's deep review, bug 2).
 CancelAsk ==
     /\ ended = "no"
     /\ Policy = "design_a"
@@ -567,7 +629,10 @@ CancelAsk ==
     /\ ~claimed
     /\ ~cn.asked
     /\ cn' = [cn EXCEPT !.asked = TRUE]
-    /\ UNCHANGED OldVars
+    /\ term' = IF term = "running" /\ Bug = "cancel_stops_process_entry" THEN "lost" ELSE term
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, ended, endedIn, beside, procs, stopRan,
+                   helper, helperChecked, marks>>
 
 \* `session/cancel` comes on the client's input, so not after its end.
 ClientCancel ==
@@ -618,6 +683,20 @@ AckCancel ==
     /\ cn' = [cn EXCEPT !.acked = TRUE]
     /\ UNCHANGED OldVars
 
+\* A `session/cancel` request that comes once the closer's handler took a
+\* signal gets an error answer, ACP's -32800 for a method that a shutdown
+\* aborted: fx is closing and took no cancel, so it
+\* never says the turn is cancelled (`handleUserCancel`). late_cancel_acked
+\* plants `fx acp` before this rule, which answered it with success.
+LateCancelAck ==
+    /\ Bug = "late_cancel_acked"
+    /\ Host = "acp"
+    /\ ended = "no"
+    /\ taken \notin {"no", "eof"}
+    /\ ~cn.acked
+    /\ cn' = [cn EXCEPT !.acked = TRUE]
+    /\ UNCHANGED OldVars
+
 \* The turn's thread ends the turn as cancelled (`turn_interrupted` with
 \* reason `cancel`, which the log syncs), after its mark. fx answers the
 \* prompt `cancelled` then. The latch does not stop it: it is neither a
@@ -637,10 +716,12 @@ CancelCommit ==
     /\ earlyEnd' = IF Closing THEN ~flagged ELSE earlyEnd
     /\ stepped' = (stepped \/ flagged)
     /\ cn' = [cn EXCEPT !.acked = TRUE]
-    \* The cancel stops the turn's running tool before its end.
+    \* The cancel stops the turn's running tool before its end, and leaves
+    \* fx's own children (CancelScope).
     /\ procs' = IF procs = "running" THEN "none" ELSE procs
     /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing,
-                   ended, endedIn, beside, stopRan, flagged, checked>>
+                   ended, endedIn, beside, stopRan, term, helper, helperChecked,
+                   flagged, checked>>
 
 \* The power goes off: fx dies, and what the log had not synced is lost. A
 \* turn's end is synced when it is written; a mark only once it is synced.
@@ -650,8 +731,11 @@ PowerEnd ==
     /\ cn' = [cn EXCEPT !.mark = IF @ = "synced" THEN "synced" ELSE "none"]
     /\ ended' = "power"
     /\ endedIn' = phase
+    \* No process outlives the power, a terminal's command included.
+    /\ term' = Ended(term)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, stepped, beside, processes, marks>>
+                   closing, stepped, beside, procs, stopRan, helper,
+                   helperChecked, marks>>
 
 \* What fx does for `how`, the signal or the end of input, while it runs.
 \* Once the closer took a close, a second close, a signal or the end of
@@ -702,6 +786,60 @@ Exit ==
     /\ claimed
     /\ DieEnd("exit")
 
+\* A terminal's command ends on its own.
+TermEnd ==
+    /\ ended = "no"
+    /\ term = "running"
+    /\ term' = "none"
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, ended, endedIn, beside, procs, stopRan,
+                   helper, helperChecked, marks, cn>>
+
+\* A start takes its slot in the door's list in one step with its checks:
+\* it holds from the close's save, and is refused once a stop began, so
+\* nothing spawns after either (`process_group.spawn`). reserve_then_check
+\* plants #4350's head, where the start checked first (HelperCheck) and
+\* took its slot later without a second look (bug 3).
+HelperCheck ==
+    /\ ended = "no"
+    /\ Bug = "reserve_then_check"
+    /\ helper = "none"
+    /\ ~helperChecked
+    /\ ~Held
+    /\ ~stopRan
+    /\ helperChecked' = TRUE
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, ended, endedIn, beside, procs, stopRan,
+                   term, helper, marks, cn>>
+
+HelperStart ==
+    /\ ended = "no"
+    /\ helper = "none"
+    /\ IF Bug = "reserve_then_check" THEN helperChecked ELSE ~Held /\ ~stopRan
+    /\ helper' = "reserved"
+    /\ helperChecked' = FALSE
+    /\ stepped' = (stepped \/ Closing)
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, ended, endedIn, beside, procs, stopRan, term, marks, cn>>
+
+\* The spawned child is listed. One listed once a stop began is stopped at
+\* once: the stop may have passed it.
+HelperList ==
+    /\ ended = "no"
+    /\ helper = "reserved"
+    /\ helper' = IF stopRan THEN "stopped" ELSE "running"
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, ended, endedIn, beside, procs, stopRan,
+                   term, helperChecked, marks, cn>>
+
+HelperEnd ==
+    /\ ended = "no"
+    /\ helper = "running"
+    /\ helper' = "ended"
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, ended, endedIn, beside, procs, stopRan,
+                   term, helperChecked, marks, cn>>
+
 Done ==
     /\ ended # "no"
     /\ UNCHANGED vars
@@ -724,11 +862,17 @@ Next ==
     \/ MarkWrite
     \/ MarkSync
     \/ AckCancel
+    \/ LateCancelAck
     \/ CancelCommit
     \/ CloseSave
     \/ CloseMark
     \/ CloseStop
     \/ CloseExit
+    \/ TermEnd
+    \/ HelperCheck
+    \/ HelperStart
+    \/ HelperList
+    \/ HelperEnd
     \/ ClaimExit
     \/ Exit
     \/ Done
@@ -794,6 +938,22 @@ ToolsStopped ==
 \* shows it running.
 StoppedToolUnsaved ==
     procs = "stopped" => phase = "tool"
+
+\* Each child stops by how it stops: no stop kills a terminal's launcher
+\* before the terminal's own stop, so no terminal's command runs on once fx
+\* ended, however fx ended.
+StopsByKind ==
+    ended # "no" => term \in {"none", "stopped"}
+
+\* A cancel, `fx ask`'s Ctrl+C among them, stops what the turn owns; fx's own
+\* children, a terminal among them, are left to fx's exit or to the close's
+\* stop, which end them by their own stop.
+CancelScope ==
+    (cn.asked /\ ~stopRan) => term # "lost"
+
+\* A close leaves no child fx started behind, nor one about to spawn.
+ChildrenStopped ==
+    ended \in CloseEnds => helper \notin {"reserved", "running"}
 
 \* One decision ends fx: once the closer's handler took a close signal, fx
 \* ends by that signal or by a kill, never by the host's own exit, even

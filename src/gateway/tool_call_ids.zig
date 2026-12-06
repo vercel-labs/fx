@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const types = @import("../core/shared/types.zig");
@@ -65,7 +66,7 @@ pub const Projection = struct {
                 const attempts = try std.math.add(usize, self.ids.count(), 1);
                 for (0..attempts) |attempt| {
                     var buffer: [max_id_bytes]u8 = undefined;
-                    const candidate = try std.mem.print(&buffer, "fx_{s}_{d}", .{ &hex, attempt });
+                    const candidate = try fmt_rt.bufPrint(&buffer, "fx_{s}_{d}", .{ &hex, attempt });
                     if (self.ids.contains(candidate)) {
                         // Opaque state may refer to an alias from an earlier request.
                         if (opaque_history) return error.ProtectedToolCallId;

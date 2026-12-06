@@ -16,14 +16,13 @@ from collections.abc import Mapping, Sequence
 
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
-    _LLVM_FUNCTION_NAME,
     _OUTLINED_IR_CALL,
     PipelinePaths,
-    _decode_llvm_identifier,
     _discover_compiler_runtime,
     _extract_compiler_runtime,
     _require_nonempty_file,
     parse_compiler_runtime,
+    parse_llvm_function_name,
     validate_archive_unchanged,
 )
 from scripts.pgso.runner import CommandResult, run_checked
@@ -396,10 +395,7 @@ def order_outlined_ir_helpers(
     with ir_path.open("r", encoding="utf-8") as stream:
         for line in stream:
             if line.startswith("define "):
-                match = _LLVM_FUNCTION_NAME.search(line)
-                if match is None:
-                    raise PgsoError("invalid LLVM function definition")
-                name = _decode_llvm_identifier(match.group(1))
+                name = parse_llvm_function_name(line)
                 candidates = tuple(
                     value
                     for value in ("_" + name, "l_" + name)

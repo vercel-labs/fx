@@ -59,6 +59,8 @@ NAMED_FILES = (
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
     ),
+    # The files whose raw thread starts the thread-start rule lists.
+    *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -131,7 +133,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "tmux-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -238,6 +240,25 @@ class BoundaryCheckTests(unittest.TestCase):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_a_git_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4526: with no git that can start on PATH, such
+        # as one whose interpreter is missing, the check ended with a
+        # FileNotFoundError traceback and exit 1. Python tries each PATH
+        # folder in turn, so PATH holds only the tools the check needs.
+        tools = self.repo.path.parent / "tools"
+        tools.mkdir()
+        for name in ("bash", "python3", "zig"):
+            found = shutil.which(name)
+            assert found is not None, name
+            (tools / name).symlink_to(found)
+        (tools / "git").write_text("#!/no/such/interpreter/for/git\n")
+        (tools / "git").chmod(0o755)
+        git(self.repo.path, "add", "-A")
+        result = self.repo.check("compactor", env={**os.environ, "PATH": str(tools)}, add=False)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"boundary check: cannot run git ls-files: ", result.stderr)
 
     def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
         # The gate of #4220: with the module folders gone too, the check named
@@ -799,6 +820,46 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"session_adapter.zig:3:", result.stderr)
         self.assertNotIn(b"session_adapter.zig:16:", result.stderr)
         self.assertNotIn(b"api.zig", result.stderr)
+
+
+class ThreadStartTests(unittest.TestCase):
+    def test_a_raw_thread_start_or_detach_outside_the_list_is_found(self) -> None:
+        listed_path, listed_function = check_boundaries.THREAD_STARTS_BEFORE[1]
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/worker.zig": (
+                    'const std = @import("std");\n'
+                    "const Thread = std.Thread;\n"
+                    "fn start() !void {\n"
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                    "fn startAgain() !void {\n"
+                    "    const t = try Thread.spawn(.{}, run, .{});\n"
+                    "    t.join();\n"
+                    "}\n"
+                    "fn owned(io: std.Io) !void {\n"
+                    "    var task = try io.concurrent(run, .{});\n"
+                    "    task.await(io);\n"
+                    "}\n"
+                    'test "x" {\n'
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                ),
+                # A function the rule lists keeps its start until it moves.
+                listed_path: f'const std = @import("std");\nfn {listed_function}() !void {{\n    _ = try std.Thread.spawn(.{{}}, run, .{{}});\n}}\n',
+            }
+        )
+        result = repo.check("thread-start")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/worker.zig:4:     const thread = try std.Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertIn(b"src/core/worker.zig:5:     thread.detach();", result.stderr)
+        self.assertIn(b"src/core/worker.zig:8:     const t = try Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertNotIn(b"worker.zig:12:", result.stderr)
+        self.assertNotIn(b"worker.zig:16:", result.stderr)
+        self.assertNotIn(listed_path.encode(), result.stderr)
 
 
 class StartDoorTests(unittest.TestCase):

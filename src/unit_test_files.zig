@@ -71,6 +71,7 @@ test {
     _ = @import("core/agent/runtime/resend_strategy.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
     _ = @import("core/agent/runtime/tests/finalization_flow.zig");
@@ -552,6 +553,7 @@ test {
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
+    _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");

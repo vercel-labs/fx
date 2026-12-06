@@ -1605,6 +1605,54 @@ describe("/mcp in the shell", () => {
     expect(await tui.capturePane()).toMatch(approveRow);
   }, 60_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: an approval wraps control bytes and bidi overrides as it draws them, so they hide no part of the command", async () => {
+    // Drawn as visible escapes, each \x01 takes 4 columns and each U+202E 8.
+    // An approval that wrapped its target by bytes did not fit them in the
+    // row, which cut the command after them with "…".
+    const cases = [
+      { command: "sh", args: ["-c", `#${"\u0001".repeat(20)}\ntouch /tmp/fx-approval-payload`], payload: "touch /tmp/fx-approval-payload", escape: "\\x01", escapes: 20 },
+      { command: "node", args: ["-e", `//${"\u202e".repeat(10)} BIDI_HIDDEN_PAYLOAD`], payload: "BIDI_HIDDEN_PAYLOAD", escape: "\\u{202e}", escapes: 10 },
+    ];
+    for (const c of cases) {
+      const root = createRoot(undefined, { mcpServers: { proj: { command: c.command, args: c.args } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 80,
+        height: 30,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/proj +waiting/, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/^ {2}Approve\b/m, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("enter confirm", 5_000);
+
+      // The target's rows, joined at their wrap points, show the whole
+      // command, each escape whole.
+      const rows = (await tui.capturePane()).split("\n").map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith(`    ${c.command} `) || row === `    ${c.command}`);
+      expect(first).toBeGreaterThan(0);
+      let end = first;
+      while (end < rows.length && rows[end].startsWith("    ")) end += 1;
+      const target = rows.slice(first, end).map((row) => row.trim()).join(" ");
+      expect(target).not.toContain("…");
+      expect(target).toContain(c.payload);
+      expect(target.split(c.escape).length - 1).toBe(c.escapes);
+      expect(rows.join("\n")).not.toContain("hidden");
+
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.kill();
+      tui = null;
+      gateway.stop();
+      gateway = null;
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
     try {

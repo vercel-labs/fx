@@ -14,6 +14,7 @@
 //! and the `stop` flag end it the same way, and the engine's deinit stops
 //! every server it still runs.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
@@ -1051,18 +1052,18 @@ fn ownerLoop(owner: *Owner) void {
 /// What a frame that could not be built was about, for its trace line.
 fn frameAbout(a: Allocator, message: wire.OwnerMessage) Allocator.Error![]const u8 {
     return switch (message) {
-        .welcome => |m| a.print("owner={d}", .{m.owner}),
-        .phase => |m| a.print("key={s}", .{m.key[0..]}),
-        .tools => |m| a.print("key={s}", .{m.key[0..]}),
-        .question => |m| a.print("key={s} slot={d}", .{ m.key[0..], m.slot }),
-        .elicitation_complete => |m| a.print("key={s} slot={d}", .{ m.key[0..], m.slot }),
-        .elicit_withdrawn => |m| a.print("key={s} slot={d}", .{ m.key[0..], m.slot }),
-        .stopped_idle => |m| a.print("key={s}", .{m.key[0..]}),
-        .refused => |m| if (m.key) |key| a.print("key={s} reason={s}", .{ key[0..], @tagName(m.reason) }) else a.print("call={?d} reason={s}", .{ m.call, @tagName(m.reason) }),
-        .status => |m| a.print("key={s}", .{m.key[0..]}),
-        .called => |m| a.print("call={d}", .{m.id}),
-        .progress => |m| a.print("call={d}", .{m.id}),
-        .input => |m| a.print("call={d}", .{m.id}),
+        .welcome => |m| fmt_rt.allocPrint(a, "owner={d}", .{m.owner}),
+        .phase => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .tools => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .question => |m| fmt_rt.allocPrint(a, "key={s} slot={d}", .{ m.key[0..], m.slot }),
+        .elicitation_complete => |m| fmt_rt.allocPrint(a, "key={s} slot={d}", .{ m.key[0..], m.slot }),
+        .elicit_withdrawn => |m| fmt_rt.allocPrint(a, "key={s} slot={d}", .{ m.key[0..], m.slot }),
+        .stopped_idle => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .refused => |m| if (m.key) |key| fmt_rt.allocPrint(a, "key={s} reason={s}", .{ key[0..], @tagName(m.reason) }) else a.print("call={?d} reason={s}", .{ m.call, @tagName(m.reason) }),
+        .status => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .called => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
+        .progress => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
+        .input => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
     };
 }
 
@@ -1649,7 +1650,7 @@ fn testSocketPair(tag: []const u8) !struct { server: std.Io.net.Stream, peer: st
     const io = testing.io;
     const n = socket_count.fetchAdd(1, .monotonic);
     var buffer: [129]u8 = undefined;
-    const path = try std.mem.print(buffer[0..128], "/tmp/fx-owner-{s}-{d}-{d}.sock", .{ tag, std.c.getpid(), n });
+    const path = try fmt_rt.bufPrint(buffer[0..128], "/tmp/fx-owner-{s}-{d}-{d}.sock", .{ tag, std.c.getpid(), n });
     buffer[path.len] = 0;
     const path_z = buffer[0..path.len :0];
     // A file an earlier run left; there need not be one.
@@ -1670,7 +1671,7 @@ fn testSocketPair(tag: []const u8) !struct { server: std.Io.net.Stream, peer: st
 /// test's tmpDir path is longer than that.
 fn shortHome(alloc: Allocator) ![]u8 {
     const n = home_count.fetchAdd(1, .monotonic);
-    const path = try alloc.print("/tmp/fx-owner-test-{d}-{d}", .{ std.c.getpid(), n });
+    const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-owner-test-{d}-{d}", .{ std.c.getpid(), n });
     // A folder left by an earlier run of this test; there need not be one.
     std.Io.Dir.cwd().deleteTree(testing.io, path) catch {};
     try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
