@@ -232,10 +232,11 @@ test "native network failure evidence excludes opaque and configuration failures
 
 const HttpResult = struct {
     status: std.http.Status,
+    /// A refusal's body can quote the key the request sent, so it is freed wiped.
     body: []u8,
 
     pub fn deinit(self: *HttpResult, alloc: std.mem.Allocator) void {
-        alloc.free(self.body);
+        secret.zeroAndFree(alloc, self.body);
         self.* = undefined;
     }
 };
@@ -309,12 +310,13 @@ fn openWaitBeganForTest() bool {
 pub const StreamResult = struct {
     status: std.http.Status,
     completion: types.ModelCompletion = .{},
+    /// Can quote the key the request sent, so it is freed wiped.
     err_body: ?[]u8 = null,
     retry_after_seconds: ?u64 = null,
 
     /// Frees all owned response buffers allocated for this stream result.
     pub fn deinit(self: *StreamResult, alloc: std.mem.Allocator) void {
-        if (self.err_body) |body| alloc.free(body);
+        if (self.err_body) |body| secret.zeroAndFree(alloc, body);
         deinitGatewayCompletion(alloc, &self.completion);
         const status = self.status;
         self.* = .{ .status = status };
@@ -528,7 +530,9 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
         headers.authorization = .{ .override = auth_header.? };
     }
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    // A refusal's body can quote the key; each block it grows out of goes back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer out.deinit();
 
     const options: std.http.Client.FetchOptions = .{
@@ -969,7 +973,8 @@ pub fn postGatewayCompletion(
             .{ .name = "ai-language-model-streaming", .value = "false" },
         };
 
-        var out: std.Io.Writer.Allocating = .init(alloc);
+        // A refusal's body can quote the key, so it is read through `wiping` too.
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
         defer out.deinit();
 
         const result = fetchWithClient(&client, .{
@@ -2467,7 +2472,9 @@ fn streamGatewayCompletionCoreWithOptions(
             else
                 null;
             debug_trace.logf("stream", "http status={d} attempt={d}", .{ @backingInt(status), attempt + 1 });
-            var err_out: std.Io.Writer.Allocating = .init(alloc);
+            // The body can quote the key; each block it grows out of goes back wiped.
+            var err_wiping: secret.Wiping = .init(alloc);
+            var err_out: std.Io.Writer.Allocating = .init(err_wiping.allocator());
             defer err_out.deinit();
             var err_buf: [4096]u8 = undefined;
             const err_reader = response.reader(&err_buf);
@@ -5033,7 +5040,9 @@ pub fn httpFailureKind(
 /// Whether an HTTP error body names a used-up quota or spend cap, read as
 /// `providerErrorEventCode` reads an error event.
 fn errorBodyNamesQuota(alloc: std.mem.Allocator, body: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return false;
+    // The body can quote the key it refused, and the parse decodes copies of it.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return false;
     defer parsed.deinit();
     const code = providerErrorEventCode(parsed.value) orelse return false;
     for (quota_error_codes) |quota| {
@@ -6738,6 +6747,14 @@ test "httpFailureKind ends the turn only for a 429 that names a used-up quota" {
     for (cases) |case| {
         try std.testing.expectEqual(case.expected, httpFailureKind(alloc, case.kind, case.body));
     }
+}
+
+test "httpFailureKind wipes its parse of an error body that echoes the key" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", 64);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqual(agent_stream_provider.FailureKind.rate_limited, httpFailureKind(scan.allocator(), .rate_limited, body));
+    try scan.expectWiped();
 }
 
 test "errorEventClass retries only server errors, overload, and upstream timeouts" {
@@ -12134,10 +12151,15 @@ test "API key validator GET keeps status 200 for a 200 body cut inside its Conte
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 }
 
-test "API key validator GET wipes its client's blocks, the Authorization head included" {
+/// A refusal whose body quotes the key the request sent.
+const echoing_unauthorized_answer = std.fmt.comptimePrint("HTTP/1.1 401 Unauthorized\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ echoing_error_body.len, echoing_error_body });
+const echoing_error_body = "{\"error\":{\"message\":\"refused SECRET_MARK\"}}";
+
+test "API key validator GET wipes its client's blocks and an error body that quotes the key" {
     const cases = [_]struct { answer: []const u8, status: std.http.Status }{
         .{ .answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}", .status = .ok },
         .{ .answer = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .internal_server_error },
+        .{ .answer = echoing_unauthorized_answer, .status = .unauthorized },
     };
     for (cases) |case| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -13049,10 +13071,11 @@ test "non-streaming gateway request sends extended time header" {
     );
 }
 
-test "gateway completion POST wipes its client's blocks, the Authorization head included" {
+test "gateway completion POST wipes its client's blocks and an error body that quotes the key" {
     const cases = [_]struct { answer: []const u8, status: std.http.Status }{
         .{ .answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .ok },
         .{ .answer = "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .bad_request },
+        .{ .answer = echoing_unauthorized_answer, .status = .unauthorized },
     };
     for (cases) |case| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -13069,6 +13092,42 @@ test "gateway completion POST wipes its client's blocks, the Authorization head 
         try std.testing.expect(std.mem.find(u8, head.bytes(), "authorization: Bearer SECRET_MARK") != null);
         try scan.expectWiped();
     }
+}
+
+test "the Gateway stream wipes an error body that quotes the key, and so does its result" {
+    const alloc = std.testing.allocator;
+    const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", 16 * 1024);
+    defer alloc.free(body);
+    const answer = try raw_answer_testing.httpAnswer(alloc, "401 Unauthorized", body);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var delivery = DeliveryCertainty.init();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const streamed = streamGatewayCompletion(
+        scan.allocator(),
+        .{
+            .api_key = "SECRET_MARK",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .delivery = &delivery,
+        },
+        @ptrCast(&bounded_stream_discard_ctx),
+        discardBoundedContent,
+        null,
+        &cancel_flag,
+    );
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    try std.testing.expectEqual(std.http.Status.unauthorized, result.status);
+    try std.testing.expect(std.mem.find(u8, result.err_body.?, "SECRET_MARK") != null);
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
 }
 
 test "gateway chat request sends extended time, attribution, and agent trace headers" {
