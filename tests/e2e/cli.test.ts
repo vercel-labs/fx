@@ -39,6 +39,7 @@ import {
   fakeShellRun,
   startDynamicFakeGateway,
   startFakeGateway,
+  TITLE_GENERATION_MARKER,
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
@@ -8321,6 +8322,43 @@ describe("cli: ask input validation", () => {
       expect(told).toContain('\\"error_code\\":\\"invalid_model\\"');
       expect(told).toContain("no control character and no space at either end");
       expect(JSON.parse(result.stdout).output).toBe("PARENT_DONE\n");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // G-008 design fact 3: a tool runs only after its intent is saved. `fx ask`
+  // used to trace a failed tool-call write and run the tool anyway.
+  test("fx ask: a refused tool-call write runs no tool and ends the turn with the error", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const target = join(home, "never-written.txt");
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Refused write");
+      if (body.includes("refused_write_1")) return fakeGatewayFinalText("AFTER_TOOLS\n");
+      return fakeGatewayToolCall("refused_write_1", "write_file", { path: target, content: "written\n" });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "refused-write-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+        // Every write of the turn's running tool calls fails as a full disk fails it.
+        FX_TEST_SESSION_TOOL_CALLS_FAIL: "1",
+      });
+      const result = await runFx(["ask", "--json", "Write the file."], { cwd: home, env, timeoutMs: 60_000 });
+      expect(existsSync(target)).toBe(false);
+      expect(gateway.requests.filter((request) => request.body.includes("refused_write_1"))).toHaveLength(0);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ exit_code: 1, error: "NoSpaceLeft", tool_calls: [] });
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);
