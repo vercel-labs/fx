@@ -19783,6 +19783,43 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // AI Gateway's evaluation endpoint takes no provider list, so under
+  // provider_strict the typesafeai/jev review is unavailable, and fx asks
+  // the person and says why.
+  test(
+    "ACP asks the person when provider_strict leaves the typesafeai/jev review unavailable on AI Gateway",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-strict-jev-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: ["azure"], provider_strict: true, review_model: "typesafeai/jev" }));
+      const marker = join(root.workspace, "jev-strict.txt");
+      const gateway = startFakeGateway([
+        fakeShellRun("acp_strict_jev_command", `printf jev > ${JSON.stringify(marker)}`),
+        finalText("ACP_STRICT_JEV_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), TYPESAFE_API_KEY: undefined, TYPESAFE_BASE_URL: undefined } });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Write the jev marker.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
+        expect(asked).toHaveLength(1);
+        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(
+          "Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them.",
+        );
+        expect(existsSync(marker)).toBe(false);
+        expect(gateway.evaluationRequests).toHaveLength(0);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP reviews an action with the profile's review_model",
     async () => {
