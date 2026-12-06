@@ -198,27 +198,33 @@ class RegistryTests(unittest.TestCase):
 
 class ClassifyTests(unittest.TestCase):
     def test_clean_round_is_ok(self) -> None:
-        self.assertEqual("ok", classify(Outcome(CLEAN_ROUND, 0), TARGET.test))
+        self.assertEqual("ok", classify(Outcome(CLEAN_ROUND, 0), TARGET.test, ran=True))
+
+    def test_a_report_that_names_the_test_is_missing_test_when_nothing_ran(self) -> None:
+        # A test that skips in fuzz mode, such as with error.SkipZigTest, is
+        # named in the report but runs nothing.
+        self.assertEqual("missing-test", classify(Outcome(CLEAN_ROUND, 0), TARGET.test, ran=False))
 
     def test_failure_is_found_even_with_exit_status_zero(self) -> None:
-        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test))
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test, ran=True))
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test, ran=False))
 
     def test_timeout_is_a_hang(self) -> None:
-        self.assertEqual("hang", classify(Outcome(CLEAN_ROUND, None), TARGET.test))
+        self.assertEqual("hang", classify(Outcome(CLEAN_ROUND, None), TARGET.test, ran=False))
 
     def test_nonzero_exit_without_a_test_failure_is_a_build_error(self) -> None:
-        self.assertEqual("build-error", classify(Outcome("error: compile failed\n", 1), TARGET.test))
+        self.assertEqual("build-error", classify(Outcome("error: compile failed\n", 1), TARGET.test, ran=False))
 
     def test_round_without_the_registered_test_is_reported(self) -> None:
-        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test))
+        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test, ran=True))
 
     def test_a_report_that_names_only_other_tests_is_missing_test(self) -> None:
         other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
-        self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test))
+        self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test, ran=True))
 
     def test_a_report_with_no_entry_is_a_clean_run_only_when_the_test_ran(self) -> None:
         self.assertEqual("ok", classify(Outcome(EMPTY_REPORT, 0), TARGET.test, ran=True))
-        self.assertEqual("missing-test", classify(Outcome(EMPTY_REPORT, 0), TARGET.test))
+        self.assertEqual("missing-test", classify(Outcome(EMPTY_REPORT, 0), TARGET.test, ran=False))
         # Without the report's frame the run is not one that lost a message.
         self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test, ran=True))
         # A run that fails is still a failure, report or not.
@@ -296,7 +302,7 @@ class FuzzTargetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             ticks = iter([0, 10, 20, 30])
-            runner = FakeRunner([Outcome(CLEAN_ROUND, 0)] * 4)
+            runner = CountingRunner([Outcome(CLEAN_ROUND, 0)] * 4, [1, 4113, 4113, 4113])
 
             result = fuzz_target(
                 TARGET, root, root / "out", budget=25, runner=runner, clock=lambda: next(ticks)
@@ -309,7 +315,7 @@ class FuzzTargetTests(unittest.TestCase):
     def test_builds_first_so_no_round_waits_for_the_compiler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            runner = FakeRunner([Outcome(CLEAN_ROUND, 0)] * 2)
+            runner = CountingRunner([Outcome(CLEAN_ROUND, 0)] * 2, [1, 4113])
 
             fuzz_target(
                 TARGET, root, root / "out", budget=0, build_timeout=900, round_timeout=600,
@@ -366,6 +372,7 @@ class FuzzTargetTests(unittest.TestCase):
 
             def runner(command, cwd, timeout):
                 if "--fuzz=1" in command:
+                    add_runs(cwd / ".zig-cache", 1)
                     return Outcome(CLEAN_ROUND, 0)
                 if any(arg.startswith("--fuzz=") for arg in command):
                     write_input_file(inputs / "in0", bad)
@@ -389,7 +396,7 @@ class FuzzTargetTests(unittest.TestCase):
             corpus.mkdir()
 
             fuzz_target(
-                TARGET, root, root / "out", budget=0, runner=FakeRunner([Outcome(CLEAN_ROUND, 0)] * 2), clock=lambda: 0
+                TARGET, root, root / "out", budget=0, runner=CountingRunner([Outcome(CLEAN_ROUND, 0)] * 2, [1, 4113]), clock=lambda: 0
             )
 
             self.assertEqual([corpus], list(inputs.iterdir()))
@@ -458,9 +465,11 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
         def runner(command, cwd, timeout):
             calls.append(list(command))
+            add_runs(cwd / ".zig-cache", 1000)
             return Outcome(self.GOOD_DEBUG_ROUND, 0)
 
-        status, outcome = check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=runner)
+        with tempfile.TemporaryDirectory() as tmp:
+            status, outcome = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=runner)
 
         self.assertEqual("ok", status)
         self.assertEqual(0, outcome.returncode)
@@ -497,9 +506,12 @@ class DebugFuzzCheckTests(unittest.TestCase):
             # Old workflow step only checked returncode == 0 and would pass here.
             self.assertEqual(0, outcome.returncode)
 
-            status, _ = check_debug_fuzz(
-                TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
-            )
+            def runner(command, cwd, timeout):
+                add_runs(cwd / ".zig-cache", 1000)
+                return outcome
+
+            with tempfile.TemporaryDirectory() as tmp:
+                status, _ = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=runner)
 
             self.assertEqual("zero-coverage", status)
 
@@ -530,6 +542,8 @@ class DebugFuzzCheckTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             mock.patch.object(fuzz_nightly, "run_process", side_effect=ok_runner),
+            # The run counts before and after the run: the test ran.
+            mock.patch.object(fuzz_nightly, "run_counts", side_effect=[{}, {"153f9ee4d2a0f02a": 1000}]),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):

@@ -171,19 +171,20 @@ def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Ou
     return Outcome(done.stdout, done.returncode)
 
 
-def classify(outcome: Outcome, test: str, *, ran: bool = False) -> str:
+def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
     """How one `zig build fuzz` run of `test` ended. A run that exits 0 found
-    no failure, and its report names each fuzz test it heard from: a report
-    that names only other tests, or no report, is missing-test.
+    no failure. It is a clean run only when the test ran, which `ran` says
+    (`fuzz_run` reads it from the coverage files' run counts), and its report
+    names the test or has no entry at all; else it is missing-test.
 
-    A report with no entry at all is a clean run only when the test ran,
-    which `ran` says (`fuzz_run` reads it from the coverage files' run
-    counts); else it is missing-test. Zig 0.17's build runner
-    (`lib/compiler/Maker/Step/Run.zig`, `FuzzTestRunner.listen`) stops reading
-    the test process once its stderr ends, so the message that names the test
-    can be left unread when the process exits right after it sends it, as a
-    one-iteration run can. A test that returns before it fuzzes leaves the
-    same empty report, but runs nothing."""
+    A test that skips in fuzz mode, such as with `error.SkipZigTest`, runs
+    nothing, but its report still names it. A report with no entry at all
+    comes from Zig 0.17's build runner (`lib/compiler/Maker/Step/Run.zig`,
+    `FuzzTestRunner.listen`), which stops reading the test process once its
+    stderr ends, so the message that names the test can be left unread when
+    the process exits right after it sends it, as a one-iteration run can. A
+    test that returns before it fuzzes leaves the same empty report, but runs
+    nothing."""
     if outcome.returncode is None:
         return STATUS_HANG
     lines = outcome.output.splitlines()
@@ -191,10 +192,12 @@ def classify(outcome: Outcome, test: str, *, ran: bool = False) -> str:
         return STATUS_FAILURE
     if outcome.returncode != 0:
         return STATUS_BUILD_ERROR
+    if not ran:
+        return STATUS_MISSING_TEST
     entries = [line for line in lines if line.startswith(REPORT_ENTRY)]
     if any(test in line for line in entries):
         return STATUS_OK
-    if ran and not entries and REPORT_HEADER in lines:
+    if not entries and REPORT_HEADER in lines:
         return STATUS_OK
     return STATUS_MISSING_TEST
 
