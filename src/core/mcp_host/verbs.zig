@@ -1159,7 +1159,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         try fmt_rt.print(c.out, "{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
         return;
     }
-    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser").
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
@@ -1448,7 +1448,11 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try fmt_rt.print(c.err, "{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
-    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or
+    // without a browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp login --no-browser with
+    // stdin on a hung-up pty prints no address and ends quietly", and "fx mcp login --no-browser with stdin
+    // on a hung-up pty and its callback port in use ends quietly with 129", where a bind would have
+    // reported `CallbackPortInUse`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;

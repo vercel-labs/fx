@@ -73,9 +73,9 @@ pub const PromptOps = struct {
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
-/// Asks whether the terminal that `Context.err` writes to hung up, on stderr or on
-/// the stream stderr goes quiet after. Only the CLI sets it, so a `--yes` run ends
-/// before it installs or updates.
+/// Asks whether the terminal that stdout or stderr writes to hung up: a write that
+/// found a hang-up, or a check that sees one now. Only the CLI sets it, so a mod
+/// change ends before it runs (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`).
 pub const HangUpProbe = struct {
     ctx: *const anyopaque,
     check: *const fn (*const anyopaque) bool,
@@ -90,17 +90,24 @@ pub const Context = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     prompt: PromptOps = .{},
     changed: ?*bool = null,
-    err_hung_up: ?HangUpProbe = null,
+    stdio_hung_up: ?HangUpProbe = null,
 
     fn markChanged(self: Context) void {
         if (self.changed) |flag| flag.* = true;
     }
 
-    fn errHungUp(self: Context) bool {
-        const probe = self.err_hung_up orelse return false;
+    /// Whether the terminal that stdout or stderr writes to hung up.
+    fn stdioHungUp(self: Context) bool {
+        const probe = self.stdio_hung_up orelse return false;
         return probe.check(probe.ctx);
     }
 };
+
+/// Ends a mod change before it runs when the terminal that stdout or stderr writes to hung up. Each
+/// change calls it right before it runs (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`).
+fn failIfStdioHungUp(c: Context) error{TerminalHungUp}!void {
+    if (c.stdioHungUp()) return error.TerminalHungUp;
+}
 
 /// Whether stdin `fd` is a terminal to answer on. A terminal that hung up is
 /// `TerminalHungUp`, checked first, because macOS still calls its pty a terminal
@@ -256,12 +263,196 @@ test "add --yes ends with 129 and installs nothing when stderr reports its termi
         .err = &err_w.writer,
         .surface = .cli,
         .home = home,
-        .err_hung_up = .{ .ctx = &probe_ctx, .check = hungUpAlways },
+        .stdio_hung_up = .{ .ctx = &probe_ctx, .check = hungUpAlways },
     }, &.{ "add", "--yes", src });
 
     try std.testing.expectEqual(output_contracts.terminal_hung_up_exit_code, code);
     try std.testing.expect(std.mem.find(u8, out_w.written(), "Installed") == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "home/.fx/mods/plain", .{}));
+}
+
+/// The bytes of both streams, in the order they reach one terminal.
+const OrderedSink = struct {
+    gpa: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *OrderedSink) void {
+        self.bytes.deinit(self.gpa);
+    }
+};
+
+/// A stream with its own buffer, which hands its bytes to the sink only when it flushes, as a terminal's does.
+const OrderedStream = struct {
+    sink: *OrderedSink,
+    writer: Writer,
+
+    fn init(sink: *OrderedSink, buffer: []u8) OrderedStream {
+        return .{ .sink = sink, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *OrderedStream = @alignCast(@fieldParentPtr("writer", w));
+        const buffered = w.buffered();
+        w.end = 0;
+        try self.emit(buffered);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try self.emit(d);
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| try self.emit(last);
+        return n + last.len * splat;
+    }
+
+    fn emit(self: *OrderedStream, bytes: []const u8) Writer.Error!void {
+        self.sink.bytes.appendSlice(self.sink.gpa, bytes) catch return error.WriteFailed;
+    }
+};
+
+test "a batch update writes a mod's stderr line before the next mod's result line on one terminal" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "alpha");
+    try tmp.dir.createDirPath(io_mod.getIo(), "beta");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"description\":\"Alpha\"}" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "beta/mod.json", .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"description\":\"Beta\"}" });
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "beta");
+    defer alloc.free(beta_src);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(alloc);
+    var prompt: TestPrompt = .{};
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", "--yes", alpha_src }, &prompt, &out, &err));
+    try std.testing.expectEqual(@as(u8, 0), try runTestVerbs(alloc, .cli, home, &.{ "add", "--yes", beta_src }, &prompt, &out, &err));
+
+    // alpha adds a provider, so its update needs a confirmation that a batch without a terminal refuses: that line goes to stderr.
+    // beta changes only its version, so its result line goes to stdout after alpha's stderr line.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.1.0\",\"description\":\"Alpha\",\"providers\":{\"alpha\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "beta/mod.json", .data = "{\"name\":\"beta\",\"version\":\"2.0.0\",\"description\":\"Beta\"}" });
+
+    var sink: OrderedSink = .{ .gpa = alloc };
+    defer sink.deinit();
+    var out_buf: [1024]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
+    var out_stream = OrderedStream.init(&sink, &out_buf);
+    var err_stream = OrderedStream.init(&sink, &err_buf);
+    var batch_prompt: TestPrompt = .{};
+    const code = run(.{
+        .gpa = alloc,
+        .out = &out_stream.writer,
+        .err = &err_stream.writer,
+        .surface = .cli,
+        .home = home,
+        .prompt = batch_prompt.ops(),
+    }, &.{"update"});
+
+    try std.testing.expectEqual(@as(u8, 1), code);
+    const alpha_line = std.mem.find(u8, sink.bytes.items, "alpha: update adds") orelse return error.TestUnexpectedResult;
+    const beta_line = std.mem.find(u8, sink.bytes.items, "beta: updated") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(alpha_line < beta_line);
+}
+
+/// A probe whose answer the test changes between two commands, as a terminal hangs up between them.
+const HangUpFlag = struct {
+    hung_up: bool = false,
+
+    fn check(ctx: *const anyopaque) bool {
+        const self: *const HangUpFlag = @ptrCast(@alignCast(ctx));
+        return self.hung_up;
+    }
+};
+
+fn runWithHangUpFlag(alloc: Allocator, home: []const u8, args: []const []const u8, flag: *const HangUpFlag) !u8 {
+    var out_w: Writer.Allocating = .init(alloc);
+    defer out_w.deinit();
+    var err_w: Writer.Allocating = .init(alloc);
+    defer err_w.deinit();
+    return run(.{
+        .gpa = alloc,
+        .out = &out_w.writer,
+        .err = &err_w.writer,
+        .surface = .cli,
+        .home = home,
+        .stdio_hung_up = .{ .ctx = flag, .check = HangUpFlag.check },
+    }, args);
+}
+
+/// The `fx mod list --json` output for `home`, owned by the caller.
+fn listedJson(alloc: Allocator, home: []const u8) ![]u8 {
+    var out_w: Writer.Allocating = .init(alloc);
+    defer out_w.deinit();
+    var err_w: Writer.Allocating = .init(alloc);
+    defer err_w.deinit();
+    _ = run(.{ .gpa = alloc, .out = &out_w.writer, .err = &err_w.writer, .surface = .cli, .home = home }, &.{ "list", "--json" });
+    return alloc.dupe(u8, out_w.written());
+}
+
+test "rm, off, on, and a plain update change nothing once the terminal hung up, and change once it has not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), "src");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "src/mod.json", .data = "{\"name\":\"plain\",\"version\":\"1.0.0\",\"description\":\"Plain\"}" });
+    const src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src");
+    defer alloc.free(src);
+
+    var flag: HangUpFlag = .{};
+    try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "add", "--yes", src }, &flag));
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "src/mod.json", .data = "{\"name\":\"plain\",\"version\":\"2.0.0\",\"description\":\"Plain\"}" });
+
+    flag.hung_up = true;
+    try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "update", "plain" }, &flag));
+    var listed = try listedJson(alloc, home);
+    try std.testing.expect(std.mem.find(u8, listed, "\"version\":\"1.0.0\"") != null);
+    alloc.free(listed);
+
+    try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "off", "plain" }, &flag));
+    listed = try listedJson(alloc, home);
+    try std.testing.expect(std.mem.find(u8, listed, "\"status\":\"on\"") != null);
+    alloc.free(listed);
+
+    flag.hung_up = false;
+    try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "off", "plain" }, &flag));
+    flag.hung_up = true;
+    try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "on", "plain" }, &flag));
+    listed = try listedJson(alloc, home);
+    try std.testing.expect(std.mem.find(u8, listed, "\"status\":\"off\"") != null);
+    alloc.free(listed);
+
+    try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "rm", "plain" }, &flag));
+    listed = try listedJson(alloc, home);
+    try std.testing.expect(std.mem.find(u8, listed, "\"name\":\"plain\"") != null);
+    alloc.free(listed);
+
+    flag.hung_up = false;
+    try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "on", "plain" }, &flag));
+    try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "update", "plain" }, &flag));
+    listed = try listedJson(alloc, home);
+    try std.testing.expect(std.mem.find(u8, listed, "\"version\":\"2.0.0\"") != null);
+    alloc.free(listed);
+
+    try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "rm", "plain" }, &flag));
+    listed = try listedJson(alloc, home);
+    try std.testing.expect(std.mem.find(u8, listed, "\"name\":\"plain\"") == null);
+    alloc.free(listed);
 }
 
 fn parseVerbToken(token: []const u8) ?Verb {
@@ -684,14 +875,13 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
         if (c.surface == .shell) {
             try c.out.writeAll(preview_text);
         } else {
-            // A closed stderr loses only the preview: the install still runs, unless the terminal
-            // hung up, and the check below stops the command then (`tests/e2e/mods.test.ts` "fx mod on a terminal
-            // that hung up before the command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+            // A closed stderr loses only the preview: the install still runs unless the terminal hung up
+            // before it, and the check before the install stops that (`tests/e2e/mods.test.ts` "fx mod on a
+            // terminal that hung up before the command").
             c.err.writeAll(preview_text) catch {};
             // Flush now, so a terminal shows the preview before the buffered result line.
             c.err.flush() catch {};
         }
-        if (c.errHungUp()) return error.TerminalHungUp;
     } else {
         if (c.surface == .shell) {
             try c.out.writeAll(preview_text);
@@ -711,6 +901,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
         }
     }
 
+    try failIfStdioHungUp(c);
     switch (try mods.commitInstall(arena, root, &prep)) {
         .installed => |inst| {
             c.markChanged();
@@ -771,9 +962,14 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     var any_failed = false;
     var any_changed = false;
     for (listing.mods) |item| {
-        // Only a write finds a hang-up, and a batch result is written after its mod. So check before the next mod changes anything.
-        if (c.errHungUp()) return error.TerminalHungUp;
-        switch (try runSingleUpdate(c, arena, root, item.name, yes, true)) {
+        // Checked before each mod is prepared, so a hang-up after one mod's result line stops the batch before the
+        // next mod fetches or changes anything (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`).
+        try failIfStdioHungUp(c);
+        const outcome = try runSingleUpdate(c, arena, root, item.name, yes, true);
+        // A mod's stderr lines (a refusal, a cancel, a failure) go out before the next mod's result line, so a shared terminal shows them in order.
+        // A closed stderr loses only those lines, and a hang-up is caught by the next check.
+        c.err.flush() catch {};
+        switch (outcome) {
             .ok, .shell_pending => {},
             .changed => any_changed = true,
             .failed => any_failed = true,
@@ -813,18 +1009,15 @@ noinline fn runSingleUpdate(
                     if (c.surface == .shell) {
                         try writeUpdatePreview(c.out, preview_text, diff);
                     } else {
-                        // A closed stderr loses only the preview: the update still runs, unless the terminal
-                        // hung up, and the check below stops the command then (`tests/e2e/mods.test.ts` "fx mod on a terminal
-                        // that hung up before the command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+                        // A closed stderr loses only the preview: the update still runs unless the terminal hung up
+                        // before it, and the check before the update stops that (`tests/e2e/mods.test.ts` "fx mod on a
+                        // terminal that hung up before the command").
                         writeUpdatePreview(c.err, preview_text, diff) catch {};
                         // Flush now, so a terminal shows the preview before the buffered result line.
                         c.err.flush() catch {};
                     }
-                    if (c.errHungUp()) return error.TerminalHungUp;
                 } else if (c.surface == .shell) {
-                    try c.out.writeAll(preview_text);
-                    try c.out.writeByte('\n');
-                    try writeUpdateChanges(c.out, diff);
+                    try writeUpdatePreview(c.out, preview_text, diff);
                     try c.out.print("\nRun /mods update {f} --yes to update.\n", .{text_utils.terminalSafe(name)});
                     return .shell_pending;
                 } else if (!(try c.prompt.is_tty(c.prompt.ctx))) {
@@ -834,16 +1027,12 @@ noinline fn runSingleUpdate(
                             .{ text_utils.terminalSafe(name), text_utils.terminalSafe(name) },
                         );
                     } else {
-                        try c.err.writeAll(preview_text);
-                        try c.err.writeByte('\n');
-                        try writeUpdateChanges(c.err, diff);
+                        try writeUpdatePreview(c.err, preview_text, diff);
                         try c.err.writeAll("\nCannot confirm update without a terminal. Re-run with --yes to update.\n");
                     }
                     return .failed;
                 } else {
-                    try c.err.writeAll(preview_text);
-                    try c.err.writeByte('\n');
-                    try writeUpdateChanges(c.err, diff);
+                    try writeUpdatePreview(c.err, preview_text, diff);
                     const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .update, name);
                     if (!confirmed) {
                         if (batch) {
@@ -856,6 +1045,7 @@ noinline fn runSingleUpdate(
                 }
             }
 
+            try failIfStdioHungUp(c);
             const res = try mods.commitUpdate(arena, root, &prep);
             const ok = try writeRefreshResult(c, name, res, batch);
             if (!ok) return .failed;
@@ -990,6 +1180,7 @@ noinline fn writeRefreshFailure(c: Context, name: []const u8, res: mods.RefreshR
 
 noinline fn runSetOn(c: Context, root: []const u8, name: []const u8, on: bool) !u8 {
     const verb_name = if (on) "enable" else "disable";
+    try failIfStdioHungUp(c);
     const outcome = try mods.setOn(c.gpa, root, name, on);
     if (outcome == .ok) {
         c.markChanged();
@@ -1003,6 +1194,7 @@ noinline fn runSetOn(c: Context, root: []const u8, name: []const u8, on: bool) !
 }
 
 noinline fn runRemove(c: Context, root: []const u8, name: []const u8) !u8 {
+    try failIfStdioHungUp(c);
     const outcome = try mods.remove(c.gpa, root, name);
     if (outcome == .ok) {
         c.markChanged();
