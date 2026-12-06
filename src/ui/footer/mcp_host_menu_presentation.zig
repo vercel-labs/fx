@@ -13,6 +13,7 @@ const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const ui_render = @import("../render.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
 const Row = std.ArrayList(u8);
@@ -217,11 +218,19 @@ fn drawnAddress(arena: Allocator, url: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ drawn.bytes, "..." });
 }
 
+/// What opens the waiting address's link, before the address.
+const sign_in_link_open = "\x1b]8;id=fx-mcp-sign-in;";
+
+/// The longest address the screen links. The footer's rows go through the
+/// terminal engine, which reads an OSC payload, everything after `ESC ]`, of
+/// at most `vt_emulator.max_string_bytes`, and fails the frame on a longer one.
+const max_linked_address_bytes = vt_emulator.max_string_bytes - (sign_in_link_open.len - "\x1b]".len);
+
 /// Whether the screen links the waiting address: it can be a link target,
-/// and it is short enough to show whole, so the link on each of its rows
-/// keeps a frame's bytes bounded.
+/// and its link fits the terminal engine (`max_linked_address_bytes`), which
+/// also keeps the link on each of its rows small.
 fn linksAddress(url: []const u8) bool {
-    return url.len <= menu.max_sign_in_text_bytes and text_utils.isLinkTarget(url);
+    return url.len <= max_linked_address_bytes and text_utils.isLinkTarget(url);
 }
 
 /// The indent, the transcript's label, and its period.
@@ -248,7 +257,7 @@ fn signInLinkRow(alloc: Allocator, url: []const u8, width: u16) !Row {
     try row.appendSlice(alloc, ui_render.dim_style);
     try row.appendSlice(alloc, lead);
     try row.appendSlice(alloc, ui_render.reset_style);
-    try row.appendSlice(alloc, "\x1b]8;id=fx-mcp-sign-in;");
+    try row.appendSlice(alloc, sign_in_link_open);
     try row.appendSlice(alloc, url);
     try row.appendSlice(alloc, "\x1b\\\x1b[4m" ++ menu.sign_in_link_label ++ "\x1b[24m\x1b]8;;\x1b\\");
     try row.appendSlice(alloc, ui_render.dim_style);
@@ -566,7 +575,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         // address; one the screen can't link is shown unlinked.
         const linked = linksAddress(url);
         if (linked) {
-            try row.appendSlice(alloc, "\x1b]8;id=fx-mcp-sign-in;");
+            try row.appendSlice(alloc, sign_in_link_open);
             try row.appendSlice(alloc, url);
             try row.appendSlice(alloc, "\x1b\\\x1b[4m");
         }
@@ -1846,39 +1855,43 @@ test "a waiting address past the size limit shows its start, ending in ..., in a
     try testing.expect(bytes < menu.max_sign_in_text_bytes + 64 * @as(usize, count));
 }
 
-test "the screen links a waiting address only up to the size limit" {
+test "the screen links a waiting address only as long as the terminal engine reads its link" {
     var linear = testStatus("linear", .idle);
     linear.needs_login = true;
     const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
     const head = "https://linear.app/oauth/authorize?state=";
-    const open = "\x1b]8;id=fx-mcp-sign-in;";
-    // Past the limit, a link on the heading or on each row would carry the
-    // whole address in every frame: it shows cut, unlinked.
-    const long = try testRepeated(head, "a", 180_000);
-    defer testing.allocator.free(long);
-    for ([_]u16{ 22, 48 }) |width| {
-        const p = testWaiting(&rows, long);
-        const count = try menuRowCount(testing.allocator, p, width, 40);
-        const drawn = try composeRows(testing.allocator, p, width, count);
-        defer {
-            for (drawn) |*row| row.deinit(testing.allocator);
-            testing.allocator.free(drawn);
+    const Case = struct { len: usize, linked: bool };
+    for ([_]Case{
+        .{ .len = max_linked_address_bytes, .linked = true },
+        // One byte more and the engine would fail the frame on the link.
+        .{ .len = max_linked_address_bytes + 1, .linked = false },
+        .{ .len = 180_000, .linked = false },
+    }) |case| {
+        const url = try testRepeated(head, "a", case.len - head.len);
+        defer testing.allocator.free(url);
+        // The heading links it at 48 columns, and each address row at 22.
+        for ([_]u16{ 22, 48 }) |width| {
+            const p = testWaiting(&rows, url);
+            const count = try menuRowCount(testing.allocator, p, width, 40);
+            const drawn = try composeRows(testing.allocator, p, width, count);
+            defer {
+                for (drawn) |*row| row.deinit(testing.allocator);
+                testing.allocator.free(drawn);
+            }
+            var linked_rows: usize = 0;
+            var bytes: usize = 0;
+            for (drawn) |row| {
+                // Each row goes through the engine, as the footer draws it.
+                var grid = try vt_emulator.Grid.init(testing.allocator, width, 1);
+                defer grid.deinit();
+                try grid.feed(row.items);
+                if (std.mem.find(u8, row.items, sign_in_link_open) != null) linked_rows += 1;
+                bytes += row.items.len;
+            }
+            try testing.expectEqual(case.linked, linked_rows > 0);
+            try testing.expect(bytes < (vt_emulator.max_string_bytes + 256) * @as(usize, count));
         }
-        var bytes: usize = 0;
-        for (drawn) |row| {
-            try testing.expect(std.mem.find(u8, row.items, open) == null);
-            bytes += row.items.len;
-        }
-        try testing.expect(bytes < 256 * @as(usize, count));
     }
-    // At the limit, the heading links it, as before.
-    const fits = try testRepeated(head, "a", menu.max_sign_in_text_bytes - head.len);
-    defer testing.allocator.free(fits);
-    const p = testWaiting(&rows, fits);
-    const count = try menuRowCount(testing.allocator, p, 48, 40);
-    var heading = try composeRow(testing.allocator, p, count - 1, 48, count);
-    defer heading.deinit(testing.allocator);
-    try testing.expect(std.mem.find(u8, heading.items, open) != null);
 }
 
 /// The most bytes of an address `fuzzWaitingAddress` reads. A longer one reads as empty.
