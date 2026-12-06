@@ -275,6 +275,11 @@ pub const ConfigDiagnosticCause = enum {
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
     invalid_ultrafast_mode_override,
+    /// `FX_PROVIDER_ORDER`, `FX_PROVIDER_STRICT` or `FX_REVIEW_MODEL` holds a
+    /// value fx refuses, as it refuses the same value in a settings file.
+    invalid_provider_order_override,
+    invalid_provider_strict_override,
+    invalid_review_model_override,
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
@@ -349,8 +354,12 @@ pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnos
             .{max_skill_symlink_authorities},
         );
     }
-    if (diagnostic.cause == .invalid_ultrafast_mode_override) {
-        try writer.writeAll("; FX_ULTRAFAST must be a boolean value");
+    switch (diagnostic.cause) {
+        .invalid_ultrafast_mode_override => try writer.writeAll("; FX_ULTRAFAST must be a boolean value"),
+        .invalid_provider_order_override => try writer.writeAll("; " ++ types.provider_order_override_rule),
+        .invalid_provider_strict_override => try writer.writeAll("; " ++ types.provider_strict_override_rule),
+        .invalid_review_model_override => try writer.writeAll("; " ++ types.review_model_override_rule),
+        else => {},
     }
 }
 
@@ -1166,7 +1175,14 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             ),
         };
     }
-    try applyEnvSettingOverrides(alloc, &settings);
+    const refused = try applyEnvSettingOverrides(alloc, &settings);
+    inline for (.{
+        .{ refused.provider_order, ConfigDiagnosticCause.invalid_provider_order_override },
+        .{ refused.provider_strict, ConfigDiagnosticCause.invalid_provider_strict_override },
+        .{ refused.review_model, ConfigDiagnosticCause.invalid_review_model_override },
+    }) |entry| {
+        if (entry[0]) try diagnostics.append(alloc, .{ .layer = .user, .cause = entry[1] });
+    }
     const ultrafast_mode_env_override = ultrafastModeEnvOverride() catch |err| blk: {
         try diagnostics.append(alloc, .{
             .layer = .user,
@@ -1991,11 +2007,22 @@ pub const SettingOverride = struct {
 /// settings file. Flags and FX_* variables are resolved later, so they still
 /// win, as they do over the files. A later override for a key replaces an
 /// earlier one. Nothing is saved.
+/// The `FX_*` setting overrides whose value fx refuses. Such a value never
+/// applies, and the loader records each as a diagnostic, which startup
+/// refuses: a routing value fx cannot use must not turn into no restriction
+/// without the person knowing.
+pub const RefusedEnvOverrides = struct {
+    provider_order: bool = false,
+    provider_strict: bool = false,
+    review_model: bool = false,
+};
+
 /// The `FX_*` overrides the loader applies to merged settings:
 /// `FX_PROVIDER_ORDER`, `FX_PROVIDER_STRICT`, and `FX_REVIEW_MODEL`. They beat
 /// every settings layer, including `fx ask --config`, so
 /// `applySettingOverrides` runs them again after its merge.
-pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !void {
+pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !RefusedEnvOverrides {
+    var refused: RefusedEnvOverrides = .{};
     if (io_mod.getenv("FX_PROVIDER_ORDER")) |order_override| {
         switch (parseProviderOrderList(alloc, order_override)) {
             .ok => |maybe_order| {
@@ -2007,7 +2034,10 @@ pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !void {
                     settings.provider_order = order;
                 }
             },
-            .invalid => debug_trace.logf("config", "ignoring invalid FX_PROVIDER_ORDER value", .{}),
+            .invalid => {
+                debug_trace.logf("config", "refusing invalid FX_PROVIDER_ORDER value", .{});
+                refused.provider_order = true;
+            },
         }
     }
     if (io_mod.getenv("FX_PROVIDER_STRICT")) |strict_override| {
@@ -2015,7 +2045,8 @@ pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !void {
         if (parseEnvBool(trimmed)) |strict| {
             settings.provider_strict = strict;
         } else if (trimmed.len > 0) {
-            debug_trace.logf("config", "ignoring invalid FX_PROVIDER_STRICT value", .{});
+            debug_trace.logf("config", "refusing invalid FX_PROVIDER_STRICT value", .{});
+            refused.provider_strict = true;
         }
     }
     if (io_mod.getenv("FX_REVIEW_MODEL")) |review_override| {
@@ -2025,10 +2056,12 @@ pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !void {
                 if (settings.review_model) |old| alloc.free(old);
                 settings.review_model = try alloc.dupe(u8, trimmed);
             } else |_| {
-                debug_trace.logf("config", "ignoring invalid FX_REVIEW_MODEL value", .{});
+                debug_trace.logf("config", "refusing invalid FX_REVIEW_MODEL value", .{});
+                refused.review_model = true;
             }
         }
     }
+    return refused;
 }
 
 pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: []const SettingOverride) !void {
@@ -2051,8 +2084,9 @@ pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: [
     var incoming = try parseSettingsValueForLayer(alloc, .{ .object = root }, .profile, true);
     defer incoming.deinit(alloc);
     try mergeSettings(settings, &incoming, alloc);
-    // Like git's GIT_* variables over -c, an FX_* override still wins.
-    try applyEnvSettingOverrides(alloc, settings);
+    // Like git's GIT_* variables over -c, an FX_* override still wins. The
+    // loader recorded any value it refused, which never applies.
+    _ = try applyEnvSettingOverrides(alloc, settings);
 }
 
 /// Reads and parses one settings file for inspection, such as `fx doctor`'s
@@ -5916,6 +5950,44 @@ test "FX_ULTRAFAST overrides the profile and diagnoses malformed values" {
         if (diagnostic.cause == .invalid_ultrafast_mode_override) diagnosed = true;
     }
     try std.testing.expect(diagnosed);
+}
+
+test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never applies and is diagnosed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider_order\":[\"azure\"],\"provider_strict\":true,\"review_model\":\"saved/reviewer\"}\n");
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    try home.map.put("FX_PROVIDER_ORDER", "a,b,c,d,e,f,g,h,i");
+    try home.map.put("FX_PROVIDER_STRICT", "maybe");
+    try home.map.put("FX_REVIEW_MODEL", "bad\x07model");
+    var refused = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer refused.deinit(alloc);
+    // The settings file's values stay, and each refused variable is named.
+    try std.testing.expectEqual(@as(usize, 1), refused.settings.provider_order.?.len);
+    try std.testing.expect(refused.settings.provider_strict.?);
+    try std.testing.expectEqualStrings("saved/reviewer", refused.settings.review_model.?);
+    var causes: [3]bool = @splat(false);
+    for (refused.diagnostics) |diagnostic| switch (diagnostic.cause) {
+        .invalid_provider_order_override => causes[0] = true,
+        .invalid_provider_strict_override => causes[1] = true,
+        .invalid_review_model_override => causes[2] = true,
+        else => {},
+    };
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &causes);
+
+    var detail: std.Io.Writer.Allocating = .init(alloc);
+    defer detail.deinit();
+    try writeDiagnosticMetadata(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
+    try std.testing.expectEqualStrings("; " ++ types.provider_order_override_rule, detail.written());
 }
 
 /// Whether `parseSettingsValueForLayer` accepts `json` as a whole file.

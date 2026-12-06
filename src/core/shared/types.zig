@@ -521,6 +521,13 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
+/// What each `FX_*` setting override accepts, which startup refuses when its
+/// value is not one of them (`config_runtime.applyEnvSettingOverrides`). fx
+/// shows it for the startup error and in the configuration diagnostic.
+pub const provider_order_override_rule = "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-')";
+pub const provider_strict_override_rule = "FX_PROVIDER_STRICT accepts 1, true, on, yes, 0, false, off, or no";
+pub const review_model_override_rule = "FX_REVIEW_MODEL must be a model id with no control characters or surrounding spaces";
+
 /// Plain words for an error name fx shows people: the phrase for a name it
 /// knows, else the name split into lowercase words, so `InvalidModelReply`
 /// reads "invalid model reply". Text that is not an error name, such as a
@@ -579,6 +586,10 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "OutputWriteFailed", "couldn't write the output" },
         // A turn that needed a new summary a PreCompact hook stopped, whether it denied or had changed since trust.
         .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
+        // Startup refuses a setting override fx cannot use.
+        .{ "InvalidProviderOrderOverride", provider_order_override_rule },
+        .{ "InvalidProviderStrictOverride", provider_strict_override_rule },
+        .{ "InvalidReviewModelOverride", review_model_override_rule },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];

@@ -180,6 +180,37 @@ for (const strict of [false, true]) {
   }, 60_000);
 }
 
+// A routing value fx cannot use stops the run before any request, as the
+// same value in a settings file or a flag does: under provider_strict a
+// dropped list would send data past the providers the person allowed.
+for (const [name, value, rule] of [
+  ["FX_PROVIDER_ORDER", "a,b,c,d,e,f,g,h,i", "FX_PROVIDER_ORDER accepts comma-separated provider slugs"],
+  ["FX_PROVIDER_STRICT", "maybe", "FX_PROVIDER_STRICT accepts 1, true, on, yes, 0, false, off, or no"],
+  ["FX_REVIEW_MODEL", "bad\x07model", "FX_REVIEW_MODEL must be a model id"],
+] as const) {
+  test(`fx ask refuses a ${name} value it cannot use before any request`, async () => {
+    const root = createFixtureRoot(`refused-${name}`, JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+      models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    try {
+      const result = await runFx(["ask", "write the review marker file"], {
+        cwd: root.workspace,
+        env: { ...baseEnv(root, gateway), [name]: value },
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(rule);
+      expect(result.stdout).not.toContain("MAIN_ANSWER_OK");
+      expect(gateway.requests).toEqual([]);
+      expect(gateway.titleRequests).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
 // AI Gateway refuses a request that none of the listed providers can serve.
 // A review it refuses gives no decision, and fx ask holds the action.
 test("fx ask holds an action whose safety review AI Gateway refuses under provider_strict", async () => {

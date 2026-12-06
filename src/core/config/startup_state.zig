@@ -712,12 +712,15 @@ fn loadStartupStateWithKeychainRead(
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
-    // potentially paid profile preference, regardless of credential mode.
-    for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.cause == .invalid_ultrafast_mode_override) {
-            return error.InvalidUltrafastOverride;
-        }
-    }
+    // potentially paid profile preference, or to sending past the providers
+    // the person allowed, regardless of credential mode.
+    for (detailed.diagnostics) |diagnostic| switch (diagnostic.cause) {
+        .invalid_ultrafast_mode_override => return error.InvalidUltrafastOverride,
+        .invalid_provider_order_override => return error.InvalidProviderOrderOverride,
+        .invalid_provider_strict_override => return error.InvalidProviderStrictOverride,
+        .invalid_review_model_override => return error.InvalidReviewModelOverride,
+        else => {},
+    };
     // A rejected local profile cannot safely identify the destination of model data.
     if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
@@ -1283,6 +1286,41 @@ test "ultrafast startup separates profile preferences from process overrides" {
         error.InvalidUltrafastOverride,
         loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25),
     );
+}
+
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL value fx cannot use" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    const cases = [_]struct { key: []const u8, value: []const u8, err: anyerror }{
+        // One slug more than a settings file or --provider-order takes.
+        .{ .key = "FX_PROVIDER_ORDER", .value = "a,b,c,d,e,f,g,h,i", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_ORDER", .value = "Bad Slug", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_STRICT", .value = "maybe", .err = error.InvalidProviderStrictOverride },
+        .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
+    };
+    for (cases) |case| {
+        try env.map.put(case.key, case.value);
+        try std.testing.expectError(case.err, loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25));
+        _ = env.map.swapRemove(case.key);
+    }
+
+    // The values each accepts still apply.
+    try env.map.put("FX_PROVIDER_ORDER", "azure,anthropic");
+    try env.map.put("FX_PROVIDER_STRICT", "yes");
+    var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), state.provider_order.len);
+    try std.testing.expect(state.provider_strict);
 }
 
 test "host-managed startup skips every local credential source" {
