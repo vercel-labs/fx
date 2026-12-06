@@ -41,6 +41,7 @@ SPAWNERS = {
     "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
     "os": {"system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp"},
     "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+    "asyncio.subprocess": {"create_subprocess_exec", "create_subprocess_shell"},
     "pty": {"fork", "spawn"},
 }
 
@@ -49,21 +50,51 @@ def spawns(module: str, name: str) -> bool:
     return name in SPAWNERS.get(module, ()) or (module == "os" and name.startswith(("exec", "spawn")))
 
 
+def dotted(node: ast.AST) -> str | None:
+    """`a.b.c` for a name or a chain of attributes on one, else None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (base := dotted(node.value)) is not None:
+        return f"{base}.{node.attr}"
+    return None
+
+
+def imported_modules(tree: ast.AST) -> dict[str, str]:
+    """Each name `tree` binds to a module, and that module: `import a.b`
+    binds `a`, `import a.b as c` binds `c` to `a.b`, and `from a import b`
+    binds `b` when `a.b` is a module that starts programs."""
+    modules = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                head = alias.name.split(".")[0]
+                modules[alias.asname or head] = alias.name if alias.asname else head
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if f"{node.module}.{alias.name}" in SPAWNERS:
+                    modules[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return modules
+
+
 def starts(source: bytes, shown: str) -> list[str]:
     """Each place in `source` that names a way to start another program,
-    outside a type annotation, as `shown:line: module.name`."""
+    outside a type annotation, as `shown:line: module.name`. A wildcard
+    import of a module that starts programs counts too."""
     tree = ast.parse(source, filename=shown)
-    modules = {alias.asname or alias.name: alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    modules = imported_modules(tree)
     annotations = [node.annotation for node in ast.walk(tree) if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation]
     annotations += [node.returns for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns]
     typed = {id(part) for annotation in annotations for part in ast.walk(annotation)}
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in SPAWNERS:
-            found += [f"{shown}:{node.lineno}: {node.module}.{alias.name}" for alias in node.names if spawns(node.module, alias.name)]
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and id(node) not in typed:
-            if spawns(modules[node.value.id], node.attr):
-                found.append(f"{shown}:{node.lineno}: {modules[node.value.id]}.{node.attr}")
+            found += [f"{shown}:{node.lineno}: {node.module}.{alias.name}" for alias in node.names if alias.name == "*" or spawns(node.module, alias.name)]
+        elif isinstance(node, ast.Attribute) and id(node) not in typed and (base := dotted(node.value)) is not None:
+            head, _, rest = base.partition(".")
+            if head in modules:
+                module = f"{modules[head]}.{rest}" if rest else modules[head]
+                if spawns(module, node.attr):
+                    found.append(f"{shown}:{node.lineno}: {module}.{node.attr}")
     return found
 
 
@@ -263,32 +294,48 @@ class ChildProcessTests(Scratch):
         self.assertLess(slowest, 1, f"the slowest of 300 children took {slowest:.2f} s")
 
     def test_a_watcher_that_cannot_start_ends_the_child_at_once(self) -> None:
-        start = threading.Thread.start
-        start_child = child_process.Child._start
-        processes: list[subprocess.Popen] = []
+        # In a script of its own, so a block that waits for the child forever
+        # fails at the limit instead of hanging the tests.
+        script = self.script(
+            """
+            import threading
+            from unittest import mock
+            from scripts import child_process
 
-        def refuse_the_watcher(thread: threading.Thread) -> None:
-            if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
-                raise RuntimeError("can't start new thread")
-            start(thread)
+            start = threading.Thread.start
+            start_child = child_process.Child._start
+            processes = []
 
-        def kept(child: child_process.Child, argv, options) -> None:
-            try:
-                start_child(child, argv, options)
-            finally:
-                processes.append(child.process)
+            def refuse_the_watcher(thread):
+                if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
+                    raise RuntimeError("can't start new thread")
+                start(thread)
 
+            def kept(child, argv, options):
+                try:
+                    start_child(child, argv, options)
+                finally:
+                    processes.append(child.process)
+
+            with mock.patch.object(threading.Thread, "start", refuse_the_watcher), mock.patch.object(child_process.Child, "_start", kept):
+                try:
+                    with child_process.started(["sleep", "20"]):
+                        print("the block ran with no watcher")
+                except RuntimeError as error:
+                    print("raised:", error)
+            print("returncode:", processes[0].returncode)
+            """
+        )
         began = time.monotonic()
-        with (
-            mock.patch.object(threading.Thread, "start", refuse_the_watcher),
-            mock.patch.object(child_process.Child, "_start", kept),
-            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
-        ):
-            with child_process.started(["sleep", "20"]):
-                self.fail("the block ran with no watcher")
+        try:
+            output, _ = script.communicate(timeout=child_process.STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the block still waited for the child after {child_process.STOP_GRACE_SECONDS} s")
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
+        lines = output.splitlines()
+        self.assertIn("raised: can't start new thread", lines)
         # Stopped and reaped: SIGTERM, then SIGKILL at once.
-        self.assertIn(processes[0].returncode, (-signal.SIGTERM, -signal.SIGKILL))
+        self.assertTrue({f"returncode: {-signal.SIGTERM}", f"returncode: {-signal.SIGKILL}"} & set(lines), output)
 
     def test_the_group_is_never_signalled_once_the_child_is_reaped(self) -> None:
         # A reaped child's group id can name another group, so a signal to it
@@ -551,6 +598,26 @@ class OneWayTests(unittest.TestCase):
         ).encode()
         self.assertEqual(
             ["x.py:5: subprocess.check_output", "x.py:8: subprocess.run", "x.py:9: os.posix_spawn"],
+            sorted(starts(source, "x.py"), key=lambda line: int(line.split(":")[1])),
+        )
+
+    def test_the_check_finds_a_wildcard_import_and_a_submodule(self) -> None:
+        # The deep review of #4410: a wildcard import of subprocess and the
+        # asyncio.subprocess module were not found.
+        source = textwrap.dedent(
+            """
+            from subprocess import *
+            import asyncio.subprocess as asp
+            import asyncio.subprocess
+            from asyncio import subprocess as sub
+            asp.create_subprocess_exec("true")
+            asyncio.subprocess.create_subprocess_shell("true")
+            sub.create_subprocess_exec("true")
+            asyncio.subprocess.PIPE
+            """
+        ).encode()
+        self.assertEqual(
+            ["x.py:2: subprocess.*", "x.py:6: asyncio.subprocess.create_subprocess_exec", "x.py:7: asyncio.subprocess.create_subprocess_shell", "x.py:8: asyncio.subprocess.create_subprocess_exec"],
             sorted(starts(source, "x.py"), key=lambda line: int(line.split(":")[1])),
         )
 
