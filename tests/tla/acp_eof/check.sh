@@ -61,4 +61,5 @@ CatalogUpdate catalog-update-mutant-adopt-during-prompt CatalogStillDuringPrompt
 CatalogUpdate catalog-update-mutant-cancel-ignored temporal
 CatalogUpdate catalog-update-mutant-no-wake-after-turn temporal
 CatalogUpdate catalog-update-mutant-turn-after-wait-ended NoTurnAfterWaitEnded
+CatalogUpdate catalog-update-mutant-cancel-after-load-missed NoTurnAfterWaitEnded
 EOF

@@ -118,12 +118,13 @@ pub fn takeLanded(state: *server.ServerState) void {
 /// the server's catalog, so the reader takes the load first, with the wait
 /// and the EOF and cancel watch `refreshModelCatalogForOptions` has, and
 /// sends the update before the turn's first line. EOF or a cancel of the
-/// prompt during the wait returns `error.Cancelled`: the turn must not start,
-/// and the follow-up waits on.
+/// prompt during the wait returns `error.Cancelled`: the turn must not start.
+/// The follow-up then waits on for a load that still runs, and a load that
+/// ended just after the cancel was taken already, so its update goes out now.
 pub fn beforePrompt(state: *server.ServerState, alloc: Allocator) model_capabilities.ResolveError!void {
     if (state.catalog_follow_up == null) return;
+    defer sendLanded(state, alloc);
     try server.refreshModelCatalog(state);
-    sendLanded(state, alloc);
 }
 
 /// After a setup reply that listed `sent` as the session's `configOptions`.

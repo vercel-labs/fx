@@ -3110,6 +3110,8 @@ fn startPromptWithInputId(
         error.Cancelled => {
             debug_trace.logf("acp", "event=prompt_cancelled_before_turn reason=catalog_wait_ended", .{});
             withdrawUnstartedInput(state, unused_v2_input_id);
+            // A failed write below must not withdraw it a second time.
+            unused_v2_input_id = null;
             var response: std.Io.Writer.Allocating = .init(alloc);
             defer response.deinit();
             try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
@@ -5308,6 +5310,16 @@ pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!
             return error.Cancelled;
         },
     };
+    // The load can end just after the watch saw EOF or a cancel of the
+    // request, and then the wait ends as if the load ended first. The catalog
+    // is kept, but the request is still cancelled. The watch stops before the
+    // check, so a cancel it reads up to then is not missed
+    // (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
+    watch.stop();
+    if (watch.cancelled.load(.seq_cst)) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s} after=load_ended", .{request.session_id});
+        return error.Cancelled;
+    }
 }
 
 /// The active session's catalog request: its provider's catalog and its
