@@ -42,6 +42,8 @@ const session_join = @import("../../acp/session_join.zig");
 const connection = @import("../../protocol/libfx/connection.zig");
 const frame_writer = @import("../../protocol/libfx/writer.zig");
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+const acp_types = @import("../../protocol/acp/types.zig");
+const image_attachments = @import("../images/image_attachments.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -230,9 +232,12 @@ fn deliverToShadow(self: *State, alloc: Allocator, method: []const u8, need: tur
     try file.writeStreamingAll(io_mod.getIo(), line);
 }
 
-/// The TUI's own prompts and steers are its own: no other client gets them from it here.
-fn sinkDeliverUserChunk(_: *anyopaque, _: Allocator, _: []const u8, _: turn_sink.UserChunk) anyerror!usize {
-    return 0;
+/// A user chunk of the TUI's turn goes to the served session's joiners and its running copy. The
+/// shadow does not take it: the TUI shows its own prompt itself. Returns how many versions it built.
+fn sinkDeliverUserChunk(context: *anyopaque, alloc: Allocator, _: []const u8, chunk: turn_sink.UserChunk) anyerror!usize {
+    const self = stateOf(context);
+    const entry = self.held orelse return 0;
+    return self.served.?.deliverUserChunkLocked(entry, alloc, chunk);
 }
 
 fn sinkKeepProgress(context: *anyopaque, params: []const u8) void {
@@ -385,6 +390,44 @@ fn nextCompactionNumber(context: *anyopaque) usize {
 
 fn traced(what: []const u8, err: anyerror) void {
     debug_trace.logf("tui_messages", "event=message_dropped hook={s} err={s}", .{ what, @errorName(err) });
+}
+
+/// The person's prompt that starts the turn, for the served session's joiners: its text, then each
+/// image, under one message id, as fx acp's `announcePromptTurn` sends a prompt to its other clients
+/// and keeps it in the running copy. It comes before the turn's first update.
+pub fn announcePrompt(reads: Reads, text: []const u8, images: []const types.ImageAttachment) void {
+    const self = active() orelse return;
+    const updates = turnOf(self, reads) orelse return;
+    _ = announcePromptTo(updates, text, images) catch |err| traced("prompt", err);
+}
+
+/// `announcePrompt` for `updates`. Returns how many versions of its chunks it built. An image whose
+/// file cannot be read is announced as a notice in its place, as fx acp does.
+fn announcePromptTo(updates: *turn_updates.TurnUpdates, text: []const u8, images: []const types.ImageAttachment) !usize {
+    if (text.len == 0 and images.len == 0) return 0;
+    var message_id_storage: acp_types.MessageIdBuffer = undefined;
+    const message_id = fx_messages.generateMessageId(&message_id_storage);
+    const alloc = updates.alloc;
+    const audience = updates.sink.hold();
+    defer audience.release();
+    var built: usize = 0;
+    if (text.len > 0) built += try audience.deliverUserChunk(alloc, updates.session_id, .{ .sender = null, .message_id = message_id, .content = .{ .text = text } });
+    for (images) |attachment| {
+        var snapshot = image_attachments.loadVerifiedSnapshot(alloc, attachment, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            debug_trace.logf("tui_messages", "prompt image unavailable id={d} err={s}", .{ attachment.id, @errorName(err) });
+            var unavailable: [96]u8 = undefined;
+            const notice = try std.mem.print(&unavailable, "Image #{d} unavailable", .{attachment.id});
+            built += try audience.deliverUserChunk(alloc, updates.session_id, .{ .sender = null, .message_id = message_id, .content = .{ .text = notice } });
+            continue;
+        };
+        defer snapshot.deinit(alloc);
+        built += try audience.deliverUserChunk(alloc, updates.session_id, .{ .sender = null, .message_id = message_id, .content = .{ .image = .{
+            .media_type = snapshot.media_type,
+            .bytes = snapshot.bytes,
+        } } });
+    }
+    return built;
 }
 
 /// The loop's event (`turn_messages.emit`).
@@ -639,4 +682,19 @@ test "a turn with a tool call stores both versions of its card in the served cop
     try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "sh.fx/toolCall") == null);
     try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"s-test\"") != null);
     try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"tui\"") == null);
+}
+
+test "the TUI's prompt reaches a listed joiner once and stays first in the served copy, and the joiner is counted" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    const built = try announcePromptTo(&turn.updates, "Find the bug.", &.{});
+    if (!connection.follow_supported) return;
+    try std.testing.expectEqual(@as(usize, 1), built);
+    const entries = turn.copyEntries();
+    try std.testing.expect(entries.len == 1);
+    try std.testing.expectEqualStrings("Find the bug.", entries[0].chunk.?.content.text);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"user_message_chunk\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "Find the bug.") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"s-test\"") != null);
 }

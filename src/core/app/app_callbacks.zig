@@ -1567,6 +1567,15 @@ pub fn Bindings(comptime App: type) type {
             return v2.id();
         }
 
+        /// The main agent's prompt from the person, which starts its turn, for the joiners of its
+        /// served session (`tui_messages.announcePrompt`). Another agent's mail is not announced,
+        /// as fx acp announces only a client's prompt.
+        pub fn announcePrompt(agent: *AppAgent, author: types.MessageAuthor, text: []const u8, images: []const types.ImageAttachment) void {
+            if (author != .user) return;
+            const reads = messageReads(agent) orelse return;
+            tui_messages.announcePrompt(reads, text, images);
+        }
+
         /// Whether `agent`'s reply is drawn from its turn's messages, not by
         /// its engine's render path: the main agent's is. A subagent's reply
         /// stays on its own worker path.

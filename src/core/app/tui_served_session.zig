@@ -168,6 +168,19 @@ pub const Audience = struct {
         return false;
     }
 
+    /// Whether some member takes `chunk` in the version for its listing of `sh.fx/sessionClients`
+    /// (`listed`) and, for a steer, its `sh.fx/steerInput` (`steer_input`), as fx acp's
+    /// `hasUserChunkReceiver` asks.
+    fn hasUserChunkReceiverLocked(self: *const Audience, chunk: turn_sink.UserChunk, listed: bool, steer_input: bool) bool {
+        for (self.members.items) |member| {
+            const joiner = member.joiner();
+            if (joiner.extensions.contains(.session_clients) != listed) continue;
+            if (std.meta.activeTag(chunk.content) == .steer and joiner.sendsSteerInput() != steer_input) continue;
+            if (session_join.takesUserChunk(joiner, chunk)) return true;
+        }
+        return false;
+    }
+
     /// Drops every member before the session's memory goes, as fx acp's `closeMembers` does.
     pub fn closeLocked(self: *Audience, alloc: Allocator, session_id: []const u8) void {
         for (self.members.items) |member| {
@@ -435,6 +448,32 @@ pub fn ServedSessionOf(comptime Handle: type) type {
         pub fn deliverLocked(self: *Self, entry: *Entry, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) void {
             entry.joiners.writeEachLocked(alloc, entry.id, method, need, with, without);
             entry.running_copy.add(self.alloc, method, need, with, without);
+        }
+
+        /// Sends one user chunk of the TUI's turn, its prompt's text or image, to the joiners that
+        /// take it, each in its version, and keeps its inputs in the running copy, so a later joiner's
+        /// replay builds its own version (fx acp's `deliverUserChunk`; `tests/tla/acp/AcpTuiLeader.tla`
+        /// LoadSeesAll, the planted `prompt-not-in-copy`). A version is built only for each kind of
+        /// joiner that is listed. Returns how many versions it built. The caller holds `entry`'s
+        /// audience lock.
+        pub fn deliverUserChunkLocked(self: *Self, entry: *Entry, alloc: Allocator, chunk: turn_sink.UserChunk) !usize {
+            var built: usize = 0;
+            for ([_]bool{ true, false }) |listed| {
+                for ([_]bool{ true, false }) |steer_input| {
+                    if (std.meta.activeTag(chunk.content) != .steer and steer_input) continue;
+                    if (!entry.joiners.hasUserChunkReceiverLocked(chunk, listed, steer_input)) continue;
+                    const params = try session_join.userChunkParams(alloc, entry.id, chunk, listed, steer_input);
+                    defer alloc.free(params);
+                    const need: turn_sink.Need = if (std.meta.activeTag(chunk.content) == .steer)
+                        .{ .steer_chunk = .{ .listed = listed, .steer_input = steer_input } }
+                    else
+                        .{ .prompt_chunk = .{ .listed = listed, .sender = chunk.sender } };
+                    entry.joiners.writeEachLocked(alloc, entry.id, "session/update", need, params, null);
+                    built += 1;
+                }
+            }
+            entry.running_copy.addChunk(self.alloc, chunk);
+            return built;
         }
 
         /// Keeps the turn's latest progress for a later joiner. The caller holds `entry`'s audience lock.

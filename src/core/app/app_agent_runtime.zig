@@ -1469,6 +1469,7 @@ pub fn Runtime(comptime App: type) type {
                 // admitted with `vision` is not offered it.
                 if (!admittedTool(run, "vision")) config.provider_capabilities.vision_fallback = false;
             }
+            app_callbacks.Bindings(App).announcePrompt(agent, job.author, job.prompt, job.images);
             const process_result = agent_runtime.processAgentPrompt(&agent.session.agent, &deps, semantic_presentation, lifecycleContext(app, agent), config, job);
             try process_result;
         }
