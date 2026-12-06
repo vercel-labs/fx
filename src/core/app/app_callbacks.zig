@@ -1,5 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const session_sink = @import("../session/session_sink.zig");
+const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
@@ -314,6 +316,20 @@ test "full diff formatter renders unchanged review elisions" {
 pub fn Bindings(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        /// The callbacks that save the turn's facts to the agent's session
+        /// log as the runtime reaches them, as on every host.
+        pub const SessionCallbacks = session_callbacks.SessionCallbacks(AppAgent, struct {
+            pub fn writeMutex(agent: *AppAgent) ?*std.Io.Mutex {
+                return if (comptime agents.hasAgentField(App, "session_persistence")) &agent.session_persistence.write_mutex else null;
+            }
+
+            pub fn sink(agent: *AppAgent) session_sink.SessionSink {
+                if (comptime !agents.hasAgentField(App, "session_persistence")) return .none;
+                return if (agent.session_persistence.v2) |log| .{ .v2 = log } else .none;
+            }
+        });
+
         fn appOf(agent: *AppAgent) *App {
             return app_agents_runtime.appOf(App, agent);
         }
@@ -388,7 +404,7 @@ pub fn Bindings(comptime App: type) type {
                 } else null,
                 .append_turn_piece = if (comptime agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null)
-                        agentAppendTurnPiece
+                        SessionCallbacks.turnProgress
                     else if (comptime runtime_profile.allows(App, .js_host_sessions))
                         agentSaveJsHostTurnPiece
                     else
@@ -396,11 +412,11 @@ pub fn Bindings(comptime App: type) type {
                 else
                     null,
                 .record_usage = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentRecordUsage else null
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.replyUsage else null
                 else
                     null,
                 .save_prompt_images = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentSavePromptImages else null
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.promptImages else null
                 else
                     null,
                 .start_workspace_capture = if (comptime agents.hasAgentField(App, "session_persistence") and turn_capture.supported)
@@ -412,7 +428,7 @@ pub fn Bindings(comptime App: type) type {
                 else
                     null,
                 .save_recovery_record = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentSaveRecoveryRecord else null
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.requestRecord else null
                 else
                     null,
                 .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -439,7 +455,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
                 .push_route_recovery_status = agentPushRouteRecoveryStatus,
-                .save_route_recovery_status = agentSaveRouteRecoveryStatus,
+                .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
                 .restore_failed_prompt = agentRestoreFailedPrompt,
                 .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentWithdrawAcceptedInput else null
@@ -1298,19 +1314,9 @@ pub fn Bindings(comptime App: type) type {
             );
         }
 
-        fn agentAppendTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).appendTurnPiece(agent, progress);
-        }
-
         fn agentSaveJsHostTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             app_session_runtime.Runtime(App).saveJsHostTurnPiece(appOf(agent), agent, progress);
-        }
-
-        fn agentSaveRecoveryRecord(ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            return app_session_runtime.Runtime(App).saveRecoveryRecord(agent, record);
         }
 
         fn agentMarkTurnYielded(ctx: *anyopaque) anyerror!void {
@@ -1321,16 +1327,6 @@ pub fn Bindings(comptime App: type) type {
         fn agentHoldForRestart(ctx: *anyopaque) agent_runtime.AgentRuntimeDeps.RestartHoldEnd {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.holdForRestart();
-        }
-
-        fn agentRecordUsage(ctx: *anyopaque, usage: types.Usage) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).recordUsage(agent, usage);
-        }
-
-        fn agentSavePromptImages(ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).savePromptImages(agent, alloc, images);
         }
 
         fn agentStartWorkspaceCapture(ctx: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -1504,12 +1500,6 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = status });
-        }
-
-        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).saveModelRecovery(agent, status);
         }
 
         fn agentRestoreFailedPrompt(ctx: *anyopaque, prompt: []const u8) !void {

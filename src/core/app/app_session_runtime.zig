@@ -2680,14 +2680,6 @@ pub fn Runtime(comptime App: type) type {
             types.freeHistoryTurn(app.alloc, taken.turn);
         }
 
-        /// `AgentRuntimeDeps.save_recovery_record` on v2.
-        pub fn saveRecoveryRecord(agent: *AppAgent, record: types.RecoveryRecordWrite) !bool {
-            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
-            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return false;
-            return v2.saveRecovery(record);
-        }
-
         /// Saves the row of a call a command made through `fx mcp call` in
         /// the open turn, so a resume shows it in its shell call's group
         /// (D99). A session that is not saved keeps nothing.
@@ -2706,15 +2698,6 @@ pub fn Runtime(comptime App: type) type {
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return error.NoSession;
             if (!try v2.markYielded()) return error.NoOpenTurn;
-        }
-
-        /// Saves a model request's recovery status in the open turn as a
-        /// `model_recovery` item. A session that is not saved keeps nothing.
-        pub fn saveModelRecovery(agent: *AppAgent, status: types.RouteRecoveryStatus) !void {
-            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
-            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return;
-            try v2.saveModelRecovery(status);
         }
 
         /// Record whether restored history references shell execution handles
@@ -3705,24 +3688,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// `AgentRuntimeDeps.append_turn_piece` on v2: the pieces finished so
-        /// far reach the log before the next request (D12).
-        pub fn appendTurnPiece(agent: *AppAgent, progress: agent_runtime.TurnProgress) !void {
-            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
-            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return;
-            try v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record);
-        }
-
-        /// `AgentRuntimeDeps.record_usage` on v2: each reply's usage
-        /// reaches the log as it arrives (D92).
-        pub fn recordUsage(agent: *AppAgent, usage: types.Usage) !void {
-            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
-            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return;
-            try v2.recordUsage(usage);
-        }
-
         /// What a workspace capture of `agent`'s session needs, or null when
         /// captures are off or the session is not saved.
         fn workspaceCaptureContext(app: *App, agent: *AppAgent) ?turn_capture.Context {
@@ -3770,20 +3735,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !turn_capture.supported) return null;
             const context = workspaceCaptureContext(app, agent) orelse return null;
             return agent.session_persistence.turn_capture.end(context, &agent.session_persistence.write_mutex);
-        }
-
-        /// The prompt's images become the session's blobs before its first
-        /// request (D89). A failed save is traced and keeps the rest inline,
-        /// with no path, as D89 keeps an image the store does not save and
-        /// as `fx ask` and ACP do, so the turn goes on in the turn the save
-        /// opened.
-        pub fn savePromptImages(agent: *AppAgent, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
-            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
-            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return;
-            v2.savePromptImages(alloc, images) catch |err| {
-                debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ v2.id(), @errorName(err) });
-            };
         }
 
         /// Writes `patch` to `agent`'s own session, and for main to the
@@ -17001,7 +16952,8 @@ test "a TUI prompt image whose save fails stays inline, and the turn goes on" {
     // The save runs out of memory once the blob is on disk, where it copies
     // the blob's path.
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try Runtime(SwitchSaveNoticeApp).savePromptImages(app.agent(), failing.allocator(), &images);
+    const Callbacks = @import("app_callbacks.zig").Bindings(SwitchSaveNoticeApp).SessionCallbacks;
+    try Callbacks.promptImages(@ptrCast(app.agent()), failing.allocator(), &images);
     try std.testing.expect(images[0].inline_data != null);
     try std.testing.expectEqual(@as(?[]u8, null), images[0].blob_path);
 }
