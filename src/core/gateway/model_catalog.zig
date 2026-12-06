@@ -385,6 +385,10 @@ pub const ModelCatalogEntry = struct {
     has_tool_use: bool = false,
     has_reasoning: bool = false,
     reasoning_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
+    /// The level the model runs at when the request names none, for a model
+    /// whose own settings set one (`configured_provider.ModelMetadata.reasoning_effort`).
+    /// Null when nothing sets one, so the provider uses its own default.
+    default_effort: ?types.ReasoningEffort = null,
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
     has_vision: bool = false,
@@ -465,6 +469,7 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
         .has_tool_use = entry.has_tool_use,
         .has_reasoning = entry.has_reasoning,
         .reasoning_efforts = reasoning_efforts,
+        .default_effort = entry.default_effort,
         .supports_fast_mode = entry.supports_fast_mode,
         .supports_ultrafast_mode = entry.supports_ultrafast_mode,
         .has_vision = entry.has_vision,

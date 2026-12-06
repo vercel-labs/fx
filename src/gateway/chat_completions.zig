@@ -91,7 +91,10 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
     }
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
-    const level = effort_fields(metadata, request.provider_options.reasoning);
+    // A model whose settings set its own level runs at it on every call, which
+    // is how one model overrides the server's own default: the level's fields
+    // are the model's own, so nothing else about the request changes.
+    const level = effort_fields(metadata, request.provider_options.reasoning orelse defaultEffort(metadata));
     return switch (definition.protocol) {
         .@"openai-chat-completions" => codec.build_request(alloc, request, .{
             .tool_choice_mode = definition.tool_choice_mode,
@@ -142,12 +145,37 @@ fn declares_efforts(metadata: ?definitions.ModelMetadata) bool {
     return levels.len != 0;
 }
 
+/// The level the model's settings pin it to, null when they name none or name
+/// one the model declares no fields for. A model that inherits a level from
+/// `model_defaults` while declaring levels of its own falls in the second
+/// case: nothing can carry it, so the model keeps the provider's own default.
+fn defaultEffort(metadata: ?definitions.ModelMetadata) ?types.ReasoningEffort {
+    const known = metadata orelse return null;
+    const name = known.reasoning_effort orelse return null;
+    const chosen = types.ReasoningEffort.parse(name) orelse return null;
+    return if (known.effort(chosen.label()) == null) null else chosen;
+}
+
 /// The request fields of the level `effort` names, when the model declares it.
 fn effort_fields(metadata: ?definitions.ModelMetadata, effort: ?types.ReasoningEffort) ?request_fragment.Fragment {
     const known = metadata orelse return null;
     const chosen = effort orelse return null;
     const level = known.effort(chosen.label()) orelse return null;
     return level.fields;
+}
+
+/// The level a review of `model` runs at, from the connection's
+/// `reviewer_effort`, and null when it sets none or names one this model
+/// declares no fields for. A review asks for a verdict as a tool call rather
+/// than an answer, so a reviewer that thinks first is paying for a trace it
+/// never shows: the setting takes that cost off the review alone and leaves the
+/// session's own model at the level the person chose. Null keeps a review at
+/// the model's own level, which is what it did before the setting existed.
+fn reviewerEffort(definition: *const definitions.Definition, model: []const u8) ?types.ReasoningEffort {
+    const name = definition.reviewer_effort orelse return null;
+    const chosen = types.ReasoningEffort.parse(name) orelse return null;
+    const metadata = definition.metadata_for(model) orelse return null;
+    return if (metadata.effort(chosen.label()) == null) null else chosen;
 }
 
 pub fn project_replay(alloc: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
@@ -228,6 +256,7 @@ fn metadata_entry(metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry
         .id = @constCast(metadata.id),
         .model_type = @constCast("language"),
         .has_reasoning = if (metadata.reasoning_efforts) |levels| levels.len > 0 else false,
+        .default_effort = defaultEffort(metadata),
         .has_tool_use = metadata.supports_tool_use orelse false,
         // Chat completions sends images as inline base64 content parts, so
         // vision support implies file input through the same path.
@@ -421,7 +450,10 @@ fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const
     const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
     debug_trace.logf("permission", "event=auto_review_pending_call_omitted reason=chat_completions_text_only target_call_id={s}", .{target_id});
     const output_limit = if (state.definition.metadata_for(model)) |metadata| @min(metadata.max_output_tokens orelse 2048, 2048) else 2048;
-    return build(@ptrCast(@constCast(state.definition)), alloc, .{ .model = model, .instructions = instructions, .messages = context, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = .{}, .max_output_tokens = output_limit });
+    // A review carries no wish, so it would otherwise run at the model's own
+    // pinned level; `reviewer_effort` names one for reviews alone.
+    const options = model_capabilities.ResolvedProviderOptions{ .reasoning = reviewerEffort(state.definition, model) };
+    return build(@ptrCast(@constCast(state.definition)), alloc, .{ .model = model, .instructions = instructions, .messages = context, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = options, .max_output_tokens = output_limit });
 }
 
 test "chat completions review request sends only the instruction and the user context" {
@@ -453,6 +485,42 @@ test "chat completions review request sends only the instruction and the user co
     try std.testing.expect(std.mem.find(u8, body, "\"tool_call_id\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "rm victim.txt") == null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "call_ds_1"));
+}
+
+test "chat completions review runs at the connection's reviewer effort alone" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},
+        \\"reviewer_model":"cheap","reviewer_effort":"none",
+        \\"model_metadata":{"cheap":{"reasoning_efforts":{"none":{"reasoning_effort":"none"},"high":{"reasoning_effort":"high"}}},
+        \\"session":{"reasoning_efforts":{"none":{"reasoning_effort":"none"},"high":{"reasoning_effort":"high"}},"reasoning_effort":"high"}}}}
+    );
+    defer registry.deinit(alloc);
+    var state = Review{ .definition = registry.get("local").?, .input = .{} };
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action.\ntarget_tool_call_id: \"call_1\"" }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_1", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"printf review-effort.txt\"}}" }} },
+    };
+
+    // The review carries the connection's level, not the model's own pin.
+    const review_body = try build_review(&state, alloc, "cheap", "", &instructions, &messages, &.{}, "call_1", deadline, &cancel);
+    defer alloc.free(review_body);
+    try std.testing.expect(std.mem.find(u8, review_body, "\"reasoning_effort\":\"none\"") != null);
+    try std.testing.expect(std.mem.find(u8, review_body, "\"reasoning_effort\":\"high\"") == null);
+
+    // The same model with no level of its own asks for nothing, so a connection
+    // that names no `reviewer_effort` sends exactly what it sent before.
+    var plain_registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer plain_registry.deinit(alloc);
+    var plain = Review{ .definition = plain_registry.get("local").?, .input = .{} };
+    const plain_body = try build_review(&plain, alloc, "model", "", &instructions, &messages, &.{}, "call_1", deadline, &cancel);
+    defer alloc.free(plain_body);
+    try std.testing.expect(std.mem.find(u8, plain_body, "reasoning_effort") == null);
 }
 
 fn ignore_event(_: *anyopaque, _: streams.Event) void {}

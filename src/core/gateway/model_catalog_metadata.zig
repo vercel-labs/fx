@@ -11,6 +11,7 @@ pub fn fromCatalogEntry(entry: model_catalog.ModelCatalogEntry) model_capabiliti
     return .{
         .supports_reasoning = entry.has_reasoning,
         .reasoning_efforts = .fromSlice(entry.reasoning_efforts.items),
+        .default_effort = entry.default_effort,
         .supports_fast_mode = entry.supports_fast_mode,
         .supports_ultrafast_mode = entry.supports_ultrafast_mode,
         .supports_tool_use = entry.has_tool_use,

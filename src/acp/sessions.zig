@@ -2339,7 +2339,7 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
     try writeModeConfigOption(w, state.cfg.mode_registry, choice.mode);
     if (effortConfigState(state)) |config| {
         try w.writeAll(",");
-        try writeEffortConfigOption(w, config.efforts, config.current);
+        try writeEffortConfigOption(w, config.efforts, config.current, config.default_effort);
     }
     if (fastConfigState(state)) |current| {
         try w.writeAll(",");
@@ -2455,6 +2455,9 @@ fn writeModesArray(w: *std.Io.Writer, registry: mode_registry.Registry) !void {
 pub const EffortConfigState = struct {
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
+    /// The level the active model's settings set for it, which the select shows
+    /// while the session's own effort is `default`.
+    default_effort: ?types.ReasoningEffort = null,
 };
 
 /// Reasoning-effort selector state for the active session, or null when the
@@ -2468,7 +2471,7 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
         bundle.fallbackModelCapabilities(active.model),
     );
     if (capabilities.reasoning_efforts.len == 0) return null;
-    return .{ .efforts = capabilities.reasoning_efforts, .current = active.effort };
+    return .{ .efforts = capabilities.reasoning_efforts, .current = active.effort, .default_effort = capabilities.default_effort };
 }
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
@@ -2537,11 +2540,13 @@ pub fn writeEffortConfigOption(
     w: *std.Io.Writer,
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
+    default_effort: ?types.ReasoningEffort,
 ) !void {
     // The select shows the level the model runs at: a saved effort the model
-    // does not list shows the level it fits to, so the value is always one of
-    // the model's own options (`model_capabilities.effectiveEffortIn`).
-    const runs_at = model_capabilities.effectiveEffortIn(efforts.slice(), current);
+    // does not list shows the level it fits to, and one it leaves at `default`
+    // shows the level its settings set, so the value is always one of the
+    // model's own options (`model_capabilities.effectiveEffortWithDefault`).
+    const runs_at = model_capabilities.effectiveEffortWithDefault(efforts.slice(), default_effort, current);
     try w.writeAll("{\"id\":\"effort\",\"name\":\"Reasoning Effort\",\"description\":\"Controls how much the model thinks before responding\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(runs_at.label(), w);
     try w.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"default\"}");
@@ -2563,7 +2568,7 @@ test "writeEffortConfigOption produces thought_level select with auto first" {
         types.ReasoningEffort.literal("low"),
         types.ReasoningEffort.literal("high"),
     });
-    try writeEffortConfigOption(&out.writer, efforts, .literal("high"));
+    try writeEffortConfigOption(&out.writer, efforts, .literal("high"), null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"id\":\"effort\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "\"category\":\"thought_level\"") != null);
@@ -2594,13 +2599,28 @@ test "writeEffortConfigOption shows the level an unadvertised current effort fit
         types.ReasoningEffort.literal("low"),
         types.ReasoningEffort.literal("xhigh"),
     });
-    try writeEffortConfigOption(&out.writer, efforts, .literal("max"));
+    try writeEffortConfigOption(&out.writer, efforts, .literal("max"), null);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("currentValue").?.string);
     const options = parsed.value.object.get("options").?.array;
     try std.testing.expectEqual(@as(usize, 3), options.items.len);
     for (options.items) |option| try std.testing.expect(!std.mem.eql(u8, "max", option.object.get("value").?.string));
+}
+
+test "writeEffortConfigOption shows a model's own default effort while the session stays on default" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
+        types.ReasoningEffort.literal("none"),
+        types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("high"),
+    });
+    try writeEffortConfigOption(&out.writer, efforts, .auto, types.ReasoningEffort.literal("none"));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("none", parsed.value.object.get("currentValue").?.string);
 }
 
 test "formatIso8601 produces valid format" {

@@ -145,6 +145,9 @@ pub const ImageInputSupport = image_route.Support;
 pub const GatewayMetadata = struct {
     supports_reasoning: bool = false,
     reasoning_efforts: ReasoningEffortOptions = .{},
+    /// The level the model runs at when the request names none, for a model
+    /// whose settings set one. Null lets the provider use its own default.
+    default_effort: ?types.ReasoningEffort = null,
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
     supports_tool_use: bool = false,
@@ -160,6 +163,10 @@ pub const GatewayMetadata = struct {
 pub const Capabilities = struct {
     supports_reasoning: bool = false,
     reasoning_efforts: ReasoningEffortOptions = .{},
+    /// The level the model runs at when the person leaves the session's effort
+    /// at `default`. Only a custom connection's model settings can set one; a
+    /// Gateway catalog never does, so the provider keeps its own default.
+    default_effort: ?types.ReasoningEffort = null,
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
     /// True when a model catalog entry supplied these capabilities. It comes from the same read as the
@@ -214,6 +221,7 @@ pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?Ga
         capabilities.catalog_listed = true;
         capabilities.supports_reasoning = metadata.supports_reasoning or metadata.reasoning_efforts.len > 0;
         capabilities.reasoning_efforts = metadata.reasoning_efforts;
+        capabilities.default_effort = metadata.default_effort;
         capabilities.supports_fast_mode = metadata.supports_fast_mode;
         capabilities.supports_ultrafast_mode = metadata.supports_ultrafast_mode;
         capabilities.supports_tool_use = metadata.supports_tool_use;
@@ -521,7 +529,16 @@ pub fn unlistedEffortNotice(alloc: std.mem.Allocator, reason: []const u8, used: 
 }
 
 pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) types.ReasoningEffort {
-    return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
+    return effectiveEffortWithDefault(capabilities.reasoning_efforts.slice(), capabilities.default_effort, wish);
+}
+
+/// The effort a model that lists `listed` runs at for `wish`, where `pinned`
+/// is the level its settings set for it: a request that names no level runs at
+/// the pinned one, so a model can differ from the server's own default without
+/// the person changing anything.
+pub fn effectiveEffortWithDefault(listed: []const types.ReasoningEffort, pinned: ?types.ReasoningEffort, wish: types.ReasoningEffort) types.ReasoningEffort {
+    if (wish.isDefault()) return pinned orelse .auto;
+    return effectiveEffortIn(listed, wish);
 }
 
 /// The name of the effort the model runs at for `wish`, as `effectiveEffort`
