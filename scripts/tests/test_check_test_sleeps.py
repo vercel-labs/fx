@@ -142,8 +142,8 @@ class TreeTests(unittest.TestCase):
 
     def test_a_baseline_that_is_not_counts_is_refused(self) -> None:
         self.write("src/a.zig", COUNTED)
-        for text in ("{not json", "[4]", '{"src/a.zig": "4"}', '{"src/a.zig": -1}', '{"src/a.zig": true}', '{"src/a.zig": 1' + "0" * 5000 + "}"):
-            with self.subTest(text=text):
+        for text in ("{not json", "[4]", '{"src/a.zig": "4"}', '{"src/a.zig": -1}', '{"src/a.zig": true}', '{"src/a.zig": 1' + "0" * 5000 + "}", "[" * 10**6 + "]" * 10**6):
+            with self.subTest(text=text[:24]):
                 self.write(str(sleeps.BASELINE), text)
                 with self.assertRaises(sleeps.BaselineError):
                     sleeps.check(self.root)

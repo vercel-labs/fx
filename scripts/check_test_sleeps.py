@@ -111,8 +111,9 @@ def read_baseline(root: pathlib.Path) -> dict[str, int] | None:
     try:
         counts = json.loads(path.read_text(encoding="utf-8"))
     # ValueError covers JSONDecodeError and a count with more digits than
-    # Python turns into an int.
-    except (OSError, ValueError) as error:
+    # Python turns into an int; RecursionError, nesting deeper than the
+    # parser goes.
+    except (OSError, ValueError, RecursionError) as error:
         raise BaselineError(f"cannot read {BASELINE}: {error}") from None
     if not isinstance(counts, dict) or not all(isinstance(count, int) and not isinstance(count, bool) and count >= 0 for count in counts.values()):
         raise BaselineError(f"{BASELINE} must hold an object with a count of 0 or more for each file")
