@@ -2713,12 +2713,28 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
     return buf[0 .. digit_end + 1];
 }
 
+/// The tags block (U+E0000 to U+E007F) and the supplementary variation
+/// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
+/// them, such as in an approval's command; they show as escapes too.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
     return (codepoint >= 0x80 and codepoint <= 0x9f) or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
         (codepoint >= 0x2028 and codepoint <= 0x202e) or
         (codepoint >= 0x2060 and codepoint <= 0x206f) or
-        codepoint == 0xfeff;
+        codepoint == 0xfeff or
+        (codepoint >= 0xe0000 and codepoint <= 0xe007f) or
+        (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
+}
+
+test "terminal-safe text shows tag characters and supplementary variation selectors as escapes" {
+    const alloc = std.testing.allocator;
+    var encoded = try encodeTerminalSafeInline(alloc, "a\u{e0001}b\u{e0020}\u{e007f}c\u{e0100}\u{e01ef}d", std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expectEqualStrings("a\\u{e0001}b\\u{e0020}\\u{e007f}c\\u{e0100}\\u{e01ef}d", encoded.bytes);
+    // The marks and selectors that shape visible text stay as they are.
+    var kept = try encodeTerminalSafeInline(alloc, "e\u{0301} \u{2764}\u{fe0f} \u{e0080}", std.math.maxInt(usize));
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("e\u{0301} \u{2764}\u{fe0f} \u{e0080}", kept.bytes);
 }
 
 const secret_prefixes = [_][]const u8{

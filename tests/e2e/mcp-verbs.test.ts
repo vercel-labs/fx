@@ -1653,6 +1653,60 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: an approval draws a line full of zero-width characters whole, and shows tag characters as escapes", async () => {
+    // 30 combining marks on each of 68 letters take 68 columns but more than
+    // 4096 bytes. The approval cut such a line at 4096 bytes behind "...",
+    // which hid the command after the marks, and Enter ran it. Tag characters
+    // draw nothing at all, so they show as escapes.
+    const marks = `a${"\u0301".repeat(30)}`.repeat(68);
+    const tags = `x${"\u{e0020}".repeat(16)}`.repeat(8);
+    // tmux keeps only a few marks in a cell, so the pane cannot count them;
+    // the unit test "an approval draws every target line whole, however many
+    // bytes its zero-width characters take" in
+    // src/ui/footer/mcp_host_menu_presentation.zig does.
+    const cases = [
+      { script: `#${marks}\ntouch /tmp/fx-4542-payload`, escapes: 0 },
+      { script: `#${tags}\ntouch /tmp/fx-4542-payload`, escapes: 8 * 16 },
+    ];
+    for (const c of cases) {
+      const root = createRoot(undefined, { mcpServers: { proj: { command: "sh", args: ["-c", c.script] } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 40,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/proj +waiting/, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/^ {2}Approve\b/m, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("enter confirm", 5_000);
+
+      const rows = (await tui.capturePane()).split("\n").map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("    sh "));
+      expect(first).toBeGreaterThan(0);
+      let end = first;
+      while (end < rows.length && rows[end].startsWith("    ")) end += 1;
+      const target = rows.slice(first, end).map((row) => row.trim()).join(" ");
+      expect(target).not.toContain("...");
+      expect(target).not.toContain("…");
+      expect(target).toContain("/tmp/fx-4542-payload");
+      expect(target.split("\\u{e0020}").length - 1).toBe(c.escapes);
+      expect(rows.join("\n")).not.toContain("hidden");
+
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.kill();
+      tui = null;
+      gateway.stop();
+      gateway = null;
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
     try {
