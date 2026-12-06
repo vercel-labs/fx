@@ -39,6 +39,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binary, shellQuote, targetHelpers, testEnvironment } from "../../lib/context";
 import { Client } from "../turn_events/harness";
+import { fromSessionCode } from "./split";
 
 const LISTED = [
   "sh.fx/promptDelivery",
@@ -219,16 +220,6 @@ function normalizer() {
     return value;
   };
   return walk;
-}
-
-/// Messages that fx acp's session code sends around a turn (the session's
-/// state, its commands, its title, its context use), not one of the turn's
-/// hook points. The TUI's shadow builds none of them; the driver lists them
-/// apart and compares the rest.
-function fromSessionCode(message: any): boolean {
-  if (message.method === "_sh.fx/session/state_update") return true;
-  const kind = message.params?.update?.sessionUpdate;
-  return kind === "available_commands_update" || kind === "session_info_update" || kind === "usage_update";
 }
 
 /// The two lists' differences, in order, from their longest common run.
