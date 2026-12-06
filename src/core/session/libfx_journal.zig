@@ -259,6 +259,15 @@ pub const Journal = struct {
         self.quiesce.stop_at_ms = null;
     }
 
+    /// Keeps `checkpoint`, the progress whose store a cancel refused, so the
+    /// turn commits from it as interrupted (`takeCancelledProgress`).
+    /// `session_alloc` owns the copy.
+    pub fn keepCancelledProgress(self: *Journal, session_alloc: Allocator, checkpoint: session_codec.RecoveryCheckpoint) Allocator.Error!void {
+        const owned = try checkpoint.dupe(session_alloc);
+        if (self.cancelled_progress) |*old| old.deinit(session_alloc);
+        self.cancelled_progress = owned;
+    }
+
     fn clearPlaced(self: *Journal, alloc: Allocator) void {
         for (self.placed_next.items) |id| alloc.free(id);
         self.placed_next.clearRetainingCapacity();
