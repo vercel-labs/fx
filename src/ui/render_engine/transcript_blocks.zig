@@ -1918,6 +1918,15 @@ pub fn linkOpenAfter(text: []const u8) bool {
     return openLinkAfter(text) != null;
 }
 
+/// `linkOpenAfter` for a text written in parts, read in order: a sequence in
+/// a later part that is no link changes nothing, so a link an earlier part
+/// opened stays open.
+pub fn linkOpenAfterParts(parts: []const []const u8) bool {
+    var link: ?[]const u8 = null;
+    for (parts) |part| updateNoticeHyperlinkState(part, &link);
+    return link != null;
+}
+
 /// The OSC 8 sequence that opened the link still open after `text`, or null.
 pub fn openLinkAfter(text: []const u8) ?[]const u8 {
     var link: ?[]const u8 = null;

@@ -442,7 +442,7 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
-            const turns_before = session.state.committed + session.state.interrupted;
+            const turns_before = session.state.committed +| session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
@@ -468,7 +468,7 @@ pub const Session = struct {
                 // Only a published session is in the index.
                 .listing_changed = live and changesListing(events),
                 .turn_started = live and starts,
-                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
+                .turn_ended = live and session.state.committed +| session.state.interrupted != turns_before,
                 .first_message = first_message,
             };
         };
@@ -3466,6 +3466,41 @@ const session_tests = struct {
         try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
     }
 
+    test "fx doctor still finds a snapshot whose continued count is wrong or impossible (D111)" {
+        for ([_][]const u8{ ",\"continued\":0", ",\"continued\":9" }) |wrong| {
+            var t: TestEnv = undefined;
+            // A snapshot after every batch.
+            t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+            defer t.deinit();
+            const s = try newRoot(&t);
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } }, item, .turn_committed });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            crash(&t, s);
+
+            // The newest snapshot says 1; write it again with a wrong count.
+            var path_buffer: [300]u8 = undefined;
+            const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+            const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(bytes);
+            const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+            const payload = try log_mod.checkFrame(bytes[last_start..]);
+            try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+            const edited = try std.mem.replaceOwned(u8, gpa, payload, ",\"continued\":1", wrong);
+            defer gpa.free(edited);
+            try testing.expect(!std.mem.eql(u8, edited, payload));
+            var rewritten: std.ArrayList(u8) = .empty;
+            defer rewritten.deinit(gpa);
+            try rewritten.appendSlice(gpa, bytes[0..last_start]);
+            try log_mod.appendFramed(gpa, &rewritten, edited);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+            const verified = try session_mod.verifySession(&t.env, id, .{});
+            try testing.expectEqual(@as(u64, 1), verified.bad_snapshots);
+        }
+    }
+
     test "a second writer gets Busy while the first holds the session" {
         var t: TestEnv = undefined;
         t.init(.{ .lock_wait_ms = 30 });
@@ -5666,7 +5701,7 @@ const session_model_tests = struct {
                     .turn_started => .{ .k = "start", .v = "none", .st = empty },
                     .turn_committed => .{ .k = "commit", .v = "none", .st = empty },
                     .snapshot => |snap| blk: {
-                        var state = fold.decodeState(gpa, arena, snap.state) catch return;
+                        var state = (fold.decodeSnapshotState(gpa, arena, snap.state) catch return).state;
                         defer state.deinit(gpa);
                         const pref = if (state.prefs) |p| arena.dupe(u8, unquote(p)) catch return else "none";
                         break :blk .{ .k = "snap", .v = "none", .st = .{ .pref = pref, .turns = state.committed, .open = state.open_turn != null } };
