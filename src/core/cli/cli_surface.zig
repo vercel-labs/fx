@@ -6544,9 +6544,6 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
 const SessionFlag = enum { id, tail, json };
 const session_flag_ids = cli_flags.idTable(SessionFlag, builtin_commands.session_options);
 
-/// The most turns `fx session --tail` takes, as its placeholder says.
-const session_tail_max = 1000;
-
 /// The flags and the one target shared by `fx session` and
 /// `fx session recover`. A repeated `--id` keeps its last value; two
 /// targets, or a positional target with `--id`, are an error.
@@ -6556,7 +6553,7 @@ const SessionTargetArgs = struct {
     target: ?[]const u8 = null,
     /// The target came from `--id`, so `last` and `current` are literal IDs.
     exact_id: bool = false,
-    /// `--tail`, from 1 to `session_tail_max`; only `fx session` takes it.
+    /// `--tail`, from 1 to `session_tail_max_turns`; only `fx session` takes it.
     tail: ?usize = null,
 };
 
@@ -6574,7 +6571,7 @@ fn parseSessionTargetArgs(args: []const [:0]const u8) error{InvalidSessionArgs}!
             .id => id_flag = match.value.?,
             .tail => {
                 const count = std.fmt.parseUnsigned(usize, match.value.?, 10) catch return error.InvalidSessionArgs;
-                if (count == 0 or count > session_tail_max) return error.InvalidSessionArgs;
+                if (count == 0 or count > builtin_commands.session_tail_max_turns) return error.InvalidSessionArgs;
                 parsed.tail = count;
             },
             .json => parsed.format = .json,
