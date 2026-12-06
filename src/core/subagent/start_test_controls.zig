@@ -122,6 +122,19 @@ pub fn holdStart(child_id: []const u8, cancel: *const std.atomic.Value(bool)) vo
     }
 }
 
+/// Test builds only: an inline test sets it to run code when a message
+/// begins to wait for its child's start, with the host's admission lock held.
+pub var test_start_wait_begins: if (builtin.is_test) ?*const fn (child_id: []const u8) void else void = if (builtin.is_test) null else {};
+
+/// Called by `Runtime.executeManaged` when a message begins to wait for the
+/// start of `child_id`'s work.
+pub fn startWaitBegins(child_id: []const u8) void {
+    if (comptime build_options.libfx) return;
+    if (builtin.is_test) {
+        if (test_start_wait_begins) |hook| hook(child_id);
+    }
+}
+
 /// How long a message waits for a starting work's turn to begin.
 pub fn waitLimitMs() u64 {
     if (comptime build_options.libfx) return default_wait_limit_ms;

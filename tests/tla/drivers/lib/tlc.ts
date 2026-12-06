@@ -3,7 +3,7 @@
 // scratch folder, and locate the fx binary under test.
 //
 // TLC comes from TLA2TOOLS_JAR or ~/.local/share/tla/tla2tools.jar. Java comes
-// from JAVA_HOME, Homebrew's OpenJDK, or PATH. The binary is FX_BIN, or
+// from JAVA_HOME, Homebrew's OpenJDK, or PATH. The binary is FX_TLA_BIN, or
 // zig-out/bin/fx in this checkout. Output goes to FX_TLA_OUT, or a fresh folder
 // under the system temp directory.
 import { createHash } from "node:crypto";
@@ -24,8 +24,8 @@ export function sha256Text(text: string): string {
 
 /// The fx binary under test. Throws when it has not been built.
 export function fxBin(): string {
-  const bin = process.env.FX_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
-  if (!existsSync(bin)) throw new Error(`missing ${bin}; run zig build first or set FX_BIN`);
+  const bin = process.env.FX_TLA_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
+  if (!existsSync(bin)) throw new Error(`missing ${bin}; run zig build first or set FX_TLA_BIN`);
   return bin;
 }
 

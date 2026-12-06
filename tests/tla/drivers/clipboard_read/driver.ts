@@ -1,6 +1,6 @@
 // Drives the built fx along tests/tla/clipboard_read/ClipboardRead.tla.
 //
-// Each scenario starts zig-out/bin/fx (or FX_BIN) in tmux with a stub
+// Each scenario starts zig-out/bin/fx (or FX_TLA_BIN) in tmux with a stub
 // osascript and a stub pbpaste first on PATH, an isolated HOME and FX_HOME,
 // and a local fake gateway. The osascript stub logs its pid, then waits for
 // the driver to release it and writes a PNG or exits 1 as osascript does for

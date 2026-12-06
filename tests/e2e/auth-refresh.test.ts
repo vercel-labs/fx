@@ -52,10 +52,23 @@ import {
 // as Bun runs afterEach then too (RULES.md R3.9): each fake server, each temp
 // home, and each stalled listener. A test
 // that cleans up itself still does; stopping or removing twice does nothing.
+// Every cleanup runs, newest first, also when one throws; the first error is
+// thrown after the last, and the list is empty for the next test.
 const afterTest: Array<() => void> = [];
-afterEach(() => {
-  while (afterTest.length > 0) afterTest.pop()!();
-});
+function runAfterTest(): void {
+  let failed = false;
+  let firstError: unknown;
+  for (const cleanup of afterTest.splice(0).reverse()) {
+    try {
+      cleanup();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  }
+  if (failed) throw firstError;
+}
+afterEach(runAfterTest);
 
 function tempHome(prefix: string): string {
   const home = mkdtempSync(join(tmpdir(), prefix));
@@ -1987,7 +2000,9 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
     const codex = startFakeSubscription("codex", "unused-refreshed-access-token", async () => {});
     try {
       writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "fresh"), String(Date.now() + 3_600_000));
-      const first = Bun.spawn([FX_BIN, "ask", "--json", "hello"], {
+      // The session keeps the flags; the fake's FX_PROVIDER and FX_MODEL
+      // apply to this run alone.
+      const first = Bun.spawn([FX_BIN, "ask", "--json", "--provider", "codex", "--model", "gpt-5.4-mini", "hello"], {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -2305,3 +2320,40 @@ test("the shared-login world's stop ends an fx login model reply its hold still 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("the cleanup after each test runs every step, newest first, also when one throws", () => {
+  const ran: string[] = [];
+  afterTest.push(() => ran.push("first"));
+  afterTest.push(() => {
+    ran.push("throws");
+    throw new Error("cleanup failed");
+  });
+  afterTest.push(() => ran.push("last"));
+  expect(() => runAfterTest()).toThrow("cleanup failed");
+  expect(ran).toEqual(["last", "throws", "first"]);
+  expect(afterTest).toEqual([]);
+});
+
+// A world whose last start step throws stops what it started, so a test that
+// catches the throw leaves no server running. A child process starts the
+// world: a server still running keeps it from exiting by itself, so the test
+// runs out of time, and the cleanup after it kills the child.
+test("a shared-login world whose login write fails stops its issuer and gateway", async () => {
+  const dir = tempHome("fx-shared-world-start-");
+  // A file where the home should be, so writing the login under it throws.
+  const home = join(dir, "not-a-folder");
+  writeFileSync(home, "");
+  const script = `
+    import { startSharedLoginWorld } from ${JSON.stringify(join(import.meta.dir, "shared-login-fakes.ts"))};
+    try {
+      startSharedLoginWorld({ home: ${JSON.stringify(home)} });
+      console.log("started");
+    } catch {
+      console.log("threw");
+    }
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+  afterTest.push(() => child.kill());
+  const exitCode = await child.exited;
+  expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
+}, TIMEOUT);

@@ -2284,24 +2284,28 @@ fn fuzz_extract(arena: Allocator, response: []const u8, view: tool_mcp_runtime.R
 }
 
 test "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text" {
-    try std.testing.fuzz({}, fuzzModelView, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "{\"a\":1}",
-            "null",
-            "1.0",
-            "\" [{,:\\\" \"",
-            "{\"a\":1,\"a\":2}",
-            "[[0],[0],[0]]",
-            "[[],[],[]]",
-            "[{\"\":0},{\"\":0}]",
-            "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi, [x]: {y} \\\\\" , \"\\u0063\": [] }",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1}}}",
-            text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
-            text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
-            text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
-        }) ++ @import("fuzz_corpus").mcp_model_view.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each text at the least cap, then annotated, then 16 bytes more cap written out with tabs, then the
+    // most cap, annotated and written with tabs.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "\x00\x00\x01" }}, &.{.{ .bytes = "\x10\x00\x06" }}, &.{.{ .bytes = "\xff\xff\x07" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "",
+        "{\"a\":1}",
+        "null",
+        "1.0",
+        "\" [{,:\\\" \"",
+        "{\"a\":1,\"a\":2}",
+        "[[0],[0],[0]]",
+        "[[],[],[]]",
+        "[{\"\":0},{\"\":0}]",
+        "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi, [x]: {y} \\\\\" , \"\\u0063\": [] }",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":1}\"}],\"structuredContent\":{\"a\":1}}}",
+        text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
+        text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
+        text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzModelView, &seeds);
+    try std.testing.fuzz({}, fuzzModelView, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_model_view.*) });
 }
 
 test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds" {
@@ -2530,23 +2534,27 @@ test "the too-large words name the limit as people read it, and a restarted serv
 }
 
 test "a command's data is the whole envelope's data, the text items beside structured content, or too large, never cut, on fuzzed answers" {
-    try std.testing.fuzz({}, fuzzCommandData, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "{\"a\":1}",
-            "null",
-            "1.10",
-            "{\"n\":1.10,\"neg\":-0.0,\"big\":12345678901234567890}",
-            "{\"result\":\"plain\"}",
-            "{\"a\":1,\"a\":2}",
-            "a\x00b",
-            "x\xffy",
-            "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi\\\"\" }",
-            text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
-            text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
-            text_utils.repeat("q", 2000),
-        }) ++ @import("fuzz_corpus").mcp_command_data.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each text with no content, then as a text item with itself as structured content, then as an error
+    // with 64 bytes more cap, then as a text item with other structured content, in an error.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "\x00\x00\x03" }}, &.{.{ .bytes = "\x40\x00\x0c" }}, &.{.{ .bytes = "\x00\x04\x0b" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "",
+        "{\"a\":1}",
+        "null",
+        "1.10",
+        "{\"n\":1.10,\"neg\":-0.0,\"big\":12345678901234567890}",
+        "{\"result\":\"plain\"}",
+        "{\"a\":1,\"a\":2}",
+        "a\x00b",
+        "x\xffy",
+        "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi\\\"\" }",
+        text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
+        text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
+        text_utils.repeat("q", 2000),
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCommandData, &seeds);
+    try std.testing.fuzz({}, fuzzCommandData, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_command_data.*) });
 }
 
 test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds" {

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
@@ -924,6 +924,72 @@ describe("fx ask with hooks", () => {
     expect(askJson(result.stdout).session_id).not.toBe("");
   });
 
+  test("a hook of an fx that another fx's command started gets the outer chat in FX_PARENT_SESSION_ID, and a top fx's hook gets none", async () => {
+    const cases: Array<{ name: string; inherited: Record<string, string>; parent: string }> = [
+      { name: "inner", inherited: { FX_SESSION_ID: "outer-chat-01", FX_AGENT: "outer-agent" }, parent: "outer-chat-01" },
+      { name: "top", inherited: { FX_PARENT_SESSION_ID: "stale-parent" }, parent: "unset" },
+      { name: "bad id", inherited: { FX_SESSION_ID: "bad/id", FX_PARENT_SESSION_ID: "stale-parent" }, parent: "unset" },
+    ];
+    for (const { name, inherited, parent } of cases) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const report = join(root.workspace, "hook-env");
+      writeProjectHooks(root, {
+        hooks: {
+          UserPromptSubmit: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command: `printf 'PARENT=%s AGENT=%s' "\${FX_PARENT_SESSION_ID-unset}" "\${FX_AGENT-unset}" > '${report}'`,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      const { result } = await runAsk(
+        root,
+        "Say hello.",
+        startFakeGateway([fakeGatewayFinalText("hello")]),
+        ["--yolo", "--no-save"],
+        true,
+        true,
+        inherited,
+      );
+
+      expect({ name, code: result.code }).toEqual({ name, code: 0 });
+      expect({ name, report: readFileSync(report, "utf8") }).toEqual({ name, report: `PARENT=${parent} AGENT=unset` });
+    }
+  });
+
+  test("a hook gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const report = join(root.workspace, "hook-fx-bin");
+    writeProjectHooks(root, {
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: `printf '%s' "\${FX_BIN-unset}" > '${report}'` }] },
+        ],
+      },
+    });
+
+    const { result } = await runAsk(
+      root,
+      "Say hello.",
+      startFakeGateway([fakeGatewayFinalText("hello")]),
+      ["--yolo", "--no-save"],
+      true,
+      true,
+      { FX_BIN: "/outer/fx" },
+    );
+
+    expect(result.code).toBe(0);
+    const bin = readFileSync(report, "utf8");
+    expect(bin.startsWith("/")).toBe(true);
+    expect(existsSync(bin) && realpathSync(bin) === realpathSync(FX_BIN)).toBe(true);
+  });
+
   test("a failing hook does not stop the call", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, failOpenHooks());
@@ -996,10 +1062,7 @@ function spawnAsk(root: Root, prompt: string, gateway: ReturnType<typeof startFa
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
   };
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries({ ...process.env, ...overrides })) {
-    if (value !== undefined) env[key] = value;
-  }
+  const env = fxChildEnv(overrides);
   return nodeSpawn(FX_BIN, ["ask", "--json", "--yolo", "--no-save", prompt], {
     cwd: root.workspace,
     env,

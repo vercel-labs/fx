@@ -21,7 +21,7 @@
 //
 //   bun test ./tests/tla/drivers/acp_eof/cancel_mark.test.ts
 //
-// Needs Java with tla2tools.jar and a built fx (FX_BIN or zig-out/bin/fx).
+// Needs Java with tla2tools.jar and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";

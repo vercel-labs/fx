@@ -116,6 +116,22 @@ pub const shell_capture = LazyPack(
     cold_blobs.shell_capture_spans,
 );
 
+pub const completion_scripts = LazyPack(
+    "completion_scripts",
+    cold_blobs.completion_scripts_compressed,
+    cold_blobs.completion_scripts_raw_len,
+    cold_blobs.completion_scripts_spans,
+);
+
+pub const browser_callback = LazyPack(
+    "browser_callback",
+    cold_blobs.browser_callback_compressed,
+    cold_blobs.browser_callback_raw_len,
+    cold_blobs.browser_callback_spans,
+);
+
+pub const browser_callback_logo_len: usize = cold_blobs.browser_callback_spans[0].len;
+
 pub fn themeIndex(comptime name: []const u8) u8 {
     return cold_blobs.themeIndex(name);
 }
@@ -145,11 +161,25 @@ test "cold_blob inflates each blob once and stays idempotent" {
         try std.testing.expectEqual(themes.slice(i).ptr, t.ptr);
     }
 
+    for (0..cold_blobs.completion_scripts_spans.len) |i| {
+        const s = completion_scripts.slice(i);
+        try std.testing.expect(s.len > 0);
+        try std.testing.expectEqual(completion_scripts.slice(i).ptr, s.ptr);
+    }
+
+    for (0..cold_blobs.browser_callback_spans.len) |i| {
+        const c = browser_callback.slice(i);
+        try std.testing.expect(c.len > 0);
+        try std.testing.expectEqual(browser_callback.slice(i).ptr, c.ptr);
+    }
+
     const after_first_pass = inflationCount();
     _ = review_policy.get();
     _ = bring_back.get();
     _ = shell_capture.slice(0);
     _ = themes.slice(0);
+    _ = completion_scripts.slice(0);
+    _ = browser_callback.slice(0);
     try std.testing.expectEqual(after_first_pass, inflationCount());
 }
 

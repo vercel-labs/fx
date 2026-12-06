@@ -575,6 +575,12 @@ export const CREDENTIAL_ENV_KEYS = [
   "VERCEL_TOKEN",
 ] as const;
 
+/// A name that fx never reads and no test sets. Every test process sets it
+/// below, and fxChildEnv removes it with the rest of DEFAULT_UNSET_ENV_KEYS,
+/// so an environment that carries it is a copy of process.env, which
+/// TmuxSession refuses (buildTmuxLaunchCommand).
+export const RUNNER_CANARY_ENV_KEY = "FX_TEST_RUNNER_CANARY";
+
 /// Names that a developer's shell, or a long-lived tmux server, can hold and
 /// that must reach a test's fx only when the test sets them itself.
 export const DEFAULT_UNSET_ENV_KEYS = [
@@ -638,10 +644,13 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
-  // The fx session that started a developer's tmux server, or the subagent in
-  // it, would reach every test's fx.
+  // The fx session that started a developer's tmux server, the subagent in
+  // it, the fx outside that one, or that fx's binary, would reach every
+  // test's fx.
   "FX_SESSION_ID",
   "FX_AGENT",
+  "FX_PARENT_SESSION_ID",
+  "FX_BIN",
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
@@ -719,7 +728,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PROMPT_RELEASE",
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
+  RUNNER_CANARY_ENV_KEY,
 ] as const;
+
+process.env[RUNNER_CANARY_ENV_KEY] = "1";
 
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
