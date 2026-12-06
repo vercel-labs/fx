@@ -2462,6 +2462,8 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
     try {
       await session.sendText("Create big.ts");
       await session.waitForPane(() => served >= 1, TIMEOUT);
+      // Only what fx traces after the reader stops counts below.
+      const stoppedAt = readFileSync(tracePath, "utf8").length;
       process.kill(serverPid, "SIGSTOP");
       let cpu = 0;
       try {
@@ -2469,9 +2471,9 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
         filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
         // The terminal is full once a frame of the turn's working row meets
         // WouldBlock; only then does the approval arrive.
-        await waitForTrace(tracePath, (trace) => trace.includes("WouldBlock"), "a frame the full terminal refused");
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("WouldBlock"), "a frame the full terminal refused");
         filled();
-        await waitForTrace(tracePath, (trace) => trace.includes("event=permission_requested"), "the approval request while the terminal is full");
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("event=permission_requested"), "the approval request while the terminal is full");
         const before = cpuSeconds(fxPid);
         await Bun.sleep(3000);
         cpu = cpuSeconds(fxPid) - before;

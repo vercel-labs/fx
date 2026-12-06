@@ -1024,6 +1024,8 @@ fn setAlternateScreenOwner(
 ) void {
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
+    const kept = shell.screen_paint_cut.items.len;
+    if (kept > 0) debug_trace.logf("terminal", "screen paint cut dropped bytes={d} reason=alternate_screen_owner_change owner={s}", .{ kept, @tagName(owner) });
     shell.forgetScreenPaintCut();
 }
 
@@ -2155,4 +2157,35 @@ test "every change of the alternate screen's owner drops a kept paint" {
     try shell.screen_paint_cut.appendSlice(alloc, kept);
     try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
     try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+}
+
+test "an owner change that drops a kept paint traces what it dropped and why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-trace.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    // Nothing kept: the change drops nothing and says nothing.
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, "\x1b[?25l\x1b[1;1Hrow one");
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
+    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change owner=none") != null);
 }
