@@ -4711,6 +4711,9 @@ const PagedLiteralCommandRecord = struct {
     last_space_byte: ?usize = null,
     zero_width_run_bytes: usize = 0,
     emitted_any: bool = false,
+    /// The last byte was a line break, after which the shared wrap still
+    /// draws the empty line's row.
+    after_line_break: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4736,6 +4739,12 @@ const PagedLiteralCommandRecord = struct {
         var offset: usize = 0;
         while (offset < text.len) {
             const byte = text[offset];
+            if (byte == '\n') {
+                try self.finishLine(alloc);
+                offset += 1;
+                continue;
+            }
+            self.after_line_break = false;
             if (byte == '\t') {
                 const absolute_col = self.gutterWidth() + self.row_width + 1;
                 const next_col = display_width.nextTabStopColumn(absolute_col, self.walker.cols);
@@ -4782,6 +4791,27 @@ const PagedLiteralCommandRecord = struct {
             if (!try self.walker.append(rendered)) return error.WindowFilled;
             return;
         }
+        if (!self.pending_valid and self.row.items.len == 0 and self.emitted_any and !self.after_line_break) return;
+        try self.renderHeldRows(alloc);
+    }
+
+    /// Ends the line at a line break as the shared wrap does: the rows it still
+    /// holds go through the shared renderer, which places the line's last
+    /// words, and the next line starts at its first column with nothing held.
+    fn finishLine(self: *PagedLiteralCommandRecord, alloc: Allocator) !void {
+        try self.renderHeldRows(alloc);
+        self.pending_row.clearRetainingCapacity();
+        self.pending_separator_spaces = 0;
+        self.pending_valid = false;
+        self.row.clearRetainingCapacity();
+        self.row_width = 0;
+        self.last_space_byte = null;
+        self.zero_width_run_bytes = 0;
+        self.emitted_any = true;
+        self.after_line_break = true;
+    }
+
+    fn renderHeldRows(self: *PagedLiteralCommandRecord, alloc: Allocator) !void {
         var tail: std.ArrayList(u8) = .empty;
         defer tail.deinit(alloc);
         if (self.pending_valid) {
@@ -4789,7 +4819,6 @@ const PagedLiteralCommandRecord = struct {
             try tail.appendNTimes(alloc, ' ', self.pending_separator_spaces);
         }
         try tail.appendSlice(alloc, self.row.items);
-        if (tail.items.len == 0 and self.emitted_any) return;
         const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
             alloc,
             self.styles,
@@ -4811,6 +4840,7 @@ const PagedLiteralCommandRecord = struct {
         self.last_space_byte = null;
         self.zero_width_run_bytes = 0;
         self.emitted_any = false;
+        self.after_line_break = false;
     }
 
     fn appendVisibleUnit(
@@ -4935,6 +4965,21 @@ test "paged command records match shared wrapping geometry" {
     var runs: std.ArrayList(u8) = .empty;
     defer runs.deinit(alloc);
     while (runs.items.len <= command_record_exact_bytes) try runs.appendSlice(alloc, "aaaa bbbb aaaa  bbbb aaaa   bbbb ");
+    // Line breaks end a paged line as they end the shared wrap's: each line
+    // starts at its first column, so a tab that starts it stops where the
+    // shared wrap's does, an empty line still takes its row, and so does the
+    // end after a final break.
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(alloc);
+    while (lines.items.len <= command_record_exact_bytes) try lines.appendSlice(alloc, "aaaa bbbb\n");
+    var tabbed_lines: std.ArrayList(u8) = .empty;
+    defer tabbed_lines.deinit(alloc);
+    while (tabbed_lines.items.len <= command_record_exact_bytes) try tabbed_lines.appendSlice(alloc, "a\n\taa bb  cc\n\n\tdddd\n");
+    // A long line past the paged limit, then short lines and no final break.
+    var long_then_short: std.ArrayList(u8) = .empty;
+    defer long_then_short.deinit(alloc);
+    while (long_then_short.items.len <= command_record_exact_bytes) try long_then_short.appendSlice(alloc, "gggg hhhh ");
+    try long_then_short.appendSlice(alloc, "\nii jj\n\tkkkk llll mmmm");
     const styles = transcript_blocks.Styles{
         .system_notice_label_style = "",
         .system_notice_text_style = "",
@@ -4943,7 +4988,7 @@ test "paged command records match shared wrapping geometry" {
         .red_style = "",
     };
 
-    for ([_][]const u8{ tabbed, runs.items }) |text| {
+    for ([_][]const u8{ tabbed, runs.items, lines.items, tabbed_lines.items, long_then_short.items }) |text| {
         for ([_]u16{ 1, 2, 5, 7, 10, 16, 40, 80 }) |cols| {
             const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(
                 alloc,
