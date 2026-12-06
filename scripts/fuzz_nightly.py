@@ -352,6 +352,10 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
             f"ran no fuzz test named `{result['test']}`, so the entry in "
             f"`{REGISTRY_PATH}` no longer matches a test"
         ),
+        STATUS_ZERO_COVERAGE: (
+            f"ran `{result['test']}` with no coverage, so the fuzzer had "
+            "nothing to guide its search"
+        ),
     }.get(status, "failed before it started fuzzing")
     lines = [
         f"Nightly fuzzing of `{name}` {what}.",
@@ -360,6 +364,8 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         f"- Commit: `{commit}`",
         f"- Rounds: {result['rounds']}",
     ]
+    if result.get("unreadable"):
+        lines.append("- Result: `result.json` in the artifact could not be read, so the run is reported as one that did not start.")
     reproducer = result.get("reproducer")
     if reproducer:
         lines += [
@@ -382,10 +388,31 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
 
 
 def read_result(out_dir: pathlib.Path, target: str) -> dict:
+    """The run's `result.json`, or, when the run wrote none or one that
+    `issue_body` cannot read, the result of a run that did not start."""
+    not_started = {"target": target, "test": "", "status": "setup", "rounds": 0, "reproducer": None}
     path = out_dir / "result.json"
-    if path.is_file():
-        return json.loads(path.read_text())
-    return {"target": target, "test": "", "status": "setup", "rounds": 0, "reproducer": None}
+    if not path.is_file():
+        return not_started
+    try:
+        result = json.loads(path.read_bytes())
+    except ValueError:
+        # Not JSON, such as a file cut short, or bytes that are not UTF-8.
+        result = None
+    if not _is_result(result):
+        return {**not_started, "unreadable": True}
+    return result
+
+
+def _is_result(value: object) -> bool:
+    """Whether `value` holds each field `issue_body` reads, with the type
+    `fuzz_target` writes."""
+    return (
+        isinstance(value, dict)
+        and all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
+        and isinstance(value.get("rounds"), int)
+        and isinstance(value.get("round_timeout_seconds", 0), (int, float))
+    )
 
 
 GhRunner = Callable[[Sequence[str], str | None], str]
@@ -403,7 +430,7 @@ def run_gh(args: Sequence[str], stdin: str | None) -> str:
     except subprocess.CalledProcessError as error:
         # main prints it through show_error, which makes gh's words safe.
         reason = (error.stderr or "").strip()
-        raise FuzzNightlyError(f"gh {args[0]} failed with status {error.returncode}: {reason}") from None
+        raise FuzzNightlyError(f"gh {args[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
     return completed.stdout
 
 
@@ -415,7 +442,10 @@ def report(
     commit: str,
     gh: GhRunner = run_gh,
 ) -> str:
-    """Comments on the target's open issue, or opens one. Returns the action."""
+    """Comments on the target's open issue, or opens one. Returns the action.
+    A run that passed has nothing to report, so it touches no issue."""
+    if result["status"] == STATUS_OK:
+        return "nothing to report: the run passed"
     title = issue_title(result["target"])
     body = issue_body(result, run_url, commit)
     listed = gh(

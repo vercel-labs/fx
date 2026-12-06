@@ -142,5 +142,64 @@ class ToolFailureTests(unittest.TestCase):
         self.assertIn("compare_signed_macos: cannot run codesign: ", result.stderr)
 
 
+# Fake tools first on PATH: a codesign that accepts both binaries, and a git,
+# sysctl, and hyperfine that answer the manifest's queries.
+FAKE_TOOLS = {
+    "codesign": (
+        'if [ "$1" = --display ]; then\n'
+        "  echo 'Identifier=com.vercel.fx TeamIdentifier=JW6Y669B67 flags=0x10000(runtime) Timestamp=fixture Page size=4096 Page size=16384' >&2\n"
+        "fi"
+    ),
+    "git": f"echo {'0' * 40}",
+    "sysctl": "echo fixture-cpu",
+    "hyperfine": "echo 'hyperfine 1.0.0'",
+}
+
+
+class EntryPointTests(unittest.TestCase):
+    """The script's own run, with signed binaries a fake codesign accepts:
+    each way it stops prints its reason, never a traceback (the gate of
+    #4567)."""
+
+    def run_script(self, folder: pathlib.Path, output: pathlib.Path) -> subprocess.CompletedProcess:
+        tools = folder / "bin"
+        tools.mkdir()
+        for name, body in FAKE_TOOLS.items():
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        # Mode 0644, as written: the startup measurement cannot run them.
+        (folder / "control").write_bytes(fixture(32))
+        (folder / "candidate").write_bytes(fixture(16))
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "scripts.compare_signed_macos", "--control", str(folder / "control"),
+             "--candidate", str(folder / "candidate"), "--output", str(output), "--source-sha", "0" * 40],
+            cwd=repo, capture_output=True, text=True, timeout=60,
+            env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"},
+        )
+
+    def test_a_binary_the_measurement_cannot_start_gives_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_script(pathlib.Path(tmp), pathlib.Path(tmp) / "out")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertRegex(result.stderr, r"(?m)^compare_signed_macos: could not start command: .*Permission denied")
+
+    def test_an_output_folder_that_exists_is_kept_and_named(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "out"
+            output.mkdir()
+            (output / "manifest.json").write_text("earlier run\n")
+            result = self.run_script(pathlib.Path(tmp), output)
+            kept = (output / "manifest.json").read_text()
+            left = sorted(path.name for path in output.iterdir())
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(
+            f"compare_signed_macos: {output} already exists; remove it or choose another --output\n", result.stderr
+        )
+        self.assertEqual(("earlier run\n", ["manifest.json"]), (kept, left))
+
+
 if __name__ == "__main__":
     unittest.main()

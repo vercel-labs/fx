@@ -99,6 +99,11 @@ class Child:
         self._wake_closed = False
         # The wake pipe of the script before this `Child` (`_take_signals`).
         self._old_wakeup: int | None = None
+        # How a reading thread decodes a pipe in text mode, when the block
+        # names no `errors` (`_start`). A child's output is outside text, and
+        # a strict decode would stop the thread at the first byte that is not
+        # UTF-8 and lose the rest.
+        self._decode_errors = "surrogateescape"
 
     @property
     def signal(self) -> int | None:
@@ -109,9 +114,13 @@ class Child:
         """Reads the child's `name` pipe, "stdout" or "stderr", on a thread of
         its own until the pipe ends, and gives each chunk to `take` as it
         comes: text for a pipe in text mode, with line ends as `subprocess`
-        gives them, else bytes. The thread owns the pipe and closes it."""
+        gives them, else bytes. Text is decoded with the `errors` the block
+        was started with, or, when it named none, with "surrogateescape", so
+        bytes that are not UTF-8 stay in the text and `display` in
+        `scripts/zig_imports.py` shows them as \\xNN. The thread owns the pipe
+        and closes it."""
         pipe = self._take_pipe(name)
-        self._run_thread(_read_all, pipe, take)
+        self._run_thread(_read_all, pipe, take, self._decode_errors)
 
     def collect(self, name: str) -> Callable[[], str | bytes]:
         """Reads the child's `name` pipe as `read` does, and gives a function
@@ -219,6 +228,7 @@ class Child:
             raise
 
     def _start(self, argv: Sequence[str | os.PathLike[str]], options: dict[str, object]) -> None:
+        self._decode_errors = options.get("errors") or self._decode_errors
         self.process = subprocess.Popen(argv, start_new_session=True, **options)
         self._pipes = [pipe for pipe in (self.process.stdin, self.process.stdout, self.process.stderr) if pipe is not None]
         watcher = threading.Thread(target=self._watch, daemon=True)
@@ -331,13 +341,13 @@ class Child:
             self._sleep(remaining)
 
 
-def _read_all(pipe: io.IOBase, take: Callable[[str | bytes], None]) -> None:
+def _read_all(pipe: io.IOBase, take: Callable[[str | bytes], None], errors: str) -> None:
     # `read` of a pipe waits for all it asks for, or for the pipe's end, so
     # each read takes what the pipe has now.
     try:
         if isinstance(pipe, io.TextIOWrapper):
             raw = pipe.buffer
-            decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(pipe.encoding)(errors=pipe.errors), translate=True)
+            decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(pipe.encoding)(errors=errors), translate=True)
         else:
             raw, decoder = pipe, None
         read = getattr(raw, "read1", raw.read)

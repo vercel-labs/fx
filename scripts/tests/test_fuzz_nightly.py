@@ -539,6 +539,75 @@ class ReportWithoutResultTests(unittest.TestCase):
                 fuzz_nightly.run_gh(["issue", "list"], None)
         self.assertEqual("gh issue failed with status 1: HTTP 401: Bad credentials", str(raised.exception))
 
+    def test_a_gh_that_fails_without_a_reason_gives_its_status_alone(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh", "issue", "list"], output="", stderr=" \n")
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=failed):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 1", str(raised.exception))
+
+
+def opened_issue(result: dict) -> tuple[str, list[list[str]]]:
+    """What `report` does with `result` when no issue is open: its action and
+    the gh calls it made."""
+    calls: list[list[str]] = []
+
+    def gh(args, stdin):
+        calls.append(list(args))
+        return "[]" if args[:2] == ["issue", "list"] else ""
+
+    return report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh), calls
+
+
+class UnreadableResultTests(unittest.TestCase):
+    """A result.json that `issue_body` cannot read is reported as a run that
+    did not start, as a missing one is, never a traceback that opens no issue
+    (the gate of #4567)."""
+
+    def test_an_unreadable_result_opens_an_issue_that_says_so(self) -> None:
+        cases = {
+            "not JSON": b'{"target": "sse_framing", "sta',
+            "not UTF-8": b'{"target": "\xff"}',
+            "not an object": b'["sse_framing"]',
+            "no target": json.dumps({"test": "t", "status": "failure", "rounds": 1}).encode(),
+            "rounds as text": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": "1"}).encode(),
+            "timeout as text": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": "600"}
+            ).encode(),
+        }
+        for case, data in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / "result.json").write_bytes(data)
+                result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+                self.assertEqual(("sse_framing", "setup"), (result["target"], result["status"]))
+                body = issue_body(result, "https://example.invalid/run/1", "abc123")
+                self.assertIn("Nightly fuzzing of `sse_framing` failed before it started fuzzing.", body)
+                self.assertIn("`result.json` in the artifact could not be read", body)
+                action, calls = opened_issue(result)
+                self.assertEqual("opened an issue", action)
+                self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_missing_result_does_not_say_it_could_not_be_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        self.assertNotIn("could not be read", issue_body(result, "u", "c"))
+
+
+class StatusBodyTests(unittest.TestCase):
+    """Each status `run` and `check` give has its own words in the issue (the
+    gate of #4567)."""
+
+    RESULT = {"target": "url_policy", "test": "url policy fuzz", "rounds": 0, "round_timeout_seconds": 600, "reproducer": None}
+
+    def test_zero_coverage_says_the_fuzzer_had_no_coverage(self) -> None:
+        body = issue_body({**self.RESULT, "status": "zero-coverage"}, "u", "c")
+        self.assertIn("Nightly fuzzing of `url_policy` ran `url policy fuzz` with no coverage, so the fuzzer had nothing to guide its search.", body)
+        self.assertNotIn("failed before it started fuzzing", body)
+
+    def test_a_run_that_passed_touches_no_issue(self) -> None:
+        action, calls = opened_issue({**self.RESULT, "status": "ok"})
+        self.assertEqual(("nothing to report: the run passed", []), (action, calls))
+
 
 if __name__ == "__main__":
     unittest.main()
