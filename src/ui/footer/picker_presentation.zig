@@ -1178,23 +1178,10 @@ fn appendStyledEllipsizedRange(
         .prefix_biased => .{ content_width - content_width / 4, content_width / 4 },
     };
     const prefix = display_width.prefixByWidth(source, prefix_width);
-    const suffix = displaySafeSuffixByWidth(source, suffix_width);
+    const suffix = display_width.suffixByWidth(source, suffix_width);
     try appendStyledPathRange(alloc, row, item, source_start, source_start + prefix.len, base_style);
     try row.appendSlice(alloc, "…");
     try appendStyledPathRange(alloc, row, item, source_end - suffix.len, source_end, base_style);
-}
-
-fn displaySafeSuffixByWidth(source: []const u8, width: usize) []const u8 {
-    const suffix = display_width.suffixByWidth(source, width);
-    if (suffix.len == 0 or suffix.len == source.len) return suffix;
-
-    var start: usize = 0;
-    while (start < suffix.len) {
-        const unit = display_width.displayUnitAt(suffix, start);
-        if (unit.cell_width != 0) break;
-        start += unit.byte_len;
-    }
-    return suffix[start..];
 }
 
 fn appendStyledPathRange(
@@ -1561,6 +1548,16 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
 const picker_test_slash_registry = command_specs.SlashRegistry.fromSpecs(picker_test_slash_specs[0..]);
+
+test "a team search cut to its end never starts with the mark of a character it left out" {
+    // Too narrow for either prefix: the query's end takes the row.
+    const narrow = teamQueryProjection("漢\u{301}abc", 3);
+    try std.testing.expectEqualStrings("", narrow.prefix);
+    try std.testing.expectEqualStrings("abc", narrow.query);
+    const wide = teamQueryProjection("漢\u{301}abc", @intCast(display_width.visibleWidth(compact_team_query_prefix) + 4));
+    try std.testing.expectEqualStrings(compact_team_query_prefix, wide.prefix);
+    try std.testing.expectEqualStrings("abc", wide.query);
+}
 
 test "an argument list that overflows shows one row fewer and says how many follow" {
     const alloc = std.testing.allocator;

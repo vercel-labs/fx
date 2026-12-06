@@ -93,19 +93,6 @@ fn appendStaticActivityLine(
     try out.appendSlice(alloc, chunk);
 }
 
-/// `suffix` without the zero-width marks at its start. A cut by width can
-/// leave out a character and keep the marks that follow it, such as a
-/// combining accent, which would join the marker before the kept end.
-fn withoutLeadingMarks(suffix: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < suffix.len and suffix[start] != 0x1b) {
-        const unit = display_width.displayUnitAt(suffix, start);
-        if (unit.byte_len == 0 or unit.cell_width > 0) break;
-        start += unit.byte_len;
-    }
-    return suffix[start..];
-}
-
 fn wrappedStaticActivityLabel(
     alloc: std.mem.Allocator,
     label: []const u8,
@@ -141,7 +128,7 @@ fn wrappedStaticActivityLabel(
             // in the marker, so it closes first.
             const drawn = row[0 .. row.len - remaining.len];
             if (preserve_trailing_context) {
-                const suffix = withoutLeadingMarks(display_width.suffixByWidthIgnoringAnsi(remaining, content_width));
+                const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
                 if (transcript_blocks.linkOpenAfter(drawn)) try out.appendSlice(alloc, transcript_blocks.link_close);
                 try out.appendSlice(alloc, marker);

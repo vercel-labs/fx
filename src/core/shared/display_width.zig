@@ -292,6 +292,9 @@ fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// The end of `text` that fits `max_width` columns. A cut leaves out the
+/// zero-width marks, such as a combining accent, of the last character it
+/// leaves out, which would join what the caller draws before the kept end.
 pub noinline fn suffixByWidth(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return text[text.len..];
 
@@ -304,12 +307,13 @@ pub noinline fn suffixByWidth(text: []const u8, max_width: usize) []const u8 {
         remaining -= unit.cell_width;
         i += unit.byte_len;
     }
-    return text[i..];
+    return text[zeroWidthMarksEnd(text, i)..];
 }
 
 // Same as suffixByWidth, but ANSI-aware. Walks forward so escape sequences
 // stay attached to the visible rune that follows them; splitting an OSC-8
-// open/close pair would leak a dangling hyperlink into the terminal.
+// open/close pair would leak a dangling hyperlink into the terminal. Marks
+// right after the cut are left out, as in suffixByWidth.
 pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return text[text.len..];
 
@@ -327,7 +331,7 @@ pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
         remaining -= unit.cell_width;
         i += unit.byte_len;
     }
-    return text[i..];
+    return text[zeroWidthMarksEnd(text, i)..];
 }
 
 pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
@@ -765,6 +769,19 @@ test "prefixByWidth avoids cutting emoji bytes" {
 
 test "suffixByWidth keeps whole runes" {
     try std.testing.expectEqualStrings("\xf0\x9f\x98\x80cd", suffixByWidth("ab\xf0\x9f\x98\x80cd", 4));
+}
+
+test "a suffix cut by width leaves out the marks of the character it leaves out" {
+    const accent = "\u{301}";
+    try std.testing.expectEqualStrings("x", suffixByWidth("ab漢" ++ accent ++ "x", 1));
+    try std.testing.expectEqualStrings("", suffixByWidth("漢" ++ accent ++ accent, 1));
+    try std.testing.expectEqualStrings("\x1b[1mb", suffixByWidthIgnoringAnsi("a" ++ accent ++ "\x1b[1mb", 1));
+    // A mark after a kept character stays with it, and a mark after a
+    // sequence goes with the character after the sequence.
+    try std.testing.expectEqualStrings("b" ++ accent ++ "c", suffixByWidth("ab" ++ accent ++ "c", 2));
+    try std.testing.expectEqualStrings("\x1b[1m" ++ accent ++ "b", suffixByWidthIgnoringAnsi("a\x1b[1m" ++ accent ++ "b", 1));
+    // Text that fits keeps all of it.
+    try std.testing.expectEqualStrings(accent ++ "ab", suffixByWidth(accent ++ "ab", 2));
 }
 
 test "visibleWidth counts emoji as two cells" {
