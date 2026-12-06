@@ -476,6 +476,12 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             return built;
         }
 
+        /// Frees what an earlier turn left in the running copy, at the start of the next turn. The
+        /// caller holds `entry`'s audience lock.
+        pub fn releaseCopyLocked(self: *Self, entry: *Entry) void {
+            entry.running_copy.release(self.alloc, .turn_ended);
+        }
+
         /// Keeps the turn's latest progress for a later joiner. The caller holds `entry`'s audience lock.
         pub fn keepProgressLocked(self: *Self, entry: *Entry, params: []const u8) void {
             entry.running_copy.setProgress(self.alloc, params);

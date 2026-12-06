@@ -285,6 +285,7 @@ fn turnOf(self: *State, reads: ?Reads) ?*turn_updates.TurnUpdates {
             return null;
         };
     }
+    beginServedTurn(self);
     updates.* = .{
         .alloc = std.heap.c_allocator,
         .session_id = self.session_id orelse unsaved_session_id,
@@ -574,6 +575,17 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, disposition: ?types.Provi
     endServedTurn(self);
 }
 
+/// A new turn's start: whatever an earlier turn left in the served session's running copy is
+/// freed, as a turn's start empties it (`tests/tla/acp/AcpJoin.tla` Start). The save frees the copy
+/// in its commit's hold (G4); a turn whose save failed, or that saved nothing, leaves its updates
+/// there, and a joiner of the next turn must not get them.
+fn beginServedTurn(self: *State) void {
+    const served = self.served orelse return;
+    const entry = served.holdSession(self.session_id orelse return) orelse return;
+    defer served.releaseSession(entry);
+    served.releaseCopyLocked(entry);
+}
+
 /// Forgets the ended turn's session id and served session.
 fn endServedTurn(self: *State) void {
     if (self.session_id) |id| std.heap.c_allocator.free(id);
@@ -761,4 +773,23 @@ test "the TUI's turn reaches nobody only with no shadow and no joiner" {
     const held = sink.hold();
     defer held.release();
     try std.testing.expect(held.reachedNobody());
+}
+
+test "a joiner of the turn after a failed save gets nothing of the earlier turn" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    _ = try announcePromptTo(&turn.updates, "First turn.", &.{});
+    // The first turn's save fails: its commit hold ends without a commit, so the copy keeps it.
+    turn.served.holdForCommit(&turn.handle).finish(false);
+    if (connection.follow_supported) try std.testing.expect(turn.copyEntries().len == 1);
+    // The next turn's messages are made, as `turnOf` makes them, and it sends its prompt.
+    turn.updates.deinit();
+    beginServedTurn(&turn.state);
+    turn.updates = .{ .alloc = std.testing.allocator, .session_id = TestTurn.session_id, .sink = .{ .context = &turn.state, .vtable = &sink_vtable }, .command_running = commandRunning };
+    _ = try announcePromptTo(&turn.updates, "Second turn.", &.{});
+    if (!connection.follow_supported) return;
+    const entries = turn.copyEntries();
+    try std.testing.expect(entries.len == 1);
+    try std.testing.expectEqualStrings("Second turn.", entries[0].chunk.?.content.text);
 }
