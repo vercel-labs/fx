@@ -199,17 +199,14 @@ class ChildProcessTests(Scratch):
         self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
 
     def test_text_that_is_not_utf8_is_kept_and_shown_as_bytes(self) -> None:
-        # A reading thread that stops on the bytes would go to excepthook.
-        stopped: list[threading.ExceptHookArgs] = []
-        with mock.patch.object(threading, "excepthook", stopped.append):
-            done = child_process.run(["sh", "-c", r"printf 'out \376\n'; printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True)
-            named = child_process.run(["sh", "-c", r"printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True, errors="replace")
-        self.assertEqual([], stopped)
+        # A strict decode would raise UnicodeDecodeError here, in the caller,
+        # and the text would be lost.
+        done = child_process.run(["sh", "-c", r"printf 'out \376\n'; printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True)
+        named = child_process.run(["sh", "-c", r"printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True, errors="replace")
         self.assertEqual(("out \udcfe\n", "bad \udcff byte\n"), (done.stdout, done.stderr))
         self.assertEqual("bad \\xff byte", display(done.stderr.strip()))
         # A caller that names its own `errors` keeps them.
         self.assertEqual("bad \ufffd byte\n", named.stderr)
-
 
     def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
         # As `subprocess.run` refuses it.
