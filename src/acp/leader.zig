@@ -27,8 +27,9 @@ const max_connections = 16;
 /// reply. `stop` waits for every connection, so no write may take longer than
 /// this: a client that stops reading, or reads too slowly, is dropped after it.
 const max_write_wait_ms = 1000;
-/// How often the accept loop and each connection check the stop flag. Stop
-/// therefore waits at most this long.
+/// How often the accept loop and each connection check the stop flag. A
+/// connection's read therefore sees a stop within this long. The accept loop
+/// also wakes at once, through its wake pipe.
 const poll_ms = 100;
 pub const folder_prefix = "fx-leader-";
 pub const random_len = 8;
@@ -103,6 +104,13 @@ pub const Leader = struct {
     mutex: std.Io.Mutex = .init,
     open_connections: usize = 0,
     stop_flag: std.atomic.Value(bool) = .init(false),
+    /// `stop` writes one byte to `wake[1]`, so the accept loop, which polls
+    /// `wake[0]` with the listener, sees the stop at once. Both ends are
+    /// close-on-exec, so the commands fx starts do not inherit them, and `stop`
+    /// closes them.
+    wake: [2]posix.fd_t,
+    /// How long the accept loop waits in one poll. Only a test sets another.
+    accept_poll_ms: i32 = poll_ms,
 
     /// Starts the leader: makes the folder, binds the socket in it, and starts
     /// the accept loop. Each connection is served by `runner`. The caller ends it
@@ -112,6 +120,16 @@ pub const Leader = struct {
         io: std.Io,
         tmpdir: ?[]const u8,
         runner: ConnectionRunner,
+    ) !*Leader {
+        return startPolling(alloc, io, tmpdir, runner, poll_ms);
+    }
+
+    fn startPolling(
+        alloc: Allocator,
+        io: std.Io,
+        tmpdir: ?[]const u8,
+        runner: ConnectionRunner,
+        accept_poll_ms: i32,
     ) !*Leader {
         var random: [random_len]u8 = undefined;
         io.random(&random);
@@ -139,6 +157,8 @@ pub const Leader = struct {
         errdefer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
         var listener = try address.listen(io, .{});
         errdefer listener.deinit(io);
+        const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        errdefer closeWakePipe(wake);
 
         self.* = .{
             .alloc = alloc,
@@ -148,18 +168,26 @@ pub const Leader = struct {
             .socket_path = socket_path,
             .record = record,
             .listener = listener,
+            .wake = wake,
+            .accept_poll_ms = accept_poll_ms,
         };
         self.accept_task = try std.Io.concurrent(io, acceptLoop, .{self});
         return self;
     }
 
-    /// Stops the leader and frees it. It returns within `poll_ms` plus
-    /// `max_write_wait_ms`: each loop sees the stop flag at its next poll, and a
-    /// write that is blocked ends at its send time limit. Then the socket and
-    /// its folder are removed.
+    /// Stops the leader and frees it. The accept loop wakes at once through the
+    /// wake pipe. With connections open it returns within `poll_ms` plus
+    /// `max_write_wait_ms`: each connection sees the stop flag at its next
+    /// poll, and a write that is blocked ends at its send time limit. Then the
+    /// socket and its folder are removed.
     pub fn stop(self: *Leader, io: std.Io) void {
         self.stop_flag.store(true, .release);
+        const byte = [1]u8{0};
+        if (std.c.write(self.wake[1], &byte, byte.len) != byte.len) {
+            debug_trace.logf("acp", "event=leader_wake_not_written errno={s}", .{@tagName(posix.errno(-1))});
+        }
         if (self.accept_task) |*task| task.await(io);
+        closeWakePipe(self.wake);
         self.connections.cancel(io);
         self.listener.deinit(io);
         removeSocketFiles(io, self.socket_path, self.folder_path);
@@ -170,16 +198,20 @@ pub const Leader = struct {
         alloc.destroy(self);
     }
 
-    /// Polls the listener so that a stop is seen within `poll_ms`, and hands
-    /// each accepted connection to the group while there is room for it.
+    /// Polls the listener and the wake pipe, so that a stop is seen at once,
+    /// and hands each accepted connection to the group while there is room for
+    /// it.
     fn acceptLoop(self: *Leader) void {
         while (!self.stop_flag.load(.acquire)) {
-            var fds = [_]posix.pollfd{.{ .fd = self.listener.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
-            const ready = posix.poll(&fds, poll_ms) catch |err| {
+            var fds = [_]posix.pollfd{
+                .{ .fd = self.listener.socket.handle, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 },
+            };
+            const ready = posix.poll(&fds, self.accept_poll_ms) catch |err| {
                 debug_trace.logf("acp", "event=leader_accept_ended err={s}", .{@errorName(err)});
                 return;
             };
-            if (ready == 0) continue;
+            if (ready == 0 or fds[0].revents == 0) continue;
             const stream = self.listener.accept(self.io) catch |err| {
                 debug_trace.logf("acp", "event=leader_accept_failed err={s}", .{@errorName(err)});
                 continue;
@@ -232,6 +264,11 @@ pub const Leader = struct {
         self.runner.run(self.runner.context, reader, writer);
     }
 };
+
+fn closeWakePipe(wake: [2]posix.fd_t) void {
+    _ = std.c.close(wake[0]);
+    _ = std.c.close(wake[1]);
+}
 
 /// Removes the socket file, then its folder. A failure is traced and left
 /// behind: the folder name is random, so a leftover never blocks a later start.
@@ -631,6 +668,23 @@ test "a client whose frame write times out gets its connection ended, and no fra
     client_closed = true;
     leader.stop(io);
     stopped = true;
+}
+
+test "stop does not wait for the accept loop's poll: with a 10 s poll it returns within 1 s" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var fake: FakeRunner = .{};
+    const leader = try Leader.startPolling(alloc, io, null, .{ .context = &fake, .run = FakeRunner.run }, 10_000);
+    const socket_copy = try alloc.dupe(u8, leader.socket_path);
+    defer alloc.free(socket_copy);
+    // Gives the accept loop time to enter its poll, so stop meets it there.
+    io_mod.sleep(50 * std.time.ns_per_ms);
+
+    const started = io_mod.milliTimestamp();
+    leader.stop(io);
+    const elapsed_ms = io_mod.milliTimestamp() - started;
+    try testing.expect(elapsed_ms < 1000);
+    try testing.expect(pathGone(io, socket_copy));
 }
 
 test "setSocketOption answers a descriptor that is not open with ConnectionClosed" {
