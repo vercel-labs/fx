@@ -316,6 +316,8 @@ VERDICTS
 # stored. A run ends in a state with nothing left to do, so deadlock is not
 # checked.
 echo "== CancelMark"
+# Every CancelMark check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 CancelMark CancelMark-engine - -deadlock
 CancelMark CancelMark-durable - -deadlock
