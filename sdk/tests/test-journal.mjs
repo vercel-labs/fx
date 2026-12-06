@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, createMemoryPersistence, FxFencedError, FxJournalVersionError } from "../node.js";
+import { createFxEngine as createScriptedEngine } from "../fx-sdk.js";
 
 const sourceBackend = process.argv[2] || "native";
 const targetBackend = process.argv[3] || "wasm";
@@ -1832,6 +1833,44 @@ test("a cancel that comes after the turn yielded ends the turn before the result
     assert.equal(reopened.resume(), null, types);
     await reopened.close();
   }
+});
+
+// A cancel after the yield whose cancelled resume fails, as when the core
+// stops, leaves the turn open in the journal: the result must not say
+// cancelled then, or a later start continues a turn fx called cancelled. A
+// scripted core answers the prompt as yielded and refuses the resume.
+test("a cancel after the turn yielded that fx cannot end says the turn yielded", async () => {
+  let handler;
+  let exit;
+  let turn;
+  const prompts = [];
+  const runtime = {
+    exited: new Promise((resolveExit) => { exit = resolveExit; }),
+    setLineHandler(value) { handler = value; },
+    write(data) {
+      const message = JSON.parse(data);
+      const deliver = (value) => queueMicrotask(() => handler(value));
+      if (message.method === "initialize") deliver({ id: message.id, result: {} });
+      if (message.method === "libfx/new") deliver({ id: message.id, result: { sessionId: "session" } });
+      if (message.method === "libfx/journal_open") deliver({ id: message.id, result: { turns: 0, resumable: false } });
+      if (message.method === "session/prompt") {
+        prompts.push(message.params?._meta?.fx ?? {});
+        if (message.params?._meta?.fx?.cancelled) deliver({ id: message.id, error: { code: -32603, message: "the core stopped" } });
+        else deliver({ id: message.id, result: { stopReason: "yielded" } });
+      }
+    },
+    abortHostEffects() {},
+    closeStdin() { exit(0); },
+  };
+  const onEvent = (event) => {
+    if (event.type === "acp.receive" && event.message?.result?.stopReason === "yielded") turn.cancel();
+  };
+  const agent = await createScriptedEngine({ apiKey: "scripted", runtimeFactory: () => runtime, persistence: createMemoryPersistence(), onEvent });
+  turn = agent.prompt("work until the yield");
+  const result = await turn.result;
+  assert.equal(prompts.filter((fx) => fx.cancelled).length, 1, "fx tried to end the turn as cancelled");
+  assert.equal(result.stopReason, "yielded", "the turn fx could not end does not read as cancelled");
+  await agent.close();
 });
 
 // A cancel while the engine still reads a prompt's image comes before the

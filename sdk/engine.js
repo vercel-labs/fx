@@ -2477,16 +2477,28 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         let value = answer;
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
-        if (value.stopReason === "yielded" && cancelled && journal && !handedOff && !closing) {
-          // The turn stopped at its yield before the core took the cancel, so
-          // the journal keeps it open. End it as a cancelled resume does, so
-          // its end is stored before the result says cancelled and no later
-          // start continues it (`tests/tla/sdk/CancelMark.tla` `SaidAfterMark`).
-          try { value = await sendPrompt([], true, null, turn.id, [], undefined, true, false, true); } catch {}
-          await journalSettled().catch(() => {});
-          if (journalFailure) throw reportJournalFailure();
+        let saysCancelled = cancelled;
+        if (value.stopReason === "yielded" && cancelled && journal && !handedOff) {
+          // The turn stopped at its yield before the core took the person's
+          // cancel, so the journal keeps it open. End it as a cancelled resume
+          // does, so its end is stored before the result says cancelled and
+          // no later start continues it (`tests/tla/sdk/CancelMark.tla`
+          // `SaidAfterMark`). A turn fx cannot end here, because the core
+          // stopped or the resume failed, stays open, and the result says it
+          // yielded: `resume({ cancelled: true })` ends it later.
+          let ended = false;
+          if (!closing) {
+            try {
+              const end = await sendPrompt([], true, null, turn.id, [], undefined, true, false, true);
+              ended = end.stopReason === "cancelled";
+              if (ended) value = end;
+            } catch {}
+            await journalSettled().catch(() => {});
+            if (journalFailure) throw reportJournalFailure();
+          }
+          if (!ended) saysCancelled = false;
         }
-        if (value.stopReason === "yielded" && !cancelled) {
+        if (value.stopReason === "yielded" && !saysCancelled) {
           // The core keeps the turn open: `resume()` continues it here, or
           // a later agent continues it from the journal.
           resumable = true;
@@ -2497,7 +2509,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           if (turn.id) lastTurnId = turn.id;
           openTurnId = null;
         }
-        return { stopReason: cancelled ? "cancelled" : value.stopReason, usage: value.usage };
+        return { stopReason: saysCancelled ? "cancelled" : value.stopReason, usage: value.usage };
       })
       .catch(async (error) => {
         cancelImagePrep = null;
