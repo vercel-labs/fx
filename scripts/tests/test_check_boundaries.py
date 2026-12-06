@@ -941,6 +941,16 @@ class TmuxDoorTests(unittest.TestCase):
             'const fallback = if (custom) |name| name else "tmux";',
             'const caught = getName() catch "tmux";',
             'try argv.insert(gpa, 0, "tmux");',
+            # Shell operators right after the command, and a command in a
+            # shell variable, from its third round.
+            '_ = .{ "sh", "-c", "tmux kill-server; true" };',
+            '_ = .{ "sh", "-c", "tmux kill-server>/dev/null 2>&1" };',
+            '_ = .{ "sh", "-c", "tmux kill-server||true" };',
+            '_ = .{ "sh", "-c", "(tmux kill-server)" };',
+            '_ = .{ "sh", "-c", "echo $(tmux ls)" };',
+            '_ = .{ "sh", "-c", "tmux ls|grep fx" };',
+            '_ = .{ "sh", "-c", "tmux \\"$@\\"" };',
+            '_ = .{ "sh", "-c", "tmux $cmd" };',
             "    \\\\tmux kill-server",
         )
         clean = (
@@ -954,6 +964,7 @@ class TmuxDoorTests(unittest.TestCase):
             'const has = "tmux has no clipboard here";',
             'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
             'const narrow = "the tmux display is narrower than fx needs";',
+            'const files = "tmux ls-files is not a tmux command";',
         )
         lines = ['const std = @import("std");', "fn found() !void {"]
         lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]

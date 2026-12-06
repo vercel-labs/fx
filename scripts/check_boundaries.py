@@ -395,11 +395,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 # tmux by its path: "/usr/bin/tmux".
                 r'/tmux"',
                 # tmux in a shell command's text, in a string or a multiline
-                # string, with a flag or one of its commands: "tmux -L x ls",
-                # "cd /tmp && tmux kill-server", "tmux clearhist". A message
-                # that names tmux, such as "tmux allow-passthrough is off", is
-                # not one.
-                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')(?=[\s"\'\\]|$))',
+                # string, with a flag, one of its commands, or a shell
+                # variable: "tmux -L x ls", "cd /tmp && tmux kill-server;
+                # true", "tmux clearhist", "tmux $cmd". A command ends at any
+                # character but a letter, a digit, "_", or "-", so "tmux
+                # ls-files" is not "tmux ls". A message that names tmux, such
+                # as "tmux allow-passthrough is off", is not one.
+                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')(?=[^\w-]|$)|\\?"?\$)',
             ),
             "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
             "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
