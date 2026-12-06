@@ -1060,7 +1060,7 @@ test "a configured connection wipes the error body that echoes its key, over the
         const base_url = try server.url(alloc, "/v1");
         defer alloc.free(base_url);
         const json = try alloc.print(
-            "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"FX_TEST_CONFIGURED_KEY\"}}}}}}",
+            "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}}}}}}",
             .{base_url},
         );
         defer alloc.free(json);
