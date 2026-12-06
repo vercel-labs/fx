@@ -272,7 +272,7 @@ The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its check
 - The model in `tests/tla/managed_execution/` or its drivers in `tests/tla/drivers/managed_execution/`
 - The shared code in `tests/tla/lib/`, `tests/tla/drivers/lib/`, and `tests/tla/drivers/graph.mjs`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and `tests/evals/eval-helpers.ts`
 
-The `TLA+ ACP models and drivers` job takes about 5 minutes and runs its checks when the change touches:
+The two `TLA+ ACP models and drivers` jobs take about 25 minutes each, side by side, and run their checks when the change touches:
 
 - `src/acp/`
 - The models in `tests/tla/acp/` or their drivers in `tests/tla/drivers/acp/`
