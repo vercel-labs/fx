@@ -446,6 +446,8 @@ pub const SlowDiscovery = struct {
     released: std.Io.Event = .unset,
     /// Set when a discovery gave up waiting before the test released it.
     timed_out: std.atomic.Value(bool) = .init(false),
+    /// How many discoveries ran, so a test can tell how often a folder was read.
+    holds: std.atomic.Value(u32) = .init(0),
 
     /// Long enough that no discovery outwaits a test that releases it.
     pub const hold_limit_ms: i64 = 5_000;
@@ -465,6 +467,7 @@ pub const SlowDiscovery = struct {
     }
 
     fn hold(self: *SlowDiscovery) void {
+        _ = self.holds.fetchAdd(1, .acq_rel);
         self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
             .raw = .fromMilliseconds(hold_limit_ms),
             .clock = .awake,
@@ -2332,13 +2335,25 @@ const CatalogRefreshTask = struct {
 
     /// Hands a newer folder's load to this task. False when the task is
     /// already done, so the caller starts the load itself. A load handed over
-    /// before replaces the older one: the newest folder wins.
+    /// before replaces the older one: the newest folder wins. When the newest
+    /// folder is the one this scan reads, the scan's own result is the
+    /// newest, so nothing waits behind it and the folder is read once.
     fn chain(
         self: *CatalogRefreshTask,
         generation: u64,
         workspace_root: []const u8,
         home: []const u8,
     ) Allocator.Error!bool {
+        const io = io_mod.getIo();
+        self.chain_mutex.lockUncancelable(io);
+        defer self.chain_mutex.unlock(io);
+        if (self.done.load(.acquire)) return false;
+        if (std.mem.eql(u8, self.workspace_root, workspace_root) and std.mem.eql(u8, self.home, home)) {
+            if (self.chained) |*older| older.deinit(self.alloc);
+            self.chained = null;
+            self.generation = generation;
+            return true;
+        }
         var next: ChainedRefresh = .{
             .generation = generation,
             .workspace_root = try self.alloc.dupe(u8, workspace_root),
@@ -2348,13 +2363,6 @@ const CatalogRefreshTask = struct {
             self.alloc.free(next.workspace_root);
             return err;
         };
-        const io = io_mod.getIo();
-        self.chain_mutex.lockUncancelable(io);
-        defer self.chain_mutex.unlock(io);
-        if (self.done.load(.acquire)) {
-            next.deinit(self.alloc);
-            return false;
-        }
         if (self.chained) |*older| older.deinit(self.alloc);
         self.chained = next;
         return true;
@@ -4636,6 +4644,40 @@ test "a workspace refresh asked for while a scan runs is scanned next on that sc
     try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, second, test_root_policy));
     try std.testing.expect(hasSkillForTest(&runtime, "second-skill"));
     try std.testing.expect(!hasSkillForTest(&runtime, "first-skill"));
+}
+
+test "a rebind back to the folder a scan still reads keeps that scan, and reads the folder once" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+    defer alloc.free(other);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    try std.testing.expectEqual(@as(u32, 1), slow.holds.load(.acquire));
+    try std.testing.expectEqualStrings(launch, runtime.refreshRootForTest().?);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, launch, test_root_policy));
+    try std.testing.expect(hasSkillForTest(&runtime, "launch-skill"));
+    try std.testing.expect(!hasSkillForTest(&runtime, "other-skill"));
 }
 
 test "a skill refresh takes over while turns still hold two older catalogs" {
