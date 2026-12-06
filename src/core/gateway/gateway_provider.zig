@@ -483,7 +483,8 @@ pub const CapabilityResolver = struct {
     /// under `lock`, unless a newer generation has started since the ticket was
     /// made. A load whose thread could not start is run here, on the caller's
     /// thread, as the requester's own fetch. A cancelled wait leaves the load
-    /// running for the next call.
+    /// running for the next call, unless its provider does not report its
+    /// connection and no other request waits on it: then the load is left.
     pub fn completeRefresh(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -521,7 +522,15 @@ pub const CapabilityResolver = struct {
         lockOptional(lock);
         defer unlockOptional(lock);
         load.waiters -= 1;
-        if (cancelled) return error.Cancelled;
+        if (cancelled) {
+            // A provider that does not report its connection, such as a host's
+            // fetch, has its request aborted along with the cancelled turn, so the
+            // load can only end cancelled. Its last waiter leaves it rather than
+            // keep it for the next request, as when such a load ran on the
+            // caller's thread.
+            if (!ticket.provider.reports_connection and load.waiters == 0 and self.pending_load == load) self.abandonPendingLoad();
+            return error.Cancelled;
+        }
         if (timed_out) {
             if (load.generation != self.generation) return;
             const waited_ms = model_catalog.clockMs() - load.started_ms;
