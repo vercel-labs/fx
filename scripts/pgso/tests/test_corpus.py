@@ -110,6 +110,7 @@ VERIFICATION_E2E_TESTS = (
     "google-sign-in.test.ts",
     "tui-turn-screen.test.ts",
     "tui-reply-screen.test.ts",
+    "cancelled-wait-hosts.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -444,7 +445,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(92, len(corpus.candidate_scenarios))
+        self.assertEqual(93, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
