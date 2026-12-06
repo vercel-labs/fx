@@ -10231,15 +10231,18 @@ const ToolCallScope = struct {
 };
 
 /// Runs the control-file guard's check at `point` and shows what it found: each notice, and each question it asks the
-/// person through the host's prompt. A change that reaches the hook files reloads the hooks, so a put-back or a
-/// narrowing holds for the next hook at once (`tests/tla/control_files/ControlGuard.tla` NarrowingTakesEffect).
+/// person through the host's prompt. What fx applied from a file whose accepted state changed is derived again at
+/// once: the hooks here, so a put-back or a narrowing holds for the next hook (`tests/tla/control_files/ControlGuard.tla`
+/// NarrowingTakesEffect), and the host's own values through `reapply_control_files`.
 fn guardControlFiles(deps: *const AgentRuntimeDeps, point: control_files.Point, user_hooks: ?*runtime_lifecycle.UserHooksRuntime) void {
     if (comptime host_target.is_wasm) return;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const outcome = control_files.check(arena, point);
-    var hooks_changed = showControlFiles(deps, outcome);
+    showControlFiles(deps, outcome);
+    var reapply = control_files.reapplyOf(outcome);
+    var person_kept: control_files.AppliedSet = .empty;
     for (outcome.questions) |question| {
         const ask = deps.ask_control_file orelse continue;
         // An unanswered question keeps its change held: fx loads nothing from it.
@@ -10247,29 +10250,27 @@ fn guardControlFiles(deps: *const AgentRuntimeDeps, point: control_files.Point, 
             debug_trace.logf("control_files", "question not answered id={d} err={s}", .{ question.id, @errorName(err) });
             continue;
         };
-        if (showControlFiles(deps, control_files.answer(arena, question.id, keep))) hooks_changed = true;
-        if (keep and controlFileFeedsHooks(question.item)) hooks_changed = true;
+        const answered = control_files.answer(arena, question.id, keep);
+        showControlFiles(deps, answered);
+        reapply.setUnion(control_files.reapplyOf(answered));
+        if (keep) person_kept.setUnion(control_files.appliedBy(question.item));
     }
-    if (hooks_changed) if (user_hooks) |runtime| runtime.reload();
+    if (reapply.count() == 0) return;
+    debug_trace.logf("control_files", "reapply permission_mode={} mcp_servers={} hooks={}", .{
+        reapply.contains(.permission_mode),
+        reapply.contains(.mcp_servers),
+        reapply.contains(.hooks),
+    });
+    if (reapply.contains(.hooks)) if (user_hooks) |runtime| runtime.reload();
+    if (deps.reapply_control_files) |host| host(deps.ctx, reapply, person_kept);
 }
 
-/// Shows each notice; returns whether one is about a file the hooks are read from.
-fn showControlFiles(deps: *const AgentRuntimeDeps, outcome: control_files.Outcome) bool {
-    var hooks_changed = false;
+fn showControlFiles(deps: *const AgentRuntimeDeps, outcome: control_files.Outcome) void {
     for (outcome.notices) |notice| {
-        if (controlFileFeedsHooks(notice.item)) hooks_changed = true;
         deps.pushControlFileNotice(notice) catch |err| {
             debug_trace.logf("control_files", "dropped control file notice item={s} err={s}", .{ @tagName(notice.item), @errorName(err) });
         };
     }
-    return hooks_changed;
-}
-
-fn controlFileFeedsHooks(item: control_files.Item) bool {
-    return switch (item) {
-        .hooks_trust, .hooks, .claude_settings, .settings => true,
-        else => false,
-    };
 }
 
 fn processQueuedPromptLoop(

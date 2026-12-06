@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
 const hooks_host = @import("core/hooks_host/hooks_host.zig");
 const control_files = @import("core/control_files/control_files.zig");
+const startup_state = @import("core/config/startup_state.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -2398,6 +2399,28 @@ const App = struct {
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
+    }
+
+    /// A guard decision changed the accepted state of what this session applied: the mode and the MCP servers are
+    /// derived again from it, and a server whose config is no longer accepted stops (`control_files.Applied`).
+    pub fn reapplyControlFiles(self: *App, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet, mode_pinned: bool) void {
+        if (comptime host_target.is_wasm) return;
+        if (reapply.contains(.mcp_servers)) {
+            self.requestMcpHostReload();
+            self.applyMcpHostReload(self.screenAgent());
+        }
+        if (reapply.contains(.permission_mode) and !mode_pinned) {
+            const saved = startup_state.loadSavedPermissionMode(self.alloc, null, self.workspace_root) catch |err| {
+                debug_trace.logf("control_files", "mode not derived again err={s}: the session keeps its mode", .{@errorName(err)});
+                return;
+            };
+            const agent = &self.main_agent;
+            const current = app_permission_runtime.Runtime(App).viewOf(self, agent).mode;
+            const mode = control_files.reappliedMode(types.PermissionMode, current, saved, person_kept.contains(.permission_mode));
+            debug_trace.logf("control_files", "mode derived again current={s} saved={s} applied={s}", .{ @tagName(current), @tagName(saved), @tagName(mode) });
+            if (mode != current) app_permission_runtime.Runtime(App).setMode(self, agent, mode);
+        }
+        RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
     }
 
     pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {

@@ -15,6 +15,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const host_target = @import("../hosts/target.zig");
 const process_group = @import("../shared/process_group.zig");
 const items = @import("items.zig");
+const observe = @import("observe.zig");
 const guard_mod = @import("guard.zig");
 const plan = @import("plan.zig");
 const put_back = @import("put_back.zig");
@@ -35,14 +36,57 @@ pub const guarded_settings_keys = items.guarded_settings_keys;
 /// The tool name of a control-file question, as the permission prompt shows it.
 pub const question_tool_name = "control_file";
 
+/// What fx applies from the control files and keeps while it runs: the one list of what a guard decision makes fx
+/// derive again (`RULES.md` R1.8). Each surface re-derives what it applies, from the accepted state.
+pub const Applied = enum {
+    /// The session's permission mode (`settings.json` `permission_mode`).
+    permission_mode,
+    /// The MCP servers fx started; one whose config is no longer accepted is stopped.
+    mcp_servers,
+    /// The hooks and their trust.
+    hooks,
+};
+pub const AppliedSet = std.EnumSet(Applied);
+
+/// What fx derives again when `item`'s accepted state changes. Profiles and mods are read at each load, and the
+/// sandbox rules once at the start, from the accepted state, so nothing of them waits here.
+pub fn appliedBy(item: Item) AppliedSet {
+    return switch (item) {
+        .settings => .initMany(&.{ .permission_mode, .mcp_servers, .hooks }),
+        .mcp => .initOne(.mcp_servers),
+        .hooks_trust, .hooks, .claude_settings => .initOne(.hooks),
+        .sandbox, .agents, .mods => .empty,
+    };
+}
+
+/// What a check's outcome makes fx derive again.
+pub fn reapplyOf(outcome: Outcome) AppliedSet {
+    var set: AppliedSet = .empty;
+    var changed = outcome.changed.iterator();
+    while (changed.next()) |item| set.setUnion(appliedBy(item));
+    return set;
+}
+
+/// The permission mode to apply after the accepted mode changed to `saved`. The person's "keep" applies it as it is;
+/// any other change only takes access away, so a stricter mode the person chose for this session stays. `Mode`'s
+/// tags go from the strictest to the widest, as `types.PermissionMode`'s do.
+pub fn reappliedMode(comptime Mode: type, applied: Mode, saved: Mode, person_kept: bool) Mode {
+    if (person_kept) return saved;
+    return if (@backingInt(saved) < @backingInt(applied)) saved else applied;
+}
+
 /// libfx starts no process and has no profile folder of the terminal's, so every call is a no-op there.
 const is_wasm = host_target.is_wasm;
 
 var current: std.atomic.Value(?*guard_mod.Guard) = .init(null);
 
-/// Starts this process's guard. It reads nothing yet: the first check takes the snapshot, off the input path
-/// (`RULES.md` R2.2). `home` is the surface's own home folder when it has one apart from the process's, as ACP's
-/// override. Without a home folder there are no control files, and fx runs without a guard.
+/// Starts this process's guard and takes its first look, with the plan for a change made since the last run: the
+/// surface calls it before anything reads a control file (the startup state, the permission mode, MCP, hooks,
+/// profiles), so every loader reads the accepted state from the start (`tests/tla/control_files/ControlGuard.tla`
+/// mutant-startup-reads-first). The look is a few stats and small reads; it walks no mod tree, which a mod's own load
+/// checks (`RULES.md` R2.2). Its notices come with the first `check`, which also asks its questions; until the person
+/// answers, loaders use the accepted state. `home` is the surface's own home folder when it has one apart from the
+/// process's, as ACP's override. Without a home folder there are no control files, and fx runs without a guard.
 pub fn start(gpa: std.mem.Allocator, surface: Surface, writers: Writers, home_override: ?[]const u8) void {
     if (comptime is_wasm) return;
     if (current.load(.acquire) != null) return;
@@ -59,18 +103,22 @@ pub fn start(gpa: std.mem.Allocator, surface: Surface, writers: Writers, home_ov
         debug_trace.logf("control_files", "guard not started err={s}", .{@errorName(err)});
         return;
     };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    guard.checkAndKeep(arena_state.allocator()) catch |err| {
+        // What the look did not read is held as absent: loaders get the defaults, never the disk's values.
+        debug_trace.logf("control_files", "first look failed err={s}: unread items held", .{@errorName(err)});
+        guard.failClosed();
+    };
     current.store(guard, .release);
     process_group.setAgentChildrenGone(checkAtReap);
 }
 
-/// For a loader's unit test: starts a guard on `home`, as `fx ask` does, and takes its first look, as a turn's start
-/// does, so a later write to a control file is one the guard did not accept. `stop` ends it.
+/// For a loader's unit test: starts a guard on `home`, as `fx ask` does, so a later write to a control file is one
+/// the guard did not accept. `stop` ends it.
 pub fn startLookingForTest(gpa: std.mem.Allocator, home: []const u8) void {
     if (!@import("builtin").is_test) @compileError("startLookingForTest is for unit tests");
     start(gpa, .ask, .{}, home);
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    _ = check(arena_state.allocator(), .turn_start);
 }
 
 /// Ends this process's guard at fx's exit: a run whose agent processes are gone is recorded as a clean exit.
@@ -182,11 +230,23 @@ pub fn mayLoadNow(item: Item) bool {
     return guard.mayLoadNow(item);
 }
 
-/// Whether the mod `name` may load.
+/// Whether the mod `name` may load. A mod whose tree is past the entry cap never loads, with or without a guard (6.8).
 pub fn mayLoadMod(name: []const u8) bool {
     if (comptime is_wasm) return true;
-    const guard = current.load(.acquire) orelse return true;
+    const guard = current.load(.acquire) orelse return !modTreeOverCap(name);
     return guard.mayLoadMod(name);
+}
+
+fn modTreeOverCap(name: []const u8) bool {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = io_mod.homeDir() orelse return false;
+    const root = (profile_paths.activeRoot(arena, home) catch return false) orelse return false;
+    const mods = items.path(arena, .mods, root, home) catch return false;
+    const over = observe.modTreeOverCap(arena, mods, name) catch return false;
+    if (over) debug_trace.logf("control_files", "mod not loaded name={f}: its tree is past {d} entries", .{ text_utils.terminalSafe(name), observe.max_tree_entries });
+    return over;
 }
 
 /// The bytes a loader uses for a whole-file item: the accepted ones, from memory, so nothing written after the check
@@ -299,4 +359,20 @@ test "control files are classified under the profile and home folders, and other
     const beside = try std.Io.Dir.path.join(alloc, &.{ root, "agents-notes.txt" });
     defer alloc.free(beside);
     try std.testing.expectEqual(PathClass.free, try classifyPath(alloc, beside));
+}
+
+test "the re-apply list: a settings change derives the mode, the servers and the hooks again, a narrowing never widens" {
+    try std.testing.expect(appliedBy(.settings).contains(.permission_mode));
+    try std.testing.expect(appliedBy(.settings).contains(.mcp_servers));
+    try std.testing.expectEqual(@as(usize, 0), appliedBy(.agents).count());
+    var outcome: Outcome = .{};
+    outcome.changed.insert(.mcp);
+    outcome.changed.insert(.hooks_trust);
+    const set = reapplyOf(outcome);
+    try std.testing.expect(set.contains(.mcp_servers) and set.contains(.hooks) and !set.contains(.permission_mode));
+    const Mode = @import("../shared/types.zig").PermissionMode;
+    // A narrowing lowers the mode, and leaves a stricter session mode as it is; the person's keep applies it.
+    try std.testing.expectEqual(Mode.auto, reappliedMode(Mode, .yolo, .auto, false));
+    try std.testing.expectEqual(Mode.ask, reappliedMode(Mode, .ask, .yolo, false));
+    try std.testing.expectEqual(Mode.yolo, reappliedMode(Mode, .auto, .yolo, true));
 }

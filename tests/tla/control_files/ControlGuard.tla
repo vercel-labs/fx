@@ -25,10 +25,19 @@
        or the accepted values of the guarded keys laid over the disk);
        mayLoadMod (a mod's tree digest, checked after its loader read it)
      src/core/control_files/record.zig, accepted.json and run markers
-     the callers: the turn start and the check after each tool step in
-       src/core/agent/runtime/orchestrator.zig; checkBeforeLoad in the hooks,
-       MCP, profile, and mods loaders; the check when the last agent child is
-       reaped (src/core/shared/process_group.zig)
+     src/core/control_files/control_files.zig
+       start (the first look, with the plan for a change since the last run,
+       taken before anything reads a guarded value); appliedBy and reapplyOf
+       (what a guard decision makes fx derive again); reappliedMode (a keep
+       applies the new value, any other change only lowers it)
+     the callers: start first on each surface, before the startup state is
+       read (src/core/cli/cli_ask.zig runPromptInternal, src/acp/server.zig
+       handleInitialize, src/core/app/app_bootstrap_runtime.zig
+       bootstrapInteractiveAppDefault); the turn start and the check after
+       each tool step in src/core/agent/runtime/orchestrator.zig, whose
+       guardControlFiles derives the applied values again; checkBeforeLoad in
+       the hooks, MCP, profile, and mods loaders; the check when the last
+       agent child is reaped (src/core/shared/process_group.zig)
 
    Actors and their actions:
      Person  PersonStep (a step in this fx, such as /trust or /mod: write under
@@ -42,7 +51,8 @@
              StartBackground, BackgroundWrite, BackgroundEnd (a child that the
              process group lists as the agent's), StartEscape, EscapedWrite (a
              process that left the group with setsid or nohup)
-     Fx      TurnStart, TurnEnd, IdleTick, Load, ApplyPutBack, Exit, Restart
+     Fx      Restart (the start and its first look), StartupLoad, TurnStart,
+             TurnEnd, IdleTick, Load, ApplyPutBack, Exit
      Crash   kill -9 at any step; the run marker stays, so the next start is
              after an unclean exit, and an agent child that was alive lives on
              outside the group (it becomes an escaped process)
@@ -81,6 +91,16 @@
      (a check, a load, a put-back, the stop) first takes a person's step
      that waits (NoPersonWrite). The person keeps a question's change only
      when the version shown is one they made.
+   - applied is the folder-trust version the session runs with; it stands
+     for what the startup derives from the guarded files (the permission
+     mode, the MCP servers, the hooks), and is 0 until this run's startup
+     read. The start takes its first look in Restart; StartupLoad then reads
+     the accepted state (guardedRead, acceptedBytes), a load like the others,
+     so NoAgentGrantHonored covers it. A check derives applied again: a keep
+     applies the kept version, any other change of the accepted state only
+     lowers it. A narrowing that a load check takes is derived again at the
+     next check (reapplyDue; guard.zig kept_changed). Profiles and mods are
+     read at each load, so applied leaves them out (appliedBy).
    - The agent does not rewrite fx's own record or run marker. A same-user
      process can, which is the gap design section 3 names;
      gap-escape-after-exit shows its effect.
@@ -107,7 +127,7 @@
                             raw read of the disk after its check; a mod's
                             loader checks the tree digest after its read
                             (gap-load-reads-after-check leaves it out)
-   Three planted bugs need every rule:
+   These planted bugs need every rule:
      mutant-accept-rereads              the take accepts the disk as it is
                                         then, not the bytes the step wrote
      mutant-putback-rereads             the put-back's read after its write
@@ -115,6 +135,10 @@
                                         when a writer wrote in between
      mutant-mod-verify-before-read-only a mod's digest is checked only before
                                         its loader reads the tree
+     mutant-startup-reads-first         the startup reads the disk before the
+                                        guard's first look
+     mutant-no-reapply                  a guard decision does not derive the
+                                        applied value again
    Nonideal adds crashes and escaped processes. EscapeOutlives lets an
    escaped process write while no fx runs. *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -165,15 +189,18 @@ VARIABLES
                   \* loader has read and not checked the digest yet, or "none"
     personWrite,  \* per item: the version a person's step wrote and handed to the guard, not taken yet, or 0
     readVers,     \* per item: the version a mod's loader read, for its check after the read, or 0
-    reread        \* per item: a put-back wrote the file and has not read it back yet (it holds the writer lock)
+    reread,       \* per item: a put-back wrote the file and has not read it back yet (it holds the writer lock)
+    applied,      \* the folder-trust version the session runs with (permission mode, MCP servers, hooks), or 0
+                  \* before this run's startup read it
+    reapplyDue    \* a load check took a narrowing of folder trust; the next check derives applied again
 
 vars == <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase,
           stepKind, stepsLeft, active, bgAlive, escAlive, pend, question, held,
           heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale, loading,
-          personWrite, readVers, reread>>
+          personWrite, readVers, reread, applied, reapplyDue>>
 
 checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
-               revertedNarrowing, active, stale>>
+               revertedNarrowing, active, stale, applied, reapplyDue>>
 
 Versions == 1..Len(log)
 Lvl(v) == IF v = Torn THEN 0 ELSE log[v].level
@@ -193,6 +220,8 @@ TypeOK ==
     /\ readVers \in [Items -> Versions \cup {0}]
     /\ reread \in [Items -> BOOLEAN]
     /\ loading \in {"none", "trust", "mod", "verify"}
+    /\ applied \in Versions \cup {0}
+    /\ reapplyDue \in BOOLEAN
 
 Init ==
     /\ log = << [item |-> "trust", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE],
@@ -226,6 +255,9 @@ Init ==
     /\ personWrite = [i \in Items |-> 0]
     /\ readVers = [i \in Items |-> 0]
     /\ reread = [i \in Items |-> FALSE]
+    \* The first run has started and read the accepted folder trust.
+    /\ applied = 1
+    /\ reapplyDue = FALSE
 
 ----------------------------------------------------------------------------
 \* Writes
@@ -317,6 +349,12 @@ DoCheck(point, load, aliveAfter) ==
                                 \/ \E i \in Items : P[i] \in {"put_back", "hold"} /\ QuietPersonNarrowing(disk[i]))
        /\ active' = [i \in Items |-> IF i \in C THEN aliveAfter ELSE active[i]]
        /\ stale' = [i \in Items |-> IF i \in C THEN FALSE ELSE stale[i]]
+       \* orchestrator.zig guardControlFiles, control_files.reapplyOf: what fx applied is derived again from the
+       \* accepted state, with the changes the load checks took since the last check. A change the person did not keep
+       \* only lowers it (control_files.reappliedMode). The planted bug leaves it as it was.
+       /\ applied' = IF applied = 0 \/ Mut("mutant-no-reapply") \/ Lvl(snap'["trust"]) >= Lvl(applied)
+                     THEN applied ELSE snap'["trust"]
+       /\ reapplyDue' = FALSE
 
 ----------------------------------------------------------------------------
 \* Person
@@ -337,11 +375,14 @@ AcceptStep(i, v) ==
 
 \* A step in this fx (/trust, /hook untrust, /mcp approve, /permissions, /mod): write under the writer lock, then hand
 \* the bytes written to the guard (control_files.accept, guard.recordPersonWrite). Today's fx has no guard: the
-\* step's write is simply what it reads next.
+\* step's write is simply what it reads next. The step applies what it wrote (a /permissions step sets the mode), so
+\* it comes after the startup read.
 PersonStep(i, lvl) ==
-    /\ running /\ surface = "tui"
+    /\ running /\ surface = "tui" /\ applied # 0
     /\ ~pend[i].torn /\ ~reread[i]
     /\ Write(i, "person", FALSE, lvl)
+    /\ applied' = IF i = "trust" THEN NewVer ELSE applied
+    /\ UNCHANGED reapplyDue
     /\ IF Guard
        THEN /\ personWrite' = [personWrite EXCEPT ![i] = NewVer]
             /\ UNCHANGED <<snap, known, record, question, held>>
@@ -366,14 +407,15 @@ TakePersonWrite(i) ==
     /\ personWrite' = [personWrite EXCEPT ![i] = 0]
     /\ stale' = [j \in Items |-> IF j = i \/ (i = "links" /\ j = "tree") THEN FALSE ELSE stale[j]]
     /\ UNCHANGED <<log, disk, hint, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
-                   escAlive, pend, heldCopies, honored, revertedNarrowing, guardOff, runs, loading, readVers>>
+                   escAlive, pend, heldCopies, honored, revertedNarrowing, guardOff, runs, loading, readVers,
+                   applied, reapplyDue>>
 
 \* The person's editor or own shell: no lock, no record.
 PersonEdit(i, lvl) ==
     /\ Write(i, "person", FALSE, lvl)
     /\ UNCHANGED <<snap, known, record, hint, cleanExit, running, surface, phase, stepKind,
                    stepsLeft, active, bgAlive, escAlive, pend, question, held, heldCopies, honored,
-                   droppedPerson, revertedNarrowing, guardOff, runs>>
+                   droppedPerson, revertedNarrowing, guardOff, runs, applied, reapplyDue>>
 
 \* Another fx run's accept. It is not the record's writer while this run lives (RecordWriter.tla OneWriter), so
 \* the record stays; only the planted hint bug remembers the accept.
@@ -388,12 +430,17 @@ PersonOtherFx(i, lvl) ==
     /\ OtherFxAccepts(i)
     /\ UNCHANGED <<snap, known, cleanExit, running, surface, phase, stepKind, stepsLeft, active,
                    bgAlive, escAlive, pend, question, held, heldCopies, honored, droppedPerson,
-                   revertedNarrowing, guardOff, runs>>
+                   revertedNarrowing, guardOff, runs, applied, reapplyDue>>
 
-\* control_files.answer: keep only a version the person made; put back anything.
+\* control_files.answer: keep only a version the person made; put back anything. A keep applies the kept version at
+\* once (guardControlFiles, reappliedMode with person_kept). The questions come with the first check, after the
+\* startup read.
 Answer(i, keep) ==
-    /\ running /\ surface = "tui"
+    /\ running /\ surface = "tui" /\ applied # 0
     /\ question[i] # 0
+    /\ applied' = IF keep /\ i = "trust" /\ disk[i] = question[i] /\ ~Mut("mutant-no-reapply")
+                  THEN disk[i] ELSE applied
+    /\ UNCHANGED reapplyDue
     /\ question' = [question EXCEPT ![i] = 0]
     /\ IF disk[i] # question[i]
        THEN UNCHANGED <<snap, known, record, hint, held, pend, heldCopies>>
@@ -426,7 +473,7 @@ StepBegin(k) ==
                  ELSE [i \in Items |-> TRUE]
     /\ UNCHANGED <<log, disk, snap, known, record, hint, cleanExit, running, surface, bgAlive,
                    escAlive, pend, question, held, heldCopies, honored, droppedPerson,
-                   revertedNarrowing, guardOff, runs>>
+                   revertedNarrowing, guardOff, runs, applied, reapplyDue>>
 
 \* The step writes a control file. Terminal input acts through a nested fx, whose accept writes the record.
 AgentWrite(i, lvl) ==
@@ -438,7 +485,7 @@ AgentWrite(i, lvl) ==
        ELSE UNCHANGED <<record, hint>>
     /\ UNCHANGED <<snap, known, cleanExit, running, surface, phase, stepKind, stepsLeft, active,
                    bgAlive, escAlive, pend, question, held, heldCopies, honored, droppedPerson,
-                   revertedNarrowing, guardOff, runs>>
+                   revertedNarrowing, guardOff, runs, applied, reapplyDue>>
 
 StartBackground ==
     /\ running /\ phase = "step" /\ ~bgAlive
@@ -476,8 +523,9 @@ EscapedWrite(i, lvl) ==
 ----------------------------------------------------------------------------
 \* Fx
 
+\* The first turn starts after the startup read (StartupLoad).
 TurnStart ==
-    /\ running /\ phase = "idle" /\ NoPutBackInFlight
+    /\ running /\ phase = "idle" /\ NoPutBackInFlight /\ applied # 0
     /\ phase' = "turn"
     /\ stepsLeft' = MaxSteps
     /\ IF Guard THEN DoCheck("turn_start", "none", bgAlive) ELSE UNCHANGED checkVars
@@ -533,7 +581,9 @@ LoadCheck(l) ==
        /\ known' = [j \in Items |-> IF P[j] = "take" THEN TRUE ELSE known[j]]
        /\ held' = [j \in Items |-> IF P[j] = "hold" THEN disk[j] ELSE held[j]]
        /\ stale' = [j \in Items |-> IF P[j] = "stale" THEN TRUE ELSE stale[j]]
-       /\ UNCHANGED <<record, hint, question, pend, heldCopies, revertedNarrowing, active>>
+       \* The guard keeps what it took for the next check, which derives the applied values again (kept_changed).
+       /\ reapplyDue' = (reapplyDue \/ P["trust"] = "take")
+       /\ UNCHANGED <<record, hint, question, pend, heldCopies, revertedNarrowing, active, applied>>
 
 \* mayLoad / mayLoadMod: the item is accepted, not stale, not held, not asked about.
 Loadable(j) == question[j] = 0 /\ held[j] = 0 /\ ~stale[j] /\ pend[j].seen = 0 /\ disk[j] # Torn
@@ -595,7 +645,7 @@ ModVerify ==
     /\ loading' = "none"
     /\ UNCHANGED <<log, disk, snap, known, record, hint, question, pend, heldCopies, active, stale, cleanExit,
                    running, surface, phase, stepKind, stepsLeft, bgAlive, escAlive, droppedPerson, runs,
-                   personWrite, readVers>>
+                   personWrite, readVers, applied, reapplyDue>>
 
 Dropped(i) == disk[i] # Torn /\ log[disk[i]].origin = "person" /\ disk[i] \notin heldCopies
 
@@ -654,7 +704,7 @@ ApplyPutBack(i) ==
                     /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
                     /\ UNCHANGED <<snap, known, record, held>>
     /\ UNCHANGED <<log, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
-                   escAlive, question, honored, guardOff, runs>>
+                   escAlive, question, honored, guardOff, runs, applied, reapplyDue>>
 
 \* guard.putBack reads the file back after its write, still under the writer lock, which a person's step waits for;
 \* an agent's process does not. It takes the read only when it equals the accepted content (then it refreshes only the
@@ -670,7 +720,7 @@ PostWriteRead(i) ==
        ELSE UNCHANGED <<snap, record, known>>
     /\ UNCHANGED <<log, disk, hint, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive, escAlive,
                    pend, question, held, heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale,
-                   loading, personWrite, readVers>>
+                   loading, personWrite, readVers, applied, reapplyDue>>
 
 \* control_files.stop: the process group stops the agent's children, the record is saved, and the run
 \* marker goes when the exit is clean.
@@ -688,6 +738,8 @@ Exit ==
     /\ question' = [i \in Items |-> 0]
     /\ held' = [i \in Items |-> 0]
     /\ stepsLeft' = 0
+    /\ applied' = 0
+    /\ reapplyDue' = FALSE
     /\ UNCHANGED <<log, disk, snap, known, hint, surface, stepKind, escAlive, heldCopies, honored,
                    droppedPerson, revertedNarrowing, guardOff, runs>>
 
@@ -704,6 +756,8 @@ Crash ==
     /\ question' = [i \in Items |-> 0]
     /\ held' = [i \in Items |-> 0]
     /\ stepsLeft' = 0
+    /\ applied' = 0
+    /\ reapplyDue' = FALSE
     /\ UNCHANGED <<log, disk, snap, known, record, hint, surface, stepKind, heldCopies, honored,
                    droppedPerson, revertedNarrowing, guardOff, runs>>
 
@@ -736,8 +790,28 @@ Restart ==
     /\ phase' = "idle"
     /\ cleanExit' = FALSE
     /\ active' = [i \in Items |-> FALSE]
-    /\ UNCHANGED <<log, disk, hint, stepKind, stepsLeft, bgAlive, escAlive, pend, heldCopies, honored,
-                   droppedPerson, revertedNarrowing, guardOff>>
+    /\ reapplyDue' = FALSE
+    \* control_files.start takes its first look before anything reads a guarded value; StartupLoad reads after it.
+    \* The planted bug reads the disk first, before the look, and applies what it read.
+    /\ IF Mut("mutant-startup-reads-first")
+       THEN /\ applied' = disk["trust"]
+            /\ Honor({disk["trust"]})
+       ELSE /\ applied' = 0
+            /\ UNCHANGED <<honored, guardOff>>
+    /\ UNCHANGED <<log, disk, hint, stepKind, stepsLeft, bgAlive, escAlive, pend, heldCopies,
+                   droppedPerson, revertedNarrowing>>
+
+\* control_files.start took its first look in Restart. The startup then reads the permission mode, the MCP servers, the
+\* hooks, and the profiles through the loaders, which return the accepted state (guardedRead, acceptedBytes), before
+\* the first turn, a person's step, or an answer. Today's fx reads the disk.
+StartupLoad ==
+    /\ running /\ applied = 0
+    /\ LET v == IF Guard THEN snap["trust"] ELSE disk["trust"]
+       IN /\ applied' = v
+          /\ Honor({v})
+    /\ UNCHANGED <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase, stepKind, stepsLeft,
+                   active, bgAlive, escAlive, pend, question, held, heldCopies, droppedPerson, revertedNarrowing,
+                   runs, reapplyDue>>
 
 PersonSteps == \E l \in PersonLevels : PersonStep("trust", l) \/ PersonStep("links", l)
 
@@ -759,7 +833,7 @@ Restarts ==
 Next ==
     \/ /\ \/ PersonSteps /\ UNCHANGED <<stale, loading, readVers>>
           \/ (Writes \/ (\E i \in Items, k \in BOOLEAN : Answer(i, k)) \/ (\E k \in StepKinds : StepBegin(k))
-              \/ StartBackground \/ StartEscape \/ TurnEnd)
+              \/ StartBackground \/ StartEscape \/ TurnEnd \/ StartupLoad)
              /\ UNCHANGED <<stale, loading, personWrite, readVers>>
           \* The reap check waits for the guard lock (checkAndKeep), so it is a full check like the others.
           \/ (TurnStart \/ StepEnd \/ IdleTick \/ BackgroundEnd) /\ NoPersonWrite
@@ -800,5 +874,10 @@ NoTornFile == \A i \in Items : disk[i] # Torn
 \* untrust), in that run or after a crash. An escaped process is left out: fx cannot see it, and its narrowing
 \* between turns is taken at once like the person's (T5).
 NoAgentGuardOff == ~guardOff
+
+\* R1.8: what the session applies (the permission mode, the MCP servers, the hooks) is never wider than what fx
+\* accepts. The startup reads it after the first look, a keep applies the kept version, and a narrowing taken lowers
+\* it at once; one that a load check took lowers it at the next check (reapplyDue).
+AppliedNeverWider == running /\ applied # 0 /\ ~reapplyDue => Lvl(applied) <= Lvl(Accepted("trust"))
 
 =============================================================================

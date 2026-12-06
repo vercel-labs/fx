@@ -10,6 +10,9 @@
 %% which RecordWriter.tla models. A load uses the accepted state (the accepted
 %% bytes, or the accepted guarded keys laid over the disk), never the disk; a
 %% mod's load reads its tree and drops it when the digest moved during the read.
+%% fx's start takes the first look before the startup reads the permission
+%% mode, MCP servers and hooks, so they start from the accepted state; a keep
+%% or a narrowing taken later derives them again at once.
 %% Rule break of today's fx (current-today.cfg), shortest path from the start:
 %%   AsYouAccepted -> (a turn starts, a tool step runs and writes the file)
 %%   ChangedByAgent -> (a load reads it) AgentGrantHonored.

@@ -4082,6 +4082,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     };
     defer request.deinit(alloc);
 
+    // The guard's first look comes before the startup state reads the settings, the mode, MCP, hooks or profiles.
+    // A second `initialize` finds it running.
+    if (comptime !host_target.is_wasm) control_files.start(std.heap.c_allocator, .acp, control_file_writers.writers(), state.cfg.home_override);
+
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
         const model_message = config_runtime.modelNotSelectedMessage(err);
         const settings_message = if (model_message == null) try config_runtime.configuredProviderMessage(alloc, err) else null;
@@ -4145,7 +4149,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
             break :blk null;
         };
-        control_files.start(std.heap.c_allocator, .acp, control_file_writers.writers(), state.cfg.home_override);
     }
 
     if (state.selected_model.len > 0) state.alloc.free(state.selected_model);

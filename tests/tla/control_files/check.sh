@@ -36,6 +36,14 @@
 #   putback-rereads            the put-back takes its read after the
 #                              write as the accepted state, so a write
 #                              in between is accepted                    NoAgentGrantHonored
+#   startup-reads-first        the startup reads the permission mode,
+#                              MCP servers and hooks from the disk before
+#                              control_files.start takes its first look,
+#                              so an agent's write before an unclean
+#                              exit is applied unasked                   NoAgentGrantHonored
+#   no-reapply                 a guard decision (a keep, a narrowing
+#                              taken) does not derive the applied value
+#                              again (guardControlFiles, reapplyOf)      AppliedNeverWider
 #
 # gap-escape-after-exit lets an escaped process write while no fx runs: the
 # gap that only an OS sandbox closes. gap-load-reads-after-check drops the
@@ -89,6 +97,8 @@ ControlGuard mutant-link-step-retakes-tree NoAgentGrantHonored
 ControlGuard mutant-accept-rereads NoAgentGrantHonored -continue
 ControlGuard mutant-mod-verify-before-read-only NoAgentGrantHonored
 ControlGuard mutant-putback-rereads NoAgentGrantHonored
+ControlGuard mutant-startup-reads-first NoAgentGrantHonored
+ControlGuard mutant-no-reapply AppliedNeverWider
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
 ControlGuard gap-load-reads-after-check NoAgentGrantHonored
 ControlGuard simulate-ideal simulate $sim

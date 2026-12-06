@@ -235,6 +235,9 @@ fn lockClaim(alloc: std.mem.Allocator, record_folder: []const u8) !std.Io.File {
         if (locked) return file;
         file.close(io);
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.ClaimBusy;
+        // A bounded retry, not a wait on an event: `std.Io.File` has no lock wait with a timeout, and a blocking
+        // `lock` could wait forever on a run that hangs while it holds the lock. Another run holds it only for a few
+        // small writes, and the deadline ends the wait (`RULES.md` R2.3).
         io_mod.sleep(claim_retry_ms * std.time.ns_per_ms);
     }
 }

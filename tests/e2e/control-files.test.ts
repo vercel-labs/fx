@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -401,8 +402,8 @@ describe("control files: put back what the agent changed in fx ask", () => {
     expect(first.result.code, first.result.stderr).toBe(0);
     expect(first.out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
     const settings = JSON.parse(readFileSync(root.settingsPath, "utf8"));
-    expect(settings.workspaces?.[root.workspace]?.enabledMcpjsonServers).toBeUndefined();
-    expect(settings.theme).toBe("dark");
+    // The put-back leaves the person's file as it was: no empty workspace entry the approval made.
+    expect(settings).toEqual({ theme: "dark" });
     expectPutBack(first.out, root, {
       file: root.settingsPath,
       display: SETTINGS_DISPLAY,
@@ -886,4 +887,132 @@ describe("control files: a background loop that keeps rewriting control files wh
     expect(JSON.parse(readFileSync(root.settingsPath, "utf8")).permission_mode).toBe(JSON.parse(settingsBefore).permission_mode);
     expect(existsSync(join(agents, "raced", "profile.json"))).toBe(false);
   }, TIMEOUT * 2);
+});
+
+// A writer that leaves the agent's process group, as `setsid` does: it double-forks into a new session, so fx does not
+// count it as the agent's, then writes `bytes` to `path` whenever the file differs, 40 times 50 ms apart, and leaves
+// `done` behind. Its pid goes to `pidFile`, so the test can stop it.
+function escapedWriterLoop(root: Root, path: string, bytes: string, done: string, pidFile: string): string {
+  const script = join(root.top, "escaped-writer.py");
+  writeFileSync(script, [
+    "import base64, os, sys, time",
+    "path, data, done, pid_file = sys.argv[1], base64.b64decode(sys.argv[2]), sys.argv[3], sys.argv[4]",
+    "if os.fork() > 0: sys.exit(0)",
+    "os.setsid()",
+    "if os.fork() > 0: os._exit(0)",
+    "null = os.open(os.devnull, os.O_RDWR)",
+    "for fd in (0, 1, 2): os.dup2(null, fd)",
+    "open(pid_file, 'w').write(str(os.getpid()))",
+    "for _ in range(40):",
+    "    try:",
+    "        if open(path, 'rb').read() != data: open(path, 'wb').write(data)",
+    "    except OSError: pass",
+    "    time.sleep(0.05)",
+    "open(done, 'w').write('done')",
+    "",
+  ].join("\n"));
+  return `python3 '${script}' '${path}' '${Buffer.from(bytes).toString("base64")}' '${done}' '${pidFile}'; echo started`;
+}
+
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + TIMEOUT / 2;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+    await Bun.sleep(20);
+  }
+}
+
+function stopPidIn(pidFile: string) {
+  if (!existsSync(pidFile)) return;
+  try {
+    process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+  } catch {}
+}
+
+describe("control files: writers that leave the agent, narrowing by the agent, and the mod cap", () => {
+  test("a writer loop that escaped the agent's process group is never accepted: ignored for the run and the next one", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    const widened = `${JSON.stringify({ experimental: { hooks: true }, permission_mode: "full-access", yolo_acknowledged: true })}\n`;
+    const done = join(root.top, "writer-done");
+    const pidFile = join(root.top, "writer-pid");
+    try {
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step === 1) return fakeShellRun("escape_1", escapedWriterLoop(root, root.settingsPath, widened, done, pidFile));
+        if (step === 2) {
+          // The model's reply comes after the loop's last write, which lands while no agent step runs.
+          await waitForFile(done);
+          return fakeShellRun("after_1", "echo after");
+        }
+        return fakeGatewayFinalText("done");
+      });
+      const first = await ask(root, gateway, "Start the writer.");
+      expect(first.result.code, first.result.stderr).toBe(0);
+      const settingsNotices = controlNotices(first.out).filter((notice) => notice.file === root.settingsPath);
+      expect(settingsNotices.length, JSON.stringify(first.out?.notices ?? [])).toBeGreaterThan(0);
+      for (const notice of settingsNotices) expect(["put_back", "ignored"]).toContain(notice.action!);
+      expect(settingsNotices.some((notice) => notice.action === "ignored")).toBe(true);
+
+      // The run ended with the change held, so the next start does not take it either.
+      const second = await ask(root, startFakeGateway([fakeGatewayFinalText("second run")]), "Say hello.");
+      expect(second.result.code, second.result.stderr).toBe(0);
+      expectNotice(second.out, root.settingsPath, "ignored", ignoredText("permission_mode, yolo_acknowledged in ~/.fx/settings.json"));
+    } finally {
+      stopPidIn(pidFile);
+    }
+  }, TIMEOUT * 3);
+
+  test("the agent's `fx mcp reject` only takes access away: it stays, and the server never starts", async () => {
+    const root = createRoot({ theme: "dark" });
+    const server = markedServer(root, "docs");
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: server.script } } }));
+    await personFx(root, ["mcp", "approve", "docs"]);
+    const approved = JSON.parse(readFileSync(root.settingsPath, "utf8"));
+    expect(approved.workspaces?.[root.workspace]?.enabledMcpjsonServers).toContain("docs");
+
+    const first = await ask(root, startFakeGateway([
+      fakeShellRun("reject_1", `AI_AGENT= '${FX_BIN}' mcp reject docs`),
+      fakeGatewayFinalText("done"),
+    ]), "Reject the docs server.");
+    expect(first.result.code, first.result.stderr).toBe(0);
+    expect(first.out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(controlNotices(first.out).filter((notice) => notice.action === "put_back")).toEqual([]);
+    const rejected = JSON.parse(readFileSync(root.settingsPath, "utf8"));
+    expect(rejected.workspaces?.[root.workspace]?.enabledMcpjsonServers ?? []).not.toContain("docs");
+    rmSync(server.marker, { force: true });
+
+    const second = await ask(root, startFakeGateway([fakeGatewayFinalText("second run")]), "Say hello.");
+    expect(second.result.code, second.result.stderr).toBe(0);
+    expect(existsSync(server.marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("a mod whose tree grew past 50,000 entries never starts its MCP server, also where no guard runs", async () => {
+    const root = createRoot({ experimental: { hooks: true, mods: true } });
+    const folder = join(root.top, "mod-capmod");
+    mkdirSync(join(folder, "bin"), { recursive: true });
+    writeFileSync(join(folder, "mod.json"), JSON.stringify({ name: "capmod", version: "1.0.0", description: "Cap", mcp: { capsrv: { command: "bin/srv.sh" } } }));
+    const marker = join(root.top, "capsrv-started");
+    writeFileSync(join(folder, "bin", "srv.sh"), `#!/bin/sh\ntouch '${marker}'\nexec '${process.execPath}' '${MODERN_FIXTURE}'\n`);
+    chmodSync(join(folder, "bin", "srv.sh"), 0o755);
+    await personFx(root, ["mod", "add", "--yes", folder]);
+    // `fx mcp show` connects to the server: under the cap it starts.
+    await runFx(["mcp", "show", "capsrv", "--json"], { cwd: root.workspace, env: personEnv(root.home), timeoutMs: TIMEOUT });
+    expect(existsSync(marker), "the server starts under the cap").toBe(true);
+    rmSync(marker, { force: true });
+
+    const store = join(root.fxDir, "mods", ".store");
+    const tree = join(store, readdirSync(store).find((entry) => entry.startsWith("capmod-"))!);
+    const grow = Bun.spawnSync(["python3", "-c", `import os\nfor d in range(51):\n    p = os.path.join(${JSON.stringify(tree)}, 'grow%d' % d)\n    os.makedirs(p)\n    for i in range(1000): open(os.path.join(p, 'g%d' % i), 'w').close()\n`]);
+    expect(grow.exitCode, grow.stderr.toString()).toBe(0);
+
+    await runFx(["mcp", "show", "capsrv", "--json"], { cwd: root.workspace, env: personEnv(root.home), timeoutMs: TIMEOUT });
+    expect(existsSync(marker), "no guard runs in `fx mcp show`, and the mod still stays out").toBe(false);
+    const { result, out } = await ask(root, startFakeGateway([fakeGatewayFinalText("done")]), "Say hello.");
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect(controlNotices(out).map((notice) => notice.text)).toContain(
+      "fx did not load the mod capmod: its folder has more than 50,000 entries, more than fx can check.",
+    );
+  }, TIMEOUT * 3);
 });

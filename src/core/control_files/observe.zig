@@ -64,6 +64,19 @@ pub fn lstat(path: []const u8) ?StatKey {
 
 /// Reads `item` at `item_path`. The caller frees the observation.
 pub fn read(gpa: std.mem.Allocator, item: items.Item, item_path: []const u8) std.mem.Allocator.Error!Observation {
+    return readKnowing(gpa, item, item_path, null, null);
+}
+
+/// `read`, but a mod link whose target is the one `known` records keeps the tree digest `known` has for it, so no mod
+/// tree is walked: the start's look stays a few stats and small reads (`RULES.md` R2.2). The name of each such link is
+/// added to `reused`, in the observation's arena, for the mod's own load to verify (`Guard.mayLoadMod`).
+pub fn readKnowing(
+    gpa: std.mem.Allocator,
+    item: items.Item,
+    item_path: []const u8,
+    known: ?[]const Entry,
+    reused: ?*std.ArrayList([]const u8),
+) std.mem.Allocator.Error!Observation {
     var observation: Observation = .{ .arena = .init(gpa) };
     errdefer observation.arena.deinit();
     const arena = observation.arena.allocator();
@@ -78,7 +91,7 @@ pub fn read(gpa: std.mem.Allocator, item: items.Item, item_path: []const u8) std
         },
         .mods => {
             observation.root_stat = lstat(item_path);
-            observation.complete = try readModLinks(arena, item_path, &entries);
+            observation.complete = try readModLinks(arena, item_path, &entries, known, reused);
         },
     }
     for (entries.items) |entry| {
@@ -138,7 +151,13 @@ fn readProfiles(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayL
 
 /// The enabled and disabled mod links (`<name>`, `<name>.off`). The store's own folders, which start with a dot, are
 /// fx's bookkeeping and are left out.
-fn readModLinks(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayList(Entry)) std.mem.Allocator.Error!bool {
+fn readModLinks(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    entries: *std.ArrayList(Entry),
+    known: ?[]const Entry,
+    reused: ?*std.ArrayList([]const u8),
+) std.mem.Allocator.Error!bool {
     const io = io_mod.getIo();
     var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false }) catch return true;
     defer dir.close(io);
@@ -151,9 +170,28 @@ fn readModLinks(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayL
     }
     std.mem.sort([]const u8, names.items, {}, lessThan);
     for (names.items) |name| {
-        if (try readModLink(arena, root, name)) |entry| try entries.append(arena, entry);
+        var entry = (try readEntry(arena, root, name)) orelse continue;
+        if (entry.kind == .link and isStoreTarget(entry.bytes)) {
+            if (knownDigest(known, name, entry.bytes)) |bytes| {
+                entry.bytes = try arena.dupe(u8, bytes);
+                if (reused) |list| try list.append(arena, entry.rel);
+            } else {
+                entry.bytes = try withTreeDigest(arena, root, entry.bytes);
+            }
+        }
+        try entries.append(arena, entry);
     }
     return true;
+}
+
+/// The entry bytes `known` holds for the store link `name` to `target`, when it points to the same target.
+fn knownDigest(known: ?[]const Entry, name: []const u8, target: []const u8) ?[]const u8 {
+    for (known orelse return null) |entry| {
+        if (entry.kind != .link or !std.mem.eql(u8, entry.rel, name)) continue;
+        const same_target = entry.bytes.len > target.len and std.mem.startsWith(u8, entry.bytes, target) and entry.bytes[target.len] == '\n';
+        return if (same_target) entry.bytes else null;
+    }
+    return null;
 }
 
 /// The mod link `root/name`. A link into the store also holds a digest of the tree it points to, after a newline, so a
@@ -161,10 +199,41 @@ fn readModLinks(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayL
 pub fn readModLink(arena: std.mem.Allocator, root: []const u8, name: []const u8) std.mem.Allocator.Error!?Entry {
     var entry = (try readEntry(arena, root, name)) orelse return null;
     if (entry.kind != .link or !isStoreTarget(entry.bytes)) return entry;
-    const tree = try std.Io.Dir.path.join(arena, &.{ root, entry.bytes });
-    const digest = try treeDigest(arena, tree);
-    entry.bytes = try arena.print("{s}\n{s}", .{ entry.bytes, &std.fmt.bytesToHex(digest, .lower) });
+    entry.bytes = try withTreeDigest(arena, root, entry.bytes);
     return entry;
+}
+
+fn withTreeDigest(arena: std.mem.Allocator, root: []const u8, target: []const u8) std.mem.Allocator.Error![]const u8 {
+    const tree = try std.Io.Dir.path.join(arena, &.{ root, target });
+    const digest = (try treeDigest(arena, tree)) orelse return arena.print("{s}\n{s}", .{ target, over_cap_mark });
+    return arena.print("{s}\n{s}", .{ target, &std.fmt.bytesToHex(digest, .lower) });
+}
+
+/// What a mod link's entry holds in place of a digest when its tree has more than `max_tree_entries` entries: fx
+/// cannot check such a tree, so the mod never loads (6.8).
+const over_cap_mark = "over-cap";
+
+/// Whether `entry`, a mod link's, points to a tree past the cap.
+pub fn overCap(entry: Entry) bool {
+    return entry.kind == .link and std.mem.endsWith(u8, entry.bytes, "\n" ++ over_cap_mark);
+}
+
+/// Whether the tree the mod link `root/name` points to has more than `max_tree_entries` entries. Counts names only, for
+/// a load where no guard runs.
+pub fn modTreeOverCap(arena: std.mem.Allocator, root: []const u8, name: []const u8) std.mem.Allocator.Error!bool {
+    const entry = (try readEntry(arena, root, name)) orelse return false;
+    if (entry.kind != .link or !isStoreTarget(entry.bytes)) return false;
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.cwd().openDir(io, try std.Io.Dir.path.join(arena, &.{ root, entry.bytes }), .{ .iterate = true, .follow_symlinks = false }) catch return false;
+    defer dir.close(io);
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    var count: usize = 0;
+    while (walker.next(io) catch null) |_| {
+        count += 1;
+        if (count > max_tree_entries) return true;
+    }
+    return false;
 }
 
 fn isStoreTarget(target: []const u8) bool {
@@ -174,14 +243,13 @@ fn isStoreTarget(target: []const u8) bool {
     return true;
 }
 
-/// The most entries a tree's digest reads; past them the digest says so, and the tree counts as changed whenever its
-/// first entries do.
-const max_tree_entries: usize = 50_000;
+/// The most entries a tree's digest reads. A tree with more has no digest: it is past the cap (`overCap`).
+pub const max_tree_entries: usize = 50_000;
 
 /// A digest of every path under `tree`, in name order, with its kind, inode, size, change and modify times, and a
 /// link's target: one `lstat` per entry, no file read (6.8). A write to a file moves its ctime, which no user can set
-/// back. A tree fx cannot open has the digest of nothing.
-fn treeDigest(arena: std.mem.Allocator, tree: []const u8) std.mem.Allocator.Error![32]u8 {
+/// back. A tree fx cannot open has the digest of nothing; one past the cap has none (null).
+fn treeDigest(arena: std.mem.Allocator, tree: []const u8) std.mem.Allocator.Error!?[32]u8 {
     const io = io_mod.getIo();
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var dir = std.Io.Dir.cwd().openDir(io, tree, .{ .iterate = true, .follow_symlinks = false }) catch return hasher.finalResult();
@@ -190,10 +258,7 @@ fn treeDigest(arena: std.mem.Allocator, tree: []const u8) std.mem.Allocator.Erro
     var walker = try dir.walk(arena);
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
-        if (paths.items.len >= max_tree_entries) {
-            hasher.update("too many entries");
-            break;
-        }
+        if (paths.items.len >= max_tree_entries) return null;
         try paths.append(arena, try arena.dupe(u8, entry.path));
     }
     std.mem.sort([]const u8, paths.items, {}, lessThan);

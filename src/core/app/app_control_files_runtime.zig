@@ -45,6 +45,25 @@ pub const State = struct {
     /// The running or finished check, or null. Only the UI thread sets it.
     job: ?*Job = null,
     last_start_ms: i64 = 0,
+    /// What a guard decision on the agent's thread asks the UI thread to derive again (`control_files.Applied`), and
+    /// what of it the person's own "keep" changed. The tick takes both.
+    reapply: std.atomic.Value(u8) = .init(0),
+    person_kept: std.atomic.Value(u8) = .init(0),
+    /// The launch's `--permission-mode` pins the mode for the session: a guard decision does not change it.
+    mode_pinned: bool = false,
+
+    /// From the agent's thread: the tick derives `reapply` again.
+    pub fn requestReapply(self: *State, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void {
+        _ = self.person_kept.fetchOr(person_kept.bits.mask, .acq_rel);
+        _ = self.reapply.fetchOr(reapply.bits.mask, .acq_rel);
+    }
+
+    fn takeReapply(self: *State) ?struct { reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet } {
+        const reapply = self.reapply.swap(0, .acq_rel);
+        if (reapply == 0) return null;
+        const person_kept = self.person_kept.swap(0, .acq_rel);
+        return .{ .reapply = appliedSet(reapply), .person_kept = appliedSet(person_kept) };
+    }
 
     /// Exit: awaits a running check, which reads a few small files, then frees it.
     pub fn deinit(self: *State) void {
@@ -77,7 +96,11 @@ pub const State = struct {
 /// The tick: shows the notices of a finished check, then starts the next one while the guard runs and a process of
 /// the agent's lives. Returns whether it showed a notice, so the caller draws again.
 pub fn tick(app: anytype, state: *State) !bool {
-    const shown = try collect(app, state);
+    var shown = try collect(app, state);
+    if (state.takeReapply()) |taken| {
+        if (comptime @hasDecl(@TypeOf(app.*), "reapplyControlFiles")) app.reapplyControlFiles(taken.reapply, taken.person_kept, state.mode_pinned);
+        shown = true;
+    }
     if (state.job != null) return shown;
     if (!control_files.running() or process_group.liveAgentChildren() == 0) return shown;
     const now_ms = io_mod.milliTimestamp();
@@ -87,6 +110,12 @@ pub fn tick(app: anytype, state: *State) !bool {
         debug_trace.logf("control_files", "idle check not started err={s}", .{@errorName(err)});
     };
     return shown;
+}
+
+fn appliedSet(mask: u8) control_files.AppliedSet {
+    var set: control_files.AppliedSet = .empty;
+    set.bits.mask = @truncate(mask);
+    return set;
 }
 
 fn collect(app: anytype, state: *State) !bool {
@@ -107,11 +136,35 @@ const testing = std.testing;
 
 const TestApp = struct {
     notices: usize = 0,
+    reapplied: control_files.AppliedSet = .empty,
+    kept: control_files.AppliedSet = .empty,
+    pinned: bool = false,
 
     pub fn writeDomainNotice(self: *TestApp, _: anytype, _: bool) !void {
         self.notices += 1;
     }
+
+    pub fn reapplyControlFiles(self: *TestApp, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet, mode_pinned: bool) void {
+        self.reapplied.setUnion(reapply);
+        self.kept.setUnion(person_kept);
+        self.pinned = mode_pinned;
+    }
 };
+
+test "what a guard decision on the agent's thread asks for is derived again on the next tick, once" {
+    var app: TestApp = .{};
+    var state: State = .{ .mode_pinned = true };
+    defer state.deinit();
+    state.requestReapply(.initOne(.permission_mode), .initOne(.permission_mode));
+    state.requestReapply(.initOne(.mcp_servers), .empty);
+    try testing.expect(try tick(&app, &state));
+    try testing.expect(app.reapplied.contains(.permission_mode) and app.reapplied.contains(.mcp_servers));
+    try testing.expect(app.kept.contains(.permission_mode) and !app.kept.contains(.mcp_servers));
+    try testing.expect(app.pinned);
+    app.reapplied = .empty;
+    _ = try tick(&app, &state);
+    try testing.expectEqual(@as(usize, 0), app.reapplied.count());
+}
 
 test "the idle check starts nothing without a guard or an agent process, and exit frees nothing" {
     var app: TestApp = .{};

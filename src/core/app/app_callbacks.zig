@@ -454,6 +454,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_hook_notice = agentPushHookNotice,
                 .push_control_file_notice = agentPushControlFileNotice,
                 .ask_control_file = agentAskControlFile,
+                .reapply_control_files = if (comptime @hasField(App, "control_files_idle")) agentReapplyControlFiles else null,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
@@ -1498,6 +1499,12 @@ pub fn Bindings(comptime App: type) type {
             );
             defer response.deinit();
             return !response.decision.isDenied();
+        }
+
+        /// The UI thread's tick derives it again (app_control_files_runtime.zig): the mode and the MCP servers belong to it.
+        fn agentReapplyControlFiles(ctx: *anyopaque, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            appOf(agent).control_files_idle.requestReapply(reapply, person_kept);
         }
 
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {

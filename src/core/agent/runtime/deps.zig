@@ -437,6 +437,10 @@ pub const AgentRuntimeDeps = struct {
     /// Asks the person, through the host's permission prompt, whether to keep a change to a control file made
     /// outside fx's steps. Null where no person answers, as in `fx ask`: the guard then holds the change.
     ask_control_file: ?*const fn (ctx: *anyopaque, alloc: Allocator, question: control_files.Question) anyerror!bool = null,
+    /// The guard changed the accepted state of what the host applied (`control_files.Applied`): the host derives it
+    /// again from the accepted state and stops what that state no longer allows. `person_kept` holds what the person's
+    /// own "keep" changed. Runs on the agent's thread. Null: the host keeps what it applied until its next start.
+    reapply_control_files: ?*const fn (ctx: *anyopaque, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has

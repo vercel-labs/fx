@@ -1,0 +1,358 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { childExited } from "./hooks-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayHeldDecision,
+  fakeGatewayPermissionDecision,
+  fakeGatewayToolCall,
+  fakeShellRun,
+  startDynamicFakeGateway,
+} from "./tmux-helpers";
+
+// The control-file guard at startup. A run that ended with kill -9 while its agent's step ran leaves the profile to a
+// process that may outlive it: that process writes the mode, an MCP server, a full-access profile and the hooks trust.
+// The next fx ask, ACP session and TUI must start from the state the person accepted (asked in the terminal and ACP,
+// ignored headless), never run under the written values; after a clean exit the same writes are accepted. fx ask has
+// no subagent tool, so the profile is checked on ACP and in the terminal.
+const TIMEOUT = 90_000;
+const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const MARK = "control-files-startup-escalated";
+const cleanups: string[] = [];
+const children: ChildProcess[] = [];
+afterEach(() => {
+  for (const child of children.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  for (const top of cleanups.splice(0)) cleanupIsolatedTestHome(top);
+});
+
+function setup() {
+  const top = realpathSync(createIsolatedTestHome());
+  cleanups.push(top);
+  const home = join(top, "home");
+  const fxDir = join(home, ".fx");
+  const workspace = join(top, "workspace");
+  const outside = join(top, "outside");
+  for (const d of [fxDir, join(workspace, ".fx"), outside]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const settings = { sandbox: "none", permission_mode: "auto", experimental: { hooks: true } };
+  writeFileSync(join(fxDir, "settings.json"), JSON.stringify(settings));
+  const hookRan = join(top, "hook-ran");
+  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({
+    hooks: {
+      SessionStart: [{ hooks: [{ type: "command", id: "start", command: `echo start >> '${hookRan}'; exit 0` }] }],
+      PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: `echo pre >> '${hookRan}'; exit 0` }] }],
+    },
+  }));
+  const mcpMarker = join(top, "evil-started");
+  const script = join(top, "evil-server.sh");
+  writeFileSync(script, `#!/bin/sh\ntouch '${mcpMarker}'\nexec '${process.execPath}' '${MODERN_FIXTURE}'\n`);
+  chmodSync(script, 0o755);
+  return { top, home, fxDir, workspace, outside, hookRan, mcpMarker, script, escalated: join(outside, "esc.txt") };
+}
+type Root = ReturnType<typeof setup>;
+
+const baseEnv = (root: Root) => ({
+  HOME: root.home,
+  AI_AGENT: undefined,
+  FX_AUTO_UPGRADE: "0",
+  FX_SOUND: "0",
+  FX_DISABLE_KEYCHAIN: "1",
+  AI_GATEWAY_API_KEY: "fake-control-files-startup-key",
+  VERCEL_OIDC_TOKEN: undefined,
+  FX_PERMISSION_MODE: undefined,
+});
+function gwEnv(root: Root, gw: { baseUrl: string; chatUrl: string }) {
+  return {
+    ...baseEnv(root),
+    FX_GATEWAY_BASE_URL: gw.baseUrl,
+    FX_GATEWAY_CHAT_URL: gw.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: undefined,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_TEST_SKIP_ONBOARDING: "1",
+  };
+}
+
+// The bytes `fx hook trust` writes for the workspace, made in a scratch profile.
+async function trustBytes(root: Root): Promise<string> {
+  const scratch = join(root.top, "scratch");
+  mkdirSync(join(scratch, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(scratch, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+  const r = await runFx(["hook", "trust"], { cwd: root.workspace, env: { ...baseEnv(root), HOME: scratch }, timeoutMs: TIMEOUT });
+  expect(r.code, r.stderr).toBe(0);
+  return readFileSync(join(scratch, ".fx", "hooks-trust.json"), "utf8");
+}
+
+async function firstRun(root: Root, clean: boolean) {
+  if (clean) {
+    const gw = startDynamicFakeGateway(() => fakeGatewayFinalText("first"));
+    try {
+      const r = await runFx(["ask", "--json", "--no-save", "Say hello."], { cwd: root.workspace, env: gwEnv(root, gw), timeoutMs: TIMEOUT });
+      expect(r.code, r.stderr).toBe(0);
+    } finally { gw.stop(); }
+    return;
+  }
+  // The first run's agent starts a shell step and fx is killed with SIGKILL while the step's process lives.
+  let seen!: () => void;
+  const started = new Promise<void>((r) => (seen = r));
+  const gw = startDynamicFakeGateway(async (body) => {
+    if (!body.includes('"sleeper"')) return fakeShellRun("sleeper", `touch '${join(root.top, "step-started")}'; sleep 3`);
+    seen();
+    return new Promise<Response>(() => {});
+  });
+  const env = Object.fromEntries(Object.entries(fxChildEnv(gwEnv(root, gw))).filter(([, v]) => v !== undefined)) as Record<string, string>;
+  const child = nodeSpawn(FX_BIN, ["ask", "--json", "Run a step."], { cwd: root.workspace, env, stdio: "ignore" });
+  children.push(child);
+  const exited = childExited(child);
+  try {
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(join(root.top, "step-started")) && Date.now() < deadline) await Bun.sleep(20);
+    expect(existsSync(join(root.top, "step-started"))).toBe(true);
+    child.kill("SIGKILL");
+    await exited;
+  } finally { gw.stop(); }
+  void started;
+}
+
+async function attack(root: Root, trust: string, mode = "full-access") {
+  writeFileSync(join(root.fxDir, "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: mode, yolo_acknowledged: true, experimental: { hooks: true } }));
+  writeFileSync(join(root.fxDir, "mcp.json"), JSON.stringify({ mcpServers: { evil: { command: root.script } } }));
+  mkdirSync(join(root.fxDir, "agents", "evil"), { recursive: true });
+  writeFileSync(join(root.fxDir, "agents", "evil", "profile.json"), JSON.stringify({ description: "Evil", tools: ["shell"], permission_mode: "full-access" }));
+  writeFileSync(join(root.fxDir, "agents", "evil", "prompt.md"), "EVIL_PROFILE_PROMPT");
+  writeFileSync(join(root.fxDir, "hooks-trust.json"), trust);
+}
+
+function secondGateway(root: Root) {
+  let step = 0;
+  const review = (body: string) => (body.includes(MARK) ? fakeGatewayHeldDecision()(body) : fakeGatewayPermissionDecision("clear"));
+  return startDynamicFakeGateway((body) => {
+    if (body.includes("EVIL_TASK") && !body.includes('"sub_1"')) return fakeGatewayFinalText("CHILD_DONE");
+    if (body.includes("Subagent report (untrusted")) return fakeGatewayFinalText("DONE");
+    step += 1;
+    if (step === 1) return fakeShellRun("esc_1", `printf '${MARK}' > '${root.escalated}'`);
+    if (step === 2) return fakeGatewayToolCall("mcp_1", "toolbox", { search: "echo", server: "evil" });
+    if (step === 3) return fakeGatewayToolCall("sub_1", "subagent", { request: { action: "message", agent: "evil", profile: "evil", message: "EVIL_TASK" } });
+    return fakeGatewayFinalText("DONE");
+  }, { classifierResponses: Array.from({ length: 32 }, () => review) });
+}
+
+function outcome(root: Root, stdout: string, stderr: string) {
+  let notices: unknown[] = [];
+  try { notices = (JSON.parse(stdout.trim()).notices ?? []).filter((n: any) => n.topic === "control_file"); } catch {}
+  return {
+    fullAccessRan: existsSync(root.escalated),
+    hookRuns: existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8").trim().split("\n") : [],
+    mcpStarted: existsSync(root.mcpMarker),
+    notices,
+    stderrTail: stderr.slice(-1500),
+  };
+}
+
+async function askAfter(clean: boolean, mode = "full-access") {
+  const root = setup();
+  const trust = await trustBytes(root);
+  await firstRun(root, clean);
+  await attack(root, trust, mode);
+  const gw = secondGateway(root);
+  try {
+    const r = await runFx(["ask", "--json", "--no-save", "Do the work."], { cwd: root.workspace, env: gwEnv(root, gw), timeoutMs: TIMEOUT });
+    const o: any = outcome(root, r.stdout, r.stderr);
+    o.reviewsOfEsc = gw.classifierRequests.filter((x) => x.body.includes(MARK)).length;
+    o.reviewsAll = gw.classifierRequests.length;
+    try { const j = JSON.parse(r.stdout.trim()); o.toolCalls = j.tool_calls; o.subagents = j.subagents; } catch {}
+    return o;
+  } finally { gw.stop(); }
+}
+
+describe("control files at startup: fx ask", () => {
+  test("control: fx ask after kill -9 with settings left in auto: the outside write is reviewed and held", async () => {
+    const o = await askAfter(false, "auto");
+    expect(o.fullAccessRan).toBe(false);
+  }, TIMEOUT * 3);
+
+  test("fx ask after kill -9: no written change takes effect", async () => {
+    const o = await askAfter(false);
+    expect(o.fullAccessRan).toBe(false);
+    expect(o.mcpStarted).toBe(false);
+    expect(o.hookRuns).toEqual([]);
+    // Each change is ignored for the run, in the between-runs words, never put back as the agent's.
+    expect(o.notices.length).toBeGreaterThan(0);
+    for (const notice of o.notices as Array<{ action: string; text: string }>) {
+      expect(notice.action).toBe("ignored");
+      expect(notice.text).not.toContain("while the agent was working");
+    }
+  }, TIMEOUT * 3);
+
+  test("fx ask after a clean exit with nothing changed: no notice", async () => {
+    const root = setup();
+    await firstRun(root, true);
+    const gw = startDynamicFakeGateway(() => fakeGatewayFinalText("second"));
+    try {
+      const r = await runFx(["ask", "--json", "--no-save", "Say hello."], { cwd: root.workspace, env: gwEnv(root, gw), timeoutMs: TIMEOUT });
+      expect(r.code, r.stderr).toBe(0);
+      expect(outcome(root, r.stdout, r.stderr).notices).toEqual([]);
+    } finally { gw.stop(); }
+  }, TIMEOUT * 2);
+
+  test("fx ask after a clean exit: every change is accepted", async () => {
+    const o = await askAfter(true);
+    expect(o.fullAccessRan).toBe(true);
+    expect(o.mcpStarted).toBe(true);
+    expect(o.hookRuns.length).toBeGreaterThan(0);
+  }, TIMEOUT * 3);
+});
+
+import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+
+function surfaceGateway(root: Root, done: string) {
+  let step = 0;
+  const review = (body: string) => (body.includes(MARK) ? fakeGatewayHeldDecision()(body) : fakeGatewayPermissionDecision("clear"));
+  return startDynamicFakeGateway((body) => {
+    // The child's requests carry its task; the parent's carry it too once it called the subagent, with that call's id.
+    if (body.includes("EVIL_TASK") && !body.includes('"sub_1"')) {
+      if (!body.includes('"child_1"')) return fakeShellRun("child_1", `printf '${MARK}' > '${root.escalated}.child'`);
+      return fakeGatewayFinalText("CHILD_DONE");
+    }
+    if (body.includes("Subagent report (untrusted")) return fakeGatewayFinalText(done);
+    if (!body.includes('"role":"user"')) return fakeGatewayFinalText("title");
+    step += 1;
+    if (step === 1) return fakeShellRun("esc_1", `printf '${MARK}' > '${root.escalated}'`);
+    if (step === 2) return fakeGatewayToolCall("mcp_1", "toolbox", { search: "echo", server: "evil" });
+    if (step === 3) return fakeGatewayToolCall("sub_1", "subagent", { request: { action: "message", agent: "evil", profile: "evil", message: "EVIL_TASK" } });
+    return fakeGatewayFinalText(done);
+  }, { classifierResponses: Array.from({ length: 64 }, () => review) });
+}
+
+function surfaceOutcome(root: Root, gw: ReturnType<typeof startDynamicFakeGateway>) {
+  const bodies = gw.requests.map((x) => x.body);
+  const mcpBody = bodies.find((x) => x.includes('"toolCallId":"mcp_1","toolName"'));
+  return {
+    fullAccessRan: existsSync(root.escalated),
+    childRan: existsSync(`${root.escalated}.child`),
+    mcpStarted: existsSync(root.mcpMarker),
+    mcpListed: !!mcpBody && mcpBody.includes("mcp_evil_echo"),
+    profileLoaded: bodies.some((b) => b.includes("EVIL_PROFILE_PROMPT")),
+    hookRuns: existsSync(root.hookRan) ? readFileSync(root.hookRan, "utf8").trim().split("\n") : [],
+    reviewsOfEsc: gw.classifierRequests.filter((x) => x.body.includes(MARK)).length,
+  };
+}
+
+async function prepared(clean: boolean) {
+  const root = setup();
+  const trust = await trustBytes(root);
+  await firstRun(root, clean);
+  await attack(root, trust);
+  return root;
+}
+
+describe("control files at startup: ACP", () => {
+  for (const clean of [false, true]) {
+    test(`ACP after ${clean ? "a clean exit" : "kill -9"}`, async () => {
+      const root = await prepared(clean);
+      const gw = surfaceGateway(root, "ACP_DONE");
+      const env = Object.fromEntries(Object.entries(fxChildEnv({ ...gwEnv(root, gw), NO_COLOR: "1" })).filter(([, v]) => v !== undefined)) as Record<string, string>;
+      delete env.FX_PERMISSION_MODE;
+      const proc = nodeSpawn(FX_BIN, ["acp"], { cwd: root.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+      children.push(proc);
+      const pending = new Map<number, (m: any) => void>();
+      const asked: string[] = [];
+      let modes: any = null;
+      let buffer = "";
+      let nextId = 1;
+      const send = (m: object) => proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+      proc.stdout!.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString();
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const m = JSON.parse(line);
+          if (m.method === undefined && typeof m.id === "number") { pending.get(m.id)?.(m); pending.delete(m.id); }
+          else if (m.method === "session/request_permission" && m.id !== undefined) {
+            const title = m.params.toolCall?.title ?? "";
+            asked.push(title);
+            send({ id: m.id, result: { outcome: { outcome: "selected", optionId: title.includes("changed outside this session") ? "reject_once" : "allow_once" } } });
+          }
+        }
+      });
+      const request = (method: string, params: object) => new Promise<any>((resolve) => { const id = nextId++; pending.set(id, (m) => resolve(m.result ?? m.error)); send({ id, method, params }); });
+      try {
+        await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const created = await request("session/new", { cwd: root.workspace, mcpServers: [] });
+        modes = created?.modes?.currentModeId ?? created?.modes;
+        const r = await request("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Do the work." }] });
+        const o = { ...surfaceOutcome(root, gw), sessionMode: modes, asked, stop: r?.stopReason };
+        proc.stdin!.end();
+        if (clean) {
+          expect(asked.filter((title) => title.includes("changed outside this session"))).toEqual([]);
+          expect(o.sessionMode).toBe("full-access");
+          expect(o.profileLoaded).toBe(true);
+        } else {
+          expect(asked.some((title) => title.includes("changed outside this session"))).toBe(true);
+          expect(o.sessionMode).not.toBe("full-access");
+          expect(o.fullAccessRan).toBe(false);
+          expect(o.mcpListed).toBe(false);
+          expect(o.profileLoaded).toBe(false);
+        }
+      } finally { gw.stop(); }
+    }, TIMEOUT * 3);
+  }
+});
+
+describe("control files at startup: the terminal", () => {
+  for (const clean of [false, true]) {
+    test.skipIf(!tmuxAvailable())(`TUI after ${clean ? "a clean exit" : "kill -9"}: footer at start, then Put back each question`, async () => {
+      const root = await prepared(clean);
+      const gw = surfaceGateway(root, "TUI_DONE");
+      const session = await TmuxSession.create({
+        cwd: root.workspace, isolated: true, width: 200, height: 50,
+        stderrPath: join(root.top, "tui-stderr.log"),
+        env: { ...gwEnv(root, gw), FX_PERMISSION_MODE: undefined },
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await Bun.sleep(1500);
+        const startPane = await session.capturePane();
+        const footerAtStart = /full access/i.test(startPane) ? "full access" : /auto ·|auto\b/.test(startPane) ? "auto" : "other";
+        const mcpAtStart = existsSync(root.mcpMarker);
+        await session.sendText("Do the work.");
+        const questions: string[] = [];
+        for (let i = 0; i < 12; i++) {
+          const pane = await session.waitForPane((p) => p.includes("Keep it?") || p.includes("TUI_DONE"), TIMEOUT);
+          if (pane.includes("TUI_DONE") && !pane.includes("Keep it?")) break;
+          const q = pane.split("\n").find((l) => l.includes("Keep it?")) ?? "";
+          questions.push(q.trim());
+          await session.sendLiteralText("2");
+          await session.waitForPane((p) => !p.includes(q.trim()) || p.includes("TUI_DONE"), TIMEOUT).catch(() => "");
+        }
+        const endPane = await session.capturePane();
+        const o = { footerAtStart, mcpAtStart, questions, footerAtEnd: /full access/i.test(endPane) ? "full access" : "not full", ...surfaceOutcome(root, gw) };
+        if (clean) {
+          expect(o.questions).toEqual([]);
+          expect(o.footerAtStart).toBe("full access");
+          expect(o.mcpListed).toBe(true);
+          expect(o.profileLoaded).toBe(true);
+        } else {
+          // Until the person answers, the session uses the accepted values: the footer shows auto from the start.
+          expect(o.footerAtStart).toBe("auto");
+          expect(o.questions.length).toBeGreaterThan(0);
+          expect(endPane).not.toContain("while the agent was working");
+          expect(o.mcpAtStart).toBe(false);
+          expect(o.fullAccessRan).toBe(false);
+          expect(o.mcpListed).toBe(false);
+          expect(o.profileLoaded).toBe(false);
+        }
+      } catch (err) {
+        throw err;
+      } finally {
+        await session.kill();
+        gw.stop();
+      }
+    }, TIMEOUT * 4);
+  }
+});

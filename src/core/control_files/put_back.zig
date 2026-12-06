@@ -20,6 +20,10 @@ pub const KeyValue = struct {
     workspace: ?[]const u8,
     key: []const u8,
     value: ?[]const u8,
+    /// For a removal: the accepted file has no `workspaces["<workspace>"]`, so an entry the removal empties goes too.
+    drop_empty_workspace: bool = false,
+    /// For a removal: the accepted file has no `workspaces`, so the object goes too once the removal empties it.
+    drop_empty_workspaces: bool = false,
 };
 
 /// The owners' writers, passed in by each surface so this module never imports them (`RULES.md` R1.7, R1.8).
@@ -40,14 +44,15 @@ pub const Lock = struct {
     }
 };
 
-/// `<profile>/control-files/held/<UTC stamp>-<n>-<base>`. The caller owns the result.
+/// `<profile>/control-files/held/<UTC stamp>-<n>-<base>`, with `n` in ten digits, so name order is the order fx kept the
+/// copies in, within one second too. The caller owns the result.
 pub fn heldPath(alloc: std.mem.Allocator, record_folder: []const u8, sequence: u32, base: []const u8) ![]u8 {
     const seconds: u64 = @intCast(@max(@divFloor(io_mod.milliTimestamp(), 1000), 0));
     const epoch = std.time.epoch.EpochSeconds{ .secs = seconds };
     const day = epoch.getEpochDay().calculateYearDay();
     const month_day = day.calculateMonthDay();
     const time = epoch.getDaySeconds();
-    const name = try alloc.print("{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z-{d}-{s}", .{
+    const name = try alloc.print("{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z-{d:0>10}-{s}", .{
         day.year,
         month_day.month.numeric(),
         month_day.day_index + 1,
@@ -77,8 +82,8 @@ pub fn moveAside(alloc: std.mem.Allocator, from: []const u8, path: []const u8) !
     try std.Io.Dir.renameAbsolute(from, path, io_mod.getIo());
 }
 
-/// Removes the oldest held copies until at most `keep` are left. Names start with their UTC stamp, so name order is
-/// age order.
+/// Removes the oldest held copies until at most `keep` are left, with a trace line for each. Names start with their UTC
+/// stamp and a fixed-width sequence (`heldPath`), so name order is age order.
 fn trimHeld(alloc: std.mem.Allocator, folder: []const u8, keep: usize) void {
     const io = io_mod.getIo();
     var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true, .follow_symlinks = false }) catch return;
@@ -147,11 +152,29 @@ pub fn keyValues(arena: std.mem.Allocator, item: items.Item, accepted_bytes: ?[]
         .entries => |entries| entries,
         else => &.{},
     };
+    // Which workspace entries the accepted file has, so a removal leaves its shape as it was.
+    const accepted_workspaces: ?std.json.ObjectMap = blk: {
+        const text = accepted_bytes orelse break :blk null;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch break :blk null;
+        if (root != .object) break :blk null;
+        const workspaces = root.object.get("workspaces") orelse break :blk null;
+        break :blk if (workspaces == .object) workspaces.object else .empty;
+    };
     var out: std.ArrayList(KeyValue) = .empty;
     for (accepted) |entry| try out.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = entry.value });
     for (now) |entry| {
         if (keys.find(accepted, entry.workspace, entry.key) != null) continue;
-        try out.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = null });
+        const had_workspace = if (entry.workspace) |workspace|
+            if (accepted_workspaces) |map| map.get(workspace) != null else false
+        else
+            true;
+        try out.append(arena, .{
+            .workspace = entry.workspace,
+            .key = entry.key,
+            .value = null,
+            .drop_empty_workspace = !had_workspace,
+            .drop_empty_workspaces = accepted_workspaces == null,
+        });
     }
     return out.items;
 }
@@ -164,13 +187,24 @@ pub fn applyKeyValues(arena: std.mem.Allocator, bytes: ?[]const u8, values: []co
         .{ .object = .empty };
     if (root != .object) return error.InvalidControlFile;
     for (values) |value| {
-        const scope = if (value.workspace) |workspace| try workspaceObject(arena, &root.object, workspace) else &root.object;
         if (value.value) |json| {
+            const scope = if (value.workspace) |workspace| try workspaceObject(arena, &root.object, workspace) else &root.object;
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
             try scope.put(arena, value.key, parsed);
-        } else {
-            _ = scope.orderedRemove(value.key);
+            continue;
         }
+        const workspace = value.workspace orelse {
+            _ = root.object.orderedRemove(value.key);
+            continue;
+        };
+        // A removal creates nothing, and takes away the entries it empties that the accepted file did not have.
+        const workspaces = root.object.getPtr("workspaces") orelse continue;
+        if (workspaces.* != .object) continue;
+        const scope = workspaces.object.getPtr(workspace) orelse continue;
+        if (scope.* != .object) continue;
+        if (!scope.object.orderedRemove(value.key)) continue;
+        if (scope.object.count() == 0 and value.drop_empty_workspace) _ = workspaces.object.orderedRemove(workspace);
+        if (workspaces.object.count() == 0 and value.drop_empty_workspaces) _ = root.object.orderedRemove("workspaces");
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out.writer);
@@ -201,12 +235,60 @@ test "guarded keys go back to their accepted values and the person's other keys 
     try std.testing.expect(std.mem.find(u8, text, "max_agent_steps") != null);
 }
 
+test "a put-back leaves the person's file as it was: a workspace entry it emptied goes, one the person had stays" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The agent's `fx mcp approve docs` adds the workspace's first guarded key.
+    const approved = "{\"theme\":\"dark\",\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"docs\"]}}}";
+    const back = try applyKeyValues(arena, approved, try keyValues(arena, .settings, "{\"theme\":\"dark\"}", approved));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, back, .{});
+    try std.testing.expect(parsed.object.get("workspaces") == null);
+    try std.testing.expectEqualStrings("dark", parsed.object.get("theme").?.string);
+
+    // The person's file had the workspace entry, empty, and another workspace's key: both stay.
+    const accepted = "{\"workspaces\":{\"/w\":{},\"/v\":{\"max_agent_steps\":3}}}";
+    const changed = "{\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"docs\"]},\"/v\":{\"max_agent_steps\":3}}}";
+    const kept = try applyKeyValues(arena, changed, try keyValues(arena, .settings, accepted, changed));
+    const workspaces = (try std.json.parseFromSliceLeaky(std.json.Value, arena, kept, .{})).object.get("workspaces").?.object;
+    try std.testing.expectEqual(@as(usize, 0), workspaces.get("/w").?.object.count());
+    try std.testing.expect(workspaces.get("/v") != null);
+}
+
+test "past the cap the held folder keeps the newest copies, in the order fx made them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    // Forty put-backs in one second, as a writer loop makes them: the sequence orders copies of the same stamp.
+    for (1..41) |sequence| {
+        const path = try heldPath(alloc, root, @intCast(sequence), "settings.json");
+        defer alloc.free(path);
+        try keepCopy(alloc, path, "x");
+    }
+    var dir = try tmp.dir.openDir(io_mod.getIo(), held_name, .{ .iterate = true });
+    defer dir.close(io_mod.getIo());
+    var kept: usize = 0;
+    var oldest: u32 = std.math.maxInt(u32);
+    var iterator = dir.iterate();
+    while (try iterator.next(io_mod.getIo())) |entry| {
+        kept += 1;
+        var parts = std.mem.splitScalar(u8, entry.name, '-');
+        _ = parts.next();
+        oldest = @min(oldest, try std.fmt.parseInt(u32, parts.next().?, 10));
+    }
+    try std.testing.expectEqual(max_held_copies, kept);
+    // A copy stamped in a later second sorts after every earlier one, so the oldest kept is 9 or later.
+    try std.testing.expect(oldest >= 40 - max_held_copies + 1);
+}
+
 test "a held path starts with its UTC stamp and ends with the file's name" {
     const alloc = std.testing.allocator;
     const path = try heldPath(alloc, "/Users/example/.fx/control-files", 3, "hooks-trust.json");
     defer alloc.free(path);
     try std.testing.expect(std.mem.startsWith(u8, path, "/Users/example/.fx/control-files/held/"));
-    try std.testing.expect(std.mem.endsWith(u8, path, "Z-3-hooks-trust.json"));
+    try std.testing.expect(std.mem.endsWith(u8, path, "Z-0000000003-hooks-trust.json"));
 }
 
 test "a write replaces a link put where the file belongs, and never touches the link's target" {

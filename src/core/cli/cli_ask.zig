@@ -1978,6 +1978,8 @@ const AskExitScope = struct {
     context_history: ?[]types.HistoryTurn = null,
     title_task: ?*session_title_generation.Task = null,
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+    /// The run started the control-file guard; it ends after the context, which joins every subagent.
+    stop_control_files: bool = false,
 
     noinline fn release(self: *const AskExitScope) void {
         if (self.toolbox_arena_state) |arena| arena.deinit();
@@ -2007,6 +2009,7 @@ const AskExitScope = struct {
         if (self.shutdown_command_auth) command_auth.shutdown();
         if (self.startup) |s| s.deinit(self.alloc);
         if (self.owned_prompt) |p| self.alloc.free(p);
+        if (self.stop_control_files) control_files.stop();
     }
 };
 
@@ -2018,6 +2021,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.owned_prompt = owned_prompt;
 
     try checkHeadlessCancellation(options.deps);
+    if (comptime !host_target.is_wasm) {
+        // The guard's first look comes before the startup state reads the settings, the mode, MCP, hooks or profiles.
+        control_files.start(std.heap.c_allocator, .ask, control_file_writers.writers(), null);
+        scope.stop_control_files = true;
+    }
     // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
     // refresh sends, it runs to its end and saves the new login, and the
     // check after it exits 130 before the gateway warm-up starts.
@@ -2158,7 +2166,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         break :blk null;
     };
     if (comptime !host_target.is_wasm) {
-        control_files.start(std.heap.c_allocator, .ask, control_file_writers.writers(), null);
         if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
     }
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
