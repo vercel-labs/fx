@@ -269,7 +269,8 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     var visible: usize = 0;
     var cut: usize = 0;
     var text_end: usize = 0;
-    // The sequences after the row's last character, when the whole row fits.
+    // The sequences after the row's last character, when the whole row fits,
+    // and the marks among them, which are left out (`writeSequences`).
     var tail: []const u8 = "";
     while (cut < row.len) {
         // Sequences go with the unit after them, and so does a mark that
@@ -305,10 +306,10 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     const drawn = row[0..text_end];
     // On a blank row the ellipsis stands at the question's indent.
     try writer.writeAll(if (text_end == 0) "  " else drawn);
-    try writer.writeAll(tail);
+    try writeSequences(writer, tail);
     // A link that the written text leaves open would take in the marker, so
     // it closes first, as the transcript's cuts do.
-    if (linkOpenAfterParts(drawn, tail)) try writer.writeAll(link_close);
+    if (render_engine.transcript_blocks.linkOpenAfterParts(&.{ drawn, tail })) try writer.writeAll(link_close);
     try writer.writeAll("…");
     try writer.writeAll(ui_render.reset_style);
 }
@@ -324,12 +325,19 @@ fn marksEnd(row: []const u8, start: usize) usize {
     return end;
 }
 
-/// Whether a link is open after `drawn` and then `tail`: the tail's own last
-/// link sequence decides when it has one.
-fn linkOpenAfterParts(drawn: []const u8, tail: []const u8) bool {
-    const blocks = render_engine.transcript_blocks;
-    if (std.mem.find(u8, tail, "\x1b]8;") != null) return blocks.linkOpenAfter(tail);
-    return blocks.linkOpenAfter(drawn);
+/// Writes the escape sequences of `text`. A mark among them follows no drawn
+/// character, and would join the last one written, so it stays out.
+fn writeSequences(writer: *std.Io.Writer, text: []const u8) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, i);
+            try writer.writeAll(text[i..end]);
+            i = end;
+        } else {
+            i += @max(display_width.displayUnitAt(text, i).byte_len, 1);
+        }
+    }
 }
 
 /// Draws the cursor cell of a typed answer. The windowed panel finds the
@@ -1261,6 +1269,23 @@ test "a cut question row writes no sequence of the text it leaves out" {
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  \x1b[1mab\x1b[22m cd", 6);
     try std.testing.expectEqualStrings("  \x1b[1mab…" ++ ui_render.reset_style, out.written());
+
+    // A mark after the sequences at the end of a row that fits follows no
+    // drawn character: it stays out, and does not join the last one.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  plain words \x1b[4m\u{0301}\x1b[24m", 40);
+    try std.testing.expectEqualStrings("  plain words\x1b[4m\x1b[24m…" ++ ui_render.reset_style, out.written());
+
+    // A mark right after a drawn character stays with it.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  plain words\u{0301}\x1b]8;;https://fx.sh\x1b\\\x1b[4mX\x1b[24m\x1b]8;;\x1b\\", 14);
+    try std.testing.expectEqualStrings("  plain words\u{0301}…" ++ ui_render.reset_style, out.written());
+
+    // A sequence after the row that is no link leaves the drawn text's link
+    // open, so it still closes before the ellipsis.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  \x1b]8;;https://fx.sh\x1b\\docs\x1b]8;bad\x1b\\", 40);
+    try std.testing.expectEqualStrings("  \x1b]8;;https://fx.sh\x1b\\docs\x1b]8;bad\x1b\\" ++ link_close ++ "…" ++ ui_render.reset_style, out.written());
 
     // A link that ends before a dropped space still closes before the
     // ellipsis, and once.
