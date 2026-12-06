@@ -189,11 +189,11 @@ class _Reader:
     """The take of one output pipe that the pump reads (`Child.read`), with
     the decoder of a pipe in text mode."""
 
-    def __init__(self, pipe: io.IOBase, take: Callable[[str | bytes], None]) -> None:
+    def __init__(self, pipe: io.IOBase, take: Callable[[str | bytes], None], errors: str) -> None:
         self.take = take
         self.decoder = None
         if isinstance(pipe, io.TextIOWrapper):
-            self.decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(pipe.encoding)(errors=pipe.errors), translate=True)
+            self.decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(pipe.encoding)(errors=errors), translate=True)
 
     def give(self, data: bytes) -> None:
         """Gives `data` to the take; b"" is the pipe's end."""
@@ -267,7 +267,7 @@ class Child:
         on the block's thread: text for a pipe in text mode, with line ends as
         `subprocess` gives them, else bytes."""
         pipe = self._take_pipe(name)
-        self._readers[name] = _Reader(pipe, take)
+        self._readers[name] = _Reader(pipe, take, self._decode_errors)
         self._selector.register(pipe.fileno(), selectors.EVENT_READ, functools.partial(self._read_some, name))
 
     def collect(self, name: str) -> Callable[[], str | bytes]:
@@ -410,6 +410,12 @@ class Child:
                     _off_main[id(self)] = self
 
     def _start(self, argv: Sequence[str | os.PathLike[str]], options: dict[str, object]) -> None:
+        # How `read` decodes a pipe in text mode: with the block's `errors`,
+        # or, when it named none, with "surrogateescape". A child's output is
+        # outside text, and a strict decode would fail at the first byte that
+        # is not UTF-8 and lose the rest; this way the bytes stay, and
+        # `display` in `scripts/zig_imports.py` shows them as \\xNN.
+        self._decode_errors = str(options.get("errors") or "surrogateescape")
         self.process = subprocess.Popen(argv, start_new_session=True, **options)
         self._pipes = {name: pipe for name in ("stdin", "stdout", "stderr") if (pipe := getattr(self.process, name)) is not None}
         try:
