@@ -13,6 +13,7 @@ import sys
 import uuid
 from collections.abc import Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.corpus import (
     Corpus,
     CorpusRunError,
@@ -50,7 +51,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.pgso.runner import cancellation_guard, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 
@@ -1351,7 +1352,7 @@ def _parser() -> argparse.ArgumentParser:
     measurement.add_argument("--name", required=True)
     measurement.add_argument("--hyperfine", default="hyperfine")
     measurement.add_argument("--samples", type=int, default=50)
-    measurement.add_argument("--timeout-seconds", type=float, default=1800)
+    measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
 
     aggregate = subparsers.add_parser("aggregate")
     _add_common(aggregate)
@@ -1373,7 +1374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     arguments.corpus,
                     arguments.maximum_shards,
                 )
-                print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+                show_result(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
                 return 0
             if arguments.command == "train-shard":
                 manifest = run_training_shard(arguments)
@@ -1387,7 +1388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest = run_measurement_shard(arguments)
             else:
                 manifest = run_aggregate(arguments)
-            print(manifest)
+            show_result(f"{manifest}\n")
             return 0
     except PgsoError as error:
         output = getattr(arguments, "output_dir", None)
@@ -1404,7 +1405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "error": str(error),
                 },
             )
-        print(f"Distributed PGSO failed: {error}", file=sys.stderr)
+        show(sys.stderr, f"Distributed PGSO failed: {error}\n")
         return 1
 
 

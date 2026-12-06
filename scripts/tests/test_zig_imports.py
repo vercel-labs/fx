@@ -9,6 +9,7 @@ clears CDPATH, and no check writes bytecode."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import pathlib
 import re
@@ -19,11 +20,27 @@ import tempfile
 import textwrap
 import time
 import unittest
+from collections.abc import Callable
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports, zig_text
+from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+# Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the review and the gate of #4560).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
@@ -81,7 +98,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -213,6 +230,16 @@ class ReaderTests(unittest.TestCase):
             self.assertFalse(zig_accepts(data), f"Zig accepts a file the reader rejects: {facts.error}")
             return facts.error
         return list(facts.imports)
+
+    def test_the_strings_view_keeps_only_strings_and_each_in_its_place(self) -> None:
+        source = 'const a = "x // y"; // "not a string"\nconst b =\n    \\\\tmux ls\n;\nconst c = \'"\';\n'
+        self.assertTrue(zig_accepts(source.encode()))
+        facts = zig_facts.read_text(source, code=True, strings=True)
+        self.assertEqual(len(source), len(facts.strings))
+        self.assertTrue(all(shown in (byte, " ") if byte != "\n" else shown == "\n" for byte, shown in zip(source, facts.strings)))
+        self.assertEqual(['"x // y"', "", "\\\\tmux ls", "", "", ""], [line.strip() for line in facts.strings.split("\n")])
+        # The code view is its other side: no string, char, or comment.
+        self.assertEqual(["const a =         ;", "const b =", "", ";", "const c =    ;", ""], [line.rstrip() for line in facts.code.split("\n")])
 
     def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
         self.assertEqual([(1, "\u00e9.zig")], self.read('const e = @import("\\xc3\\xa9.zig");\n'))
@@ -347,9 +374,28 @@ def names_zig(node: ast.AST, zig_names: set[str]) -> bool:
     )
 
 
-def scope_nodes(body: list[ast.stmt]) -> list[ast.AST]:
-    """Every node of `body`, without the functions and classes in it."""
-    found, stack = [], list(body)
+def is_zig_text(node: ast.AST, text_names: set[str]) -> bool:
+    """Whether `node` is Zig source as text: what `zig_text.read` or
+    `zig_text.decode` gives, a `.text(...)` call such as check_boundaries'
+    `Tree.text`, or a name bound to one."""
+    if isinstance(node, ast.Name):
+        return node.id in text_names
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return False
+    called = node.func
+    if isinstance(called.value, ast.Name) and called.value.id == "zig_text":
+        return called.attr in ("read", "decode")
+    return called.attr == "text" and bool(node.args)
+
+
+def scope_body(scope: ast.AST) -> list[ast.AST]:
+    """The code of a function, a class, or a lambda."""
+    return [scope.body] if isinstance(scope, ast.Lambda) else scope.body
+
+
+def scope_nodes(body: list[ast.AST]) -> list[ast.AST]:
+    """Every node of `body`, without the functions, classes, and lambdas in it."""
+    found, stack = [], [node for node in body if not isinstance(node, SCOPES)]
     while stack:
         node = stack.pop()
         found.append(node)
@@ -357,17 +403,31 @@ def scope_nodes(body: list[ast.stmt]) -> list[ast.AST]:
     return found
 
 
-def zig_names_in(nodes: list[ast.AST], zig_names: set[str]) -> set[str]:
-    """`zig_names` with each name that `nodes` bind to a Zig file, by a for
-    loop or an assignment, through other such names too."""
-    names = set(zig_names)
+def bound_names(target: ast.AST) -> set[str]:
+    """The names an assignment or a loop binds to `target`, one name or each
+    name of a tuple or a list, such as `for number, path in enumerate(...)`.
+    An attribute or an item, such as `self.path`, binds no name."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, ast.Starred):
+        return bound_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(bound_names(element) for element in target.elts))
+    return set()
+
+
+def names_bound_in(nodes: list[ast.AST], names: set[str], binds: Callable[[ast.AST, set[str]], bool]) -> set[str]:
+    """`names` with each name that `nodes` bind to a value `binds` accepts, by
+    a for loop or an assignment, through other such names too."""
     while True:
         more = set(names)
         for node in nodes:
-            if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name) and names_zig(node.iter, more):
-                more.add(node.target.id)
-            elif isinstance(node, ast.Assign) and names_zig(node.value, more):
-                more |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+            if isinstance(node, (ast.For, ast.comprehension)) and binds(node.iter, more):
+                more |= bound_names(node.target)
+            elif isinstance(node, ast.Assign) and binds(node.value, more):
+                more |= set().union(*(bound_names(target) for target in node.targets))
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None and binds(node.value, more):
+                more |= bound_names(node.target)
         if more == names:
             return names
         names = more
@@ -381,20 +441,25 @@ def open_mode(call: ast.Call, at: int) -> str | None:
 
 
 def zig_text_reads(source: bytes, shown: str) -> list[str]:
-    """Each place in `source` that reads a Zig file as text without
-    scripts/zig_text.py, as `shown:line: call`: `path.read_text()`,
-    `path.open()`, or `open(path)` through any module, such as `io.open` or
-    `codecs.open`, on a path that names a Zig file, unless its mode is binary
-    or writes. A name bound in a function holds only there; one bound at the
-    top of the file holds in every function."""
+    """Each place in `source` that reads a Zig file as text, or cuts Zig text
+    into lines, without scripts/zig_text.py, as `shown:line: call`:
+    `path.read_text()`, `path.open()`, or `open(path)` through any module,
+    such as `io.open` or `codecs.open`, on a path that names a Zig file,
+    unless its mode is binary or writes; and `.split("\\n")` or
+    `.splitlines()` of Zig text. A name bound in a function, a class, or a
+    lambda holds only there; one bound at the top of the file holds in every
+    one of them."""
     tree = ast.parse(source, filename=shown)
     top = [node for node in tree.body if not isinstance(node, SCOPES)]
-    module_names = zig_names_in(scope_nodes(top), set())
-    bodies = [top] + [node.body for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    module_nodes = scope_nodes(top)
+    module_paths = names_bound_in(module_nodes, set(), names_zig)
+    module_texts = names_bound_in(module_nodes, set(), is_zig_text)
+    bodies = [top] + [scope_body(node) for node in ast.walk(tree) if isinstance(node, SCOPES)]
     found = set()
     for body in bodies:
         nodes = scope_nodes(body)
-        zig_names = zig_names_in(nodes, module_names)
+        zig_names = names_bound_in(nodes, module_paths, names_zig)
+        text_names = names_bound_in(nodes, module_texts, is_zig_text)
         for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
@@ -402,12 +467,16 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
             name = call.attr if isinstance(call, ast.Attribute) else call.id if isinstance(call, ast.Name) else None
             on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
             if name == "read_text" and on_path:
-                found.add(f"{shown}:{node.lineno}: read_text")
+                found.add((node.lineno, "read_text"))
             elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names))):
                 mode = open_mode(node, 0 if on_path else 1)
                 if mode is None or not set(mode) & set("bwax"):
-                    found.add(f"{shown}:{node.lineno}: open")
-    return sorted(found, key=lambda line: int(line.split(":")[1]))
+                    found.add((node.lineno, "open"))
+            elif isinstance(call, ast.Attribute) and is_zig_text(call.value, text_names):
+                written = [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
+                if name == "splitlines" or (name == "split" and written == ["\n"]):
+                    found.add((node.lineno, name))
+    return [f"{shown}:{line}: {call}" for line, call in sorted(found)]
 
 
 class ZigTextTests(unittest.TestCase):
@@ -450,6 +519,44 @@ class ZigTextTests(unittest.TestCase):
             ["x.py:4: read_text", "x.py:7: open", "x.py:10: open", "x.py:14: open", "x.py:15: open", "x.py:19: open"],
             zig_text_reads(source, "x.py"),
         )
+
+    def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
+        # The deep review of #4418: reads in a class body or a lambda, and
+        # names bound by an annotated assignment or a tuple loop target, were
+        # never looked at, and a shown path with a colon crashed the sort.
+        source = textwrap.dedent(
+            """
+            class Theme:
+                text = pathlib.Path("src/theme.zig").read_text()
+            read = lambda: open("src/lib.zig").read()
+            def a(src):
+                path: pathlib.Path = src / "a.zig"
+                path.read_text()
+                for number, name in enumerate(src.glob("*.zig")):
+                    name.read_text()
+            def b(self):
+                self.path = "b.zig"
+                return self.root.read_text()
+            """
+        ).encode()
+        self.assertEqual(["a:b.py:3: read_text", "a:b.py:4: open", "a:b.py:7: read_text", "a:b.py:9: read_text"], zig_text_reads(source, "a:b.py"))
+
+    def test_the_check_finds_zig_text_cut_into_lines_another_way(self) -> None:
+        source = textwrap.dedent(
+            """
+            def a(tree, source):
+                text = tree.text(source)
+                lines = text.split("\\n")
+                more = tree.text(source).splitlines()
+                good = zig_text.lines(tree.text(source))
+                words = text.split(" ")
+            def b(path):
+                return zig_text.read(path).split("\\n")
+            def c(result):
+                return result.stdout.splitlines()
+            """
+        ).encode()
+        self.assertEqual(["x.py:4: split", "x.py:5: splitlines", "x.py:9: split"], zig_text_reads(source, "x.py"))
 
     def test_a_line_ends_only_at_a_line_feed(self) -> None:
         # str.splitlines() would also break at each of these.
@@ -595,6 +702,108 @@ class ToolTests(unittest.TestCase):
                 with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"):
                     zig_facts.read_text("const a = 1;\n")
                 self.assertLess(time.perf_counter() - start, 4.0)
+
+
+class ToolBuildTests(unittest.TestCase):
+    """How scripts/zig_facts.py builds its tool and which build it runs.
+
+    CI saves Zig's global cache and restores it on other runners, so the
+    tool in it must run on any CPU of its architecture, and a build made with
+    other options must never be run.
+    """
+
+    VERSION = "0.17.1"
+
+    def setUp(self) -> None:
+        zig_facts._tool = None
+        self.addCleanup(setattr, zig_facts, "_tool", None)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.cache = pathlib.Path(scratch.name) / "zig-cache"
+        self.commands: list[list[str]] = []
+
+    def fake_zig(self, command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
+        self.commands.append(command)
+        if command[1] == "env":
+            output = f'.{{\n    .global_cache_dir = "{self.cache}",\n    .version = "{self.VERSION}",\n}}\n'
+            return subprocess.CompletedProcess(command, 0, output.encode("utf-8"), b"")
+        emit = next(arg for arg in command if arg.startswith("-femit-bin="))
+        pathlib.Path(emit.removeprefix("-femit-bin=")).write_bytes(b"built")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    def tool(self) -> pathlib.Path:
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", self.fake_zig):
+            return zig_facts.tool()
+
+    def builds(self) -> list[list[str]]:
+        return [command for command in self.commands if command[1] == "build-exe"]
+
+    def test_the_tool_is_built_for_the_baseline_cpu(self) -> None:
+        # CI's Checks and models job restored a tool built on a runner with
+        # newer CPU features, and the compactor check died with status -4.
+        self.tool()
+        [build] = self.builds()
+        self.assertIn("-mcpu=baseline", build)
+        self.assertEqual(["-O", "ReleaseSafe"], build[2:4])
+
+    def test_a_tool_built_with_other_options_is_not_run(self) -> None:
+        # The key of a build for the building machine's CPU, as main made it
+        # before #4490: the source and the Zig version only.
+        old_key = hashlib.sha256(zig_facts.SOURCE.read_bytes() + b"\0" + self.VERSION.encode("utf-8")).hexdigest()[:16]
+        old = self.cache / "fx-zig-facts" / old_key / "zig_facts"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"native")
+        tool = self.tool()
+        self.assertNotEqual(old, tool)
+        self.assertEqual(1, len(self.builds()))
+        self.assertEqual(b"built", tool.read_bytes())
+
+    def test_a_built_tool_is_run_again_without_a_build(self) -> None:
+        first = self.tool()
+        zig_facts._tool = None
+        self.assertEqual(first, self.tool())
+        self.assertEqual(1, len(self.builds()))
+
+    def test_a_zig_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4512: a zig on PATH whose interpreter is missing
+        # ended the check with an OSError traceback and exit 1.
+        zig = self.cache.parent / "zig"
+        zig.write_text("#!/no/such/interpreter/for/zig\n")
+        zig.chmod(0o755)
+        with mock.patch.object(zig_facts.shutil, "which", return_value=str(zig)):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertIn(f"cannot run {zig} env: ", str(raised.exception))
+
+    def test_a_zig_failure_with_no_message_gives_its_status_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        def failing(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
+            if command[1] == "env":
+                return self.fake_zig(command, seconds, **options)
+            return subprocess.CompletedProcess(command, 1, b"", b" \n")
+
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", failing):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertEqual(f"zig build-exe {zig_facts.SOURCE.name} failed with status 1", str(raised.exception))
+        env = subprocess.CompletedProcess(["zig", "env"], 3, b"", b"")
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", return_value=env):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertEqual("zig env failed with status 3", str(raised.exception))
+        self.assertEqual("x failed with status 2: why", zig_facts.failed("x", 2, b"why\n"))
+
+    def test_a_tool_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The gate of #4490: a file at the key without its exec bit ended the
+        # check with a PermissionError traceback and exit 1.
+        tool = self.cache / "zig_facts"
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"#!/bin/sh\n")
+        tool.chmod(0o644)
+        zig_facts._tool = tool
+        with self.assertRaises(zig_facts.FactsError) as raised:
+            zig_facts.read(ROOT, ["build.zig"])
+        self.assertIn(f"cannot run zig_facts.zig from {tool}: ", str(raised.exception))
 
 
 if __name__ == "__main__":

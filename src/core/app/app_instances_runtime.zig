@@ -94,8 +94,11 @@ pub const Seed = struct {
 
     /// The first instance's turn settings, permission mode, and effort once
     /// the bootstrap set them. Keeps its own copy of the settings' lists.
-    pub fn captureAgent(self: *Seed, alloc: Allocator, agent: *const agents.Agent, mode: types.PermissionMode) !void {
-        const settings = try agent.worker.agent_turn_settings.clone(alloc);
+    pub fn captureAgent(self: *Seed, alloc: Allocator, agent: *agents.Agent, mode: types.PermissionMode) !void {
+        var settings = try agent.worker.turnSettingsCopy(alloc);
+        // The first instance's mark names its own effort without the launch
+        // flag; each instance marks its own launch effort (`launchWith`).
+        settings.effort_if_unlisted = null;
         self.turn_settings.deinit(alloc);
         self.turn_settings = settings;
         self.agent_effort = agent.effort;
@@ -281,7 +284,7 @@ pub fn Runtime(comptime App: type) type {
             agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
             // Its screen starts in its worker's fast mode, so a change made on
             // it reaches the worker.
-            child.screen.fast_mode = agent.worker.agent_turn_settings.fast_mode;
+            child.screen.fast_mode = agent.worker.fastMode();
             // `--effort` wins over the profile's, as it does for the first.
             agent.effort = if (seed.effort_process_override) |effort|
                 effort
@@ -289,7 +292,13 @@ pub fn Runtime(comptime App: type) type {
                 agent.profile.profile.effort orelse seed.agent_effort
             else
                 seed.agent_effort;
-            agent.worker.agent_turn_settings.effort = agent.effort;
+            if (seed.effort_process_override) |launch_effort| {
+                // Its first turn checks the run's --effort against its model,
+                // and runs at the instance's own effort, its profile's or the
+                // saved one, when the model does not list it.
+                const own = (if (name != null) agent.profile.profile.effort else null) orelse seed.effort;
+                agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
+            } else agent.worker.syncQueuedPromptEffort(agent.effort);
             agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode);
             try SessionRuntime.initializePersistence(app, agent, resume_id != null);
             if (resume_id) |id| {

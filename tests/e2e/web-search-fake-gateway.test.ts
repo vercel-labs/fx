@@ -547,6 +547,41 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+  // A web search is the gateway's search tool inside the agent's own model
+  // request, so provider_strict sends that request only to the listed
+  // providers. The search backend itself is a search engine, not a model
+  // provider, so the list does not name it.
+  test(
+    "under provider_strict a web search's model request sends the provider list as only",
+    async () => {
+      const root = createIsolatedRoot(null, { provider_order: ["azure", "anthropic"], provider_strict: true });
+      const gateway = startFakeGateway();
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Search the web for the latest Zig release."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code).toBe(0);
+        expect(parseFxJson(result).output).toContain(SOURCE_URL);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[0].body).toContain("gateway.exa_search");
+        for (const request of gateway.requests) {
+          const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+          expect({ order: options.order, only: options.only }).toEqual({ order: undefined, only: ["azure", "anthropic"] });
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "no-rule default uses direct Exa search and returns a linked source",
     async () => {

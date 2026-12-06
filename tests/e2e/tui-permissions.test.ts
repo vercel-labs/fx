@@ -31,7 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
-import { stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -2384,7 +2384,8 @@ async function launchOwnServer(
     height: size.height,
   });
   await activeSession.waitForComposer(TIMEOUT);
-  const tmux = (args: string[]) => execFileSync("tmux", ["-L", socketName, ...args], { encoding: "utf8" }).trim();
+  const session = activeSession;
+  const tmux = (args: string[]) => session.run(args, { encoding: "utf8" }).trim();
   return {
     session: activeSession,
     stderrPath,
@@ -2461,14 +2462,18 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
     try {
       await session.sendText("Create big.ts");
       await session.waitForPane(() => served >= 1, TIMEOUT);
+      // Only what fx traces after the reader stops counts below.
+      const stoppedAt = readFileSync(tracePath, "utf8").length;
       process.kill(serverPid, "SIGSTOP");
       let cpu = 0;
       try {
         // Fills what the terminal can hold; the write waits for the reader.
         filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
-        await Bun.sleep(500);
+        // The terminal is full once a frame of the turn's working row meets
+        // WouldBlock; only then does the approval arrive.
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("WouldBlock"), "a frame the full terminal refused");
         filled();
-        await waitForTrace(tracePath, (trace) => trace.includes("WouldBlock"), "a write the stopped terminal refused");
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("event=permission_requested"), "the approval request while the terminal is full");
         const before = cpuSeconds(fxPid);
         await Bun.sleep(3000);
         cpu = cpuSeconds(fxPid) - before;
@@ -2538,6 +2543,94 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       await session.waitForText("SMALL_WRITE_DONE", TIMEOUT);
       expectCleanStderr(stderrPath);
     } finally {
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 4);
+});
+
+describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () => {
+  test("a terminal title that comes while the terminal is stopped waits in order and goes out whole once it reads", async () => {
+    // The terminal's reader stops while a turn runs, and its buffer is filled
+    // from outside until fx's frames meet WouldBlock. Only then does the
+    // session title arrive, so fx owes the title (OSC 0) to the busy
+    // terminal: it must wait behind what fx already owed, go out whole once
+    // the terminal reads again, and show as the pane's title.
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    const tapePath = join(root.root, "tape.fxtape");
+    writeFileSync(tracePath, "");
+    const title = "Busy Title 7q";
+    let releaseTitle!: () => void;
+    const titleHeld = new Promise<void>((resolve) => { releaseTitle = resolve; });
+    let releaseTurn!: () => void;
+    const turnHeld = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    let turnRequests = 0;
+    // The title model answers only once the terminal is full; the turn's
+    // reply waits until the title has shown.
+    const model = "openai/gpt-5.5";
+    const gateway = startDynamicFakeGateway(async () => {
+      turnRequests++;
+      await turnHeld;
+      return finalText("BUSY_TITLE_DONE");
+    }, {
+      models: [{ id: model, type: "language", tags: ["tool-use"] }],
+      titleResponses: [async () => {
+        await titleHeld;
+        return finalText(title);
+      }],
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 30 }, {
+      FX_MODEL: model,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "terminal,frame_commit",
+      FX_RECORD: tapePath,
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Name this session.");
+      await session.waitForPane(() => turnRequests >= 1, TIMEOUT);
+      const stoppedAt = readFileSync(tracePath, "utf8").length;
+      const tapeAtStop = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).length;
+      process.kill(serverPid, "SIGSTOP");
+      let titleOwed = "";
+      try {
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("WouldBlock"), "a frame the full terminal refused");
+        releaseTitle();
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("title owed bytes="), "the title the full terminal could not take");
+        titleOwed = readFileSync(tracePath, "utf8").slice(stoppedAt).split("\n").find((row) => row.includes("title owed bytes="))!;
+        filler.kill();
+        await filler.exited;
+      } finally {
+        releaseTitle();
+        process.kill(serverPid, "SIGCONT");
+      }
+      const owedLine = /title owed bytes=(\d+) owed_total=(\d+) .*owed_titles=(\d+)/.exec(titleOwed);
+      expect(owedLine).not.toBeNull();
+      // The title waits whole, behind whatever was owed before it.
+      expect(Number(owedLine![2])).toBeGreaterThanOrEqual(Number(owedLine![1]));
+      expect(Number(owedLine![3])).toBe(1);
+      await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("owed bytes drained"), "the owed bytes going out once the terminal reads");
+      const titleShown = async () => (await session.paneTitle()).includes(title);
+      const deadline = Date.now() + TIMEOUT;
+      while (!(await titleShown()) && Date.now() < deadline) await Bun.sleep(25);
+      expect(await session.paneTitle()).toContain(title);
+      releaseTurn();
+      await session.waitForReplyAndTurnEnd("BUSY_TITLE_DONE", TIMEOUT);
+
+      // On the wire after the stop, the title's sequence is whole and sent
+      // once, and nothing fx wrote cuts into it.
+      const wire = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).slice(tapeAtStop).map((frame) => frame.payload.toString("latin1")).join("");
+      const sequence = `\x1b]0;${title}\x1b\\`;
+      expect(wire.split(sequence).length - 1).toBe(1);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("title dropped");
+      expectCleanStderr(stderrPath);
+    } finally {
+      releaseTitle();
+      releaseTurn();
       filler?.kill();
       await session.kill();
       activeSession = null;

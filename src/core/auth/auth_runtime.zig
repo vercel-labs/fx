@@ -28,6 +28,8 @@ const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -774,7 +776,6 @@ const CancelledCredentialTransport = struct {
 };
 
 test "a cancel during an expired Codex login refresh stays a cancel through prepareCredential" {
-    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
@@ -1342,6 +1343,15 @@ pub const RemoteRevocation = union(enum) {
         }
         self.* = undefined;
     }
+
+    /// Frees a revocation that will not be sent, and gives back `kept`, this
+    /// fx's lease on its kept tokens, or null when they are not kept: no
+    /// request sends them now, so the next retry, in another fx too, sends
+    /// them while this one stays open.
+    pub fn abandon(self: *RemoteRevocation, kept: ?pending_revocation.Lease) void {
+        if (kept) |lease| pending_revocation.release(std.heap.c_allocator, self.keptSource(), self.refreshToken(), lease);
+        self.deinit();
+    }
 };
 
 pub const RemoteRevocationOutcome = struct {
@@ -1364,12 +1374,17 @@ const RemoteRevocationTask = struct {
     /// Set when the revocation returns, so shutdown can wait on it.
     done: std.Io.Event = .unset,
     cancel: std.atomic.Value(bool) = .init(false),
+    /// Written only by the worker; read only after `future.await`.
     failed: bool = false,
     /// This fx's lease on `target`'s tokens, kept to revoke later
     /// (`pending_revocation`), or null when they are not kept: a confirmed
     /// revocation forgets them, and any other end leaves them for a later
-    /// retry.
+    /// retry. Set before the worker starts and never changed, so shutdown
+    /// may read it while the worker runs.
     kept: ?pending_revocation.Lease,
+    /// The worker forgot the kept tokens, because no retry could ever send
+    /// them. Written only by the worker; read only after `future.await`.
+    forgotten: bool = false,
     quiet: bool = false,
 
     /// Takes ownership of `target` only when the task starts.
@@ -1407,7 +1422,7 @@ const RemoteRevocationTask = struct {
     fn keepFailed(self: *RemoteRevocationTask, alloc: Allocator, err: anyerror, lease: pending_revocation.Lease) void {
         if (!pending_revocation.retryable(err)) {
             pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
-            self.kept = null;
+            self.forgotten = true;
             return;
         }
         if (self.cancel.load(.acquire)) return;
@@ -1420,7 +1435,7 @@ const RemoteRevocationTask = struct {
         const outcome: RemoteRevocationOutcome = .{
             .source = self.target.source(),
             .failed = self.failed,
-            .retry_kept = self.failed and self.kept != null,
+            .retry_kept = self.failed and self.kept != null and !self.forgotten,
             .quiet = self.quiet,
         };
         self.target.deinit();
@@ -2617,6 +2632,11 @@ pub const MissingHelpSurface = enum {
     interactive,
 };
 
+/// A custom connection's missing-credential help when the connection's
+/// definition is not known here. `missingHelpFor` names its place when it is.
+const configured_or_mod_help = "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.";
+const configured_help_for_place = "The configured provider credential is unavailable. Check the connection's auth in {s}; no other provider was selected.";
+
 pub const StatusSnapshot = struct {
     active_source: ?credentials.Source = null,
     required_source: ?credentials.Source = null,
@@ -2698,8 +2718,21 @@ pub const StatusSnapshot = struct {
             .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
             .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
-            .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
+            .configured => profile_paths.displayText(configured_or_mod_help),
         };
+    }
+
+    /// `missingHelp`, except that a custom connection's text names where its
+    /// auth is set: its mod when `definition` came from one, else settings.json.
+    /// Null exactly when `missingHelp` is. Caller owns the text.
+    pub fn missingHelpFor(self: StatusSnapshot, alloc: Allocator, surface: MissingHelpSurface, definition: ?*const configured_provider.Definition) Allocator.Error!?[]u8 {
+        const help = self.missingHelp(surface) orelse return null;
+        // `missingHelp` reaches its custom-connection text only after the checks above it, so comparing
+        // with that shared text finds this case without repeating them.
+        if (!std.mem.eql(u8, help, profile_paths.displayText(configured_or_mod_help))) return try alloc.dupe(u8, help);
+        const where = try config_runtime.connectionAuthHome(alloc, definition);
+        defer alloc.free(where);
+        return try alloc.print(configured_help_for_place, .{where});
     }
 
     /// Returns owned doctor status text containing no credential bytes.
@@ -4305,7 +4338,7 @@ pub const Runtime = struct {
             .now => {
                 const kept = pending_revocation.keep(alloc, target.keptSource(), target.keptTokens());
                 debug_trace.logf("auth", "dropped sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept != null, when });
-                // Releases `target` itself when the worker cannot start.
+                // Abandons `target` itself when the worker cannot start.
                 _ = self.startRemoteRevocation(target, kept, true);
             },
             .keep_only => {
@@ -4508,10 +4541,10 @@ pub const Runtime = struct {
     }
 
     /// Revokes a signed-out session's tokens on a worker and takes ownership
-    /// of `target`. Returns false, after releasing `target`, when the worker
-    /// cannot start; the revocation then did not happen. `kept` is this fx's
-    /// lease on `target`'s tokens, kept to revoke later
-    /// (`pending_revocation`), or null when they are not kept.
+    /// of `target`. Returns false, after abandoning `target`, when the worker
+    /// cannot start; the revocation then did not happen, and the tokens stay
+    /// kept for a retry. `kept` is this fx's lease on `target`'s tokens, kept
+    /// to revoke later (`pending_revocation`), or null when they are not kept.
     pub fn beginRemoteRevocation(self: *Self, target: RemoteRevocation, kept: ?pending_revocation.Lease) bool {
         return self.startRemoteRevocation(target, kept, false);
     }
@@ -4519,16 +4552,16 @@ pub const Runtime = struct {
     fn startRemoteRevocation(self: *Self, target: RemoteRevocation, kept: ?pending_revocation.Lease, quiet: bool) bool {
         var owned = target;
         if (comptime builtin.single_threaded) {
-            owned.deinit();
+            owned.abandon(kept);
             return false;
         }
         self.remote_revocation_tasks.ensureUnusedCapacity(std.heap.c_allocator, 1) catch {
-            owned.deinit();
+            owned.abandon(kept);
             return false;
         };
         const task = RemoteRevocationTask.start(self.oauth_transport, owned, kept, quiet) catch |err| {
             debug_trace.logf("auth", "remote revocation task unavailable source={t} err={s}", .{ owned.source(), @errorName(err) });
-            owned.deinit();
+            owned.abandon(kept);
             return false;
         };
         self.remote_revocation_tasks.appendAssumeCapacity(task);
@@ -5827,6 +5860,53 @@ test "auth status snapshot labels every credential source without exposing token
         try std.testing.expect(std.mem.find(u8, detail, snapshot.activeSourceLabel()) != null);
         try std.testing.expect(std.mem.find(u8, detail, "credential-secret") == null);
     }
+}
+
+test "a missing custom connection credential names settings.json or its mod, and FX_HOME moves the name" {
+    const configured: StatusSnapshot = .{ .required_source = .configured };
+    try std.testing.expectEqualStrings(
+        "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.",
+        configured.missingHelp(.cli).?,
+    );
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqualStrings(
+        "The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json or its mod; no other provider was selected.",
+        configured.missingHelp(.cli).?,
+    );
+}
+
+test "missingHelpFor names a connection's mod or settings.json, by where the connection came from, and FX_HOME moves the path" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+    const configured: StatusSnapshot = .{ .required_source = .configured };
+
+    const from_mod = (try configured.missingHelpFor(alloc, .cli, mod_registry.get("vault"))).?;
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in mod demo-kit; no other provider was selected.", from_mod);
+    const from_settings = (try configured.missingHelpFor(alloc, .interactive, settings_registry.get("vault"))).?;
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.", from_settings);
+    const unknown = (try configured.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.", unknown);
+    const gateway: StatusSnapshot = .{ .required_source = .ai_gateway_api_key };
+    const gateway_help = (try gateway.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(gateway_help);
+    try std.testing.expectEqualStrings("AI_GATEWAY_API_KEY is selected but unavailable. Set AI_GATEWAY_API_KEY before starting fx; no other credential was selected.", gateway_help);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = (try configured.missingHelpFor(alloc, .cli, settings_registry.get("vault"))).?;
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json; no other provider was selected.", moved);
 }
 
 test "auth status snapshot preserves display team and surface-specific missing help" {
@@ -7376,6 +7456,109 @@ test "a refused revocation on a worker gives its lease back, so a retry while th
     try std.testing.expectEqual(@as(usize, 1), retried.revoked);
     try std.testing.expectEqual(@as(usize, 1), accepting.calls.load(.seq_cst));
     try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{});
+}
+
+test "a revocation whose worker cannot start gives its lease back, so a retry while the TUI stays open sends it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // As `/logout` keeps the Grok token, leased to this fx, then finds no
+    // worker to revoke it on, as in a single-threaded build.
+    const kept = pending_revocation.keep(alloc, .grok, .{ .refresh_token = "grok-unstarted" }).?;
+    var unused: RevocationTestTransport = .{ .accept = true };
+    var runtime: Runtime = .{ .oauth_transport = unused.provider() };
+    defer runtime.deinit(alloc);
+    const token = try std.heap.c_allocator.dupe(u8, "grok-unstarted");
+    {
+        const previous_limit = std.testing.io_instance.concurrent_limit;
+        std.testing.io_instance.concurrent_limit = .nothing;
+        defer std.testing.io_instance.concurrent_limit = previous_limit;
+        try std.testing.expect(!runtime.beginRemoteRevocation(.{ .grok = token }, kept));
+    }
+    try std.testing.expectEqual(@as(usize, 0), unused.calls.load(.seq_cst));
+    try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{"grok-unstarted"});
+
+    // The runtime stays open. A retry, as another fx's `fx login grok` runs,
+    // finds no live lease on it and sends it.
+    var accepting: RevocationTestTransport = .{ .accept = true };
+    const retried = grok_oauth.retryKeptSignOuts(alloc, accepting.provider(), null);
+    try std.testing.expectEqual(@as(usize, 1), retried.revoked);
+    try std.testing.expectEqual(@as(usize, 1), accepting.calls.load(.seq_cst));
+    try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{});
+}
+
+/// Answers the issuer's discovery without a revocation endpoint, so the
+/// revocation fails for good, but only once shutdown's grace for it has
+/// passed. It never reads the cancel flag, as a request stuck in connect
+/// would not, so nothing orders the worker's end after shutdown's look at the
+/// task: ThreadSanitizer reports any field that both of them touch.
+const LateEndpointlessIssuer = struct {
+    /// When the test began shutdown, on the wall clock.
+    shutdown_started_ms: std.atomic.Value(i64) = .init(not_shut_down_ms),
+
+    const not_shut_down_ms: i64 = std.math.maxInt(i64);
+    const answer_after_grace_ms: i64 = 500;
+
+    fn provider(self: *LateEndpointlessIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *LateEndpointlessIssuer = @ptrCast(@alignCast(raw.?));
+        while (io_mod.milliTimestamp() < self.shutdown_started_ms.load(.seq_cst) +| (remote_revocation_shutdown_grace_ms + answer_after_grace_ms)) {
+            // A yield that fails only makes the loop look again sooner.
+            std.Thread.yield() catch {};
+        }
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8,
+            \\{"issuer":"https://vercel.test","device_authorization_endpoint":"https://vercel.test/device","token_endpoint":"https://vercel.test/token"}
+        ) };
+    }
+};
+
+test "shutdown that gives up on a revocation the issuer then refuses for good reads only what the worker never writes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    // In fx, tracing can be turned on, so shutdown's trace line reads the
+    // task. A filtered test build that never turns it on would drop that line
+    // and its read. Turning it on would order the threads through the trace
+    // lock, which hides the race, so this only keeps it possible.
+    std.mem.doNotOptimizeAway(&debug_trace.configure);
+
+    // As TUI `/logout` keeps the fx login, leased to this fx, then revokes it
+    // on a worker, whose issuer answers only after shutdown's grace, and
+    // without a revocation endpoint.
+    var discarded = try login_flow.DiscardedSignIn.copy(alloc, "late-access", "late-refresh", "https://vercel.test", "client");
+    defer discarded.deinit(alloc);
+    const target = (try RemoteRevocation.ofDiscardedSignIn(.fx_login, discarded)).?;
+    const kept = pending_revocation.keep(alloc, .fx_login, target.keptTokens()).?;
+    var issuer: LateEndpointlessIssuer = .{};
+    var runtime: Runtime = .{ .oauth_transport = issuer.provider() };
+    try std.testing.expect(runtime.beginRemoteRevocation(target, kept));
+    issuer.shutdown_started_ms.store(io_mod.milliTimestamp(), .seq_cst);
+    runtime.deinit(alloc);
+
+    // No retry could ever send it, so the worker forgot it.
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{});
 }
 
 /// Answers discovery, then holds the token request until the test releases

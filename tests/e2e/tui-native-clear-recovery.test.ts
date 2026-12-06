@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,8 +29,7 @@ async function waitForTrace(path: string, text: string, timeout_ms = 5_000): Pro
 }
 
 function clearPaneTerminal(active: TmuxSession): void {
-  const tty = execFileSync(
-    "tmux",
+  const tty = active.run(
     ["display-message", "-t", active.name, "-p", "#{pane_tty}"],
     { encoding: "utf-8" },
   ).trim();
@@ -328,8 +326,7 @@ tmuxTest("bracketed paste comes back after the terminal turns it off under fx", 
 
   // A terminal reset, or another program's restore, turns bracketed paste off
   // and tells fx nothing. Without it, each line break in a paste presses Enter.
-  const tty = execFileSync(
-    "tmux",
+  const tty = session.run(
     ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
     { encoding: "utf-8" },
   ).trim();

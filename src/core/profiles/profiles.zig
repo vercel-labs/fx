@@ -7,7 +7,8 @@
 //! then enabled mods in name order, then the repository's `.fx/agents/`, then
 //! fx's own `main` and `agent`. A mod's or repository's profile never sets the
 //! permission mode, so it cannot grant itself access, and its files never
-//! resolve outside its own folder or repository.
+//! resolve outside its own folder or repository. A subagent's profile mode never
+//! goes above its session's (`subagent/authority.zig` `capChildMode`).
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
@@ -348,8 +349,9 @@ pub fn setsMcpServers(profile: *const Profile) bool {
     return profile.mcp_servers != null;
 }
 
-/// The mode an agent in `profile` runs under: the profile's own, or its
-/// parent's when it sets none. Main's parent is the user's own setting.
+/// The mode an agent in `profile` asks to run under: the profile's own, or its
+/// parent's when it sets none. Main's parent is the user's own setting; a
+/// subagent's ask is capped at its session's mode by its authority resolver.
 pub fn permissionMode(profile: *const Profile, parent: types.PermissionMode) types.PermissionMode {
     return profile.permission_mode orelse parent;
 }

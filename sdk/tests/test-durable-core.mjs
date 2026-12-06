@@ -59,6 +59,9 @@ const crashedResumes = new Map();
 // whose end record is still landing when its engine stops.
 const brittle = "brittle";
 const shattered = "shattered";
+// An input whose engine stops under its turn the first time it runs it.
+const stall = "stall";
+const stallsOnce = new Set([stall]);
 const endsLate = new Set(["late"]);
 // An input whose turn ends with an error whose message is not ASCII.
 const faulting = "faulty";
@@ -122,6 +125,7 @@ function scriptedHarness({ steps = 3 } = {}) {
           await append({ turnId, end: true }, [{ end: true }]);
           throw Object.assign(new Error("This turn crashed fx three times, so fx stopped it. Send a message to go on."), { code: "crash_loop" });
         }
+        if (input === stall && stallsOnce.delete(input)) throw harnessStopped("the engine exited mid-turn");
         if (input === brittle || input === shattered) {
           // The engine dies at its next model request, which a cancel that
           // arrives first avoids, as fx's kernel does.
@@ -181,10 +185,18 @@ function scriptedHarness({ steps = 3 } = {}) {
           const started = append({ turnId, start: true, input }, [{ start: turnId }]);
           return chain(started, () => run(turnId, input, yieldAt));
         },
-        resume({ yieldAt, afterCutoff, rerun } = {}) {
+        resume({ yieldAt, afterCutoff, rerun, cancelled } = {}) {
           resumes.count += 1;
           const open = openTurn();
-          resumes.calls.push({ turnId: open.id, afterCutoff: afterCutoff === true });
+          resumes.calls.push({ turnId: open.id, afterCutoff: afterCutoff === true, cancelled: cancelled === true });
+          // A resume of a turn its host cancelled ends it with no step, as
+          // fx's engine does (`fx-harness.js` resume).
+          if (cancelled === true) {
+            return scriptedTurn(async () => {
+              await append({ turnId: open.id, end: true }, [{ end: true }]);
+              return { stopReason: "cancelled" };
+            }, () => {});
+          }
           if (open.input === cutting && afterCutoff !== true) crashedResumes.set(open.id, (crashedResumes.get(open.id) ?? 0) + 1);
           if ((crashedResumes.get(open.id) ?? 0) >= 3) return crashLoopTurn(open.id, append);
           // Cut off three times in a row, the turn's step is not run again: it ends cancelled.
@@ -311,12 +323,15 @@ async function textOf(turn) {
   return { text: text.trim(), result: await turn.result };
 }
 
-async function readLines(stream, count, quietMs = 300) {
+// Reads `count` lines, or fewer when `until(lines)` holds first or the stream
+// stays quiet for `quietMs`. A read that runs while a turn does passes `until`
+// and a long `quietMs`, so a slow start does not end it early.
+async function readLines(stream, count, quietMs = 300, until = () => false) {
   const reader = stream.getReader();
   const streamDecoder = new TextDecoder();
   let buffered = "";
   const lines = [];
-  while (lines.length < count) {
+  while (lines.length < count && !until(lines)) {
     let timer;
     const quiet = new Promise((resolve) => { timer = setTimeout(() => resolve({ done: true }), quietMs); });
     const { value, done } = await Promise.race([reader.read(), quiet]);
@@ -1130,6 +1145,28 @@ test("an outage while a cancel waits does not halt the session", async () => {
   outage.end();
   assert.equal((await session.prompt("mu2").result).stopReason, "end_turn");
   assert.equal((await session.prompt("nu2").result).stopReason, "end_turn");
+  await agent.close();
+});
+
+// `tests/tla/sdk/CancelMark.tla` `Resume` with the log's cancel: planted bug
+// resume_then_cancel, where the worker resumed the turn and only then
+// cancelled it, so one model request could go out first.
+test("a cancel the log holds for the open turn ends it at its resume, and no step of it runs", async () => {
+  // The first engine stops under the turn; the next ones cannot open until
+  // the test ends the outage, so the cancel lands while no engine runs.
+  const outage = outageAfter(1);
+  const { agent } = agentWhoseEnginesFailAfter(outage.opens, await durabilityFor());
+  const session = agent.session();
+  const ended = await session.prompt(stall, { messageId: "turn-stall" }).result;
+  assert.equal(ended.stopReason, "error");
+  await session.cancel();
+  const resumesBefore = resumes.calls.length;
+  const ranBefore = ran.length;
+  outage.end();
+  assert.equal((await session.prompt("xi2").result).stopReason, "end_turn");
+  const resumed = resumes.calls.slice(resumesBefore).filter((call) => call.turnId === "turn-stall");
+  assert.deepEqual(resumed.map((call) => call.cancelled), [true], "the open turn was resumed once, as cancelled");
+  assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith("turn-stall:")), [], "no step of the cancelled turn ran");
   await agent.close();
 });
 
@@ -4467,11 +4504,13 @@ if (durabilityKind === "queue") {
     await coding.close();
   });
 
+  // Each stream's first read is slower than readLines' quiet spell, so the
+  // read of the cancel's outcome waits for its line, bounded by `bounded`.
   test("a backed cancel displaces a pending opener and ends the stored prompt once without a model request", async () => {
     const dir = await mkdtemp(join(tmpdir(), "libfx-early-abort-"));
     dirs.push(dir);
     const { broker, backstops, durability } = await inRequestAgent(dir);
-    const agent = createAgent({ durability });
+    const agent = createAgent({ durability: slowFirstRead(durability, slowStartMs) });
     const session = agent.session();
     const messageId = "turn-early-abort";
     const controller = new AbortController();
@@ -4484,7 +4523,7 @@ if (durabilityKind === "queue") {
       await until(() => opened.count > openedBefore, "the engine opened while the backstop was sent");
       controller.abort();
       await until(async () => (await logEntries(durability, session.id)).some((entry) => entry.k === "ended" && entry.messageId === messageId), "the backed cancel did not finish the stored prompt");
-      const lines = await bounded(readLines(session.stream(0), 1), "cancel outcome was not shown before the prompt's backstop");
+      const lines = await bounded(readLines(session.stream(0), 1, 30_000), "cancel outcome was not shown before the prompt's backstop");
       assert.deepEqual(lines.map((line) => line.stopReason), ["cancelled"]);
       assert.equal(accepted, false, "prompt acceptance still waits for its own send");
       assert.ok(!prompted.includes(messageId), "cancelled input made no model request");
@@ -4492,7 +4531,9 @@ if (durabilityKind === "queue") {
       await turn.accepted;
       assert.equal((await bounded(turn.result, "cancelled prompt viewer did not settle")).stopReason, "cancelled");
       await untilIdle(agent);
-      const allLines = await readLines(session.stream(0), 32);
+      // Every line is written once the agent is idle; the quiet spell only
+      // has to outlast the slow first read, and still sees a second turn_end.
+      const allLines = await readLines(session.stream(0), 32, 2 * slowStartMs);
       assert.deepEqual(allLines.filter((line) => line.type === "turn_end").map((line) => line.stopReason), ["cancelled"], "the turn ended once, cancelled");
       const entries = await logEntries(durability, session.id);
       assert.equal(entries.filter((entry) => entry.k === "input" && entry.type === "prompt").length, 1);
@@ -4817,6 +4858,50 @@ function bound(target, key) {
   return typeof value === "function" ? value.bind(target) : value;
 }
 
+// Longer than readLines' default quiet spell, as a busy machine can be before
+// a stream's first bytes.
+const slowStartMs = 400;
+
+// A durability whose World holds the first read of each stream for `ms`.
+function slowFirstRead(durability, ms) {
+  if (typeof durability.world !== "function") return durability;
+  const worldOf = durability.world;
+  return {
+    ...durability,
+    async world() {
+      const world = await worldOf();
+      const streams = new Proxy(world.streams, {
+        get(target, key) {
+          if (key !== "get") return bound(target, key);
+          return async (...args) => heldFirstRead(await target.get(...args), ms);
+        },
+      });
+      return new Proxy(world, { get: (target, key) => (key === "streams" ? streams : bound(target, key)) });
+    },
+  };
+}
+
+// A stream whose first read waits `ms` before it reads.
+function heldFirstRead(stream, ms) {
+  const reader = stream.getReader();
+  let first = true;
+  return new ReadableStream({
+    async pull(controller) {
+      if (first) {
+        first = false;
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      }
+      const { value, done } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+// Whether `lines` hold the end of `turns` turns.
+const turnsEnded = (turns) => (lines) => lines.filter((line) => line.type === "turn_end").length >= turns;
+
 test("two UI streams read at once each get every character whole", async () => {
   const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
   try {
@@ -4836,9 +4921,10 @@ test("two UI streams read at once each get every character whole", async () => {
 // Each turn view reads the UI stream with its own decoder. A World that cuts a
 // read at every byte, with 1-, 2-, 3- and 4-byte characters in every word, puts
 // the bytes of two readers next to each other, so a decoder shared between them
-// would show a replacement character.
+// would show a replacement character. Each stream's first read waits longer
+// than a quiet spell, so the stream read keeps reading until both turns end.
 test("two turn views and a stream read at once each get every character whole", async () => {
-  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  const agent = createAgent({ durability: byteAtATime(slowFirstRead(await durabilityFor(), slowStartMs)) });
   try {
     const session = agent.session();
     const inputs = ["aé€😀𘟀", "中ü🎉€é"];
@@ -4846,7 +4932,7 @@ test("two turn views and a stream read at once each get every character whole", 
     const [one, two, lines] = await Promise.all([
       textOf(session.prompt(inputs[0], { messageId: "turn-a" })),
       textOf(session.prompt(inputs[1], { messageId: "turn-b" })),
-      readLines(session.stream(0), 40),
+      readLines(session.stream(0), 40, 30_000, turnsEnded(2)),
     ]);
     assert.equal(one.result.stopReason, "end_turn");
     assert.equal(one.text, wordsOf(inputs[0]).join(" "), "the first view shows each word whole");
@@ -4863,9 +4949,10 @@ test("two turn views and a stream read at once each get every character whole", 
 
 // A retry of a running turn attaches to it, reading the lines after where the
 // stream stands; the attached view reads where the stream stands with the
-// first view and a stream reader going, all cut at every byte.
+// first view and a stream reader going, all cut at every byte, and each
+// stream's first read slower than a quiet spell.
 test("a turn view attached to a running turn reads its rest whole, while the first view and a stream read at once", async () => {
-  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  const agent = createAgent({ durability: byteAtATime(slowFirstRead(await durabilityFor(), slowStartMs)) });
   try {
     const session = agent.session();
     const input = "ü中😀a€";
@@ -4876,13 +4963,13 @@ test("a turn view attached to a running turn reads its rest whole, while the fir
     const first = textOf(session.prompt(input, { messageId: "turn-h" }));
     await holding;
     holds.delete(`${input}-1`);
-    const before = await readLines(session.stream(0), 40);
+    const before = await readLines(session.stream(0), 40, 30_000, (lines) => deltasOf(lines).some((delta) => delta.trim() === `${input}-0`));
     assert.ok(deltasOf(before).map((delta) => delta.trim()).includes(`${input}-0`), "the first word is on the stream before the attach");
     const attaching = session.prompt(input, { messageId: "turn-h" });
     const attached = textOf(attaching);
     await attaching.accepted;
     release();
-    const [whole, rest, lines] = await Promise.all([first, attached, readLines(session.stream(0), 40)]);
+    const [whole, rest, lines] = await Promise.all([first, attached, readLines(session.stream(0), 40, 30_000, turnsEnded(1))]);
     assert.equal(whole.text, `${input}-0 ${input}-1 ${input}-2`, "the first view shows every word whole");
     assert.equal(rest.result.stopReason, "end_turn");
     assert.equal(rest.text, `${input}-1 ${input}-2`, "the attached view shows the words after its attach, whole");

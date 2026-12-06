@@ -15,6 +15,7 @@ const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
+const model_capabilities = @import("model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const themes = @import("../themes/themes.zig");
@@ -60,11 +61,17 @@ pub const StartupState = struct {
     /// settings files name, else AI Gateway, with its model from the
     /// settings files or its own default. Never a flag, an environment
     /// value or `--config`, which a session keeps only as the run's choices
-    /// (`session_codec.runChoices`). A provider with neither, such as Codex
-    /// with no saved model, gives AI Gateway and its default, since a
-    /// session keeps a provider only with a model of that provider.
+    /// (`session_codec.runChoices`). A provider with neither, such as a
+    /// custom connection with no saved model, gives that provider and no
+    /// model (`session_codec.no_model`), never AI Gateway's default.
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
+    /// The effort, Fast and Ultrafast a new session starts with: the
+    /// settings files' alone, never this run's `--config` values, flags or
+    /// environment values, which a session keeps only as the run's choices.
+    seed_effort: types.ReasoningEffort = .auto,
+    seed_fast_mode: bool = false,
+    seed_ultrafast_mode: bool = false,
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -93,6 +100,10 @@ pub const StartupState = struct {
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     effort: types.ReasoningEffort = .auto,
+    /// The effort a turn uses instead of a launch `--effort` that the model
+    /// does not list: the one the settings chose. Null without a launch
+    /// effort that names a level (`AgentTurnSettings.effort_if_unlisted`).
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Owned gateway provider slugs in preference order; empty leaves routing
     /// to the gateway.
     provider_order: [][]const u8 = &.{},
@@ -200,15 +211,19 @@ pub const StartupState = struct {
         return credential.gatewayTeam();
     }
 
+    /// Moves the credential out. Startup's read no longer holds it, so
+    /// `takeCredentialRead` gives nothing after this.
     pub fn takeCredential(self: *StartupState) ?credentials.Credential {
         const value = self.credential;
         self.credential = null;
+        self.credential_read = null;
         return value;
     }
 
     /// Moves out what startup's credential read found when that read is the
     /// one the caller would make: `provider`'s credential with `preferred`,
-    /// in `mode`. Each Keychain read starts a helper process, so the caller
+    /// in `mode`, compared as `credentials.resolveForProvider` reads
+    /// `preferred` (`credentials.effectivePreferred`). Each Keychain read starts a helper process, so the caller
     /// takes this result instead of reading the store again. Null when startup
     /// made another read or none, or when its credential has since reached
     /// its refresh deadline, so the caller's own read refreshes it.
@@ -219,7 +234,8 @@ pub const StartupState = struct {
         mode: CredentialLoadMode,
     ) ?credentials.Resolution {
         const read = self.credential_read orelse return null;
-        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, preferred) or read.mode != mode) return null;
+        const effective = credentials.effectivePreferred(provider, preferred);
+        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, effective) or read.mode != mode) return null;
         if (self.credential) |credential| {
             if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
         }
@@ -255,7 +271,12 @@ pub const StartupState = struct {
     /// Applies per-launch turn overrides after session preferences are
     /// configured, so they shape runtime state without rewriting persistence.
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
+        if (effort) |value| {
+            // The first turn checks it against the model's levels, also when
+            // it equals the saved effort, since the person named it.
+            self.effort_if_unlisted = model_capabilities.launchEffortMark(value, self.effort);
+            self.effort = value;
+        }
         if (fast) |value| {
             self.fast_mode = value;
             // An explicit --fast is bound to the launch model selection so the
@@ -299,21 +320,6 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Moves the owned review-model override out; caller owns the bytes.
-    pub fn takeReviewModel(self: *StartupState) []u8 {
-        const value = self.review_model;
-        self.review_model = &.{};
-        return value;
-    }
-
-    /// Moves the owned gateway provider order out; caller owns the slice and
-    /// each slug.
-    pub fn takeProviderOrder(self: *StartupState) [][]const u8 {
-        const value = self.provider_order;
-        self.provider_order = &.{};
-        return value;
-    }
-
     /// Moves the held custom-theme source (and any mod pin) out.
     pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
@@ -345,6 +351,9 @@ pub const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
+    /// The credential's missing help, naming the connection's mod or settings.json
+    /// (`auth_runtime.StatusSnapshot.missingHelpFor`). Null when a credential is set.
+    auth_help: ?[]u8 = null,
     provider: model_provider.ProviderId = .gateway,
     selected_model: []const u8,
     owned_selected_model: ?[]u8 = null,
@@ -363,6 +372,7 @@ pub const StartupStatus = struct {
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
         if (self.provider_endpoint) |endpoint| alloc.free(endpoint);
+        if (self.auth_help) |help| alloc.free(help);
         if (self.owned_selected_model) |model| alloc.free(model);
         self.auth.deinit(alloc);
         if (self.config_diagnostics.len > 0) {
@@ -576,9 +586,12 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
+    const auth_help = try auth_status.missingHelpFor(alloc, .cli, definitions.get(configured_selection.provider.label()));
+    errdefer if (auth_help) |help| alloc.free(help);
     const result = StartupStatus{
         .workspace_root = workspace_root,
         .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition| try alloc.dupe(u8, definition.base_url) else null,
+        .auth_help = auth_help,
         .provider = configured_selection.provider,
         .selected_model = selected_model.value,
         .owned_selected_model = selected_model.owned,
@@ -618,7 +631,8 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
-/// The inputs of one `credentials.resolveForProvider` call.
+/// The inputs of one `credentials.resolveForProvider` call, with `preferred`
+/// as that call acts on it (`credentials.effectivePreferred`).
 const CredentialRead = struct {
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
@@ -705,18 +719,30 @@ fn loadStartupStateWithKeychainRead(
         const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
         break :durable try alloc.dupe(u8, selection.model);
     } else null;
-    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
-        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    // A provider the settings name with no model, which fx has none of its
+    // own for, starts a new session with that provider and no model
+    // (`session_codec.no_model`): never with this run's FX_MODEL, and never
+    // on another provider (R4.7).
+    const seed_provider = detailed.profile_provider orelse .gateway;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
+        model_provider.ProviderSelection{ .provider = seed_provider, .model = "" };
     state.seed_provider = seed.provider;
     state.seed_model = try alloc.dupe(u8, seed.model);
+    const seed_speeds: SeedSpeeds = .{
+        .effort = detailed.settings.effort orelse .auto,
+        .fast_mode = detailed.settings.fast_mode,
+        .fast_mode_source = detailed.sources.fast_mode,
+        .fast_mode_model_bound = detailed.settings.fast_mode_model_bound,
+        .fast_mode_model_bound_source = detailed.sources.fast_mode_model_bound,
+        .ultrafast_mode = detailed.settings.ultrafast_mode orelse false,
+    };
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
-    // potentially paid profile preference, regardless of credential mode.
+    // potentially paid profile preference, or to sending past the providers
+    // the person allowed, regardless of credential mode.
     for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.cause == .invalid_ultrafast_mode_override) {
-            return error.InvalidUltrafastOverride;
-        }
+        if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
     }
     // A rejected local profile cannot safely identify the destination of model data.
     if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
@@ -796,12 +822,15 @@ fn loadStartupStateWithKeychainRead(
             state.fx_login_status = resolution.fx_login_status;
             state.credential_read = .{
                 .provider = state.provider,
-                .preferred = settings.credential_source,
+                .preferred = credentials.effectivePreferred(state.provider, settings.credential_source),
                 .mode = mode,
             };
         }
     }
     try resolveSettings(alloc, &state, &detailed);
+    state.seed_effort = seed_speeds.effort;
+    state.seed_fast_mode = resolveStartupFastMode(state.model_source, seed_speeds.fast_mode, seed_speeds.fast_mode_source, seed_speeds.fast_mode_model_bound, seed_speeds.fast_mode_model_bound_source).enabled;
+    state.seed_ultrafast_mode = seed_speeds.ultrafast_mode;
 
     return state;
 }
@@ -810,6 +839,17 @@ fn loadStartupStateWithKeychainRead(
 /// overrides included. The session and `fx config get` both read settings
 /// through it, so the two can't disagree. Call it with `state.agent_step_limit`
 /// holding the default and `state.model_source` already set.
+/// The settings files' effort and speeds, read before a run's `--config`
+/// values join them (`StartupState.seed_effort`).
+const SeedSpeeds = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: ?bool,
+    fast_mode_source: config_runtime.ConfigSource,
+    fast_mode_model_bound: ?bool,
+    fast_mode_model_bound_source: config_runtime.ConfigSource,
+    ultrafast_mode: bool,
+};
+
 pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
     const settings = &detailed.settings;
     state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
@@ -919,11 +959,7 @@ fn resolveStartupFastMode(
     return .{ .enabled = false, .model_bound = false };
 }
 
-fn loadPermissionMode(configured: ?PermissionMode) PermissionMode {
-    const fallback = configured orelse default_permission_mode;
-    const mode = io_mod.getenv("FX_PERMISSION_MODE") orelse return fallback;
-    return config_runtime.parsePermissionMode(mode) orelse fallback;
-}
+const loadPermissionMode = config_runtime.resolvePermissionMode;
 
 /// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
 /// Long-running hosts read it when a session starts, so a mode saved by
@@ -1285,6 +1321,68 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL or FX_PERMISSION_MODE value fx cannot use" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    const cases = [_]struct { key: []const u8, value: []const u8, err: anyerror }{
+        // One slug more than a settings file or --provider-order takes.
+        .{ .key = "FX_PROVIDER_ORDER", .value = "a,b,c,d,e,f,g,h,i", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_ORDER", .value = "Bad Slug", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_STRICT", .value = "maybe", .err = error.InvalidProviderStrictOverride },
+        // Commas with no slug name no list, which provider_strict would send unrestricted.
+        .{ .key = "FX_PROVIDER_ORDER", .value = ",", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_ORDER", .value = " , , ", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
+        .{ .key = "FX_PERMISSION_MODE", .value = "ful-access", .err = error.InvalidPermissionModeOverride },
+    };
+    for (cases) |case| {
+        try env.map.put(case.key, case.value);
+        try std.testing.expectError(case.err, loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25));
+        _ = env.map.swapRemove(case.key);
+    }
+
+    // The values each accepts still apply.
+    try env.map.put("FX_PROVIDER_ORDER", "azure,anthropic");
+    try env.map.put("FX_PROVIDER_STRICT", "yes");
+    var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), state.provider_order.len);
+    try std.testing.expect(state.provider_strict);
+}
+
+test "a launch --effort marks the first turn's check, also when it equals the saved effort" {
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    var other = StartupState{ .agent_step_limit = 0, .effort = .literal("low") };
+    other.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(xhigh, other.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("low")), other.effort_if_unlisted);
+
+    var same = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    same.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), same.effort_if_unlisted);
+
+    var none = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    none.applyLaunchTurnOverrides(null, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), none.effort_if_unlisted);
+
+    // Every model takes the default effort, so its first turn waits for no
+    // catalog to check it.
+    var default = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    default.applyLaunchTurnOverrides(.auto, null, null);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, default.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), default.effort_if_unlisted);
+}
+
 test "host-managed startup skips every local credential source" {
     var env = try TestEnv.install(std.testing.allocator, &.{
         .{ .key = "AI_GATEWAY_API_KEY", .value = "must-not-load" },
@@ -1576,4 +1674,78 @@ fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !vo
     var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), text);
+}
+
+/// A startup state that read an fx login for the Gateway with `.fx_login`
+/// preferred. The caller frees it with `deinit`.
+fn testStartupWithRead(alloc: Allocator, refresh_after_ms: ?i64) Allocator.Error!StartupState {
+    return .{
+        .agent_step_limit = 1,
+        .credential = .{
+            .token = try alloc.dupe(u8, "startup-token"),
+            .source = .fx_login,
+            .refresh_after_ms = refresh_after_ms,
+        },
+        .credential_read = .{ .provider = .gateway, .preferred = .fx_login, .mode = .refresh_if_needed },
+    };
+}
+
+test "startup's credential read is taken once, by the read the caller would make" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+
+    const taken = state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed).?;
+    var credential = taken.credential.?;
+    defer credential.deinit(alloc);
+    try std.testing.expectEqualStrings("startup-token", credential.token);
+    try std.testing.expect(state.credential == null);
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+}
+
+test "a startup credential past its refresh deadline is left for a fresh read" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, 1);
+    defer state.deinit(alloc);
+
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+    try std.testing.expect(state.credential != null);
+}
+
+test "another provider, preference, or mode does not take startup's credential read" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { provider: model_provider.ProviderId, preferred: ?credentials.Source, mode: CredentialLoadMode }{
+        .{ .provider = .codex, .preferred = .fx_login, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = .stored_key, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = null, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = .fx_login, .mode = .stored },
+    };
+    for (cases) |case| {
+        var state = try testStartupWithRead(alloc, null);
+        defer state.deinit(alloc);
+        try std.testing.expect(state.takeCredentialRead(case.provider, case.preferred, case.mode) == null);
+        try std.testing.expect(state.credential != null);
+    }
+}
+
+test "a startup read is taken by a preference that the provider reads the same way" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+    // Settings preferred a Codex login while the Gateway was selected, which
+    // the Gateway's read treats as no preference.
+    state.credential_read.?.preferred = credentials.effectivePreferred(.gateway, .chatgpt_subscription);
+
+    var taken = state.takeCredentialRead(.gateway, null, .refresh_if_needed).?;
+    if (taken.credential) |*credential| credential.deinit(alloc);
+}
+
+test "takeCredential leaves no startup read to take" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+
+    var credential = state.takeCredential().?;
+    defer credential.deinit(alloc);
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
 }

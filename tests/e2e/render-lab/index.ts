@@ -22,6 +22,7 @@ import {
   shellQuote,
   TITLE_GENERATION_MARKER,
   TMUX_NO_CONFIG,
+  tmux as testTmux,
 } from "../tmux-helpers";
 import {
   ACTIVE_TOOL_MARKER,
@@ -2617,8 +2618,9 @@ function pad(value: number): string {
   return String(value).padStart(4, "0");
 }
 
+/// Runs tmux on this process's own test server (tmux-helpers.ts TEST_TMUX_SERVER).
 function tmux(args: string[], env?: NodeJS.ProcessEnv): string {
-  return execFileSync("tmux", args, {
+  return testTmux(args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     env: env ?? process.env,

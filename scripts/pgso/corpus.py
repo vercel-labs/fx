@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked
+from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -218,12 +218,11 @@ def _parse_scenario(
         )
 
     timeout_seconds = values.get("timeout_seconds")
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or timeout_seconds <= 0
-    ):
-        raise PgsoError(f"scenario {name} timeout must be positive")
+    try:
+        # JSON can give NaN and Infinity too.
+        child_process.check_time_limit(timeout_seconds)
+    except ValueError as error:
+        raise PgsoError(f"scenario {name} timeout_seconds: {error}") from None
     requires_tmux = values.get("requires_tmux")
     if not isinstance(requires_tmux, bool):
         raise PgsoError(f"scenario {name} requires_tmux must be a boolean")
@@ -455,6 +454,20 @@ def _installed_training_binary(
                 raise PgsoError("canonical training binary hash mismatch after restoration")
 
 
+def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
+    """The tmux sockets under `tmux_dir`, one for each server started there. A
+    link, to a folder or to a socket, could lead to a server outside it, so
+    only a real socket in a real folder counts, as in
+    tests/e2e/ci-run-files.sh reset_tmux."""
+    return sorted(
+        path
+        for folder in tmux_dir.glob("tmux-*")
+        if folder.is_dir() and not folder.is_symlink()
+        for path in folder.iterdir()
+        if path.is_socket() and not path.is_symlink()
+    )
+
+
 def _cleanup_tmux(
     environment: Mapping[str, str],
     tmux_dir: pathlib.Path,
@@ -466,18 +479,30 @@ def _cleanup_tmux(
     ):
         raise PgsoError(f"refusing to remove unowned tmux directory: {tmux_dir}")
 
+    # Each test process runs its own server (tests/e2e/tmux-helpers.ts
+    # TEST_TMUX_SERVER), with its socket under tmux_dir, so each socket there
+    # is stopped by its path, as tests/e2e/ci-run-files.sh reset_tmux does;
+    # then the default server of tmux_dir.
+    commands = [("tmux", "-S", str(socket), "kill-server") for socket in _tmux_sockets(tmux_dir)]
+    commands.append(("tmux", "kill-server"))
     cleanup_failure: tuple[str, BaseException] | None = None
-    try:
-        child_process.run(
-            ("tmux", "kill-server"),
-            timeout_s=15,
-            env=dict(environment),
-            text=True,
-        )
-    except FileNotFoundError as error:
-        cleanup_failure = ("tmux is required by the corpus scenario", error)
-    except subprocess.TimeoutExpired as error:
-        cleanup_failure = ("tmux cleanup timed out", error)
+    for command in commands:
+        try:
+            child_process.run(
+                command,
+                timeout_s=15,
+                env=dict(environment),
+                text=True,
+            )
+        except FileNotFoundError as error:
+            cleanup_failure = ("tmux is required by the corpus scenario", error)
+            break
+        except OSError as error:
+            # Any other tmux that cannot start: the folder is still removed below.
+            cleanup_failure = (f"cannot run tmux: {error.strerror or error}", error)
+            break
+        except subprocess.TimeoutExpired as error:
+            cleanup_failure = cleanup_failure or ("tmux cleanup timed out", error)
 
     removal_failure: OSError | None = None
     try:
@@ -697,10 +722,10 @@ def _run_scenarios(
                                 environment,
                                 state,
                             )
-                            print(
+                            show(
+                                sys.stderr,
                                 f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {scenario.name}",
-                                file=sys.stderr,
+                                f"after isolated state reset: {scenario.name}\n",
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -870,15 +895,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     corpus = load_corpus(arguments.manifest)
     if not arguments.list:
         parser.error("only --list is supported by this module")
-    for scenario in corpus.scenarios:
-        source = scenario.test_file or "direct"
-        print(f"training\t{scenario.name}\t{source}")
-    for scenario in corpus.verification_scenarios:
-        source = scenario.test_file or "direct"
-        print(f"verification\t{scenario.name}\t{source}")
-    print("intentional exclusions:")
-    for test_file, reason in corpus.intentional_exclusions:
-        print(f"{test_file}\t{reason}")
+    lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+    lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+    lines.append("intentional exclusions:")
+    lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
+    try:
+        show_result("".join(f"{line}\n" for line in lines))
+    except PgsoError as error:
+        show(sys.stderr, f"{error}\n")
+        return 1
     return 0
 
 

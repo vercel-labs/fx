@@ -27,6 +27,7 @@ import path holds a NUL byte.
 from __future__ import annotations
 
 import os
+import json
 import re
 import stat
 import subprocess
@@ -49,6 +50,38 @@ FUZZ_ROOT = "src/fuzz_targets.zig"
 # How long `git ls-files` may take. A git that hangs, such as on a lock or a
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
+
+# tmux's commands and their aliases (scripts/tmux_commands.json, which
+# tests/e2e/tmux-call-scan.ts reads too), longest first, so a shell command's
+# text names one whole. The tmux-door rule reads tmux as a program before one
+# of them. The rule cannot read a name built at comptime, such as
+# "tm" ++ "ux", or written with an escape; a review still checks those.
+TMUX = json.loads((Path(__file__).resolve().parent / "tmux_commands.json").read_text(encoding="utf-8"))
+
+
+def _tmux_command() -> str:
+    # Each name and alias, and each prefix tmux takes of a name with a dash
+    # that keeps its first word and the dash, such as kill-ser.
+    names = set(TMUX["commands"])
+    for name in TMUX["commands"]:
+        if "-" in name:
+            names.update(name[:end] for end in range(name.index("-") + 1, len(name)))
+    return TMUX["shell_text"]["command"].replace("{commands}", "|".join(sorted(names, key=lambda name: (-len(name), name))))
+
+
+def tmux_shell_text() -> str:
+    """tmux in a shell command's text, as tests/e2e/tmux-call-scan.ts builds
+    it from the same parts (scripts/tmux_commands.json shell_text), so the two
+    scans catch the same text (scripts/tmux_scan_cases.json)."""
+    shell = TMUX["shell_text"]
+    return shell["tmux"] + shell["after"].replace("{command}", _tmux_command())
+
+
+def tmux_argv_next() -> str:
+    """What follows a quoted tmux in an argv that runs it, after any wrapper,
+    as tests/e2e/tmux-call-scan.ts builds it (scripts/tmux_commands.json)."""
+    return TMUX["shell_text"]["argv_next"].replace("{command}", _tmux_command()).replace("{quote}", '"')
+
 
 
 @dataclass(frozen=True)
@@ -90,17 +123,21 @@ class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`, and none declares a container-level variable, mutable
     global state, when `globals` is set: before each file's first top-level
-    test, on its line too, when `until_test` is set, and in its code only,
-    outside comments and strings, when `code_only` is set. The files and
-    folders `allowed`, each of which must be in the tree, may hold them."""
+    test, on its line too, when `until_test` is set, or on every line outside
+    a top-level test when `outside_tests` is set, and in the part of each
+    file that `view` names, as Zig's tokenizer reads it: "code", outside
+    comments and strings; "strings", its strings alone; "code_and_strings",
+    all but its comments; or "text", every byte. The files and folders
+    `allowed`, each of which must be in the tree, may hold them."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
     message: str
     until_test: bool = True
-    code_only: bool = True
+    view: str = "code"
     globals: bool = False
     allowed: tuple[str, ...] = ()
+    outside_tests: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +155,12 @@ class CallScan:
     allowed: tuple[str, ...] = ()
     allowed_in: tuple[tuple[str, str], ...] = ()
 
+
+TMUX_DOOR_MESSAGE = (
+    "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
+    "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
+    "so a test never touches the developer's tmux. Run tmux there:"
+)
 
 # A literal HTTP method, as std.http.Client.request's first argument.
 REQUEST_METHOD = re.compile(r"\.[A-Z]+")
@@ -196,6 +239,71 @@ class StartDoor:
     exceptions: tuple[tuple[str, str, str], ...] = ()
 
 
+# The ticket that moves the raw thread starts from before the thread-start
+# check to owned std.Io tasks.
+THREAD_START_NEXT = "FXC-3245"
+
+# The functions whose raw thread start, or detach, predates the thread-start
+# check; FXC-3245 moves each to an owned std.Io task and off this list. The
+# closer's thread is kept apart: it ends the process, so nothing waits for it.
+THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/runtime/closer.zig", "start"),
+    ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
+    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
+    ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
+    ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
+    ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
+    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
+    ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
+    ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
+    ("src/core/app/model_cache_runtime.zig", "startWarmupWithSharedSignIn"),
+    ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
+    ("src/core/flight_recorder/lab.zig", "runEmit"),
+    ("src/core/flight_recorder/lab_script.zig", "executeScriptAction"),
+    ("src/core/indexer/scan.zig", "runMain"),
+    ("src/core/mcp_host/host.zig", "stop"),
+    ("src/core/mcp_host/runtime.zig", "startOwner"),
+    ("src/core/mods/mod_pins.zig", "collectDetached"),
+    ("src/core/notifications/sound.zig", "startDetachedWaiter"),
+    ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
+    ("src/core/runner/vercel/test_server.zig", "start"),
+    ("src/core/session/session_catalog_cache.zig", "listActionableCatalog"),
+    ("src/core/session/session_title_generation.zig", "spawn"),
+    ("src/core/shared/bounded_process.zig", "runLateOutputAfterCancel"),
+    ("src/core/shared/http_pool.zig", "warmAsync"),
+    ("src/core/shared/net_connect.zig", "start"),
+    ("src/core/shared/testing_close_hold.zig", "heldAfterSave"),
+    ("src/core/shared/testing_fifo.zig", "start"),
+    ("src/core/shared/testing_listener.zig", "start"),
+    ("src/core/shared/testing_signal_storm.zig", "start"),
+    ("src/core/shared/testing_threads.zig", "spawn"),
+    ("src/core/subagent/managed_owner.zig", "startSlot"),
+    ("src/core/terminal/client.zig", "admit"),
+    ("src/core/terminal/client.zig", "workerMain"),
+    ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
+    ("src/core/upgrade/auto_upgrade.zig", "start"),
+    ("src/core/upgrade/upgrade_helpers.zig", "start"),
+    ("src/core/upgrade/upgrade_runtime.zig", "runInner"),
+    ("src/core/workspace/capture_store.zig", "captureBesideFifo"),
+    ("src/core/workspace/capture_store.zig", "captureConcurrently"),
+    ("src/core/workspace/directory_completion_job.zig", "spawn"),
+    ("src/core/workspace/file_index.zig", "startLoad"),
+    ("src/core/workspace/grep_search.zig", "runParallelScan"),
+    ("src/gateway/raw_answer_testing.zig", "abandon"),
+    ("src/gateway/raw_answer_testing.zig", "serve"),
+    ("src/gateway/stuck_lookup_testing.zig", "cancelOnceStuck"),
+    ("src/napi_core_main.zig", "createRuntime"),
+    ("src/tools/web/http_fetch.zig", "start"),
+    ("src/usage/usage.zig", "maybeStartLocked"),
+)
+
+
+def starts_thread(call: zig_facts.Call) -> bool:
+    """A raw thread start or detach: std.Thread.spawn, under any name that ends
+    in Thread, or a handle's detach."""
+    return call.callee.endswith("Thread.spawn") or call.callee.endswith(".detach")
+
+
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals (`globals`).
 ACTS = (
@@ -234,6 +342,28 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),
         Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
+    "gateway-routing": (
+        Scan(
+            "src",
+            (
+                # A hand copy of GatewayRouting.on: the provider_order or
+                # provider_strict a request gets, set when the provider is
+                # AI Gateway, on one line either way round.
+                r"\bprovider_(?:order|strict)\s*=[^=;]*==\s*\.gateway\b",
+                r"\.gateway\b[^;]*\bprovider_(?:order|strict)\s*=[^=]",
+                # A request's options routed by hand rather than by
+                # GatewayRouting.apply.
+                r"\b\w*options\.provider_(?:order|strict)\s*=[^=]",
+            ),
+            "Only GatewayRouting in src/core/config/model_capabilities.zig decides the AI Gateway routing a request "
+            "sends (RULES.md R1.8): take the session's routing for the request's own provider with GatewayRouting.on, "
+            "and give it to the request with GatewayRouting.apply, not by hand:",
+            # Code after a file's first test too: the hand copies in fx ask,
+            # fx acp, and the subagent adapter sat below tests.
+            until_test=False,
+            allowed=("src/core/config/model_capabilities.zig",),
+        ),
+    ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
         OwnImports("src/hooks", "The hooks engine may import only std and its own files:"),
@@ -264,7 +394,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             (r"std\.process", r"posix_spawn", r"execv[pe]*\(", r"fork\(", r"popen\("),
             "The indexer must never start a process:",
             until_test=False,
-            code_only=False,
+            view="text",
         ),
         Scan(
             (
@@ -276,7 +406,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             ),
             (r"std\.process\.(?:run|spawn|Child)", r"safe_git"),
             "@-completion, glob_files and grep_files must list files through the indexer and never start a process:",
-            code_only=False,
+            view="text",
         ),
     ),
     "mods-store": (
@@ -350,6 +480,69 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
         ),
     ),
+    "thread-start": (
+        CallScan(
+            "src",
+            starts_thread,
+            "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
+            "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
+            f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
+            "moves them:",
+            allowed_in=THREAD_STARTS_BEFORE,
+        ),
+    ),
+    "tmux-door": (
+        Scan(
+            "src",
+            (
+                # tmux as a program's name: the first word of an argv, also
+                # after env, nice, or the like by name or path, a constant or
+                # a variable set to it, a default or a fallback, a return
+                # value, an argv append, insert, or index, a field named for a
+                # program, or a call argument before its arguments.
+                r'(?:^|\{)\s*"tmux"\s*[,}]',
+                r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
+                # tmux as any word of an argv before one of its options or
+                # commands, whatever wrapper comes before it.
+                r'"(?:[^"\s]*/)*tmux"' + tmux_argv_next(),
+                r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
+                r'^\s*\w+\s*=\s*"tmux"\s*;',
+                r'\]\s*=\s*"tmux"\s*;',
+                r'\b(?:return|orelse|else|catch)\s+"tmux"',
+                r'\b(?:append|insert)\w*\([^;\n]*"tmux"\s*\)',
+                r'\b(?:program|exe|executable|cmd|command|binary|bin)\s*(?::[^=\n]+)?=\s*"tmux"',
+                r'[(,]\s*"tmux"\s*,\s*&',
+                # tmux by its path: "/usr/bin/tmux".
+                r'/tmux"',
+            ),
+            TMUX_DOOR_MESSAGE,
+            # Tests too: the test that cleared a live pane's history was one.
+            until_test=False,
+            # The command's name is a string; a comment runs nothing.
+            view="code_and_strings",
+            allowed=("src/ui/tmux_command.zig",),
+        ),
+        Scan(
+            "src",
+            (
+                # tmux in a shell command's text, in a string or a multiline
+                # string, with a flag, one of its commands, or a shell
+                # variable: "tmux -L x ls", "tmux -Ldefault ls", "cd /tmp &&
+                # tmux kill-server; true", "tmux clearhist", "tmux $cmd". A
+                # command ends at any character but a letter, a digit, "_",
+                # or "-", so "tmux ls-files" is not "tmux ls". A message that
+                # names tmux, such as "tmux allow-passthrough is off", is not
+                # one.
+                r'(?:"|\\\\)[^"\n]*' + tmux_shell_text(),
+            ),
+            TMUX_DOOR_MESSAGE,
+            until_test=False,
+            # Only a string holds a shell command's text, so text after a
+            # string, such as a comment, is not one (#4482 deep review F4).
+            view="strings",
+            allowed=("src/ui/tmux_command.zig",),
+        ),
+    ),
     "tool-bridge": (
         FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
         OwnImports(
@@ -372,6 +565,19 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
         Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+    ),
+    "turn-settings": (
+        Scan(
+            "src",
+            (r"\.agent_turn_settings\b",),
+            "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
+            "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
+            "turnSettingsCopy, or a syncQueuedPrompt setter:",
+            # Production code below a file's first test, too; a test sets up a
+            # worker that runs no thread.
+            outside_tests=True,
+            allowed=("src/core/agent/worker_runtime.zig",),
+        ),
     ),
 }
 
@@ -431,9 +637,13 @@ class Tree:
             )
         except subprocess.TimeoutExpired:
             raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
+        except OSError as error:
+            # A git that cannot start, such as one whose interpreter is
+            # missing, fails the check with the reason, not a traceback.
+            raise CheckError(f"cannot run git ls-files: {error.strerror or error}") from None
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
-            raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
+            raise CheckError(f"git ls-files failed with status {result.returncode}" + (f": {reason}" if reason else ""))
         names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
         self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
@@ -489,10 +699,11 @@ class Tree:
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
-    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False) -> None:
+    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False, strings: bool = False) -> None:
         """Reads the facts of each file of `paths` not read yet, all in one run
-        of Zig's parser; with `code`, each file's code view too, and with
-        `calls`, its calls. A file read again keeps the facts it had."""
+        of Zig's parser; with `code`, each file's code view too, with `calls`,
+        its calls, and with `strings`, its strings view. A file read again
+        keeps the facts it had."""
 
         def lacks(path: str) -> bool:
             facts = self.facts.get(path)
@@ -500,21 +711,22 @@ class Tree:
                 return True
             if facts.error is not None:
                 return False
-            return (code and facts.code is None) or (calls and facts.calls is None)
+            return (code and facts.code is None) or (calls and facts.calls is None) or (strings and facts.strings is None)
 
         missing = [path for path in dict.fromkeys(paths) if lacks(path)]
         if not missing:
             return
         had_code = any(path in self.facts and self.facts[path].code is not None for path in missing)
         had_calls = any(path in self.facts and self.facts[path].calls is not None for path in missing)
+        had_strings = any(path in self.facts and self.facts[path].strings is not None for path in missing)
         try:
-            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls))
+            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls, strings or had_strings))
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
 
-    def facts_of(self, path: str, code: bool = False, calls: bool = False) -> zig_facts.Facts:
+    def facts_of(self, path: str, code: bool = False, calls: bool = False, strings: bool = False) -> zig_facts.Facts:
         """What Zig reads in the file `path`; a file Zig cannot read fails the check."""
-        self.load([path], code, calls)
+        self.load([path], code, calls, strings)
         facts = self.facts[path]
         if facts.error is not None:
             raise CheckError(f"{path}: {facts.error}")
@@ -617,23 +829,44 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
     sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
-    tree.load(sources, code=rule.code_only)
+    code = rule.view in ("code", "code_and_strings")
+    strings = rule.view in ("strings", "code_and_strings")
+    tree.load(sources, code=code, strings=strings)
     for source in sources:
-        facts = tree.facts_of(source, code=rule.code_only)
+        facts = tree.facts_of(source, code=code, strings=strings)
         text = tree.text(source)
-        lines = text.split("\n")
-        # The code view keeps every byte in its place, so its bytes and lines
-        # are the file's.
-        searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
+        lines = zig_text.lines(text)
+        searched = view_of(rule.view, facts, text)
         # Above the tests is every byte before the first top-level test, so
         # code on its line before it counts too.
-        end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
-        above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
+        end = facts.tests_start if rule.until_test and not rule.outside_tests and facts.tests_start is not None else len(searched)
+        above = zig_text.lines(zig_text.decode(searched[:end]))
         hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.outside_tests:
+            hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
         if rule.globals:
             hits |= {line for line, start in facts.globals if start < end}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
+
+
+def view_of(view: str, facts: zig_facts.Facts, text: str) -> bytes:
+    """The part of a file's bytes that `view` names (see Scan), every other
+    byte but a line break blanked to a space. Each view keeps every byte in
+    its place, so its bytes and lines are the file's."""
+    if view == "text":
+        return text.encode("utf-8", "surrogateescape")
+    code = None if facts.code is None else facts.code.encode("utf-8", "surrogateescape")
+    strings = None if facts.strings is None else facts.strings.encode("utf-8", "surrogateescape")
+    if view == "code" and code is not None:
+        return code
+    if view == "strings" and strings is not None:
+        return strings
+    if view == "code_and_strings" and code is not None and strings is not None:
+        # A byte is in a code token, in a string, or in neither, so taking the
+        # string's byte wherever the code view blanked one joins them.
+        return bytes(string if byte == 0x20 else byte for byte, string in zip(code, strings))
+    raise CheckError(f"{facts.path}: no {view} view")
 
 
 def call_scan(tree: Tree, rule: CallScan) -> list[str]:
@@ -655,7 +888,7 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
             }
         )
         if hits:
-            lines = tree.text(source).split("\n")
+            lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
     return found
 
@@ -685,7 +918,7 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
         calls = [call for call in tree.facts_of(source).eql if not call.in_test and any(names_constant(tree, source, value, rule) for value in call.values)]
         if not calls:
             continue
-        lines = tree.text(source).split("\n")
+        lines = zig_text.lines(tree.text(source))
         found += [f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}" for call in calls]
     return found
 
@@ -701,7 +934,7 @@ def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     tree.load(sources)
     found = []
     for source in sources:
-        lines = tree.text(source).split("\n")
+        lines = zig_text.lines(tree.text(source))
         for call in tree.facts_of(source).starts:
             if call.in_test or call.testing:
                 continue

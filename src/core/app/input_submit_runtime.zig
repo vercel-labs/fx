@@ -472,6 +472,9 @@ pub fn SubmitRuntime(comptime App: type) type {
                         @hasDecl(@TypeOf(agent.worker), "requestCancel"))
                     {
                         if (agent.worker.activeTurnId() == pending.draft.turn_id) {
+                            // The person withdrew the prompt the running turn
+                            // took: its log keeps the cancel (D108).
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
                             agent.worker.requestCancel();
                             debug_trace.eventf(
                                 "input",
@@ -832,12 +835,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 app.shell.render_requests.request(.footer);
                 return;
-            }
-
-            // A launch `--effort` the model does not list keeps the text in
-            // the composer, so no request goes out with it.
-            if (comptime @hasDecl(App, "checkLaunchEffort")) {
-                if (try app.checkLaunchEffort(agents.screenAgentOf(app)) == .keep) return;
             }
 
             // On a subagent's screen the text is that subagent's own turn, as

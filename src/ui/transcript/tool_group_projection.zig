@@ -11,6 +11,7 @@ const ui_render = @import("../render.zig");
 const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
 const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
@@ -577,7 +578,7 @@ fn clipSummary(
     if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
     if (cols == 0) return try alloc.dupe(u8, "");
     if (cols == 1) return try alloc.dupe(u8, "…");
-    const prefix = display_width.prefixByWidthIgnoringAnsi(text, cols - 1);
+    const prefix = display_width.cutPrefixIgnoringAnsi(text, cols - 1);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
     const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
@@ -3431,7 +3432,7 @@ fn combinedCommandSteps(scratch: std.mem.Allocator, records: []const *const Tool
     return .{ .steps = all.items[all.items.len - kept ..], .more = 0, .earlier = all.items.len - kept };
 }
 
-const link_close = "\x1b]8;;\x1b\\";
+const link_close = transcript_blocks.link_close;
 
 /// Writes `path` as the path of a file URL: every byte outside the unreserved
 /// set and "/" is percent-encoded, so the link carries no control bytes.
@@ -3822,41 +3823,18 @@ fn moreOutputSource(phrase: []const u8) ?[]const u8 {
     return if (source.len == 0) null else source;
 }
 
-/// An http or https URL's host and port, after its user name and password,
-/// and its path, without its query and fragment.
-const UrlParts = struct { host: []const u8, path: []const u8 };
-
-/// Null when a row cannot name the host: another scheme, no host, a port
-/// that is not a number, or a control byte or a backslash in the authority,
-/// where a browser and fx's fetch read the host differently.
-fn urlParts(url: []const u8) ?UrlParts {
-    const authority = text_utils.urlAuthority(url) orelse return null;
-    const scheme = url[0 .. authority.start - "://".len];
-    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
-    for (url[authority.start..authority.end]) |byte| if (byte < 0x20 or byte == 0x7f or byte == '\\') return null;
-    const host = url[authority.host_start..authority.end];
-    if (!hostHasNumericPort(host)) return null;
-    const after_host = url[authority.end..];
-    return .{ .host = host, .path = after_host[0 .. std.mem.findAny(u8, after_host, "?#") orelse after_host.len] };
-}
-
-/// "example.com", "example.com:8443", or "[::1]:8080".
-fn hostHasNumericPort(host: []const u8) bool {
-    const name_end = if (std.mem.startsWith(u8, host, "["))
-        (std.mem.findScalar(u8, host, ']') orelse return false) + 1
-    else
-        std.mem.findScalar(u8, host, ':') orelse host.len;
-    if (name_end == 0 or std.mem.eql(u8, host[0..name_end], "[]")) return false;
-    const port = host[name_end..];
-    if (port.len == 0) return true;
-    if (port.len == 1 or port[0] != ':') return false;
-    for (port[1..]) |byte| if (!std.ascii.isDigit(byte)) return false;
-    return true;
+/// The parts of a fetch's URL as `url_reader` reads them, so a row names
+/// the host the fetch reads and no other. Null when it cannot read the URL.
+fn readUrl(url: []const u8) ?url_reader.Url {
+    return switch (url_reader.read(url)) {
+        .url => |parts| parts,
+        .unreadable => null,
+    };
 }
 
 /// A web page's host, such as "example.com" for "https://example.com/a".
 fn urlHost(url: []const u8) ?[]const u8 {
-    return (urlParts(url) orelse return null).host;
+    return (readUrl(url) orelse return null).host_and_port;
 }
 
 /// A file's name, without the folders before it.
@@ -5192,18 +5170,24 @@ fn fetchedUrl(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const
     return after_verb[0 .. findByte(after_verb, ' ') orelse after_verb.len];
 }
 
-/// A fetched page's name: the last part of its URL's path, or the host when
-/// the path has none.
-fn fetchPageName(parts: UrlParts) []const u8 {
-    return pathFileName(parts.path) orelse parts.host;
+/// A fetched page's name: the last part of its URL's path as
+/// `url_reader.shownSegment` shows it, or the host when the path has none.
+fn fetchPageName(parts: url_reader.Url) []const u8 {
+    const name = pathFileName(parts.path) orelse return parts.host_and_port;
+    return url_reader.shownSegment(name);
 }
 
-/// Null for a path of one part or none.
-fn pathLastTwoParts(path: []const u8) ?[]const u8 {
+/// The last two parts of a fetched page's path, each as
+/// `url_reader.shownSegment` shows it. Null for a path of one part or none.
+fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     const last_slash = std.mem.findScalarLast(u8, trimmed, '/') orelse return null;
     const parent_slash = std.mem.findScalarLast(u8, trimmed[0..last_slash], '/') orelse return null;
-    return trimmed[parent_slash + 1 ..];
+    return try std.mem.concat(scratch, u8, &.{
+        url_reader.shownSegment(trimmed[parent_slash + 1 .. last_slash]),
+        "/",
+        url_reader.shownSegment(trimmed[last_slash + 1 ..]),
+    });
 }
 
 /// The names a row gives its pages, in order. Pages whose names are the same
@@ -5212,7 +5196,7 @@ fn pathLastTwoParts(path: []const u8) ?[]const u8 {
 fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const []const u8 {
     const names = try scratch.alloc([]const u8, urls.len);
     for (urls, names) |url, *name| {
-        name.* = if (urlParts(url)) |parts| fetchPageName(parts) else try text_utils.redactUrlWithNoHost(scratch, url);
+        name.* = if (readUrl(url)) |parts| fetchPageName(parts) else try url_reader.displayAlloc(scratch, url);
     }
     const shown = try scratch.dupe([]const u8, names);
     for (urls, names, shown, 0..) |url, name, *show, index| {
@@ -5220,8 +5204,8 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
             if (other_index != index and std.mem.eql(u8, other, name)) break true;
         } else false;
         if (!clashes) continue;
-        const parts = urlParts(url) orelse continue;
-        show.* = pathLastTwoParts(parts.path) orelse name;
+        const parts = readUrl(url) orelse continue;
+        show.* = try pathLastTwoParts(scratch, parts.path) orelse name;
     }
     return shown;
 }
@@ -5230,10 +5214,10 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
 /// host, the host alone for a URL with no path, or the redacted URL when the
 /// row cannot name its host.
 fn fetchTargetText(scratch: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const parts = urlParts(url) orelse return terminalSafeText(scratch, try text_utils.redactUrlWithNoHost(scratch, url));
-    const host = try terminalSafeText(scratch, parts.host);
+    const parts = readUrl(url) orelse return terminalSafeText(scratch, try url_reader.displayAlloc(scratch, url));
+    const host = try terminalSafeText(scratch, parts.host_and_port);
     const page = fetchPageName(parts);
-    if (std.mem.eql(u8, page, parts.host)) return host;
+    if (std.mem.eql(u8, page, parts.host_and_port)) return host;
     return try std.mem.concat(scratch, u8, &.{ try terminalSafeText(scratch, page), fetch_host_separator, host });
 }
 
@@ -5250,8 +5234,8 @@ fn fetchIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*c
     if (storyCallFailed(detail)) return identity;
     if (record.outcome) |outcome| if (outcome != .completed) return identity;
     const url = try fetchedUrl(scratch, entry, record) orelse return identity;
-    const parts = urlParts(url) orelse return identity;
-    return .{ .kind = .fetch, .key = try std.mem.concat(scratch, u8, &.{ parts.host, "\x00", url }) };
+    const parts = readUrl(url) orelse return identity;
+    return .{ .kind = .fetch, .key = try std.mem.concat(scratch, u8, &.{ parts.host_and_port, "\x00", url }) };
 }
 
 /// A fetch row in place of core's URL. Core's live row adds the final URL,
@@ -5321,7 +5305,7 @@ test "a fetch row names the page and its host, the same live and after a resume,
     try std.testing.expect(std.mem.find(u8, cancelled, "https://") == null);
 }
 
-test "a fetch row names the last part of the URL's path, or the host for a URL with no path, terminal-safe" {
+test "a fetch row names the last part of the URL's path, or the host for a URL with no path, and none of a URL it cannot read" {
     const alloc = std.testing.allocator;
     const Case = struct { url: []const u8, row: []const u8 };
     const cases = [_]Case{
@@ -5332,10 +5316,15 @@ test "a fetch row names the last part of the URL's path, or the host for a URL w
         // A user name and password never show.
         .{ .url = "https://user:secret@agentclientprotocol.com/docs", .row = "● Fetched docs · agentclientprotocol.com" },
         .{ .url = " https://agentclientprotocol.com/docs\n", .row = "● Fetched docs · agentclientprotocol.com" },
-        // An escape sequence in the URL shows as text.
-        .{ .url = "https://agentclientprotocol.com/a\x1b[31mred", .row = "● Fetched a\\x1b[31mred · agentclientprotocol.com" },
-        .{ .url = "https://bücher.example/katalog", .row = "● Fetched katalog · bücher.example" },
-        .{ .url = "agentclientprotocol.com/docs", .row = "● Fetched agentclientprotocol.com/docs" },
+        // `url_reader` reads none of a URL with a control byte, a host that
+        // IDNA could change, or no scheme, so the row shows none of it.
+        .{ .url = "https://agentclientprotocol.com/a\x1b[31mred", .row = "● Fetched [redacted URL]" },
+        .{ .url = "https://bücher.example/katalog", .row = "● Fetched [redacted URL]" },
+        .{ .url = "agentclientprotocol.com/docs", .row = "● Fetched [redacted URL]" },
+        // A last path part that holds a known token shows as [redacted]
+        // (`url_reader.shownSegment`), as Ctrl+O and ACP show it.
+        .{ .url = "https://api.example.com/v1/ghp_tok_test_" ++ text_utils.repeat("A", 27), .row = "● Fetched [redacted] · api.example.com" },
+        .{ .url = "https://hooks.example.com/services/sk-tok_test_" ++ text_utils.repeat("b", 24) ++ "?q=1", .row = "● Fetched [redacted] · hooks.example.com" },
     };
     for (cases) |case| {
         const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
@@ -5353,27 +5342,28 @@ test "a fetch row names the last part of the URL's path, or the host for a URL w
 test "a fetch row never shows a user name or password, with or without the call's arguments" {
     const alloc = std.testing.allocator;
     const Case = struct { url: []const u8, row: []const u8 };
+    const unreadable = "● Couldn't fetch [redacted URL]";
     const cases = [_]Case{
-        .{ .url = "https://user:secret@/docs", .row = "● Couldn't fetch https://[redacted]@/docs" },
-        .{ .url = "user:secret@agentclientprotocol.com/docs", .row = "● Couldn't fetch [redacted]@agentclientprotocol.com/docs" },
-        // The '/' ends the authority before the '@', so "user" reads as a
-        // host and "pa" as its port.
-        .{ .url = "https://user:pa/ss@127.0.0.1/x", .row = "● Couldn't fetch https://[redacted]@127.0.0.1/x" },
-        .{ .url = "https://user:pass?x@host/", .row = "● Couldn't fetch https://[redacted]@host/" },
-        .{ .url = "https://user:pa#ss@host/", .row = "● Couldn't fetch https://[redacted]@host/" },
+        // A URL that `url_reader` cannot read shows none of its parts: no
+        // host, no scheme, a port that is not a number, a backslash or a control
+        // byte in the authority, or another scheme.
+        .{ .url = "https://user:secret@/docs", .row = unreadable },
+        .{ .url = "user:secret@agentclientprotocol.com/docs", .row = unreadable },
+        .{ .url = "https://user:pa/ss@127.0.0.1/x", .row = unreadable },
+        .{ .url = "https://user:pass?x@host/", .row = unreadable },
+        .{ .url = "https://user:pa#ss@host/", .row = unreadable },
         .{ .url = "https://user:p@ss@127.0.0.1/x", .row = "● Couldn't fetch x · 127.0.0.1" },
         .{ .url = "https://user:secret@agentclientprotocol.com/docs?token=abc", .row = "● Couldn't fetch docs · agentclientprotocol.com" },
-        .{ .url = "ftp://user:secret@agentclientprotocol.com/x", .row = "● Couldn't fetch ftp://[redacted]@agentclientprotocol.com/x" },
-        // A browser reads this host as evil.test, and fx's fetch as
-        // example.com.
-        .{ .url = "https://evil.test\\@example.com/spoof", .row = "● Couldn't fetch https://[redacted]@example.com/spoof" },
-        // A port that is not a number may be a password, so it is hidden.
-        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:[redacted]/x" },
-        .{ .url = "https://agent\x00client.com/x", .row = "● Couldn't fetch https://agent\\x00client.com/x" },
-        .{ .url = "file://srv/share/x", .row = "● Couldn't fetch file://srv/share/x" },
-        .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = "● Couldn't fetch javascript://agentclientprotocol.com/%0aalert(1)" },
+        .{ .url = "ftp://user:secret@agentclientprotocol.com/x", .row = unreadable },
+        .{ .url = "https://evil.test\\@example.com/spoof", .row = unreadable },
+        .{ .url = "https://agentclientprotocol.com:abc/x", .row = unreadable },
+        .{ .url = "https://agent\x00client.com/x", .row = unreadable },
+        .{ .url = "file://srv/share/x", .row = unreadable },
+        .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = unreadable },
+        .{ .url = "https://alice@corp.invalid:tok_test_123?token=x@host/", .row = unreadable },
+        .{ .url = "https://[user:tok_test_123]foo?x=@host/", .row = unreadable },
     };
-    const credentials = [_][]const u8{ "secret", "user:", "pa/ss", "p@ss", "pass", "pa#ss" };
+    const credentials = [_][]const u8{ "secret", "user:", "pa/ss", "p@ss", "pass", "pa#ss", "tok_test_123" };
     for (cases) |case| {
         const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
         defer alloc.free(arguments);
@@ -5395,8 +5385,8 @@ test "a fetch row never shows a user name or password, with or without the call'
     const cancelled = try groupTextForTest(alloc, &.{fetchEntryForTest(1, "▪ Cancelled https://user:secret@/docs" ++ cancellation_follow_up ++ "\n")}, &.{fetchDetailForTest(1, "https://user:secret@/docs", .cancelled)});
     defer alloc.free(cancelled);
     errdefer std.debug.print("cancelled:\n{s}\n", .{cancelled});
-    try std.testing.expectEqualStrings("● Cancelled https://[redacted]@/docs", firstLineForTest(cancelled));
-    try std.testing.expect(std.mem.find(u8, cancelled, "▪ Cancelled https://[redacted]@/docs" ++ cancellation_follow_up) != null);
+    try std.testing.expectEqualStrings("● Cancelled [redacted URL]", firstLineForTest(cancelled));
+    try std.testing.expect(std.mem.find(u8, cancelled, "▪ Cancelled [redacted URL]" ++ cancellation_follow_up) != null);
     try std.testing.expect(std.mem.find(u8, cancelled, "secret") == null);
 }
 
@@ -11391,6 +11381,11 @@ test "clipSummary closes only a link that its cut leaves open" {
         .{
             .text = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\and more text",
             .want = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\an\u{2026}\x1b[0m",
+        },
+        // A link that opens right at the cut is left out with its text.
+        .{
+            .text = "namenam\x1b]8;;file:///x\x1b\\e text\x1b]8;;\x1b\\",
+            .want = "namenam\u{2026}",
         },
         // A link still open at the cut closes before the marker.
         .{

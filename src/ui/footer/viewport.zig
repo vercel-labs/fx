@@ -81,7 +81,14 @@ pub const ComposedFooterFrame = struct {
         self.rows.deinit(alloc);
     }
 
+    /// Takes `text` as frame row `row`, and leaves it empty. When the frame
+    /// cannot hold one more row, it frees `text` instead, so a caller never
+    /// frees a row it pushed.
     pub fn pushComposedRow(self: *ComposedFooterFrame, alloc: Allocator, row: u16, text: *std.ArrayList(u8)) !void {
+        errdefer {
+            text.deinit(alloc);
+            text.* = .empty;
+        }
         try self.rows.append(alloc, .{
             .row = row,
             .text = text.*,
@@ -289,6 +296,39 @@ test "footer viewport installs composed frame without allocation" {
     try std.testing.expectEqual(@as(u16, 4), viewport.cursor.col);
     try std.testing.expect(!viewport.cursor_visible);
     try std.testing.expectEqual(@as(usize, 0), composed.rows.items.len);
+}
+
+/// Composes rows and pushes them as the footer's planner does, with no
+/// cleanup of its own for a row it pushed.
+fn pushRowsAsThePlannerDoes(alloc: Allocator) !void {
+    var frame = ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    for (0..3) |index| {
+        var row: std.ArrayList(u8) = .empty;
+        try row.appendSlice(alloc, "row");
+        try frame.pushComposedRow(alloc, @intCast(index + 1), &row);
+    }
+}
+
+test "a composed row that the frame cannot hold is freed, so no push leaks it" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsAsThePlannerDoes, .{});
+}
+
+/// Pushes rows as the `/mcp` menu's rows are pushed (`paint_plan.zig`): a
+/// `defer` frees each row again after its push, taken or not.
+fn pushRowsFreedAgainAfterThePush(alloc: Allocator) !void {
+    var frame = ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    for (0..3) |index| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try row.appendSlice(alloc, "row");
+        try frame.pushComposedRow(alloc, @intCast(index + 1), &row);
+    }
+}
+
+test "a push leaves the row it took or freed empty, so freeing it again frees nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsFreedAgainAfterThePush, .{});
 }
 
 test "committed footer geometry maps pointer cells into its input window" {

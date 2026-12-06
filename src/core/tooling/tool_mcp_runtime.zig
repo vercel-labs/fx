@@ -248,19 +248,24 @@ pub const CallStatus = enum {
     success,
     tool_failure,
     protocol_failure,
+    /// The tool ran, and its answer was larger than fx takes from one call
+    /// in the `as_sent` view, so fx kept none of it. A command hears so and
+    /// never gets a cut (`tool_result.tooLargeText`).
+    too_large,
 
     pub fn observed(self: CallStatus) observation.McpStatus {
         return switch (self) {
             .success => .success,
-            .tool_failure, .protocol_failure => .failure,
+            .tool_failure, .protocol_failure, .too_large => .failure,
         };
     }
 };
 
-test "MCP hook statuses normalize tool and protocol failures" {
+test "MCP hook statuses normalize tool, protocol, and too-large failures" {
     try std.testing.expectEqual(observation.McpStatus.success, CallStatus.success.observed());
     try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.tool_failure.observed());
     try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.protocol_failure.observed());
+    try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.too_large.observed());
 }
 
 pub const CallResult = struct {

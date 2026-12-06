@@ -28,6 +28,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
@@ -551,8 +552,8 @@ pub fn Runtime(comptime App: type) type {
                 .fast_mode = agent_settings.fast_mode,
                 .ultrafast_mode = agent_settings.ultrafast_mode,
                 .effort = agent_settings.effort,
-                .provider_order = if (selected_provider == .gateway) agent_settings.provider_order else &.{},
-                .provider_strict = selected_provider == .gateway and agent_settings.provider_strict,
+                .provider_order = agent_settings.provider_order,
+                .provider_strict = agent_settings.provider_strict,
                 .first_call_tool_choice = agent_settings.first_call_tool_choice,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -1564,6 +1565,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
             deps.compaction_failure = failure_provenance;
+            watchPersonCancel(agent, &deps);
             // Hiding a tool does not stop a call to it: a subagent's calls are
             // decided against its admission, so `subagent` and any tool or
             // integration outside it are refused.
@@ -1631,6 +1633,20 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
             if (!app.cache_warming) return null;
             return agent.session.cacheWarmer();
+        }
+
+        /// Gives the turn's session the worker's flag for the person's
+        /// cancel, so the session writes the cancel's durable mark and tells
+        /// the worker once it is synced, and gives the turn's request the
+        /// same flag, so a close saves no clean record for it (D108). Main's
+        /// agent and each subagent's have a worker and a session of their
+        /// own, so a child's mark goes in the child's own log.
+        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced);
+            deps.cancel_intent = &agent.worker.cancel_intent;
         }
 
         pub fn processContextCompaction(
@@ -1713,10 +1729,9 @@ pub fn Runtime(comptime App: type) type {
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
-            if (job.provider == .gateway) {
-                provider_options.provider_order = settings.provider_order;
-                provider_options.provider_strict = settings.provider_strict;
-            }
+            // The summary carries the whole conversation, so it is routed as
+            // the agent's own requests are.
+            provider_options = model_capabilities.GatewayRouting.on(job.provider, settings.provider_order, settings.provider_strict).apply(provider_options, .agent);
             var summary_model: agent_runtime.CompactorCaller = .{
                 .stream_provider = deps.agent_stream_provider,
                 .cooperative_transport_pulse = deps.cooperative_transport_pulse,
@@ -1809,6 +1824,7 @@ pub fn Runtime(comptime App: type) type {
                 .user_hooks = userHooks(app),
                 .trust_required = true,
                 .parent_session_id = run.admission.parent_id,
+                .program_identity = run.programIdentity(),
             };
             return .{
                 .view = app.lifecycle_view,
@@ -2158,8 +2174,8 @@ pub fn Runtime(comptime App: type) type {
                 .fast_mode = job.agent_settings.fast_mode,
                 .ultrafast_mode = job.agent_settings.ultrafast_mode,
                 .effort = job.agent_settings.effort,
-                .provider_order = if (job.provider == .gateway) job.agent_settings.provider_order else &.{},
-                .provider_strict = job.provider == .gateway and job.agent_settings.provider_strict,
+                .effort_if_unlisted = job.agent_settings.effort_if_unlisted,
+                .gateway_routing = .on(job.provider, job.agent_settings.provider_order, job.agent_settings.provider_strict),
                 .first_call_tool_choice = job.agent_settings.first_call_tool_choice,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
@@ -2248,7 +2264,7 @@ fn formatToolAction(
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
     const value = display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try tool_presentation.statusLabelValue(arena, presentation, args) orelse
         presentation.label_arg_default;
     return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
 }
@@ -3986,9 +4002,15 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
         runtime.worker_mutex.lockUncancelable(io_mod.getIo());
         defer runtime.worker_mutex.unlock(io_mod.getIo());
-        while (runtime.worker_events.items.len == 0 and !worker.returned.load(.acquire)) {
-            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
-        }
+        const EventOrReturn = struct {
+            runtime: *const worker_runtime.WorkerRuntime,
+            worker: *const Worker,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned.load(.acquire);
+            }
+        };
+        const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
+        if (!woke) return error.TestExpectedCompactionEvent;
     }
     var batch = app.agent().worker.takeEvents();
     defer batch.deinit(std.heap.c_allocator);
@@ -4116,9 +4138,15 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
         runtime.worker_mutex.lockUncancelable(io_mod.getIo());
         defer runtime.worker_mutex.unlock(io_mod.getIo());
-        while (runtime.worker_events.items.len == 0 and !worker.returned) {
-            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
-        }
+        const EventOrReturn = struct {
+            runtime: *const worker_runtime.WorkerRuntime,
+            worker: *const Worker,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned;
+            }
+        };
+        const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
+        if (!woke) return error.TestExpectedCompactionEvent;
     }
     var batch = app.agent().worker.takeEvents();
     defer batch.deinit(std.heap.c_allocator);
@@ -4901,4 +4929,48 @@ test "app agent runtime formats shell run labels for remote, isolated, local, an
 
     try std.testing.expect(std.mem.startsWith(u8, try app.describeToolAction(app.agent(), arena, base_call), "● Running\x1b[0m "));
     try std.testing.expect(std.mem.startsWith(u8, try app.describeToolActionCompleted(app.agent(), arena, base_call), "● Ran\x1b[0m "));
+}
+
+test "a fetch's status names its URL without a password or a credential's value in every state, live and on resume" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    app.tool_registry = test_builtin_tools.registry;
+
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        // The '/' ends the authority before the '@', so "tok" reads as a
+        // port that is not a number, and none of the URL shows.
+        .{ .url = "https://user:tok/test_123@example.com/p", .shown = "[redacted URL]" },
+        .{ .url = "https://alice@corp.invalid:tok_test_123?token=x@host/", .shown = "[redacted URL]" },
+        // An '@' after the host is the path's, and the host still shows.
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    };
+    const labels = [_][]const u8{ "Fetching", "Fetched", "Denied", "Failed", "Cancelled" };
+    for (cases) |case| {
+        const arguments = try arena.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        const calls = [_]ToolCall{
+            .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+            .{ .id = "run", .name = "toolbox", .arguments_json = try arena.print("{{\"run\":\"web_fetch\",\"arguments\":{s}}}", .{arguments}) },
+        };
+        for (calls) |call| {
+            // A resumed session writes each saved call's line with these too.
+            const lines = [_][]const u8{
+                try app.describeToolAction(app.agent(), arena, call),
+                try app.describeToolActionCompleted(app.agent(), arena, call),
+                try app.describeToolActionDenied(app.agent(), arena, call, "Denied"),
+                try app.describeToolActionDenied(app.agent(), arena, call, "Failed"),
+                try app.describeToolActionDenied(app.agent(), arena, call, "Cancelled"),
+            };
+            for (lines, labels) |line, label| {
+                errdefer std.debug.print("{s} {s} =>\n{f}\n", .{ call.name, case.url, text_utils.terminalSafe(line) });
+                try std.testing.expectEqualStrings(try arena.print("● {s}\x1b[0m \x1b[38;5;245m{s}\x1b[0m", .{ label, case.shown }), line);
+            }
+        }
+    }
 }

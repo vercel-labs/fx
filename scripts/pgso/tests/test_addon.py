@@ -19,9 +19,26 @@ import warnings
 from unittest import mock
 
 from scripts.pgso import addon, qualify
+from scripts.pgso import repository_copy as repository_copy_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.toolchain import require_llvm_version
+from scripts.tests.git_env import PlainGitModule
+
+# RepositoryCopyTests and the commit helpers run git in repositories of their
+# own; a GIT_DIR, GIT_INDEX_FILE or other repository variable from the
+# developer's shell or a git hook would point git elsewhere (the deep review
+# of #4576).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
+
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[2]
 
@@ -413,6 +430,50 @@ def commit(root: pathlib.Path) -> None:
 class RepositoryCopyTests(unittest.TestCase):
     """A candidate runs from a snapshot of the repository's HEAD; the
     repository's own installed addon is never touched (scripts/pgso/README.md)."""
+
+    def test_a_git_archive_failure_shows_git_s_message_escaped(self) -> None:
+        # The gate of #4618: the message went to the terminal raw.
+        folder = self.root / "snapshot"
+        folder.mkdir()
+        tools = self.root / "tools"
+        tools.mkdir()
+        git = tools / "git"
+        git.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.buffer.write(b'fatal: \\x1b[2J bad \\xff\\n')\nsys.exit(128)\n")
+        git.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(tools)}), self.assertRaises(PgsoError) as raised:
+            repository_copy_module._extract(self.root, "abc123", folder)
+        message = str(raised.exception)
+        self.assertEqual("git archive abc123 failed: fatal: \\x1b[2J bad \\xff", message)
+        message.encode("utf-8")
+
+    def test_a_git_failure_gives_its_reason_escaped_and_no_colon_without_one(self) -> None:
+        # The deep review of #4596: an empty stderr left ": " at the end, as
+        # the other scripts did before #4596.
+        root = pathlib.Path("/repo")
+        for name, call, what in (
+            ("rev-parse", repository_copy_module._head, "git rev-parse HEAD failed in /repo"),
+            ("status", repository_copy_module.require_committed, "git status failed in /repo"),
+        ):
+            for stderr, message in (
+                (b"", what),
+                (b"fatal: x\n", what + ": fatal: x"),
+                # The gate of #4618: git's message is outside text, such as a
+                # path from its config, so it is escaped before it is shown.
+                (b"fatal: \x1b]52;c;aGk=\x07 \xff\n", what + ": fatal: \\x1b]52;c;aGk=\\x07 \\xff"),
+                # The gate of #4620: line breaks and tabs stay, so git's
+                # advice of several lines can still be read and copied; a
+                # carriage return is escaped.
+                (
+                    b"fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\rX\n",
+                    what + ": fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\\x0dX",
+                ),
+            ):
+                with self.subTest(name, stderr=stderr):
+                    done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+                    with mock.patch.object(repository_copy_module.child_process, "run", return_value=done):
+                        with self.assertRaises(PgsoError) as raised:
+                            call(root)
+                    self.assertEqual(message, str(raised.exception))
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()

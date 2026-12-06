@@ -1,11 +1,15 @@
 // Drives the built fx through HeadlessClose.tla's CloseStop: a close stops
 // every process fx started before fx ends.
 //
-// TLC checks the model first: under headless-close-ask.cfg ToolsStopped and
-// StoppedToolUnsaved hold, close-skips-stop (fx before this change, where the
-// close stopped only the helper groups fx lists) breaks ToolsStopped,
-// stopped-tool-saves breaks StoppedToolUnsaved, and chain-skips-hold breaks
-// NoStepAfterClose. Each real run then starts a process that writes
+// TLC checks the model first: under headless-close-ask.cfg ToolsStopped,
+// StoppedToolUnsaved, StopsByKind, CancelScope, and ChildrenStopped hold,
+// close-skips-stop (fx before #4350, where the close stopped only the helper
+// groups fx lists) breaks ToolsStopped, stopped-tool-saves breaks
+// StoppedToolUnsaved, chain-skips-hold breaks NoStepAfterClose, and the
+// planted bugs of #4350's deep review break theirs: close-kills-launcher
+// StopsByKind, cancel-stops-process-entry CancelScope, reserve-then-check
+// NoStepAfterClose, and wait-skips-reserved ChildrenStopped. Each real run
+// then starts a process that writes
 // `started`, sleeps, and writes `finished`, closes fx by SIGTERM while it
 // runs, and holds the closer after its stop
 // (FX_TEST_CLOSER_FINISH_HELD). `finished` never appears, while the closer
@@ -18,6 +22,13 @@
 //
 // A second hook of a chain whose first one runs at the save never starts
 // (#4263's deep review, bug 1).
+//
+// A tty command that ignores SIGHUP (`tty-hup`) ends only by its terminal's
+// own stop, or by its launcher's watchdog once fx is gone. It ends, and its
+// launcher never ends before it (StopsByKind), across `fx ask`'s close, its
+// Ctrl+C, which stops only what the turns own (CancelScope), and the
+// interactive app's hang-up while no turn runs (#4350's deep review, bugs 1
+// and 2).
 //
 // A foreground command or an MCP call the close stopped saves no result: the
 // log keeps the call running, so the next launch tells the model it may have
@@ -86,6 +97,50 @@ function alive(pid: number): boolean {
   }
 }
 
+// The pid of fx's terminal launcher, the child fx starts for each tty
+// command's terminal, or 0.
+function launcherPid(fxPid: number): number {
+  const out = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="], { encoding: "utf8" });
+  for (const line of out.split("\n")) {
+    const [pid, ppid, ...args] = line.trim().split(/\s+/);
+    if (Number(ppid) === fxPid && args.join(" ").includes("--fx-internal-terminal-launcher")) return Number(pid);
+  }
+  return 0;
+}
+
+// Watches a terminal from now until its command's shell ends, and resolves
+// the longest time in ms that the launcher had ended while the shell still
+// ran (StopsByKind). A terminal's own stop ends its command first, and the
+// launcher, which leads the terminal's session, ends after it. A launcher
+// killed first loses the terminal: what is left in its session is then
+// nobody's to end. A launcher's end that only crosses the shell's in one
+// look, as the two die together, stays far under the 500 ms grace that the
+// terminal's own stop gives a command that ignores SIGHUP.
+function watchTerminal(launcher: number, shell: number): () => Promise<number> {
+  let longest = 0;
+  let since: number | null = null;
+  let watching = true;
+  const done = (async () => {
+    while (watching) {
+      const shellRuns = alive(shell);
+      if (!shellRuns) return;
+      const now = Date.now();
+      if (!alive(launcher)) {
+        since ??= now;
+        longest = Math.max(longest, now - since);
+      } else {
+        since = null;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  })();
+  return async () => {
+    watching = false;
+    await done;
+    return longest;
+  };
+}
+
 test("the model's CloseStop verdicts", async () => {
   const dir = join(artifacts, "close-stops-processes-tlc");
   const run = (name: string, cfg: string) =>
@@ -96,9 +151,21 @@ test("the model's CloseStop verdicts", async () => {
   expect((await run("skip", "headless-close-mutation-close-skips-stop.cfg")).violated).toBe("ToolsStopped");
   expect((await run("saves", "headless-close-mutation-stopped-tool-saves.cfg")).violated).toBe("StoppedToolUnsaved");
   expect((await run("chain", "headless-close-mutation-chain-skips-hold.cfg")).violated).toBe("NoStepAfterClose");
+  // #4350's deep review: the stop by kind (bug 1), the cancel's scope (bug
+  // 2), and the start's one step with the stop check and the wait for it
+  // (bug 3).
+  expect((await run("launcher", "headless-close-mutation-close-kills-launcher.cfg")).violated).toBe("StopsByKind");
+  expect((await run("cancel", "headless-close-mutation-cancel-stops-process-entry.cfg")).violated).toBe("CancelScope");
+  expect((await run("reserve", "headless-close-mutation-reserve-then-check.cfg")).violated).toBe("NoStepAfterClose");
+  expect((await run("wait", "headless-close-mutation-wait-skips-reserved.cfg")).violated).toBe("ChildrenStopped");
 }, TIMEOUT * 3);
 
-type Kind = "foreground" | "background" | "tty" | "hook" | "mcp";
+// `tty-hup` is a tty command that ignores SIGHUP, so only the terminal's
+// own stop (hang-up, grace, kill of what is left in its session) ends it,
+// never a hang-up of its pty alone. `tty-job` runs its work as a job of its
+// own, in a process group of its own as job control makes one, so not even
+// the launcher's watchdog, which kills the shell's group, reaches it.
+type Kind = "foreground" | "background" | "tty" | "tty-hup" | "tty-job" | "hook" | "mcp";
 type Host = "ask" | "acp" | "tui";
 
 type Run = {
@@ -111,6 +178,7 @@ type Run = {
   release: string;
   trace: string;
   mcpPid: string;
+  shellPid: string;
   prompt: string;
   env: Record<string, string | undefined>;
   stop: () => void;
@@ -118,11 +186,16 @@ type Run = {
 
 // The process each kind starts: it marks its start, and its end three
 // seconds later, unless the close stopped it.
-function slowScript(run: Run): string {
-  return `touch ${shellQuote(run.started)}; sleep 3; touch ${shellQuote(run.finished)}`;
+function slowScript(run: Run, kind: Kind = "foreground"): string {
+  const body = `touch ${shellQuote(run.started)}; sleep 3; touch ${shellQuote(run.finished)}`;
+  if (kind === "tty-hup") return `trap '' HUP; echo $$ > ${shellQuote(run.shellPid)}; ${body}`;
+  if (kind === "tty-job") return `trap '' HUP; echo $$ > ${shellQuote(run.shellPid)}; set -m; ( ${body} ) & wait $!`;
+  return body;
 }
 
-async function startRun(host: Host, kind: Kind): Promise<Run> {
+// `endTurn`: the turn's next request, after a command yielded, ends the turn
+// with this text, so fx is idle while the command runs on in its terminal.
+async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> {
   const helpers = await targetHelpers();
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-close-stops-${host}-${kind}-`)));
   const home = join(root, "home");
@@ -139,6 +212,7 @@ async function startRun(host: Host, kind: Kind): Promise<Run> {
     release: join(root, "closer-release"),
     trace: join(root, "trace.log"),
     mcpPid: join(root, "mcp.pid"),
+    shellPid: join(root, "shell.pid"),
     prompt: `Run a ${kind} process across the close (${host}).`,
     env: {},
     stop: () => {},
@@ -172,7 +246,9 @@ async function startRun(host: Host, kind: Kind): Promise<Run> {
       case "background":
         return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 250 });
       case "tty":
-        return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 250, tty: true });
+      case "tty-hup":
+      case "tty-job":
+        return helpers.fakeShellRun(CALL_ID, slowScript(run, kind), { yield_time_ms: 250, tty: true });
       case "hook":
         return helpers.fakeShellRun(CALL_ID, "true");
       case "mcp":
@@ -191,6 +267,7 @@ async function startRun(host: Host, kind: Kind): Promise<Run> {
       if (body.includes(helpers.TITLE_GENERATION_MARKER)) return helpers.fakeGatewayTitleDefault();
       if (req.method === "POST" && body.includes(run.prompt)) {
         if (!body.includes(CALL_ID)) return firstReply();
+        if (endTurn !== undefined) return helpers.fakeGatewayFinalText(endTurn);
         // The turn's next request, after a command yielded: it waits here.
         return new Promise<Response>(() => {});
       }
@@ -322,6 +399,7 @@ async function closeAcross(host: Host, kind: Kind) {
     const ready = kind === "mcp" ? () => existsSync(run.mcpPid) && readFileSync(run.mcpPid, "utf8").trim() !== "" : () => existsSync(run.started);
     await within(eventually(ready, TIMEOUT), `the ${kind} process to start`);
     const mcpPid = kind === "mcp" ? Number(readFileSync(run.mcpPid, "utf8").trim()) : 0;
+    const terminal = kind === "tty-hup" ? watchTerminal(launcherPid(fx.pid()), Number(readFileSync(run.shellPid, "utf8").trim())) : null;
     process.kill(fx.pid(), "SIGTERM");
     await within(eventually(() => existsSync(run.held), TIMEOUT), "the closer's save and stop");
     // The closer holds after its stop. The process would have ended by now.
@@ -337,7 +415,11 @@ async function closeAcross(host: Host, kind: Kind) {
     mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
     writeFileSync(join(artifacts, "close-stops-processes", `${host}-${kind}.trace.log`), lines(run.trace).join("\n"));
     expect({ rule: "ToolsStopped", ranOn, ranAfterEnd }).toEqual({ rule: "ToolsStopped", ranOn: false, ranAfterEnd: false });
-    if (kind === "foreground" || kind === "background" || kind === "tty") {
+    if (terminal) {
+      const launcherFirstMs = await terminal();
+      expect({ rule: "StopsByKind", launcherEndedFirst: launcherFirstMs >= 100 }).toEqual({ rule: "StopsByKind", launcherEndedFirst: false });
+    }
+    if (kind === "foreground" || kind === "background" || kind === "tty" || kind === "tty-hup") {
       expect(lines(run.trace).some((line) => line.includes("event=close_children_stopped left=0"))).toBe(true);
     }
     if (kind === "foreground" || kind === "mcp") {
@@ -355,7 +437,7 @@ async function closeAcross(host: Host, kind: Kind) {
   }
 }
 
-for (const kind of ["foreground", "background", "tty", "hook", "mcp"] as const) {
+for (const kind of ["foreground", "background", "tty", "tty-hup", "hook", "mcp"] as const) {
   test(`fx ask's close stops a running ${kind} process`, async () => {
     await closeAcross("ask", kind);
   }, TIMEOUT * 3);
@@ -438,4 +520,121 @@ test("fx acp's close stops a running foreground command", async () => {
 
 test.skipIf(!tmuxAvailable())("the interactive app's close stops a running foreground command", async () => {
   await closeAcross("tui", "foreground");
+}, TIMEOUT * 3);
+
+// #4350's deep review, bug 2 (HeadlessClose.tla CancelScope): in fx ask a
+// SIGINT cancels the turn, and a cancel stops only what the cancelled turn
+// owns. A terminal belongs to fx, not to the turn, so the cancel leaves its
+// launcher alone, and fx's exit then ends the terminal by its own stop. On
+// #4350's head the SIGINT killed the launcher in the signal handler: the
+// terminal was then lost, nothing ended its command, and fx waited 3 s for it
+// (before #4350 fx ended in about 60 ms).
+test("fx ask's SIGINT cancel ends a tty command that ignores SIGHUP, at once", async () => {
+  const run = await startRun("ask", "tty-hup");
+  // A SIGINT in fx ask is a cancel, not a close: no closer runs.
+  delete run.env.FX_TEST_CLOSER_FINISH_HELD;
+  delete run.env.FX_TEST_CLOSER_FINISH_RELEASE;
+  let fx: Started | null = null;
+  try {
+    fx = startAsk(run);
+    await within(eventually(() => existsSync(run.started), TIMEOUT), "the tty command to start");
+    const terminal = watchTerminal(launcherPid(fx.pid()), Number(readFileSync(run.shellPid, "utf8").trim()));
+    const sent = Date.now();
+    process.kill(fx.pid(), "SIGINT");
+    await within(fx.exited, "fx ask to end after its cancel");
+    const exitMs = Date.now() - sent;
+    const ranAfterEnd = await eventually(() => existsSync(run.finished), 4_000);
+    const launcherFirstMs = await terminal();
+    mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
+    writeFileSync(join(artifacts, "close-stops-processes", "ask-sigint-tty-hup.trace.log"), lines(run.trace).join("\n"));
+    expect({ rule: "CancelScope", exitMs: exitMs < 1_500 ? "fast" : exitMs, ranAfterEnd }).toEqual({
+      rule: "CancelScope",
+      exitMs: "fast",
+      ranAfterEnd: false,
+    });
+    expect({ rule: "StopsByKind", launcherEndedFirst: launcherFirstMs >= 100 }).toEqual({ rule: "StopsByKind", launcherEndedFirst: false });
+    // The launcher outlived its session's processes only when something
+    // other than the terminal's own stop ended it.
+    expect(lines(run.trace).filter((line) => line.includes("terminal launcher kept until its session ends"))).toEqual([]);
+    expect(fx.stderr()).not.toContain("panic");
+  } finally {
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+const BLOCK_SIGHUP =
+  "python3 -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); os.execvp(sys.argv[1], sys.argv[1:])'";
+
+// #4350's deep review, bugs 1 and 2 (HeadlessClose.tla StopsByKind), and
+// #4464's deep review, bug 2 (ProcessGroup.tla HangupStop): the interactive
+// app's window closes while no turn runs and a tty command's job runs on in
+// its terminal, in a process group of its own and ignoring SIGHUP. In the
+// blocked form fx starts with SIGHUP blocked, so it sees the hang-up first
+// and stops its processes itself (closeOnHangup with no turn running). Each
+// stops by its own kind: the terminal by its own stop, which ends the
+// command. On #4350's head the hang-up SIGKILLed the terminal's launcher
+// first, the terminal was lost, and the command ran on after fx ended.
+//
+// The plain form closes the window with SIGHUP free, as a person does: fx
+// may see the hang-up before the signal, and its stop then ends the
+// terminal before fx gives SIGHUP's default back, so the command ends in
+// that form too (#4464's deep review, bug 2: the idle hang-up left the
+// terminals to the shutdown, after the default came back). Both forms need a
+// clean stderr: on macOS the terminal's release once answered ENOENT, and fx
+// printed it as an unexpected errno.
+for (const form of ["blocked", "plain"] as const)
+test.skipIf(!tmuxAvailable())(form === "blocked"
+  ? "the interactive app's idle hang-up ends a tty command that ignores SIGHUP"
+  : "the interactive app's window close, with SIGHUP free, ends a tty command that ignores SIGHUP and leaves a clean stderr", async () => {
+  const idle = "TTY_COMMAND_RUNS_ON";
+  const run = await startRun("tui", "tty-job", idle);
+  // With no turn running, the hang-up runs no closer.
+  delete run.env.FX_TEST_CLOSER_FINISH_HELD;
+  delete run.env.FX_TEST_CLOSER_FINISH_RELEASE;
+  const helpers = await targetHelpers();
+  let session: any = null;
+  try {
+    session = await helpers.TmuxSession.create({
+      cmd: form === "blocked" ? `${BLOCK_SIGHUP} ${shellQuote(binary)}` : shellQuote(binary),
+      cwd: run.workspace,
+      env: run.env,
+      stderrPath: join(run.root, "tui-stderr.log"),
+      width: 100,
+      height: 32,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(run.prompt);
+    await within(eventually(() => existsSync(run.started), TIMEOUT), "the tty command to start");
+    await session.waitForReplyAndTurnEnd(idle, TIMEOUT);
+    const pid = session.processPid();
+    const terminal = watchTerminal(launcherPid(pid), Number(readFileSync(run.shellPid, "utf8").trim()));
+    await session.kill();
+    session = null;
+    await within(eventually(() => !alive(pid), TIMEOUT), "fx to end after its window closed");
+    const ranAfterEnd = await eventually(() => existsSync(run.finished), 4_000);
+    const launcherFirstMs = await terminal();
+    mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
+    writeFileSync(join(artifacts, "close-stops-processes", `tui-idle-hangup-tty-job-${form}.trace.log`), lines(run.trace).join("\n"));
+    expect(readFileSync(join(run.root, "tui-stderr.log"), "utf8")).toBe("");
+    // The terminals stop in the pass, before fx gives back its terminal and
+    // SIGHUP's default; a close by SIGHUP releases nothing.
+    const traced = lines(run.trace);
+    const stopped = traced.findIndex((line) => line.includes("event=close_terminals_ended"));
+    const released = traced.findIndex((line) => line.includes("name=terminal_released"));
+    expect({ rule: "HangupStop", stoppedBeforeRelease: stopped >= 0 && (released < 0 || stopped < released) }).toEqual({
+      rule: "HangupStop",
+      stoppedBeforeRelease: true,
+    });
+    expect({ rule: "StopsByKind", ranAfterEnd, launcherEndedFirst: launcherFirstMs >= 100 }).toEqual({
+      rule: "StopsByKind",
+      ranAfterEnd: false,
+      launcherEndedFirst: false,
+    });
+    expect(lines(run.trace).filter((line) => line.includes("terminal launcher kept until its session ends"))).toEqual([]);
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
 }, TIMEOUT * 3);

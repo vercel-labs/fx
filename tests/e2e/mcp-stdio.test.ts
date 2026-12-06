@@ -6772,11 +6772,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   }, 90_000);
 
   // A reply line 4 bytes under the 16 MiB stdout line limit (`src/mcp/io/limits.zig`). fx's envelope
-  // around that result is about 13 bytes longer, which is over the bridge's 16 MiB result cap
-  // (`src/core/tool_bridge/capability.zig`), so fx cuts the result to its text.
+  // around that result is about 13 bytes longer, over the bridge's 16 MiB result cap
+  // (`src/core/tool_bridge/capability.zig`), but the structured data alone fits, so it comes whole.
   const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
 
-  test("a structured result over the bridge's cap saves as the text copy the server sent", async () => {
+  test("a structured result whose text copy brings the answer near fx's line limit saves its structured data whole, as a small one does", async () => {
     const root = bridgeRoot("bridge-structured-copy", {}, { mode: "structured_copy_line" });
     const profilePath = join(root.home, ".fx", "mcp.json");
     const profile = JSON.parse(readFileSync(profilePath, "utf8"));
@@ -6786,13 +6786,106 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const seen = await runBridgeCommand(root, callTo("copy.json"));
     expect(seen).toContain("exit=0");
     const saved = readFileSync(join(root.workspace, "copy.json"), "utf8");
-    // The command gets the server's own text, with its spacing, as before the model's view
-    // dropped text copies, and not the structured copy written out again.
-    expect(saved.slice(0, 12)).toBe(`{ "blob": "q`);
-    const blobBytes = saved.length - `{ "blob": "" }\n`.length;
+    // The structured data fits whole, so the command gets it in the same form
+    // whatever the answer's size, never the copy because the copy made it big.
+    expect(saved.slice(0, 10)).toBe(`{"blob":"q`);
+    const blobBytes = saved.length - `{"blob":""}\n`.length;
     expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes / 2 - 100);
-    expect(saved === `{ "blob": "${"q".repeat(blobBytes)}" }\n`).toBe(true);
+    expect(saved === `{"blob":"${"q".repeat(blobBytes)}"}\n`).toBe(true);
     expect(seen).toContain(`fx mcp call: wrote ${saved.length} bytes of JSON: {blob: string}`);
+  }, 120_000);
+
+  // Sets `name` in the fixture server's environment, in `root`'s profile.
+  const setFixtureEnv = (root: FixtureRoot, name: string, value: string) => {
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.fixture.environment[name] = value;
+    writeFileSync(profilePath, JSON.stringify(profile));
+  };
+
+  test("structured data with no text copy, right under fx's line limit, comes whole with exit 0", async () => {
+    const root = bridgeRoot("bridge-structured-only", {}, { mode: "structured_only_line" });
+    setFixtureEnv(root, "FX_MCP_LINE_BYTES", String(structuredCopyLineBytes));
+    const seen = await runBridgeCommand(root, callTo("data.json"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "data.json"), "utf8");
+    const blobBytes = saved.length - `{"blob":""}\n`.length;
+    expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes - 200);
+    expect(saved === `{"blob":"${"s".repeat(blobBytes)}"}\n`).toBe(true);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("one text item past 8 MiB comes whole with exit 0", async () => {
+    const root = bridgeRoot("bridge-big-item");
+    const padBytes = 9 * 1024 * 1024;
+    setFixtureEnv(root, "FX_MCP_RESULT_PAD_BYTES", String(padBytes));
+    const seen = await runBridgeCommand(root, callTo("item.txt"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "item.txt"), "utf8");
+    expect(saved.length).toBe(padBytes + "BRIDGE_TAIL:hello\n".length);
+    expect(saved === `${"p".repeat(padBytes)}BRIDGE_TAIL:hello\n`).toBe(true);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a reply past fx's line limit exits 7, says the tool ran and fx restarted its server, and saves nothing", async () => {
+    const root = bridgeRoot("bridge-too-large");
+    setFixtureEnv(root, "FX_MCP_RESULT_PAD_BYTES", String(17 * 1024 * 1024));
+    const seen = await runBridgeCommand(root, callTo("big.txt"));
+    expect(seen).toContain("exit=7");
+    expect(seen).toContain(`fx mcp call: ${TOOL_NAME} ran and returned more than 16 MiB, over the 16 MiB fx takes from one call; nothing was saved. Ask the tool for less, such as one page. fx restarted the MCP server.`);
+    expect(seen).toContain("out=0");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  // ---- a `tty: true` command's `fx mcp call` ----
+  // A terminal's command reaches the bridge as a captured one does, until the terminal ends. A terminal needs a
+  // saved session, so these runs save one.
+  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>) => {
+    const seen: string[] = [];
+    const steps: Array<unknown> = [fakeGatewayToolCall("call_0", "shell", calls[0])];
+    for (let index = 1; index <= calls.length; index += 1) {
+      steps.push((body: string) => {
+        seen.push(toolResultText(body, `call_${index - 1}`));
+        return index < calls.length
+          ? fakeGatewayToolCall(`call_${index}`, "shell", calls[index])
+          : fakeGatewayFinalText("BRIDGE_TTY_DONE");
+      });
+    }
+    gateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      timeoutMs: 80_000,
+    });
+    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+    return seen;
+  };
+
+  test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
+    const root = bridgeRoot("bridge-tty");
+    const [seen] = await runShellCalls(root, [{ action: "run", tty: true, command: callTo("tty.txt") }]);
+    expect(seen).toContain("exit=0");
+    expect(readFileSync(join(root.workspace, "tty.txt"), "utf8")).toContain("BRIDGE_TAIL:hello");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a terminal's token works while the terminal runs and is refused once it ends", async () => {
+    const root = bridgeRoot("bridge-tty-ended");
+    // The terminal keeps its token in a file; the next shell call, after the terminal ended, calls with it.
+    const [inTerminal, afterEnd] = await runShellCalls(root, [
+      { action: "run", tty: true, command: `${callTo("tty.txt")}; echo "FX_MCP_CALL_TOKEN=$FX_MCP_CALL_TOKEN" > tty-token.txt` },
+      {
+        action: "run",
+        command: `FX_MCP_CALL_TOKEN=$(sed -n 's/^FX_MCP_CALL_TOKEN=//p' tty-token.txt) "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"late"}' > late.txt 2> late-err.txt; echo "late=$?"; cat late-err.txt`,
+      },
+    ]);
+    expect(inTerminal).toContain("exit=0");
+    expect(readFileSync(join(root.workspace, "tty-token.txt"), "utf8")).toMatch(/^FX_MCP_CALL_TOKEN=[0-9a-f]+\n$/);
+    expect(afterEnd).toContain("late=3");
+    expect(toolCalls(root)).toHaveLength(1);
   }, 120_000);
 
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
@@ -7518,10 +7611,10 @@ describe("MCP deny rules by permission mode", () => {
     expect(hidden(run, [...UNDENIED, ["open_large", LARGE_TOOL], ["run", LARGE_TOOL]])).toEqual([]);
   }, 240_000);
 
-  test("edge: a subagent whose profile sets full access under a host in auto ignores the rule, as the mode it runs in says", async () => {
+  test("guard: a subagent whose profile sets full access under a host in auto still gets the rule, since its mode is capped at auto", async () => {
     const run = await runPaths({ bin: FX_BIN, mode: "auto", childMode: "full", agent: "child", rules, label: "child-full-under-auto" });
     ok(run);
-    expect(hidden(run, DENIED)).toEqual([]);
+    expect(shown(run, DENIED)).toEqual([]);
     expect(hidden(run, UNDENIED)).toEqual([]);
   }, 240_000);
 

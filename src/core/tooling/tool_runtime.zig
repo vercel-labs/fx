@@ -185,10 +185,14 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing. Subagent turns inherit it; the
-    /// safety review and the tools' own gateway requests (vision, web search)
-    /// send what `GatewayRouting.apply` gives a side request, which is the
-    /// list only when `provider_strict` is set.
+    /// The session's borrowed AI Gateway routing settings, whatever the
+    /// provider: each request decides on its own provider with
+    /// `GatewayRouting.on`, a subagent's on the child's. The safety review,
+    /// the vision tool, and fx's own web search worker send what
+    /// `GatewayRouting.apply` gives a side request (`gatewayRouting`), which
+    /// is the list only when `provider_strict` is set. The search backends
+    /// (Exa, Parallel, Perplexity) are search engines, not model providers,
+    /// so the list does not cover them.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -312,7 +316,7 @@ pub const Context = struct {
     /// and this fx's own path (`self_exe.programPath`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
-        identity.parent_session_id = session_layout.outerChat();
+        identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
         return identity;
     }
@@ -1426,7 +1430,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed, .busy => .failed,
+        .tool_error, .failed, .busy, .too_large => .failed,
     });
     return outcome;
 }
@@ -1572,6 +1576,7 @@ fn callBridgeToolWithin(
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
+        .too_large => .{ .status = .too_large, .bytes = result.model_output },
     };
 }
 
@@ -2358,6 +2363,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
         .tool_capabilities = capabilities,
         .web_search_backend = ctx.web_search_backend,
+        .gateway_routing = ctx.gatewayRouting(),
         .web_search_progress_ctx = ctx.web_search_progress_ctx,
         .on_web_search_progress = ctx.on_web_search_progress,
         .web_fetch_progress_ctx = ctx.web_fetch_progress_ctx,
