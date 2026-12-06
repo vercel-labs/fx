@@ -1412,8 +1412,10 @@ fn serve(
         if (line_result == null) break;
         const line = switch (line_result.?) {
             .overflow => {
+                // A frame over the limit is a request fx does not take.
+                // ACP keeps -32000 to -32099 for codes of its own.
                 state.writer.writeError(alloc, null, .{
-                    .code = ErrorCode.request_frame_too_large,
+                    .code = ErrorCode.invalid_request,
                     .message = "Request frame too large",
                 }) catch break;
                 continue;
