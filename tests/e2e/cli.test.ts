@@ -1918,6 +1918,182 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  const usageRows = { results: [{ model: FAKE_GATEWAY_MODEL, request_count: 2, total_cost: 0.42, input_tokens: 100, output_tokens: 50 }] };
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage whose terminal closes while the budget request hangs exits 129 and caches nothing",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-pty-budget-hangup-")));
+      const held = settleable();
+      const budgetAsked = settleable();
+      const paths: string[] = [];
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/v1/report") return Response.json(usageRows);
+          if (path === "/ai-gateway/usage-report") {
+            // The budget, the fetch's last request, waits while the terminal closes.
+            budgetAsked.settle();
+            await held.promise;
+            return Response.json({});
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["usage"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: budgetAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([budgetAsked.promise.then(() => "budget"), run.then(() => "exit")]);
+        expect(first).toBe("budget");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // Today, the finished week and month, then the cancelled budget.
+        expect(paths).toEqual(["/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
+        expect(existsSync(join(home, ".fx", "usage-cache"))).toBe(false);
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage on a working terminal caches what it fetched",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-pty-open-")));
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const path = new URL(request.url).pathname;
+          if (path === "/v1/report") return Response.json(usageRows);
+          if (path === "/ai-gateway/usage-report") return Response.json({});
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const result = await runInPty({
+          mode: "open",
+          argv: ["usage"],
+          cwd: home,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        expect(result).toEqual({ status: 0, stderr: "" });
+        expect(readdirSync(join(home, ".fx", "usage-cache")).filter((name) => name.endsWith(".json")).length).toBe(1);
+      } finally {
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /** Old side folders whose session is gone, one in each root `fx doctor --fix` sweeps. */
+  function writeOrphanFolders(home: string): string[] {
+    const twoDaysAgo = (Date.now() - 2 * 24 * 3600 * 1000) / 1000;
+    const orphans = [join(home, ".fx", "terminal", "OldOrphan0001"), join(home, ".fx", "session-files", "OldOrphan0002")];
+    for (const dir of orphans) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dirname(dir), 0o700);
+      utimesSync(dir, twoDaysAgo, twoDaysAgo);
+    }
+    return orphans;
+  }
+
+  for (const argv of [["doctor", "--fix"], ["doctor", "--deep", "--fix"]]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx ${argv.join(" ")} whose terminal closed before it started exits 129 and removes nothing`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-doctor-pty-fix-hangup-")));
+        const held = settleable();
+        const paths: string[] = [];
+        const vercel = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(request) {
+            const path = new URL(request.url).pathname;
+            paths.push(path);
+            // A provider check that never answers: only the hang-up ends doctor.
+            if (path === "/models") await held.promise;
+            return new Response("not found", { status: 404 });
+          },
+        });
+        const base = `http://127.0.0.1:${vercel.port}`;
+        try {
+          writeSeededFxAuth(home, "team_old", base);
+          const orphans = writeOrphanFolders(home);
+          const result = await runInPty({
+            mode: "immediate",
+            argv,
+            cwd: home,
+            stdinDevNull: true,
+            env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined, FX_TEST_DOCTOR_DEADLINE_MS: "60000" },
+          });
+          expect(result).toEqual({ status: 129, stderr: "" });
+          for (const dir of orphans) expect(existsSync(dir)).toBe(true);
+          // Doctor saw the hang-up before its first check.
+          expect(paths).toEqual([]);
+        } finally {
+          held.settle();
+          vercel.stop(true);
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx doctor --fix on a working terminal removes old side folders whose session is gone",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-doctor-pty-fix-open-")));
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const path = new URL(request.url).pathname;
+          if (path === "/models") return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const orphans = writeOrphanFolders(home);
+        const result = await runInPty({
+          mode: "open",
+          argv: ["doctor", "--fix"],
+          cwd: home,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        expect([0, 1]).toContain(result.status);
+        for (const dir of orphans) expect(existsSync(dir)).toBe(false);
+      } finally {
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!Bun.which("python3"))(
     "fx teams whose terminal closes while the team list hangs exits 129 and keeps the old team",
     async () => {

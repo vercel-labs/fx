@@ -391,12 +391,12 @@ pub const Store = struct {
 
     /// Finds folders outside the manager whose session is gone, except young
     /// ones (D36, D45), in both roots, and counts or removes them as
-    /// `orphans` says.
-    fn sweepFiles(store: *Store, alloc: Allocator, report: *Doctor, now_ms: i64, orphans: OrphanSweep) !void {
-        for (outside_folders) |root_name| try store.sweepRoot(alloc, root_name, report, now_ms, orphans);
+    /// `orphans` says. Once `halt` says so, it removes nothing more.
+    fn sweepFiles(store: *Store, alloc: Allocator, report: *Doctor, now_ms: i64, orphans: OrphanSweep, halt: ?sm.Stop) !void {
+        for (outside_folders) |root_name| try store.sweepRoot(alloc, root_name, report, now_ms, orphans, halt);
     }
 
-    fn sweepRoot(store: *Store, alloc: Allocator, root_name: []const u8, report: *Doctor, now_ms: i64, orphans: OrphanSweep) !void {
+    fn sweepRoot(store: *Store, alloc: Allocator, root_name: []const u8, report: *Doctor, now_ms: i64, orphans: OrphanSweep, halt: ?sm.Stop) !void {
         var files = try store.openProfileFolder(root_name) orelse return;
         defer files.close();
         var it = files.dir.iterate();
@@ -423,6 +423,10 @@ pub const Store = struct {
             if (orphans == .count) {
                 report.removable += 1;
                 continue;
+            }
+            if (sm.Stop.now(halt)) {
+                debug_trace.logf("session", "event=sessions_v2_files_kept session={s} root={s} why=halted", .{ entry.name, root_name });
+                return;
             }
             files.dir.deleteTree(io_mod.getIo(), entry.name) catch |err| {
                 debug_trace.logf("session", "event=sessions_v2_files_kept session={s} root={s} why=orphan err={s}", .{ entry.name, root_name, @errorName(err) });
@@ -1525,6 +1529,11 @@ pub const DoctorOptions = struct {
     /// When it says stop, the session being checked and the ones after it
     /// are counted in `Doctor.unfinished`, not checked.
     stop: ?sm.Stop = null,
+    /// When it says halt, as after a hang-up or an ending signal, doctor
+    /// changes nothing more: the orphan sweep is skipped, or ends before its
+    /// next removal. Doctor's deadline sets `stop` but not `halt`, so
+    /// `--fix` past the deadline still removes.
+    halt: ?sm.Stop = null,
     /// Told before each session's check, with how many are done and how
     /// many will be checked, so a long check can show where it is.
     progress: ?Progress = null,
@@ -1609,7 +1618,11 @@ pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doct
     report.kept_children = try keptChildrenUntil(store, alloc, options.stop, &kept_complete);
     if (!kept_complete) report.v1_incomplete = true;
     for (report.kept_children) |child| report.keeps_left_out += @intFromBool(child.keeps);
-    try store.sweepFiles(alloc, &report, options.now_ms, options.orphans);
+    if (sm.Stop.now(options.halt)) {
+        debug_trace.logf("session", "event=sessions_v2_orphan_sweep_halted", .{});
+        return report;
+    }
+    try store.sweepFiles(alloc, &report, options.now_ms, options.orphans, options.halt);
     return report;
 }
 
@@ -20271,6 +20284,55 @@ test "doctor told to stop counts the sessions it did not finish, and reports its
     try testing.expect(!whole.v1_incomplete);
     try testing.expectEqual(@as(usize, 4), whole.sessions + whole.unconverted);
     try testing.expectEqual(@as(usize, 0), whole.damaged.items.len);
+}
+
+test "doctor --fix told to halt removes no side folder after the halt, and one told only to stop still removes" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const io = io_mod.getIo();
+    for ([_][]const u8{ ".fx", ".fx/" ++ terminal_dir_name, ".fx/" ++ files_dir_name }) |dir| {
+        t.tmp.dir.createDir(io, dir, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+    }
+    // One orphan in each root; the sweep reads the terminal root first.
+    const terminal_orphan = ".fx/" ++ terminal_dir_name ++ "/OldOrphan0001";
+    const files_orphan = ".fx/" ++ files_dir_name ++ "/OldOrphan0002";
+    for ([_][]const u8{ terminal_orphan, files_orphan }) |dir| try t.tmp.dir.createDir(io, dir, .fromMode(0o700));
+    // Two days on, both are old enough to remove.
+    const later_ms = io_mod.milliTimestamp() + 2 * std.time.ms_per_day;
+    const Always = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var context: u8 = 0;
+    const always: sm.Stop = .{ .context = &context, .requested = Always.requested };
+
+    // Halted before the sweep, as after a hang-up: nothing is removed.
+    var halted = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = later_ms, .orphans = .remove, .blobs = .exists, .halt = always });
+    defer halted.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), halted.removed);
+    try t.tmp.dir.access(io, terminal_orphan, .{});
+    try t.tmp.dir.access(io, files_orphan, .{});
+
+    // Halted after the first removal: the look before the sweep and the one
+    // before the first removal pass, the one before the second does not.
+    var watch = CountingWatch{ .stop_after = 2 };
+    var cut = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = later_ms, .orphans = .remove, .blobs = .exists, .halt = .{ .context = &watch, .requested = CountingWatch.requested } });
+    defer cut.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), cut.removed);
+    try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, terminal_orphan, .{}));
+    try t.tmp.dir.access(io, files_orphan, .{});
+
+    // Told only to stop, as at doctor's deadline: `--fix` still removes.
+    var stopped = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = later_ms, .orphans = .remove, .blobs = .exists, .stop = always });
+    defer stopped.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), stopped.removed);
+    try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, files_orphan, .{}));
 }
 
 test "doctor counts sessions an older fx saved and names each that can't be converted with what recover copies (D73)" {
