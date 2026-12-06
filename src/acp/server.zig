@@ -1981,8 +1981,9 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
     switch (AcpMethod.parse(msg.method)) {
         .request_cancel => handleRequestCancellation(state, alloc, msg.params_raw),
         .session_cancel => {
+            // A notification gets no answer, taken or not.
             if (notificationTargetsActiveSession(state, alloc, msg.params_raw)) {
-                handleUserCancel(state);
+                _ = handleUserCancel(state);
             }
         },
         .mcp_message => {
@@ -2012,8 +2013,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
 
     if (method == .session_cancel) {
         if (!try requireActiveSessionTarget(state, alloc, msg)) return;
-        handleUserCancel(state);
-        return state.writer.writeResponse(alloc, msg.id, "null");
+        if (handleUserCancel(state)) return state.writer.writeResponse(alloc, msg.id, "null");
+        // fx never answers success for a cancel it did not take, and the
+        // client hears why at once, before the closer ends fx.
+        return state.writer.writeError(alloc, msg.id, cancel_not_taken_closing);
     }
 
     if (method.isLibfx() and !state.cfg.minimalKernel()) {
@@ -2128,7 +2131,8 @@ fn handleRequestCancellation(
     if (state.active_prompt) |active| {
         if (active.msg.id) |active_id| {
             if (requestIdsEqual(active_id, requested)) {
-                handleUserCancel(state);
+                // `$/cancel_request` is a notification: no answer either way.
+                _ = handleUserCancel(state);
                 return;
             }
         }
@@ -4750,17 +4754,25 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     try std.testing.expectEqualStrings("openai/gpt-5.5", state.capability_resolver.catalogEntries().?[0].id);
 }
 
+/// The answer to a `session/cancel` request that came after a close was
+/// taken (`handleUserCancel`).
+const cancel_not_taken_closing: jsonrpc.RpcError = .{
+    .code = ErrorCode.closing,
+    .message = "fx is closing, so it did not cancel the turn; the turn stays open for the next launch",
+};
+
 /// The client cancelled the running turn: the session's cancel marker writes
 /// the turn's durable cancel mark, off this reader thread, so the next
 /// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
-fn handleUserCancel(state: *ServerState) void {
+/// Returns whether fx took the cancel.
+fn handleUserCancel(state: *ServerState) bool {
     // After a close signal or the end of input, the closer saves the turn
     // open and ends fx, as for `fx ask`'s Ctrl+C: a cancel now would mark or
     // end the turn the close leaves open for the next launch
     // (`tests/tla/recovery/HeadlessClose.tla` LateCancelLoses, CloseResumes).
     if (closer.closeTaken()) {
         debug_trace.logf("acp", "event=cancel_dropped reason=close_taken", .{});
-        return;
+        return false;
     }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
@@ -4769,6 +4781,7 @@ fn handleUserCancel(state: *ServerState) void {
         }
     }
     handleCancel(state, true);
+    return true;
 }
 
 fn handleCancel(state: *ServerState, notify_client: bool) void {
@@ -6560,11 +6573,59 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     closer.resetForTest();
     defer closer.resetForTest();
     closer.claimClose(std.posix.SIG.TERM);
-    handleUserCancel(&state);
+    try std.testing.expect(!handleUserCancel(&state));
     const session = &state.active_session.?;
     try std.testing.expect(!session.cancel_intent.load(.seq_cst));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+}
+
+test "a session/cancel request after a close was taken gets the closing error, never success" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        var bytes: std.ArrayList(u8) = .empty;
+        fn write(_: ?*anyopaque, frame: []const u8) !void {
+            try bytes.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    defer Capture.bytes.deinit(alloc);
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(null, Capture.write),
+    };
+    state.cfg.minimal_kernel = true;
+    state.initialized = true;
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "default",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .max_tool_result_bytes = 0,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.claimClose(std.posix.SIG.TERM);
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session\"}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    try dispatch(&state, alloc, &msg);
+    const reply = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, Capture.bytes.items, "\n"), .{});
+    defer reply.deinit();
+    try std.testing.expectEqual(@as(i64, 99), reply.value.object.get("id").?.integer);
+    try std.testing.expect(reply.value.object.get("result") == null);
+    try std.testing.expectEqual(ErrorCode.closing, reply.value.object.get("error").?.object.get("code").?.integer);
+    try std.testing.expect(!state.active_session.?.turn_cancel.load(.seq_cst));
 }
 
 test "ACP outbound waiters resolve to deny on cancellation" {

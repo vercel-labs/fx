@@ -167,6 +167,8 @@
 #   mark-not-synced     the mark is a plain line that is never synced     CancelKept
 #   late-cancel-marks   the marker marks a turn whose cancel came after
 #                       the close's save                                   LateCancelLoses
+#   late-cancel-acked   a session/cancel request after the close was taken
+#                       gets a success answer, though fx took no cancel    CancelKept
 # headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
 # after a cancel saves the turn as closed (CloseKeepsCancel).
 #   close-kills-launcher  the close's stop kills a terminal's launcher
@@ -326,6 +328,7 @@ HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
 HeadlessClose headless-close-mutation-ack-before-durable CancelKept
 HeadlessClose headless-close-mutation-mark-not-synced CancelKept
 HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
+HeadlessClose headless-close-mutation-late-cancel-acked CancelKept
 HeadlessClose headless-close-mutation-close-kills-launcher StopsByKind
 HeadlessClose headless-close-mutation-cancel-stops-process-entry CancelScope
 HeadlessClose headless-close-mutation-reserve-then-check NoStepAfterClose

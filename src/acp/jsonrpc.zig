@@ -55,6 +55,9 @@ pub const ErrorCode = struct {
     pub const invalid_params: i64 = -32602;
     /// A turn stopped at the crash-loop guard (`recovery.crash_loop_notice`).
     pub const crash_loop: i64 = -32001;
+    /// fx is closing, so it did not do what the request asked
+    /// (`tests/tla/recovery/HeadlessClose.tla` LateCancelLoses).
+    pub const closing: i64 = -32002;
     pub const internal_error: i64 = -32603;
     /// ACP's answer to a request that was cancelled before it did its work.
     pub const request_cancelled: i64 = -32800;
@@ -646,6 +649,12 @@ const ChunkedTestSource = struct {
 test "the crash-loop error code is an implementation-defined server error, not invalid params" {
     try std.testing.expect(ErrorCode.crash_loop >= -32099 and ErrorCode.crash_loop <= -32000);
     try std.testing.expect(ErrorCode.crash_loop != ErrorCode.invalid_params);
+}
+
+test "the closing error code is an implementation-defined server error of its own" {
+    try std.testing.expect(ErrorCode.closing >= -32099 and ErrorCode.closing <= -32000);
+    try std.testing.expect(ErrorCode.closing != ErrorCode.crash_loop);
+    try std.testing.expect(ErrorCode.closing != ErrorCode.request_frame_too_large);
 }
 
 test "Reader accepts an exact fragmented frame" {
