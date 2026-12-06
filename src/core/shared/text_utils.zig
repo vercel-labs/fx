@@ -2739,15 +2739,30 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
 
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
-/// them, such as in an approval's command; they show as escapes too.
+/// them, such as in an approval's command; they show as escapes too. The
+/// Arabic letter mark (U+061C) is a bidirectional control like the marks
+/// from U+200E, so it shows as an escape with them.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
     return (codepoint >= 0x80 and codepoint <= 0x9f) or
+        codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
         (codepoint >= 0x2028 and codepoint <= 0x202e) or
         (codepoint >= 0x2060 and codepoint <= 0x206f) or
         codepoint == 0xfeff or
         (codepoint >= 0xe0000 and codepoint <= 0xe007f) or
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
+}
+
+test "terminal-safe text shows every bidirectional control and line separator as an escape" {
+    // The deep review of #4629: the Arabic letter mark passed through.
+    const alloc = std.testing.allocator;
+    var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202e}d\u{2066}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202e}d\\u{2066}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
+    // Its neighbours are Arabic punctuation and letters, which stay.
+    var neighbours = try encodeTerminalSafeInline(alloc, "\u{061b}\u{061d}", std.math.maxInt(usize));
+    defer neighbours.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{061b}\u{061d}", neighbours.bytes);
 }
 
 test "terminal-safe text shows tag characters and supplementary variation selectors as escapes" {

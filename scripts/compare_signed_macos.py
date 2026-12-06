@@ -36,7 +36,8 @@ def run(argv: list[str], timeout_s: float, **options: object) -> subprocess.Comp
         raise ValueError(f"cannot run {argv[0]}: {error.strerror or error}") from None
     except subprocess.CalledProcessError as error:
         # Text, or bytes when the caller did not ask for text; the reason is
-        # printed through show_error, which shows its odd bytes as \\xNN.
+        # printed through show_error, which shows its odd bytes as \\xNN and
+        # its bidi controls as \\uNNNN.
         stderr = error.stderr.decode("utf-8", "surrogateescape") if isinstance(error.stderr, bytes) else (error.stderr or "")
         reason = stderr.strip()
         raise ValueError(f"{argv[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
