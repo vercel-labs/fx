@@ -142,8 +142,9 @@ function enabledTtyFlags(sttyOutput: string): string[] {
   return ["isig", "icanon", "echo"].filter((flag) => words.has(flag));
 }
 
-function alternateScreenOn(session: { name: string }): boolean {
-  const state = execFileSync("tmux", ["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"], { encoding: "utf8" }).trim();
+// The session's own tmux server answers (tests/e2e/tmux-helpers.ts TmuxSession.run).
+function alternateScreenOn(session: { name: string; run(args: readonly string[], options: { encoding: "utf8" }): string }): boolean {
+  const state = session.run(["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"], { encoding: "utf8" }).trim();
   return state === "1";
 }
 

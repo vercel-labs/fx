@@ -505,8 +505,7 @@ async function waitForGatewayRequestCount(
 }
 
 function paneTty(session: TmuxSession): string {
-  return execFileSync(
-    "tmux",
+  return session.run(
     ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
     { encoding: "utf8" },
   ).trim();

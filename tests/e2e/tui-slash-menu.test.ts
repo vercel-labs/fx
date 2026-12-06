@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -82,14 +82,14 @@ test("slash menu selection index ignores the welcome header help hint", () => {
 });
 
 function capturePaneHistory(session: TmuxSession, start = -120): string {
-  return execSync(`tmux capture-pane -t ${session.name} -p -S ${start}`, {
+  return session.run(["capture-pane", "-t", session.name, "-p", "-S", String(start)], {
     stdio: "pipe",
     encoding: "utf-8",
   });
 }
 
 function captureViewportEscapes(session: TmuxSession): string {
-  return execFileSync("tmux", ["capture-pane", "-t", session.name, "-e", "-p"], {
+  return session.run(["capture-pane", "-t", session.name, "-e", "-p"], {
     stdio: "pipe",
     encoding: "utf-8",
   });
@@ -1323,13 +1323,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const s = session;
       const pairDarkRow = (pane: string) => pane.split("\n").find((line) => /^\s*pair-dark\s/.test(line)) ?? "";
       const reportMode = (light: boolean) => {
-        execFileSync("tmux", ["set-option", "-p", "-t", s.name, "window-style", light ? "bg=#ffffff" : "bg=#000000"]);
+        s.run(["set-option", "-p", "-t", s.name, "window-style", light ? "bg=#ffffff" : "bg=#000000"]);
         const buffer = `${s.name}-mode`;
-        execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+        s.run(["load-buffer", "-b", buffer, "-"], {
           input: Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"),
           stdio: ["pipe", "pipe", "pipe"],
         });
-        execFileSync("tmux", ["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", s.name]);
+        s.run(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", s.name]);
       };
       await s.waitForComposer(10_000);
 
