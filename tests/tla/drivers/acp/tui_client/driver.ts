@@ -65,6 +65,9 @@ const EDIT_ID = "tui_client_edit_1";
 const MCP_OPEN_ID = "tui_client_mcp_open_1";
 const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
+// A shell call in an old input shape, which fails validation before it runs: fx acp sends its
+// failed update with the validation error at once (X188).
+const INVALID_ID = "tui_client_invalid_1";
 // The MCP fixture's echo tool, in its mode that sends one progress message before its result.
 const MCP_FIXTURE = join(import.meta.dir, "..", "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
@@ -78,7 +81,8 @@ const PROMPTS = ["Write the long reply.", "Read the note, fix the answer, then f
 const FINAL = "TUI_CLIENT_DONE";
 
 /// The story's replies, in order: the long reply, then (after the turn
-/// compacts first) a shell call, an edit, and the last reply.
+/// compacts first) a shell call, an MCP call, a fetch, a shell call that
+/// fails validation, an edit, and the last reply.
 async function replies() {
   const helpers = await targetHelpers();
   const usage = { inputTokens: { total: 900, noCache: 900, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 12, text: 12, reasoning: 0 } };
@@ -93,6 +97,7 @@ async function replies() {
     helpers.fakeGatewayToolCall(MCP_OPEN_ID, "toolbox", { open: MCP_TOOL }),
     helpers.fakeGatewayToolCall(MCP_RUN_ID, "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
     helpers.fakeGatewayToolCall(FETCH_ID, "web_fetch", { url: FETCH_URL }),
+    helpers.fakeGatewayToolCall(INVALID_ID, "shell", { command: "cat note.txt", description: "Read the note" }),
     helpers.fakeGatewayToolCall(EDIT_ID, "edit_file", { path: "main.ts", old_string: "41", new_string: "42" }),
     text(`Fixed the answer. ${FINAL}`, true),
   ];
