@@ -2528,6 +2528,64 @@ test "killing a terminal ends what a process outside its group started before it
     };
 }
 
+/// Set by `landRootLate` once it has undone the kill's first stop.
+var root_stop_undone = false;
+
+/// The `native_session.test_after_stop` hook of the root late-stop test. It
+/// undoes the first stop the kill sends the terminal's root, as a stop that
+/// lands late does, so the root runs on while the kill lists the tree.
+fn landRootLate(root: std.posix.pid_t) void {
+    if (root_stop_undone) return;
+    root_stop_undone = true;
+    std.posix.kill(root, .CONT) catch return;
+}
+
+test "killing a terminal waits for its root's stop to land, also when nothing runs under the root" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal_host");
+    root_stop_undone = false;
+    native_session.test_after_stop = &landRootLate;
+    defer native_session.test_after_stop = null;
+
+    // The program takes the shell's place, so the root has no process under
+    // it and only the root's own stop keeps it from starting one.
+    const session_id = try fixture.start("printf 'ROOT_%s\\n' READY; exec sleep 30");
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "ROOT_READY");
+    var signaled = try fixture.run(.{ .signal = .{
+        .session_id = session_id,
+        .signal = .kill,
+        .authority = fixture.claim(),
+    } });
+    defer signaled.deinit(alloc);
+    if (signaled.view() != .success) {
+        std.debug.print("the kill did not succeed\n", .{});
+        return error.TestKillFailed;
+    }
+    if (!root_stop_undone) {
+        std.debug.print("the kill never reached its stop\n", .{});
+        return error.TestLateStopNotReached;
+    }
+    _ = try fixture.waitForExit(session_id);
+
+    // The first round waited for the root, which still ran, and said so; the
+    // next round's stop landed.
+    debug_trace.shutdown();
+    const trace = try fixture.tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    const count = std.mem.count(u8, trace, "1 of the processes it started had not stopped after 100 ms");
+    if (count != 1) std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expectEqual(@as(usize, 1), count);
+}
+
 test "closing owned terminals for exit ends a child the shell started after the process tree was recorded" {
     try expectExitEndsLateChild(.drains_first, .forked);
 }
