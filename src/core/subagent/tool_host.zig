@@ -9301,6 +9301,8 @@ test "wait returns at once when nothing works, and when a report arrives" {
         blocked_in_time: bool = false,
 
         fn run(self: *@This()) void {
+            // A wait that never blocks runs this to its limit; the test
+            // fails on `blocked_in_time`, and the work still ends.
             WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch {};
             self.blocked_in_time = WaitBlocking.blocked.isSet();
             self.target.release.set(io_mod.getIo());
