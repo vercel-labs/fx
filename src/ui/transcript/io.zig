@@ -46,8 +46,10 @@ pub fn disableShadowVt(shell: anytype) void {
 /// A state report the terminal needs only the newest copy of replaces an
 /// older copy that still waits whole (`OwedBytes.append`): OSC 9;4 progress,
 /// which a running turn writes again every few seconds
-/// (`terminal_progress.keepalive_interval_ms`).
-pub const OwedKind = enum { event, terminal_progress };
+/// (`terminal_progress.keepalive_interval_ms`), and the terminal title, of
+/// which the terminal shows only the newest (`tests/tla/flow_ledger/OwedQueue.tla`
+/// ProgressBounded, TitleBounded).
+pub const OwedKind = enum { event, terminal_progress, terminal_title };
 
 /// The bytes fx owes the terminal, in the order fx wrote them: only what a
 /// busy terminal did not take. The one tty writer (`writeFrameBytes`,
@@ -60,14 +62,15 @@ pub const OwedKind = enum { event, terminal_progress };
 pub const OwedBytes = struct {
     /// The queue holds the untaken rest of at most one write that started on
     /// an empty queue (a cut frame owes its cleanup instead, at most 48
-    /// bytes), then what fx wrote while it waited: one progress report, and
-    /// OSC 7501 and 7577 reports and lifecycle controls, which fx writes only
-    /// when what they report changes, not on a timer. 16 KiB holds the
-    /// largest status report (4 KiB) several times. A control write that
-    /// would not fit is not written at all, so a long stall never leaves the
-    /// terminal inside a sequence and never ends fx; only a cleanup that does
-    /// not fit ends fx. Frames, the approval screen included, never wait in
-    /// the queue.
+    /// bytes), then what fx wrote while it waited: one progress report and
+    /// one title waiting whole (a title is at most about 200 bytes), and
+    /// OSC 7501 and 7577 reports, lifecycle controls, and terminal queries
+    /// and modes, which fx writes only when what they report changes, not on
+    /// a timer. 16 KiB holds the largest status report (4 KiB) several times.
+    /// A control write that would not fit is not written at all, so a long
+    /// stall never leaves the terminal inside a sequence and never ends fx;
+    /// only a cleanup that does not fit ends fx. Frames, the approval screen
+    /// included, never wait in the queue.
     pub const capacity = 16 * 1024;
     const max_segments = 64;
 

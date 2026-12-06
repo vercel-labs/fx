@@ -588,8 +588,21 @@ const App = struct {
             host.unavailable_clipboard;
     }
 
+    /// The title goes through the shell's one tty writer, after any bytes a
+    /// busy terminal is still owed (`TranscriptRuntime.writeTerminalTitle`).
     pub fn terminalTitle(self: *const Self) host.TerminalTitle {
-        return ui_render.terminalTitleFor(&self.shell.stdout_file);
+        return .{ .context = @constCast(self), .set_fn = setTerminalTitle, .clear_fn = clearTerminalTitle };
+    }
+
+    fn setTerminalTitle(context: ?*anyopaque, label: []const u8) void {
+        const self: *Self = @ptrCast(@alignCast(context.?));
+        var buffer: ui_render.TerminalTitleBuffer = undefined;
+        self.shell.writeTerminalTitle(&self.metrics, ui_render.terminalTitleSequence(&buffer, label));
+    }
+
+    fn clearTerminalTitle(context: ?*anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(context.?));
+        self.shell.writeTerminalTitle(&self.metrics, ui_render.terminal_title_clear_sequence);
     }
 
     pub fn hasProgramResumeToken() bool {
@@ -636,6 +649,10 @@ const App = struct {
     }
 
     alloc: Allocator,
+    /// Where `init` built the app before it returned a copy; zero for an app
+    /// built any other way. `rebindAfterInit` checks that no field still
+    /// points into that dead local (`checkNoPointerIntoInitLocal`).
+    init_address: usize = 0,
     terminal: TerminalState = .{},
 
     auth: auth_runtime.Runtime = auth_runtime.Runtime.init(
@@ -878,6 +895,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
+        app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
         try BootstrapAppRuntime.bootstrap(
             &app,
@@ -996,11 +1014,61 @@ const App = struct {
         // at the app's final address.
         AgentsAppRuntime.shareRestartPhase(self, agent);
         self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
+        // The bootstrap set the one tty writer on `init`'s local app. Left
+        // there, every terminal query, mode, and title would change the
+        // queue of a stack frame that is gone.
+        if (self.terminal.tty_writer != null) {
+            self.terminal.tty_writer = .{ .shell = &self.shell, .metrics = &self.metrics };
+        }
         // The WebAssembly terminal runs `/usage` fetches in its event loop,
         // which they pulse through the app while they wait.
         if (comptime host_target.is_wasm) {
             self.usage_dashboard.host = usage_host.cooperativeHost(App, self, self.usage_dashboard.host.home);
         }
+        self.checkNoPointerIntoInitLocal();
+    }
+
+    /// Debug builds: panics when a word of the app still points into the
+    /// local `init` built it in, which is gone once `init` returns. Each such
+    /// pointer must be set again in `rebindAfterInit`. The check reads only
+    /// the app's own bytes, not memory the app points to.
+    fn checkNoPointerIntoInitLocal(self: *const App) void {
+        if (comptime builtin.optimize != .debug) return;
+        var first: InitLocalPointer = undefined;
+        if (self.pointersIntoInitLocal(&first) == 0) return;
+        std.debug.panic("app field {s} (+{d}) still points into the app init built, at its {s}; rebind it in rebindAfterInit", .{ appFieldAt(first.offset), first.offset, appFieldAt(first.target) });
+    }
+
+    /// A word of the app at `offset` that holds the address of `target`
+    /// bytes into the local `init` built the app in.
+    const InitLocalPointer = struct { offset: usize, target: usize };
+
+    /// How many words of the app hold an address inside the local `init`
+    /// built it in; `first`, when given, gets the first of them.
+    fn pointersIntoInitLocal(self: *const App, first: ?*InitLocalPointer) usize {
+        const old = self.init_address;
+        if (old == 0 or old == @intFromPtr(self)) return 0;
+        const words: []const usize = @as([*]const usize, @ptrCast(self))[0 .. @sizeOf(App) / @sizeOf(usize)];
+        var found: usize = 0;
+        for (words, 0..) |word, index| {
+            const offset = index * @sizeOf(usize);
+            if (offset == @offsetOf(App, "init_address")) continue;
+            if (word < old or word >= old + @sizeOf(App)) continue;
+            if (found == 0) if (first) |out| {
+                out.* = .{ .offset = offset, .target = word - old };
+            };
+            found += 1;
+        }
+        return found;
+    }
+
+    fn appFieldAt(offset: usize) []const u8 {
+        const info = @typeInfo(App).@"struct";
+        inline for (info.field_names, info.field_types) |name, Field| {
+            const start = @offsetOf(App, name);
+            if (offset >= start and offset < start + @sizeOf(Field)) return name;
+        }
+        return "(padding)";
     }
 
     pub fn setNotificationPreferences(
@@ -15959,4 +16027,37 @@ test "an approval in one instance does not revive another instance's older bash 
     const main_grants = try Permission.copyGrants(&app, &app.main_agent, alloc);
     defer types.freePermissionGrantSlice(alloc, main_grants);
     try std.testing.expect(permissions.sessionGrantAllowed(main_grants, "run_command", "echo x"));
+}
+
+test "terminal queries after init go to the queue of the app at its final address" {
+    const transcript_io = @import("ui/transcript/io.zig");
+    const terminal_bytes = @import("ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    // `App.init` bootstraps a local app, which sets the one tty writer on
+    // itself, and then returns a copy of it.
+    const local = try alloc.create(App);
+    defer alloc.destroy(local);
+    local.* = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    local.init_address = @intFromPtr(local);
+    local.terminal.tty_writer = .{ .shell = &local.shell, .metrics = &local.metrics };
+    var app = local.*;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    // The writer's shell and metrics: the words the check finds.
+    try std.testing.expectEqual(@as(usize, 2), app.pointersIntoInitLocal(null));
+    app.rebindAfterInit(&app.main_agent);
+    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(null));
+
+    // A busy terminal takes none of the query, so it waits in the queue.
+    var tty = transcript_io.TestTty{ .file = sink, .budget = 0 };
+    app.shell.test_tty = &tty;
+    try app.terminal.requestThemeBackground();
+    try std.testing.expectEqual(terminal_bytes.theme_background_query_with_fence.len, app.shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 0), local.shell.terminal_owed.len);
 }
