@@ -24,9 +24,17 @@ pub const max_inline_rows: u16 = menu.server_window + title_rows;
 
 /// The most rows the menu takes, before the terminal's own limit. A separate
 /// confirmation, such as an approval, takes what the terminal has, so a long
-/// target shows whole wherever it fits.
+/// target shows whole wherever it fits. So does a server's screen while its
+/// sign-in waits: it grows by the address's rows (`serverRows`), none when
+/// the heading links it.
 pub fn maxInlineRows(p: Projection) u16 {
-    if (p.active() and p.state.screen == .confirm and !asksInPlace(p)) return std.math.maxInt(u16);
+    if (!p.active()) return max_inline_rows;
+    if (p.state.screen == .confirm and !asksInPlace(p)) return std.math.maxInt(u16);
+    if (p.state.screen != .list) {
+        if (p.openRow()) |r| {
+            if (p.waitingAddress(r) != null) return std.math.maxInt(u16);
+        }
+    }
     return max_inline_rows;
 }
 
@@ -94,9 +102,10 @@ pub const Projection = struct {
     }
 
     /// The server's screen at `width`: its layout with the waiting address.
-    fn screenLayout(p: Projection, r: menu.Row, width: u16) menu.Layout {
+    /// `arena` holds the address as drawn while it is measured.
+    fn screenLayout(p: Projection, arena: Allocator, r: menu.Row, width: u16) !menu.Layout {
         var l = p.layout(r);
-        l.waiting = p.waitingLines(r, width);
+        l.waiting = try p.waitingLines(arena, r, width);
         return l;
     }
 
@@ -109,12 +118,14 @@ pub const Projection = struct {
     }
 
     /// The address's own lines below the heading: none when the heading
-    /// links it, else the whole address, wrapped.
-    fn waitingLines(p: Projection, r: menu.Row, width: u16) usize {
+    /// links it, else the whole address, wrapped (`AddressRows`).
+    fn waitingLines(p: Projection, arena: Allocator, r: menu.Row, width: u16) !usize {
         const url = p.waitingAddress(r) orelse return 0;
         if (headingLinks(url, width)) return 0;
-        const w = addressWidth(width);
-        return (url.len + w - 1) / w;
+        var rows = try AddressRows.init(arena, url, width);
+        var n: usize = 0;
+        while (rows.next()) |_| n += 1;
+        return n;
     }
 
     fn fileOf(p: Projection, r: menu.Row, buf: *[128]u8) []const u8 {
@@ -137,9 +148,9 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
             const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, &buf)), 1);
             break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0));
         },
-        .server => if (p.openRow()) |r| serverRows(p, r, width) else 1,
+        .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
-            serverRows(p, r, width)
+            try serverRows(alloc, p, r, width)
         else blk: {
             var arena: std.heap.ArenaAllocator = .init(alloc);
             defer arena.deinit();
@@ -161,16 +172,38 @@ fn hasTitleGap(p: Projection) bool {
 /// A server's screen: its title and lines, the panel's height, made taller
 /// so a waiting sign-in's address is never cut off. It counts every tool, so
 /// typing a tool filter never shrinks the panel.
-fn serverRows(p: Projection, r: menu.Row, width: u16) usize {
+fn serverRows(alloc: Allocator, p: Projection, r: menu.Row, width: u16) !usize {
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
     var unfiltered = p;
     unfiltered.filter = "";
-    const l = unfiltered.screenLayout(r, width);
+    const l = try unfiltered.screenLayout(arena.allocator(), r, width);
     return 1 + @min(l.lines(), menu.server_window + l.waiting);
 }
 
 fn addressWidth(width: u16) usize {
     return @max(@as(usize, width) -| 4, 16);
 }
+
+/// The rows of a waiting address that the heading can't link: the address
+/// as a row draws it (`drawnText`), wrapped to `addressWidth` the way an
+/// approval's target is (`nextWrapped`). A control byte draws as a visible
+/// escape several columns wide, so the rows are cut by drawn columns, never
+/// inside an escape, and the whole address shows.
+const AddressRows = struct {
+    rest: []const u8,
+    cols: usize,
+
+    /// The drawn address is in `arena`.
+    fn init(arena: Allocator, url: []const u8, width: u16) !AddressRows {
+        return .{ .rest = try drawnText(arena, url), .cols = addressWidth(width) };
+    }
+
+    fn next(rows: *AddressRows) ?[]const u8 {
+        if (rows.rest.len == 0) return null;
+        return nextWrapped(&rows.rest, rows.cols);
+    }
+};
 
 /// The indent, the transcript's label, and its period.
 const sign_in_link_width = 2 + menu.sign_in_link_label.len + 1;
@@ -487,8 +520,9 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     if (after >= 2 and after < 2 + l.waiting) {
         // Where the heading can't link it: the whole address, wrapped, never cut.
         const url = p.sign_in_url orelse return .empty;
-        const w = addressWidth(width);
-        const from = @min((after - 2) * w, url.len);
+        var rows = try AddressRows.init(arena, url, width);
+        for (0..after - 2) |_| _ = rows.next();
+        const piece = rows.next() orelse return .empty;
         var row: Row = .empty;
         errdefer row.deinit(alloc);
         try row.appendSlice(alloc, "    ");
@@ -500,7 +534,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
             try row.appendSlice(alloc, url);
             try row.appendSlice(alloc, "\x1b\\\x1b[4m");
         }
-        try row_text.appendTerminalSafeSingleLine(alloc, &row, url[from..@min(from + w, url.len)], w);
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, piece, rows.cols);
         if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
         return row;
     }
@@ -543,7 +577,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
 fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, index: u16, width: u16, row_count: u16) !Row {
     const r = shown.openRow() orelse return .empty;
     if (index == 0) return title(alloc, r.status.name, width);
-    const l = shown.screenLayout(r, width);
+    const l = try shown.screenLayout(arena, r, width);
     // A filter typed since the last key can leave fewer items than the
     // selection's place; draw it on the last one left.
     var p = shown;
@@ -1590,6 +1624,52 @@ test "too narrow for the label, the waiting address is one link on every row it 
         var row = try composeRow(testing.allocator, p, n - 1, 48, n);
         defer row.deinit(testing.allocator);
         try testing.expect(std.mem.find(u8, row.items, "\x1b]") == null);
+    }
+}
+
+test "a waiting address below its heading shows whole, cut by the columns it draws" {
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const cases = [_]struct { url: []const u8, drawn: []const u8, width: u16 }{
+        // A control byte can't be in a link, and it draws as a 4-column
+        // escape, so the address draws much wider than its bytes.
+        .{
+            .url = "https://auth.example.com/authorize?state=" ++ text_utils.repeat("\x01", 24) ++ "&client_id=" ++ text_utils.repeat("0123456789", 6),
+            .drawn = "https://auth.example.com/authorize?state=" ++ text_utils.repeat("\\x01", 24) ++ "&client_id=" ++ text_utils.repeat("0123456789", 6),
+            .width = 48,
+        },
+        // Too narrow for the label: a link on each of its rows.
+        .{
+            .url = "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1",
+            .drawn = "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1",
+            .width = 22,
+        },
+    };
+    const heading = "  Waiting for the";
+    for (cases) |case| {
+        var p: Projection = .{ .rows = &rows, .tools = .needs_login, .sign_in_url = case.url };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        try testing.expectEqual(menu.Screen.server, p.state.screen);
+        // Title and its blank, three facts and a blank, a project server's
+        // three choices, a blank, the heading, and 5 rows of address: more
+        // than the menu's own 14 rows, which would cut the address off.
+        try testing.expectEqual(@as(u16, 16), try menuRowCount(testing.allocator, p, case.width, maxInlineRows(p)));
+        // `renderIn` checks that no row is wider than the terminal.
+        const text = try renderIn(p, case.width, maxInlineRows(p));
+        defer testing.allocator.free(text);
+        // Nothing is left below the panel.
+        try testing.expect(std.mem.find(u8, text, "more") == null);
+        // The address rows follow the heading, which a narrow screen cuts.
+        const at = std.mem.find(u8, text, heading) orelse return error.TestUnexpectedResult;
+        const start = (std.mem.findScalarPos(u8, text, at, '\n') orelse return error.TestUnexpectedResult) + 1;
+        try testing.expect(std.mem.find(u8, text[start..], "…") == null);
+        const joined = try std.mem.replaceOwned(u8, testing.allocator, text[start..], "\n    ", "");
+        defer testing.allocator.free(joined);
+        try testing.expect(std.mem.startsWith(u8, joined, "    ") and std.mem.endsWith(u8, joined, "\n"));
+        try testing.expectEqualStrings(case.drawn, joined[4 .. joined.len - 1]);
     }
 }
 
