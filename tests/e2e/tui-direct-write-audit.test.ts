@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, expect, test } from "bun:test";
+import { allowlist, type AllowRule, ruleNames, unusedRuleFindings } from "./render-lab/direct-write-rules";
 
 const repoRoot = join(import.meta.dir, "..", "..");
 const auditScript = join(import.meta.dir, "render-lab", "audit-direct-writes.ts");
@@ -302,5 +303,41 @@ describe("tui: direct-write audit", () => {
     expect(
       productionCoordinator.match(/attemptRequestedFrame\(app, agent, snapshot\)/g) ?? [],
     ).toHaveLength(1);
+  });
+
+  test("reads the names a rule lists, with a shared prefix or suffix, each once", () => {
+    expect(ruleNames("(?:enableBracketedPaste|disablePasteEvents)")).toEqual(["enableBracketedPaste", "disablePasteEvents"]);
+    expect(ruleNames("(?:query|requestResize)CursorPosition")).toEqual(["queryCursorPosition", "requestResizeCursorPosition"]);
+    expect(ruleNames("requestTheme(?:ColorScheme|Background)")).toEqual(["requestThemeColorScheme", "requestThemeBackground"]);
+    expect(ruleNames("(?:finish|holdForTest|finish)")).toEqual(["finish", "holdForTest"]);
+    // One name, any function, or a pattern that is not a list of names.
+    for (const pattern of ["writeFrameBytes", "<top-level>", ".+", "(?:finish)", "(?:finish|hold.*)", "(?:finish|hold)+"]) {
+      expect(ruleNames(pattern)).toBeNull();
+    }
+  });
+
+  test("checks each name of every rule that lists names", () => {
+    const lists = allowlist.filter((entry) => entry.functionName.source.includes("|"));
+    expect(lists.length).toBeGreaterThan(0);
+    expect(lists.filter((entry) => entry.names === null).map((entry) => `${entry.path} ${entry.functionName.source}`)).toEqual([]);
+  });
+
+  test("reports a listed name that classifies no site, and a rule with no site only as a rule", () => {
+    const entry = (path: string, names: string[] | null): AllowRule => ({
+      path,
+      functionName: new RegExp(`^${names ? `(?:${names.join("|")})` : "write"}$`),
+      names,
+      primitive: /stdio_write/,
+      category: "tests",
+      reason: "test",
+    });
+    const listed = entry("src/a.zig", ["a", "b", "c"]);
+    const unused = entry("src/b.zig", ["d", "e"]);
+    const single = entry("src/c.zig", null);
+    const findings = unusedRuleFindings([listed, unused, single], new Set([listed, single]), new Map([[listed, new Set(["a", "c"])]]));
+    expect(findings.rules).toEqual([unused]);
+    expect(findings.names.map(({ entry, name }) => `${entry.path} ${name}`)).toEqual(["src/a.zig b"]);
+    // Each name used and each rule used: nothing to report.
+    expect(unusedRuleFindings([listed, single], new Set([listed, single]), new Map([[listed, new Set(["a", "b", "c"])]]))).toEqual({ rules: [], names: [] });
   });
 });
