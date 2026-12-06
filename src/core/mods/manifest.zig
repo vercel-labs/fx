@@ -132,6 +132,14 @@ fn isRefusedCodepoint(codepoint: u21) bool {
     return codepoint < 0x20 or
         codepoint == 0x7f or
         (codepoint >= 0x80 and codepoint <= 0x9f) or
+        // Every bidirectional control: the marks, the embeddings and
+        // overrides, and the isolates, and the line and paragraph
+        // separators, which break a line in some terminals.
+        codepoint == 0x061c or
+        codepoint == 0x200e or
+        codepoint == 0x200f or
+        codepoint == 0x2028 or
+        codepoint == 0x2029 or
         (codepoint >= 0x202a and codepoint <= 0x202e) or
         (codepoint >= 0x2066 and codepoint <= 0x2069);
 }
@@ -326,6 +334,13 @@ test "the description rule refuses controls, bidi formatting and invalid UTF-8" 
     try std.testing.expect(!validDescription("a\u{202e}b"));
     try std.testing.expect(!validDescription("a\u{2066}b"));
     try std.testing.expect(!validDescription("\xff"));
+    // The deep review of #4629: the marks and the separators passed.
+    for ([_][]const u8{ "a\u{061c}b", "a\u{200e}b", "a\u{200f}b", "a\u{2028}b", "a\u{2029}b", "a\u{202a}b", "a\u{2069}b" }) |text| {
+        try std.testing.expect(!validDescription(text));
+    }
+    // Text next to them stays: Arabic punctuation, a joiner in an emoji,
+    // and the no-break space after the embeddings.
+    try std.testing.expect(validDescription("\u{061b}\u{061d} \u{1f469}\u{200d}\u{1f4bb} a\u{202f}b"));
 }
 
 test "a description with a terminal control or a bidi character is refused" {
