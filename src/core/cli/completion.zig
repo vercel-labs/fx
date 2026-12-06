@@ -10,6 +10,7 @@
 //! offline and without touching the session store.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const cli_config = @import("cli_config.zig");
@@ -162,7 +163,7 @@ fn addSubcommands(
             const parent = try model.node(arena, parent_path);
             try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description.slice(registry.blob) });
         }
-        const path = try arena.print("{s} {s}", .{ parent_path, name });
+        const path = try fmt_rt.allocPrint(arena, "{s} {s}", .{ parent_path, name });
         const child = try model.node(arena, path);
         try addOptions(model, arena, child, registry.subcommandOptions(sub));
         try addEntry(arena, &child.flags, help_flag);
@@ -231,7 +232,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
             continue;
         }
         for (key.children()) |child| {
-            try model.addSettingKey(arena, try arena.print("{s}.{s}", .{ key.name, child }));
+            try model.addSettingKey(arena, try fmt_rt.allocPrint(arena, "{s}.{s}", .{ key.name, child }));
         }
     }
     return model;
@@ -297,17 +298,17 @@ fn writeSlot(w: *Writer, shell: Shell, model: *const Model, slot: Slot) !void {
         .values => for (model.values.items) |entry| {
             switch (shell) {
                 .bash => {
-                    try w.print("        {s}) echo '", .{entry.flag});
+                    try fmt_rt.print(w, "        {s}) echo '", .{entry.flag});
                     try writeWords(w, entry.values);
                     try w.writeAll("' ;;\n");
                 },
                 .zsh => {
-                    try w.print("        {s}) reply=(", .{entry.flag});
+                    try fmt_rt.print(w, "        {s}) reply=(", .{entry.flag});
                     try writeWords(w, entry.values);
                     try w.writeAll(") ;;\n");
                 },
                 .fish => {
-                    try w.print("        case {s}\n            printf '%s\\n' ", .{entry.flag});
+                    try fmt_rt.print(w, "        case {s}\n            printf '%s\\n' ", .{entry.flag});
                     try writeWords(w, entry.values);
                     try w.writeByte('\n');
                 },
@@ -333,17 +334,17 @@ fn writeSlot(w: *Writer, shell: Shell, model: *const Model, slot: Slot) !void {
 fn writeEntryCase(w: *Writer, shell: Shell, path: []const u8, entries: []const Entry) !void {
     switch (shell) {
         .bash => {
-            try w.print("        '{s}') echo '", .{path});
+            try fmt_rt.print(w, "        '{s}') echo '", .{path});
             try writeNames(w, entries);
             try w.writeAll("' ;;\n");
         },
         .zsh => {
-            try w.print("        '{s}') reply=(", .{path});
+            try fmt_rt.print(w, "        '{s}') reply=(", .{path});
             try writeZshEntries(w, entries);
             try w.writeAll(") ;;\n");
         },
         .fish => {
-            try w.print("        case '{s}'\n            printf '%s\\t%s\\n'", .{path});
+            try fmt_rt.print(w, "        case '{s}'\n            printf '%s\\t%s\\n'", .{path});
             try writeFishEntries(w, entries);
             try w.writeByte('\n');
         },
@@ -369,7 +370,7 @@ fn writeAlternatives(w: *Writer, words: []const []const u8, quote: bool) !void {
     if (words.len == 0) return w.writeAll("''");
     for (words, 0..) |word, i| {
         if (i > 0) try w.writeByte('|');
-        if (quote) try w.print("'{s}'", .{word}) else try w.writeAll(word);
+        if (quote) try fmt_rt.print(w, "'{s}'", .{word}) else try w.writeAll(word);
     }
 }
 
@@ -379,7 +380,7 @@ fn writeFishKeyPaths(w: *Writer, model: *const Model, list: KeyList) !void {
         if (n.keys != list) continue;
         if (!first) try w.writeByte(' ');
         first = false;
-        try w.print("'{s}'", .{n.path});
+        try fmt_rt.print(w, "'{s}'", .{n.path});
     }
 }
 
@@ -389,7 +390,7 @@ fn writeKeyPaths(w: *Writer, model: *const Model, quote: bool, list: KeyList) !v
         if (n.keys != list) continue;
         if (!first) try w.writeByte('|');
         first = false;
-        if (quote) try w.print("'{s}'", .{n.path}) else try w.writeAll(n.path);
+        if (quote) try fmt_rt.print(w, "'{s}'", .{n.path}) else try w.writeAll(n.path);
     }
     if (first) try w.writeAll("''");
 }

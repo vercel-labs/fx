@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const toolbox = @import("toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -602,11 +603,11 @@ fn writeProfileGuidance(writer: *std.Io.Writer, entries: []const profiles.Entry)
     try writer.writeAll("Agent profiles for the subagent tool's profile, a child's tools, permission mode, model, and prompt. Name one only when the task needs it; without one the child starts in the main profile and gets from you anything it leaves unset:");
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.name, profiles.main_name)) continue;
-        try writer.print("\n- {s}", .{entry.name});
+        try fmt_rt.print(writer, "\n- {s}", .{entry.name});
         switch (entry.source) {
             .project => try writer.writeAll(" (from this repository)"),
             .mod => if (entry.mod_name) |mod_name|
-                try writer.print(" (from mod {s})", .{mod_name})
+                try fmt_rt.print(writer, " (from mod {s})", .{mod_name})
             else
                 try writer.writeAll(" (from a mod)"),
             .home, .builtin => {},

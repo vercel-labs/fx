@@ -4,6 +4,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 /// 9999-12-31 23:59:59.999 UTC, the last time a four-digit year can show.
 pub const max_timestamp_ms: i64 = 253_402_300_799_999;
@@ -46,7 +47,7 @@ pub const Reading = struct {
 
     /// `2026-10-16 13:31:49.123 PDT`.
     pub fn format(self: Reading, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
+        try fmt_rt.print(writer, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
             self.year,
             self.month.numeric(),
             self.day,
