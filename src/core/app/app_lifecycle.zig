@@ -1024,9 +1024,7 @@ fn setAlternateScreenOwner(
 ) void {
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
-    const kept = shell.screen_paint_cut.items.len;
-    if (kept > 0) debug_trace.logf("terminal", "screen paint cut dropped bytes={d} reason=alternate_screen_owner_change owner={s}", .{ kept, @tagName(owner) });
-    shell.forgetScreenPaintCut();
+    shell.forgetScreenPaintCut(.alternate_screen_owner_change);
 }
 
 fn setAlternateScreenMouseTracking(
@@ -2187,5 +2185,5 @@ test "an owner change that drops a kept paint traces what it dropped and why" {
     const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
-    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change owner=none") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change") != null);
 }
