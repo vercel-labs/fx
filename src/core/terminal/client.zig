@@ -2349,6 +2349,39 @@ fn writeLateScript(fixture: *LiveTerminalFixture) !void {
     });
 }
 
+/// The pipe `away.py` writes once its child is in a session of its own.
+const away_ready = "away-ready";
+
+/// The late child that a process outside the terminal's session starts after
+/// the record: `away.py` starts before the close, and its child moves to a
+/// session of its own and ignores the hangup. Its parent stays, ignoring the
+/// hangup too, so the recorded tree leads from the shell to the child. On
+/// `go`, the child starts the late child, which holds the terminal and the
+/// `alive` pipe, and says so on `launched`.
+const outside_session_command = "python3 ./away.py ./" ++ LifeSignal.late_child ++
+    " ./" ++ away_ready ++ " & exec sleep 60";
+
+fn writeAwayScript(fixture: *LiveTerminalFixture) !void {
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "away.py", .data =
+        \\import os, signal, sys
+        \\signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        \\child = os.fork()
+        \\if child:
+        \\    os.waitpid(child, 0)
+        \\    os._exit(0)
+        \\os.setsid()
+        \\os.write(os.open(sys.argv[2], os.O_WRONLY), b"x")
+        \\open("go").readline()
+        \\if os.fork() == 0:
+        \\    open("late.pid", "w").write(str(os.getpid()))
+        \\    os.write(os.open(sys.argv[1], os.O_WRONLY), b"x")
+        \\    signal.alarm(30); signal.pause()
+        \\    os._exit(0)
+        \\os.write(os.open("launched", os.O_WRONLY), b"x")
+        \\signal.alarm(60); signal.pause()
+    });
+}
+
 fn readPid(fixture: *LiveTerminalFixture, name: []const u8) !std.posix.pid_t {
     const bytes = try fixture.tmp.dir.readFileAlloc(
         std.testing.io,
@@ -2602,6 +2635,10 @@ test "closing owned terminals for exit ends an orphaned late child when the term
     try expectExitEndsLateChild(.ends_first, .orphaned);
 }
 
+test "closing owned terminals for exit ends a late child that a process in a session of its own started after the record" {
+    try expectExitEndsLateChild(.drains_first, .outside_session);
+}
+
 /// Where the terminal's output ends relative to the late child. macOS ends it
 /// when the shell exits, while the late child still holds the PTY, and Linux
 /// only when the PTY has no holder left. `ends_first` has Linux do what macOS
@@ -2610,7 +2647,10 @@ const OutputEnds = enum { drains_first, ends_first };
 
 /// `forked`: the shell starts it in its own process group, and a tree kill
 /// that reads the tree again can find it. `orphaned`: no tree kill can.
-const LateChild = enum { forked, orphaned };
+/// `outside_session`: a recorded process that moved to a session of its own
+/// starts it, so the sweep of the terminal's session cannot end it, and only
+/// a kill that lists the recorded tree again after its stops finds it.
+const LateChild = enum { forked, orphaned, outside_session };
 
 fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
     var fixture: LiveTerminalFixture = undefined;
@@ -2633,14 +2673,25 @@ fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
     try alive.init(fixture.home, LifeSignal.late_child);
     defer alive.deinit();
 
+    var away: LifeSignal = undefined;
+    try away.init(fixture.home, away_ready);
+    defer away.deinit();
+
     const session_id = switch (late_child) {
         .forked => try fixture.start(late_fork_command),
         .orphaned => blk: {
             try writeLateScript(&fixture);
             break :blk try fixture.start(orphaned_late_command);
         },
+        .outside_session => blk: {
+            try writeAwayScript(&fixture);
+            break :blk try fixture.start(outside_session_command);
+        },
     };
     defer alloc.free(session_id);
+    // The close must record the process that moved away, so it waits until
+    // that process is in its own session.
+    if (late_child == .outside_session) try away.waitStarted(15_000);
     ExitGate.arm(&go, &forked, &alive, session_id);
     defer ExitGate.disarm();
     ExitGate.wait_for_launcher_decision = output == .ends_first;

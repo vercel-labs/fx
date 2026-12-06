@@ -2083,6 +2083,20 @@ const Session = struct {
             self.markLost();
         }
         if (self.exit_tree) |*tree| {
+            // A recorded process in a session of its own ignored the hangup
+            // and can have started another since the record, which neither
+            // the record nor the session's sweep has. Stopped, and listed
+            // again until nothing is new, the kill finds it, as the terminal
+            // kill does (`tests/tla/terminal/TerminalLifecycle.tla`
+            // NoHolderAfterCleanExit).
+            if (tree.root) |root| {
+                var subject_buf: [96]u8 = undefined;
+                _ = tree.stopUntilNoneNew(root.pid, .{
+                    .trace_scope = "terminal_host",
+                    .subject = std.mem.print(&subject_buf, "terminal {s} at exit", .{self.id}) catch "terminal at exit",
+                    .after_stop = if (builtin.is_test) test_after_stop else null,
+                });
+            }
             _ = tree.signalAll(signalValue(.kill));
             tree.deinit();
             self.exit_tree = null;
