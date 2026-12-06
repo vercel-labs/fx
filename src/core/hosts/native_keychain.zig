@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const secret = @import("../auth/secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -252,7 +254,7 @@ pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 
     // outgrows holds the secret, so it grows through an allocator that wipes
     // the blocks it gives back. Its blocks come straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
-    const result = std.process.run(wiping.allocator(), io_mod.getIo(), .{
+    const result = process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
     }) catch |err| {
         debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
@@ -403,12 +405,14 @@ fn geminiStoreArgv(account: []const u8) [8][]const u8 {
 }
 
 fn runInteractiveStore(argv: [8][]const u8) Error!void {
-    var child = std.process.spawn(io_mod.getIo(), .{
+    const spawned = process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
-    }) catch |err| return writeFailed("interactive_spawn", err);
+    }, .{}) catch |err| return writeFailed("interactive_spawn", err);
+    var child = spawned.child;
+    defer process_group.release(spawned.slot);
     const term = child.wait(io_mod.getIo()) catch |err| return writeFailed("interactive_wait", err);
     if (term != .exited or term.exited != 0) return writeFailedTerm("interactive_exit", term);
 }
@@ -527,13 +531,15 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = storeValueArgv();
-    var child = std.process.spawn(io_mod.getIo(), .{
+    const spawned = process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }) catch |err| return writeFailed("spawn", err);
+    }, .{}) catch |err| return writeFailed("spawn", err);
+    var child = spawned.child;
     defer child.kill(io_mod.getIo());
+    defer process_group.release(spawned.slot);
 
     var input = child.stdin orelse return writeFailed("stdin", error.BrokenPipe);
     child.stdin = null;
@@ -636,7 +642,7 @@ fn runMcpKeychainChild(
     // through an allocator that wipes the blocks it gives back (see
     // `loadFromChild`). The result's blocks come straight from `context.alloc`.
     var wiping: secret.Wiping = .init(context.alloc);
-    return std.process.run(wiping.allocator(), io_mod.getIo(), .{
+    return process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
         .argv = context.argv,
         .stdout_limit = context.stdout_limit,
         .stderr_limit = .limited(4096),
@@ -880,13 +886,15 @@ fn storeMcpValueMacControlled(
     const argv = mcpScriptArgv("store", account, service);
     // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
-    var child = std.process.spawn(io_mod.getIo(), .{
+    const spawned = process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }) catch |err| return writeFailed("native_spawn", err);
+    }, .{}) catch |err| return writeFailed("native_spawn", err);
+    var child = spawned.child;
     defer child.kill(io_mod.getIo());
+    defer process_group.release(spawned.slot);
 
     var input = child.stdin orelse return writeFailed("native_stdin", error.BrokenPipe);
     child.stdin = null;
@@ -911,7 +919,7 @@ fn deleteMcpValueMac(
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = mcpScriptArgv("delete", account, service);
-    const result = std.process.run(alloc, io_mod.getIo(), .{
+    const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &argv,
         .stdout_limit = .limited(16),
         .stderr_limit = .limited(4096),
@@ -940,7 +948,7 @@ fn deleteServiceItem(
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const result = std.process.run(alloc, io_mod.getIo(), .{
+    const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{
             "/usr/bin/security",
             "delete-generic-password",
@@ -1158,4 +1166,32 @@ test "Keychain value store uses a bounded PTY bridge without a secret argument" 
     for (argv) |arg| {
         try std.testing.expect(!std.mem.eql(u8, arg, "vca_secret_value"));
     }
+}
+
+test "the keychain helpers hold at the process door once a close saved" {
+    // Each runs a plain shell, never the real keychain.
+    const Load = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const key = loadFromChild(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+            if (key) |bytes| std.testing.allocator.free(bytes);
+        }
+    };
+    const McpRun = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const result = runMcpKeychainProcess(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, null, .limited(64)) catch return;
+            std.testing.allocator.free(result.stdout);
+            std.testing.allocator.free(result.stderr);
+        }
+    };
+    const InteractiveStore = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            runInteractiveStore(.{ "/bin/sh", "-c", "exit 0", "sh", "", "", "", "" }) catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Load.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(McpRun.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(InteractiveStore.run, .{}));
 }

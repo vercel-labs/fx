@@ -15,7 +15,10 @@ import {
   CREDENTIAL_ENV_KEYS,
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
+  fxChildEnv,
+  fxEnvChanges,
   REPO_ROOT,
+  RUNNER_CANARY_ENV_KEY,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 
@@ -872,6 +875,25 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
+/// Throws when `env` carries `RUNNER_CANARY_ENV_KEY` at the value `inherited`
+/// holds. Only a copy of this process's environment, such as
+/// `{ ...process.env }`, carries it, since no test sets it. The launch does not
+/// unset a name the test sets, so the copy would hand the pane every name on
+/// `DEFAULT_UNSET_ENV_KEYS` that the developer's or the runner's shell holds.
+/// A test's own value of such a name passes, even when the shell holds the
+/// same value.
+function refuseCopiedEnv(
+  env: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined>,
+): void {
+  const canary = inherited[RUNNER_CANARY_ENV_KEY];
+  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
+  throw new Error(
+    `TmuxSession env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
+      "Build it with fxChildEnv(...), or set only the names the test needs.",
+  );
+}
+
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
 /// `launchScript` instead of `tmuxCommand`, so large environments (such as a
@@ -893,8 +915,9 @@ export function buildTmuxLaunchCommand(opts: {
   launchScript: string;
   tmuxCommand: string;
 } {
-  const env = localCreditsEnv(opts.env);
   const inherited = opts.inheritedEnv ?? process.env;
+  refuseCopiedEnv(opts.env, inherited);
+  const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
   const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
     value === undefined ? ["-u", shellQuote(key)] : []
@@ -922,7 +945,7 @@ export function buildTmuxLaunchCommand(opts: {
   const defaultArgs = [
     ["FX_DISABLE_KEYCHAIN", "1"],
     ["FX_TEST_SKIP_ONBOARDING", "1"],
-    ["FX_SOUND", "0"],
+    ...Object.entries(fxEnvChanges().set),
     // fx panics if it makes a network request on the input loop.
     ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
   ].flatMap(([key, value]) =>
@@ -1051,12 +1074,9 @@ export class TmuxSession {
       launchScriptPath,
       startGate: gatedLaunch ? startGate : undefined,
     });
-    const processEnv = {
-      ...process.env,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: process.env.FX_SOUND ?? "0",
-    };
-    for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
+    // The tmux client's environment is the environment of a server it
+    // starts, which later panes start from, so it is muted as fx is.
+    const processEnv = fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" });
 
     const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;

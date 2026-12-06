@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -6042,6 +6042,28 @@ test("saved text skips a blob that is gone by the time it is read", () => {
   }
 });
 
+test("saved text reads the log before the blobs, so every blob the log names is in it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-log-first-"));
+  try {
+    // fx writes a blob before the log line that names it. Here the log is a
+    // pipe, and its writer can open it only once the helper reads the log:
+    // then it writes the blob, and only after that the line, as fx does. A
+    // helper that listed the blobs first would list them before the blob.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    const log = join(dir, "log.jsonl");
+    expect(Bun.spawnSync(["mkfifo", log]).exitCode).toBe(0);
+    const writer = spawn("/bin/sh", ["-c", 'exec 3>"$1"; printf SAVED_BLOB > "$2/blob"; printf "LOG_NAMES_BLOB\\n" >&3', "sh", log, join(dir, "blobs")], { stdio: "ignore" });
+    const exited = new Promise((resolve) => writer.once("exit", resolve));
+    const text = savedText(home, "session");
+    await exited;
+    expect(text).toContain("LOG_NAMES_BLOB");
+    expect(text).toContain("SAVED_BLOB");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("the saved-text helpers still fail on an error that is not a gone file", async () => {
   const home = mkdtempSync(join(tmpdir(), "fx-saved-text-loop-"));
   try {
@@ -6691,6 +6713,33 @@ test("fx session current reads the session a command of fx's agent runs in, and 
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
+
+test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+  const fixture = createFixture("fx-v2-current-auto-");
+  const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+    if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+    return run("current-read", "fx session current --json");
+  }, { classifierDecision: "clear" });
+  try {
+    // The agent's bare `fx` is this build, as a person's is the fx they run.
+    const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+    const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+    const read = shellOutput(bodies, "current-read");
+    expect(read).toBeDefined();
+    expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+    const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+    expect(reviewed.some((body: string) => body.includes("fx session current"))).toBe(false);
+    expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";

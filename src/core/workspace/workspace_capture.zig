@@ -1,6 +1,7 @@
 //! Pure workspace capture policy. No filesystem, process or session I/O.
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const repo_path = @import("../shared/repo_path.zig");
 
@@ -186,24 +187,40 @@ fn untrackedReason(entry: Candidate, limits: Limits) ?@FieldType(Exclusion, "rea
     return null;
 }
 
+const generated_folder_names_src = [_][]const u8{
+    "node_modules", "bower_components", ".yarn",         ".pnpm-store", "vendor",
+    ".venv",        "venv",             "env",           "__pycache__", ".tox",
+    ".nox",         ".mypy_cache",      ".pytest_cache", ".ruff_cache", ".gradle",
+    ".next",        ".nuxt",            ".svelte-kit",   ".angular",    ".expo",
+    ".turbo",       ".parcel-cache",    ".cache",        ".dart_tool",  "Pods",
+    ".terraform",   ".stack-work",      "dist-newstyle", "elm-stuff",   "_build",
+    "deps",         ".zig-cache",       "zig-out",       "target",      "dist",
+    "build",        "out",              "obj",           "coverage",
+};
+const generated_folder_names = packed_words.pack(generated_folder_names_src);
+
+const sensitive_exact_names_src = [_][]const u8{
+    ".env",         ".envrc",           ".netrc",       ".npmrc",           ".pgpass",
+    ".pypirc",      "auth.json",        "credentials",  ".git-credentials", "hosts.yml",
+    ".htpasswd",    "credentials.json", "secrets.yaml", "secrets.yml",      "secrets.json",
+    "secrets.toml", "secrets.env",
+};
+const sensitive_exact_names = packed_words.pack(sensitive_exact_names_src);
+
+const sensitive_prefixes_src = [_][]const u8{ ".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa" };
+const sensitive_prefixes = packed_words.pack(sensitive_prefixes_src);
+
+const sensitive_suffixes_src = [_][]const u8{ ".pem", ".key", ".p12", ".keystore", ".jks", ".tfvars", ".tfvars.json" };
+const sensitive_suffixes = packed_words.pack(sensitive_suffixes_src);
+
 /// Whether a folder above `path` has a name that package managers, virtual
 /// environments, and build tools use for files they write, compared without
 /// case. Such files only lose their turn under the count limit.
 fn inGeneratedFolder(path: []const u8) bool {
-    const names = [_][]const u8{
-        "node_modules", "bower_components", ".yarn",         ".pnpm-store", "vendor",
-        ".venv",        "venv",             "env",           "__pycache__", ".tox",
-        ".nox",         ".mypy_cache",      ".pytest_cache", ".ruff_cache", ".gradle",
-        ".next",        ".nuxt",            ".svelte-kit",   ".angular",    ".expo",
-        ".turbo",       ".parcel-cache",    ".cache",        ".dart_tool",  "Pods",
-        ".terraform",   ".stack-work",      "dist-newstyle", "elm-stuff",   "_build",
-        "deps",         ".zig-cache",       "zig-out",       "target",      "dist",
-        "build",        "out",              "obj",           "coverage",
-    };
     const slash = std.mem.findScalarLast(u8, path, '/') orelse return false;
     var folders = std.mem.splitScalar(u8, path[0..slash], '/');
     while (folders.next()) |folder| {
-        for (names) |name| if (std.ascii.eqlIgnoreCase(folder, name)) return true;
+        if (packed_words.containsIgnoreCase(&generated_folder_names, folder)) return true;
     }
     return false;
 }
@@ -229,19 +246,9 @@ pub fn isSensitive(path: []const u8) bool {
         }
         previous = folder;
     }
-    const names = [_][]const u8{
-        ".env",         ".envrc",           ".netrc",       ".npmrc",           ".pgpass",
-        ".pypirc",      "auth.json",        "credentials",  ".git-credentials", "hosts.yml",
-        ".htpasswd",    "credentials.json", "secrets.yaml", "secrets.yml",      "secrets.json",
-        "secrets.toml", "secrets.env",
-    };
-    for (names) |name| if (std.ascii.eqlIgnoreCase(base, name)) return true;
-    for ([_][]const u8{ ".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa" }) |prefix| {
-        if (std.ascii.startsWithIgnoreCase(base, prefix)) return true;
-    }
-    for ([_][]const u8{ ".pem", ".key", ".p12", ".keystore", ".jks", ".tfvars", ".tfvars.json" }) |suffix| {
-        if (std.ascii.endsWithIgnoreCase(base, suffix)) return true;
-    }
+    if (packed_words.containsIgnoreCase(&sensitive_exact_names, base)) return true;
+    if (packed_words.startsWithAnyIgnoreCase(&sensitive_prefixes, base)) return true;
+    if (packed_words.endsWithAnyIgnoreCase(&sensitive_suffixes, base)) return true;
     // Shells and tools keep command histories in dot files ending `_history`.
     if (std.ascii.startsWithIgnoreCase(base, ".") and std.ascii.endsWithIgnoreCase(base, "_history")) return true;
     // A service account key is a JSON file whose name says what it is.
@@ -288,6 +295,21 @@ fn containsPath(paths: []const []const u8, path: []const u8) bool {
 fn expectPaths(expected: []const []const u8, actual: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |a, b| try std.testing.expectEqualStrings(a, b);
+}
+
+test "workspace capture word lists are pointer-free packed byte tables" {
+    const cases = .{
+        .{ generated_folder_names_src, &generated_folder_names },
+        .{ sensitive_exact_names_src, &sensitive_exact_names },
+        .{ sensitive_prefixes_src, &sensitive_prefixes },
+        .{ sensitive_suffixes_src, &sensitive_suffixes },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectEqual(u8, @typeInfo(@TypeOf(case[1].*)).array.child);
+        var iter: packed_words.Iter = .{ .bytes = case[1] };
+        for (case[0]) |expected| try std.testing.expectEqualStrings(expected, iter.next().?);
+        try std.testing.expect(iter.next() == null);
+    }
 }
 
 test "capture selection includes tracked ignored and staged-new files without applying untracked limits" {

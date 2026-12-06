@@ -29,6 +29,11 @@ pub fn Runtime(comptime App: type) type {
             const effort = persistence.process_effort_override orelse return .send;
             if (persistence.process_effort_checked) return .send;
             if (!app.isModelCacheReady()) {
+                // A turn that runs already, such as a resumed one, took its
+                // effort when it started, so text typed into it goes on as
+                // steering; the check waits for the next prompt that starts
+                // a turn.
+                if (agent.worker.isProcessing()) return .send;
                 if (app.isModelCacheFailed()) {
                     persistence.process_effort_checked = true;
                     return .send;

@@ -6,6 +6,7 @@ const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
 const gateway_client = @import("client.zig");
+const model_provider = @import("../core/config/model_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,6 +22,8 @@ pub const ValidateFn = *const fn (
 ) anyerror!void;
 
 pub const Adapter = struct {
+    /// The provider whose sign-ins this reviewer takes.
+    provider: model_provider.ProviderId,
     source: types.CredentialSource,
     model: []const u8,
     require_account: bool = false,
@@ -40,6 +43,9 @@ pub fn review(
     request: permission_auto_classifier.ReviewRequest,
     adapter: Adapter,
 ) !permission_auto_classifier.ParseOutcome {
+    // The send below labels the credential with `adapter.source`, so a
+    // sign-in for another provider is refused here, before any request (R4.8).
+    if (permission_auto_classifier.refusedSignIn(adapter.provider, input.credential_source)) |refused| return refused;
     if (reviewInputFailure(input, adapter.require_account)) |reason| {
         return .{ .invalid = reason };
     }
@@ -120,6 +126,7 @@ pub fn buildPayloadForTest(
     var runtime = Runtime{
         .input = .{},
         .adapter = .{
+            .provider = .gateway,
             .source = .ai_gateway_api_key,
             .model = model,
             .build_fn = build_fn,
@@ -147,6 +154,60 @@ test "host-managed permission review accepts absent local credential metadata" {
     try std.testing.expect(reviewInputFailure(.{
         .credential_source = .host_managed,
     }, true) == null);
+}
+
+test "a Responses reviewer sends nothing with a sign-in its provider does not take" {
+    const Fake = struct {
+        var sends: usize = 0;
+
+        fn build(alloc: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return alloc.dupe(u8, "payload");
+        }
+
+        fn send(_: Allocator, request: stream_provider.ModelRequest, _: []const u8) anyerror!stream_provider.Result {
+            try request.admission.admit();
+            sends += 1;
+            return .{ .failed = .{ .kind = .unauthorized } };
+        }
+    };
+    const pending = types.ChatMessage{ .role = .assistant, .tool_calls = &.{.{ .id = "call_review", .name = "write_file", .arguments_json = "{}" }} };
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = .{ .model = "model", .pending_assistant = pending, .target_call_id = "call_review", .origin = .root },
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = "write_file", .arguments_json = "{}" } },
+    };
+    const Case = struct { provider: model_provider.ProviderId, source: types.CredentialSource, sends: usize };
+    // Grok's checks pass a ChatGPT token with an account, so only the
+    // provider's rule keeps it from xAI. Each reviewer's own sign-in, and
+    // one the host manages, are still sent.
+    const cases = [_]Case{
+        .{ .provider = .grok, .source = .chatgpt_subscription, .sends = 0 },
+        .{ .provider = .codex, .source = .grok_subscription, .sends = 0 },
+        .{ .provider = .codex, .source = .ai_gateway_api_key, .sends = 0 },
+        .{ .provider = .google, .source = .fx_login, .sends = 0 },
+        .{ .provider = .grok, .source = .grok_subscription, .sends = 1 },
+        .{ .provider = .codex, .source = .chatgpt_subscription, .sends = 1 },
+        .{ .provider = .codex, .source = .host_managed, .sends = 1 },
+    };
+    for (cases) |case| {
+        Fake.sends = 0;
+        var outcome = try review(std.testing.allocator, .{
+            .credential = "tok_test_123",
+            .credential_source = case.source,
+            .account_id = "acct_test_123",
+        }, request, .{
+            .provider = case.provider,
+            .source = .grok_subscription,
+            .model = "model",
+            .require_account = true,
+            .validate_fn = validateUnavailable,
+            .build_fn = Fake.build,
+            .send_fn = Fake.send,
+        });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.sends, Fake.sends);
+        if (case.sends == 0) try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, outcome);
+    }
 }
 
 test "permission review separates instructions from tool conversation" {
@@ -421,6 +482,7 @@ test "direct review maps every post-admission outcome" {
         var runtime = Runtime{
             .input = .{},
             .adapter = .{
+                .provider = .codex,
                 .source = .chatgpt_subscription,
                 .model = "gpt-review",
                 .validate_fn = Fake.validate,
