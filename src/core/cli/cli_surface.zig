@@ -1411,6 +1411,9 @@ fn validateCliTeamCredential(
         .catalog => |catalog_value| result: {
             var catalog = catalog_value;
             defer model_catalog.freeModelCatalog(context.alloc, &catalog);
+            // The terminal hung up while the check waited, even though it
+            // answered: the pick is refused, so no team is saved.
+            if (context.hangup_watch.hungUp()) break :result .rejected;
             break :result if (catalog.items.len > 0) .accepted else .rejected;
         },
     };
@@ -1695,12 +1698,6 @@ const StdoutHangupWatch = struct {
     /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn hungUp(self: *StdoutHangupWatch) bool {
         return self.hung_up.load(.seq_cst) or self.sawHangUp();
-    }
-
-    /// `hungUp` for `mcp_verbs.Context.kept_sign_outs`, whose verbs cannot see this type.
-    fn hungUpProbe(context: *anyopaque) bool {
-        const self: *StdoutHangupWatch = @ptrCast(@alignCast(context));
-        return self.hungUp();
     }
 
     /// Looks at stdout once. A terminal that hung up is recorded and cancels
@@ -2772,6 +2769,9 @@ fn runNonInteractiveWithDeps(
             var entries = loaded.entries;
             defer model_catalog.freeModelCatalog(alloc, &entries);
             defer if (loaded.notice) |notice| alloc.free(notice);
+            // A custom connection whose list failed falls back to its models
+            // in settings with a notice; after a hang-up fx writes neither.
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             if (loaded.notice) |notice| {
                 try writeStderr(deps, "fx models: ");
                 try writeStderr(deps, notice);
@@ -4110,6 +4110,7 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     hangup_watch.start();
     defer hangup_watch.stop();
     var kept_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    var kept_hang_up: McpKeptSignOutHangUp = .{ .watch = &hangup_watch, .out = &out, .err = &err };
     const code = mcp_verbs.run(.{
         .gpa = alloc,
         .out = &out.interface,
@@ -4122,7 +4123,7 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .kept_sign_outs = .{
             .transport = kept_transport.provider(),
             .notice = wait_line.notice(),
-            .hung_up = .{ .context = &hangup_watch, .check = StdoutHangupWatch.hungUpProbe },
+            .hung_up = .{ .context = &kept_hang_up, .check = McpKeptSignOutHangUp.check },
         },
     }, args);
     // A stream that hung up ends the command as a hang-up, whatever the verb reported.
@@ -4154,6 +4155,51 @@ const CliMcpHosts = struct {
 
     fn changed(_: *anyopaque) void {}
 };
+
+/// The hang-up check of `fx mcp`'s kept sign-out retries: stdout as its watch
+/// sees it, or either stream that failed because its terminal hung up, such as
+/// a stderr on a terminal that closed while stdout goes to a file. Then the
+/// verb starts no sign-in or discovery after the retry
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+const McpKeptSignOutHangUp = struct {
+    watch: *StdoutHangupWatch,
+    out: *const DepsWriter,
+    err: *const DepsWriter,
+
+    fn check(context: *anyopaque) bool {
+        const self: *McpKeptSignOutHangUp = @ptrCast(@alignCast(context));
+        return self.out.hungUp() or self.err.hungUp() or self.watch.hungUp();
+    }
+};
+
+test "fx mcp's kept sign-out retries see a hang-up of stderr as well as of stdout" {
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var watch: StdoutHangupWatch = .{};
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    var out: DepsWriter = .init(.{ .stdout_ctx = &recorder, .write_stdout = StderrRecorder.write }, .stdout, &out_buffer);
+    var err: DepsWriter = .init(.{ .write_stderr = writeStdoutBrokenPipe }, .stderr, &err_buffer);
+    var probe: McpKeptSignOutHangUp = .{ .watch = &watch, .out = &out, .err = &err };
+    try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+
+    // stderr fails without a hang-up, as on /dev/full: the verb goes on.
+    try std.testing.expectError(error.WriteFailed, err.emit("fx: line\n"));
+    try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+
+    // stderr's terminal hung up while stdout still works.
+    err.failure = null;
+    err.deps = .{ .write_stderr = writeStdoutHungUp };
+    try std.testing.expectError(error.WriteFailed, err.emit("fx: line\n"));
+    try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+
+    // stdout's terminal hung up.
+    err.failure = null;
+    try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+    out.deps = .{ .write_stdout = writeStdoutHungUp };
+    try std.testing.expectError(error.WriteFailed, out.emit("listed\n"));
+    try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+}
 
 /// Streams through `deps`, so `login` shows its address while it waits.
 const DepsWriter = struct {
@@ -6174,13 +6220,14 @@ fn retryKeptSignOuts(
     var transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = wait_text };
     const outcome = retry(alloc, transport.provider(), wait_line.notice());
-    writeDroppedKeptSignOuts(alloc, deps, hangup_watch, label, outcome.dropped) catch {
+    writeDroppedKeptSignOuts(alloc, deps, hangup_watch, label, outcome.dropped) catch |err| {
         // The retry took the dropped count from the record, and nobody heard
-        // of it, so it goes back for the next retry to tell. Only a hang-up
-        // ends fx quietly; a line that failed on a live terminal, such as on a
-        // full disk, leaves the command to go on and end as it would.
+        // of it, so it goes back for the next retry to tell. Only a hang-up,
+        // of stdout or of stderr, ends fx quietly; a line that failed on a
+        // live terminal, such as on a full disk, leaves the command to go on
+        // and end as it would.
         pending_revocation.restoreDropped(alloc, source, outcome.dropped);
-        if (hangup_watch.hungUp()) return error.TerminalHungUp;
+        if (err == error.TerminalHungUp or hangup_watch.hungUp()) return error.TerminalHungUp;
     };
 }
 
@@ -6194,12 +6241,14 @@ fn retryKeptSignOutsWatched(alloc: Allocator, cfg: Config, deps: RunDeps, provid
 }
 
 /// Tells the person on stderr how many of `provider`'s kept sign-outs fx
-/// dropped before it could revoke them, when the retry reports any. Fails when
-/// the terminal hung up, or when the line could not be made or written: then
-/// nobody heard of them, and the caller puts the count back, and ends quietly
-/// when the terminal hung up (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, hangup_watch: *StdoutHangupWatch, provider: []const u8, dropped: u32) error{NotTold}!void {
-    if (hangup_watch.hungUp()) return error.NotTold;
+/// dropped before it could revoke them, when the retry reports any. Fails with
+/// `error.TerminalHungUp` when stdout's terminal hung up or stderr's did as the
+/// line was written, and with `error.NotTold` when the line could not be made
+/// or written otherwise: either way nobody heard of them, and the caller puts
+/// the count back, and ends quietly on a hang-up
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, hangup_watch: *StdoutHangupWatch, provider: []const u8, dropped: u32) error{ NotTold, TerminalHungUp }!void {
+    if (hangup_watch.hungUp()) return error.TerminalHungUp;
     if (dropped == 0) return;
     const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = provider };
     const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
@@ -6209,6 +6258,7 @@ fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, hangup_watch: *Stdo
     defer alloc.free(line);
     writeStderr(deps, line) catch |err| {
         debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
+        if (err == error.TerminalHungUp) return error.TerminalHungUp;
         return error.NotTold;
     };
 }
@@ -6226,15 +6276,18 @@ test "the dropped kept sign-outs are told on a working terminal, and kept back w
     try writeDroppedKeptSignOuts(alloc, working, &live, "Codex", 0);
     try std.testing.expectEqual(line.len, recorder.bytes);
 
-    // The line fails to write, as on a stderr that shares the closed terminal.
-    const failing: RunDeps = .{ .write_stderr = writeStdoutHungUp };
+    // stderr's own terminal hung up, while stdout, such as a file, still works.
+    const hung_up_stderr: RunDeps = .{ .write_stderr = writeStdoutHungUp };
+    try std.testing.expectError(error.TerminalHungUp, writeDroppedKeptSignOuts(alloc, hung_up_stderr, &live, "Codex", 2));
+    // A stderr that fails without a hang-up, such as /dev/full.
+    const failing: RunDeps = .{ .write_stderr = writeStdoutBrokenPipe };
     try std.testing.expectError(error.NotTold, writeDroppedKeptSignOuts(alloc, failing, &live, "Codex", 2));
 
     // The watch saw the hang-up: nothing is written, even with nothing dropped.
     var gone: StdoutHangupWatch = .{};
     gone.hung_up.store(true, .seq_cst);
-    try std.testing.expectError(error.NotTold, writeDroppedKeptSignOuts(alloc, working, &gone, "Codex", 2));
-    try std.testing.expectError(error.NotTold, writeDroppedKeptSignOuts(alloc, working, &gone, "Codex", 0));
+    try std.testing.expectError(error.TerminalHungUp, writeDroppedKeptSignOuts(alloc, working, &gone, "Codex", 2));
+    try std.testing.expectError(error.TerminalHungUp, writeDroppedKeptSignOuts(alloc, working, &gone, "Codex", 0));
     try std.testing.expectEqual(line.len, recorder.bytes);
 }
 
