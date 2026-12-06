@@ -32,7 +32,9 @@ to the script's group, so the Child passes them on:
   the order it came, to the handler the script had. One function reads every
   signal (`_take_signals`): those in the wake pipe first, then those held,
   which came later. Two that came in one hold go in number order, since the
-  system keeps no order for them. Ctrl-C raises
+  system keeps no order for them. The signals stay held until each one got
+  is raised again, so one that comes after the close took the held ones
+  runs after all of them (`_replay`). Ctrl-C raises
   KeyboardInterrupt, a handler of the script's own runs, such as pgso's
   `cancellation_guard`, and a signal with its default action ends the script.
 
@@ -277,6 +279,9 @@ class Child:
         self._killed = False
         self._reaped = False
         self._finished = False
+        # The signal mask that `_close` held the signals from, which `_replay`
+        # puts back.
+        self._held_mask: set[int] | None = None
 
     @property
     def signal(self) -> int | None:
@@ -625,36 +630,56 @@ class Child:
     def _close(self) -> None:
         """Closes all that the Child holds, reaps a child that `finish` left,
         and puts the script's handlers back, all with the signals held, so
-        that no handler of the script's runs before all of it is done."""
-        with _signals_held():
-            _step("closing")
-            try:
-                self._close_pipes()
-                if self.process is not None and not self._reaped:
-                    # `finish` did not end, such as when a take raised.
-                    self._signal_group(signal.SIGKILL)
-                    self.process.wait()
-                    self._reaped = True
-            finally:
-                swapped = ()
-                if self._handlers is not None:
-                    swapped = self._handlers.signals()
-                    self._handlers.swap_back()
-                self._take_signals(swapped)
-                with _off_main_lock:
-                    _off_main.pop(id(self), None)
-                self._close_exit_watch()
-                if self._selector is not None:
-                    self._selector.close()
-                    self._selector = None
-                for fd in (self._wake_read, self._wake_write):
-                    if fd is not None:
-                        os.close(fd)
-                self._wake_read = self._wake_write = None
+        that no handler of the script's runs before all of it is done. It
+        leaves them held: `_replay` raises the recorded ones again first."""
+        self._held_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _PASSED_ON)
+        _step("closing")
+        try:
+            self._close_pipes()
+            if self.process is not None and not self._reaped:
+                # `finish` did not end, such as when a take raised.
+                self._signal_group(signal.SIGKILL)
+                self.process.wait()
+                self._reaped = True
+        finally:
+            swapped = ()
+            if self._handlers is not None:
+                swapped = self._handlers.signals()
+                self._handlers.swap_back()
+            self._take_signals(swapped)
+            with _off_main_lock:
+                _off_main.pop(id(self), None)
+            self._close_exit_watch()
+            if self._selector is not None:
+                self._selector.close()
+                self._selector = None
+            for fd in (self._wake_read, self._wake_write):
+                if fd is not None:
+                    os.close(fd)
+            self._wake_read = self._wake_write = None
+            _step("closed")
+
+    def _replay(self) -> None:
+        """Raises each recorded signal again, in the order it came, to the
+        script's handler, on the main thread, and then lets go of the signals
+        that `_close` held. Each one is raised while they are held, and let go
+        alone, so its handler runs before the next one is raised; one that
+        came after the close took the held signals waits, held, until every
+        one before it has run."""
+        mask, self._held_mask = self._held_mask, None
+        try:
+            if self._on_main:
+                for signum in self.signals:
+                    signal.raise_signal(signum)
+                    # Python runs the handler as the signal is let go.
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+        finally:
+            if mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     def _end(self) -> None:
-        """Leaves the block: `finish`, then `_close`, then each recorded
-        signal raised again to the script's handler, on the main thread."""
+        """Leaves the block: `finish`, then `_close`, then `_replay`."""
         try:
             try:
                 if self.process is not None:
@@ -662,9 +687,7 @@ class Child:
             finally:
                 self._close()
         finally:
-            if self._on_main:
-                for signum in self.signals:
-                    signal.raise_signal(signum)
+            self._replay()
 
 
 def _passes_on(handler: object) -> bool:

@@ -471,6 +471,8 @@ class SignalTests(Scratch):
         "restoring SIGINT",
         "restoring SIGTERM",
         "restoring SIGHUP",
+        # After the close took the held signals, while it still holds them.
+        "closed",
     )
     # How long a block waits for a child that only a signal ends.
     WAIT_SECONDS = 0.5
@@ -659,9 +661,12 @@ class SignalTests(Scratch):
         self.assertEqual("Stopped", raised, "SIGTERM came first, so its handler runs first")
         self.assert_nothing_left(pid_file, fds)
 
-    # The steps that run with the signals held, each set in one hold: two
-    # signals that both come in one hold are raised in number order, since
-    # the system keeps no order for signals it holds.
+    # The steps that run with the signals held, each set in one hold that the
+    # Child takes them in: two signals that both come in one hold are raised
+    # in number order, since the system keeps no order for signals it holds.
+    # One that comes at "closed", after the close took them, waits until the
+    # ones before it have run; two that both come there go in the system's
+    # order.
     HELD_TOGETHER = (
         frozenset({"swapping SIGINT", "swapping SIGTERM", "swapping SIGHUP"}),
         frozenset({"closing", "restoring SIGINT", "restoring SIGTERM", "restoring SIGHUP"}),
@@ -669,7 +674,8 @@ class SignalTests(Scratch):
 
     def test_two_signals_at_every_pair_of_steps_are_raised_again_in_the_order_they_came(self) -> None:
         # One signal at each step could not show the order that the deep
-        # review of #4559 (B2) found reversed.
+        # review of #4559 (B2) found reversed, nor one that comes after the
+        # close took the held signals, which ran before them (the #4595 gate).
         calls: list[int] = []
         for number in self.originals:
             signal.signal(number, lambda signum, _frame: calls.append(signum))
@@ -679,6 +685,8 @@ class SignalTests(Scratch):
             for second_step in self.STEPS[first_at:]:
                 # A signal before the wait ends it before its first look.
                 if second_step == "waiting" and first_at < waiting:
+                    continue
+                if first_step == second_step == "closed":
                     continue
                 for first, second in ((signal.SIGHUP, signal.SIGINT), (signal.SIGINT, signal.SIGHUP)):
                     with self.subTest(first=f"{first.name} at {first_step}", second=f"{second.name} at {second_step}"):
