@@ -857,7 +857,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -953,7 +953,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),
@@ -1573,11 +1573,62 @@ print('{{}}')""",
             (self.paths.profiles / "merged-before-startup-exemption.profdata").read_bytes(),
         )
         self.assertEqual("startup.cold\nstartup.hot\nstartup.inlined\nstartup.shared\n", self.paths.startup_order.read_text())
+        self.assertEqual("startup.cold\n", self.paths.startup_exempt.read_text())
+        self.assertEqual(sha256_file(self.paths.startup_exempt), evidence["startup_exempt_sha256"])
         probe = self.paths.candidate / f"{self.paths.binary_name}.startup-probe.bc"
         opt_line = next(line for line in actions.read_text().splitlines() if line.startswith("opt "))
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
+
+    def test_apply_profile_marks_exempt_startup_functions_optsize_and_leaves_macos_unchanged(self) -> None:
+        actions = self.root / "optsize-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        self.paths.startup_order.write_text("startup.cold\nstartup.shared\n")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+            opt_size_functions=self.paths.startup_exempt,
+            no_outline_functions=self.paths.startup_order,
+        )
+
+        lines = actions.read_text().splitlines()
+        self.assertIn("opt-size", lines[0].split())
+        self.assertIn(str(self.paths.startup_exempt), lines[0].split())
+        self.assertTrue(lines[1].startswith("opt "))
+        staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
+        self.assertIn(str(staged), lines[1].split())
+        self.assertFalse(staged.exists())
+        self.assertEqual(b"BC\xc0\xdesame bitcode", self.paths.bitcode.read_bytes())
+        self.assertIn("no-outline", lines[2].split())
+        self.assertIn(str(self.paths.startup_order), lines[2].split())
+
+        # macOS sets STARTUP_SCENARIOS = (), passing neither opt_size_functions nor no_outline_functions.
+        mac_actions = self.root / "mac-actions.log"
+        mac_paths = PipelinePaths.create(self.root / "mac-run")
+        mac_toolchain = self.profile_use_toolchain(mac_actions)
+        mac_paths.bitcode.write_bytes(b"BC\xc0\xdemac bitcode")
+        mac_paths.merged_profile.write_bytes(b"profile")
+        self.assertEqual((), macos.STARTUP_SCENARIOS)
+
+        apply_profile(
+            mac_toolchain,
+            mac_paths,
+            sha256_file(mac_paths.bitcode),
+            opt_size_functions=mac_paths.startup_exempt if macos.STARTUP_SCENARIOS else None,
+            no_outline_functions=mac_paths.startup_order if macos.STARTUP_SCENARIOS else None,
+        )
+
+        mac_lines = mac_actions.read_text().splitlines()
+        self.assertTrue(mac_lines[0].startswith("opt "))
+        self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
+        self.assertFalse(any("opt-size" in line for line in mac_lines))
+        self.assertFalse(any("no-outline" in line for line in mac_lines))
 
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(
@@ -1690,7 +1741,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(18, len(lines))
+        self.assertEqual(19, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1719,7 +1770,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(17, len(lines))
+        self.assertEqual(18, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1749,12 +1800,13 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertIn("overlay-constants ", lines[10])
         self.assertIn("zero-fill-globals ", lines[11])
         self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("cold-memops ", lines[13])
-        self.assertTrue(lines[14].startswith("merge-similar-cold --libllvm "))
-        self.assertIn("-passes=globaldce,verify", lines[15])
-        self.assertTrue(lines[15].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[16])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".memops", ".merged-similar"):
+        self.assertIn("tail-merge-strings ", lines[13])
+        self.assertIn("cold-memops ", lines[14])
+        self.assertTrue(lines[15].startswith("merge-similar-cold --libllvm "))
+        self.assertIn("-passes=globaldce,verify", lines[16])
+        self.assertTrue(lines[16].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[17])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix

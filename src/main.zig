@@ -8,6 +8,13 @@ const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
 const env_settings = @import("core/config/env_settings.zig");
+const pgso_inflate = @import("core/shared/pgso_inflate.zig");
+
+comptime {
+    if (!build_options.libfx) {
+        _ = &pgso_inflate.__pgso_inflate_once;
+    }
+}
 
 pub const version = "0.0.19";
 
@@ -39,7 +46,6 @@ const js_host_clipboard = @import("core/hosts/js_host_clipboard.zig");
 const credentials = @import("core/auth/credentials.zig");
 const secret = @import("core/auth/secret.zig");
 const model_cache_runtime = @import("core/app/model_cache_runtime.zig");
-const launch_effort_runtime = @import("core/app/launch_effort_runtime.zig");
 const personal_shortcut_runtime = @import("core/app/personal_shortcut_runtime.zig");
 const usage = @import("usage/usage.zig");
 const usage_host = @import("core/app/usage_host.zig");
@@ -190,7 +196,6 @@ const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
-const ui_title_status = @import("ui/terminal/title_status.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
@@ -670,7 +675,6 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     terminal_progress: ui_terminal_progress.Reporter = .{},
-    title_status: ui_title_status.Tracker = .{},
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -1443,10 +1447,9 @@ const App = struct {
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
-        // them again on resume (defer runs LIFO, so sync runs after invalidate).
+        // them again on resume.
         self.terminalTitle().clear();
         defer SessionAppRuntime.syncTerminalTitle(self, agents.screenAgentOf(self));
-        defer self.title_status.invalidate();
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
@@ -1549,6 +1552,11 @@ const App = struct {
                 .input_closed => return error.TerminalInputClosed,
             }
         }
+    }
+
+    pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.shell.owedOutputHandle();
     }
 
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
@@ -2904,11 +2912,6 @@ const App = struct {
         return self.model_cache.isReady();
     }
 
-    /// Checks the launch `--effort` before `agent`'s first prompt goes out.
-    pub fn checkLaunchEffort(self: *App, agent: *agents.Agent) !launch_effort_runtime.Outcome {
-        return launch_effort_runtime.Runtime(App).beforePrompt(self, agent, provider_runtime.modelOf(self, agent));
-    }
-
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
         return self.model_cache.downFailure();
     }
@@ -2941,6 +2944,14 @@ const App = struct {
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         return self.resolvedModelCapabilitiesOf(agent, model);
+    }
+
+    /// `model`'s capabilities for a turn that checks a launch `--effort`,
+    /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
+    pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+        const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested);
+        return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 
     /// Must be called after init() returns so the loader thread captures
@@ -5007,11 +5018,13 @@ test "fx hook test uses early threaded io, and the other hook verbs do not" {
 
 test "every alias of an early threaded io command uses early threaded io" {
     const alloc = std.testing.allocator;
-    for (builtin_commands.top_level_specs) |spec| {
-        const token = try alloc.dupeSentinel(u8, spec.token, 0);
+    const registry = builtin_commands.top_level_registry;
+    for (registry.specs) |spec| {
+        const token = try alloc.dupeSentinel(u8, spec.token.slice(registry.blob), 0);
         defer alloc.free(token);
         if (!needsEarlyThreadedIo(&.{token})) continue;
-        for (spec.aliases) |alias| {
+        var aliases: command_specs.PackedWordIter = .{ .bytes = spec.aliases.slice(registry.blob) };
+        while (aliases.next()) |alias| {
             const alias_arg = try alloc.dupeSentinel(u8, alias, 0);
             defer alloc.free(alias_arg);
             try std.testing.expect(needsEarlyThreadedIo(&.{alias_arg}));
@@ -12155,10 +12168,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
-        std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
-        return err;
-    };
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = blk: {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12240,13 +12250,6 @@ const AnsweringReviewer = struct {
         return result.body;
     }
 
-    fn waitUntilHostQuiet(parent_host: *subagent_tool_host.Runtime) !void {
-        parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
-            std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
-            return err;
-        };
-    }
-
     fn id(arena: Allocator, parent_host: *subagent_tool_host.Runtime) ![]const u8 {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12267,7 +12270,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
 
     var app = App{ .alloc = alloc };
@@ -12300,7 +12303,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
 
     parent_host.endUserWork(child_id, work_id, .completed, "");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
 }
 
@@ -12326,7 +12329,7 @@ test "a message to a persistent subagent not opened in this process is refused w
     });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 
@@ -12336,12 +12339,12 @@ test "a message to a persistent subagent not opened in this process is refused w
     const refused = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
 
     App.AgentsAppRuntime.cancelYields(&app);
     const admitted = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-3");
     try std.testing.expect(std.mem.find(u8, admitted, "child_restarting") == null);
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
 }
 
 test "the hand-off wait waits for a report that can still join the turn, up to its bound" {

@@ -85,10 +85,12 @@ jobs:
       # where Ubuntu's global zshrc runs compinit, and on this runner compinit
       # aborts and writes an error to stderr, so the job turns it off. The
       # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too.
+      # zsh too. The tmux door's test in src/ui/tmux_command.zig starts a
+      # server of its own on a private socket, and skips without tmux.
       - name: Install zsh
         run: |
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Test
@@ -183,6 +185,9 @@ jobs:
       - name: Check process door boundary
         run: ./scripts/check-process-door-boundary.sh
 
+      - name: Check tmux door boundary
+        run: ./scripts/check-tmux-door-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 
@@ -255,18 +260,25 @@ jobs:
       - name: Check that every unit test is in exactly one shard
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
+      - name: Check that Zig tests sleep no more than before
+        run: python3 -m scripts.check_test_sleeps
+
       - name: Check that every required check runs in the merge queue
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_check_test_sleeps scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
 
-      # The PGSO workflows run this file too, but only nightly and in releases.
-      - name: Test the PGSO workflow and setup contracts
-        run: python3 -m unittest scripts.pgso.tests.test_distributed scripts.pgso.tests.test_addon
+      # Every PGSO driver test but test_build_step, which builds fx's IR in
+      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
+      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
+      - name: Test the PGSO driver
+        run: |
+          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -1759,6 +1771,7 @@ jobs:
             scripts/check-request-door-boundary.sh
             scripts/check-session-log-writer-boundary.sh
             scripts/check-team-readiness-boundary.sh
+            scripts/check-tmux-door-boundary.sh
             scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh

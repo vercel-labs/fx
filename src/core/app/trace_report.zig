@@ -409,6 +409,8 @@ const provider_runtime = @import("provider_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const local_time = @import("../shared/local_time.zig");
@@ -1238,7 +1240,7 @@ fn countOpenFileDescriptors() ?usize {
 fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
     const pid_text = try alloc.print("{d}", .{pid});
     defer alloc.free(pid_text);
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "ps", "-o", "pid,ppid,rss,vsz,etime,stat", "-p", pid_text },
     });
     defer alloc.free(result.stderr);
@@ -9103,4 +9105,15 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     );
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, w.out.written());
+}
+
+test "the process snapshot holds at the process door once a close saved" {
+    const Snapshot = struct {
+        fn run() void {
+            // Only whether the start held counts; ps may be missing.
+            const out = processMemorySnapshot(std.testing.allocator, std.c.getpid()) catch return;
+            std.testing.allocator.free(out);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Snapshot.run, .{}));
 }

@@ -1761,6 +1761,15 @@ fn permissionRequestVerdictOf(
     return hook.run(hook.context, arena, call, label);
 }
 
+/// The refusal for an error from reading a call's arguments or targets, with
+/// one trace line, or null when the shared failure text does not cover the
+/// error, such as running out of memory, so the caller returns it.
+fn permissionTargetRefusal(arena: Allocator, call: ToolCall, err: anyerror) !?command_admission.PermissionOutcome {
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+    debug_trace.logf("permission", "event=permission_target_refused tool_name={s} err={s}", .{ call.name, @errorName(err) });
+    return .{ .tool_failure = failure.model, .display_output = failure.display };
+}
+
 fn requestPermissionOutcomeResolved(
     input: Input,
     arena: Allocator,
@@ -1787,12 +1796,16 @@ fn requestPermissionOutcomeResolved(
         );
     }
     const is_mcp_tool = isAvailableDynamicTool(input, call.name);
-    const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
+    const command_call = if (builtin_tools_built)
+        isRunCommandCall(input, arena, call) catch |err|
+            return (try permissionTargetRefusal(arena, call, err)) orelse return err
+    else
+        false;
     // A refusal comes before any permission step, so nothing is asked and nothing runs.
     if (command_call) {
-        if (try commandCallRefusal(input, arena, call)) |refusal| {
-            return .{ .tool_failure = refusal.model, .display_output = refusal.display };
-        }
+        const refusal = commandCallRefusal(input, arena, call) catch |err|
+            return (try permissionTargetRefusal(arena, call, err)) orelse return err;
+        if (refusal) |texts| return .{ .tool_failure = texts.model, .display_output = texts.display };
     }
     // A rule that takes the tool away from the tools fx sends refuses its
     // call too, by name or through toolbox: a shell or monitor call is
@@ -1809,20 +1822,8 @@ fn requestPermissionOutcomeResolved(
     }
     const permission_name = try permissionNameForCall(input, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
-    var targets = permissionTargetsForCall(input, arena, call) catch |err| {
-        if (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
-            return .{ .tool_failure = failure.model, .display_output = failure.display };
-        }
-        // Vision's decoder refuses paths with the same text. Paths with different
-        // text, such as `logo.png` and `./logo.png`, are found only here, once
-        // they resolve to the same file.
-        if (err == error.InvalidToolArguments and std.mem.eql(u8, call.name, "vision")) {
-            return .{
-                .tool_failure = "Vision paths must reference different files; two paths resolve to the same file.",
-            };
-        }
-        return err;
-    };
+    var targets = permissionTargetsForCall(input, arena, call) catch |err|
+        return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     defer targets.deinit(arena);
     const vision_path_authority = visionPathExecutionAuthority(
         arena,
@@ -2958,28 +2959,6 @@ pub fn workerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
     };
 }
 
-fn requestWorkerPermissionAnyTime(
-    raw: *anyopaque,
-    alloc: Allocator,
-    request: permission_request.PermissionRequest,
-    _: ToolCall,
-    review: ?*const diff_mod.FileReview,
-    _: ?[]const PermissionGrant,
-) anyerror!permission_request.OwnedPermissionResponse {
-    const worker: *WorkerRuntime = @ptrCast(@alignCast(raw));
-    return worker.requestPermissionAnyTime(alloc, request, review);
-}
-
-/// `workerPrompter` for a command's `fx mcp call` in the terminal app: the
-/// person is asked on screen at once, whether or not a turn runs.
-pub fn anyTimeWorkerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
-    return .{
-        .context = @ptrCast(worker),
-        .request_fn = requestWorkerPermissionAnyTime,
-        .person_answers = true,
-    };
-}
-
 fn copyPermissionFeedback(
     arena: Allocator,
     response: *const permission_request.OwnedPermissionResponse,
@@ -3690,12 +3669,32 @@ fn shellResolutionFailureMessageTexts(
     ) };
 }
 
+/// A decoder can accept arguments that the permission check cannot judge,
+/// and a direct caller of admission may not run the decoder at all. Such a
+/// call is refused, never approved, and the turn goes on.
+const invalid_tool_arguments_failure = "The tool arguments are not valid for this call.";
+const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
+
+test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const call = ToolCall{ .id = "call-1", .name = "vision", .arguments_json = "{\"paths\":[\"logo.png\",\"./logo.png\"]}" };
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.DuplicateVisionPath)) orelse
+        return error.TestExpectedFailureText;
+    try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
+}
+
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
     err: anyerror,
 ) !?model_context_encoding.ModelAndDisplay {
     if (try shellResolutionFailureMessageTexts(arena, call, err)) |msg| return msg;
+    // Vision's decoder refuses paths with the same text. Paths with different
+    // text, such as `logo.png` and `./logo.png`, are found only when the
+    // permission check resolves them to the same file.
+    if (err == error.DuplicateVisionPath) return .{ .model = try arena.dupe(u8, duplicate_vision_path_failure) };
+    if (err == error.InvalidToolArguments) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
         error.NotDir => "Path is not a directory",
@@ -4496,6 +4495,125 @@ test "Vision path revalidation returns a tool failure when two approved paths be
         "Vision paths must reference different files; two paths resolve to the same file.",
         revalidated.tool_failure orelse return error.TestExpectedEqual,
     );
+}
+
+test "a saved-session rule for two Vision paths that name the same file is refused with DuplicateVisionPath" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "logo.png", .{});
+    file.close(std.testing.io);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.vision} };
+
+    const call: ToolCall = .{
+        .id = "vision-duplicate-rule",
+        .name = "vision",
+        .arguments_json = "{\"paths\":[\"logo.png\",\"./logo.png\"],\"focus\":\"dup\"}",
+    };
+    try std.testing.expectError(error.DuplicateVisionPath, permissionStateKeyForCall(input, arena_state.allocator(), call));
+    try std.testing.expectError(error.DuplicateVisionPath, preparePermissionStateAction(input, arena_state.allocator(), call));
+}
+
+test "admission refuses arguments the permission check cannot judge, in every mode, and never approves them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, config);
+    defer policy.destroy();
+    const trace_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ trace_dir, "refusal.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = .{ .tools = &.{ test_builtin_tools.web_fetch, test_builtin_tools.vision, test_builtin_tools.shell } };
+
+    // The decoders refuse every call here, but `requestPermissionOutcome` is
+    // public, so admission must refuse them on its own. A shell run's
+    // arguments are read before any permission step, and its `command` too
+    // when a sandbox policy is set.
+    const Case = struct { call: ToolCall, sandboxed: bool = false };
+    const cases = [_]Case{
+        .{ .call = .{ .id = "fetch-ftp", .name = "web_fetch", .arguments_json = "{\"url\":\"ftp://example.com/x\"}" } },
+        .{ .call = .{ .id = "vision-no-paths", .name = "vision", .arguments_json = "{\"paths\":[],\"focus\":\"inspect\"}" } },
+        .{ .call = .{ .id = "shell-array", .name = "shell", .arguments_json = "[]" } },
+        .{ .call = .{ .id = "shell-run-no-command", .name = "shell", .arguments_json = "{\"action\":\"run\"}" } },
+        .{ .call = .{ .id = "shell-array-sandboxed", .name = "shell", .arguments_json = "[]" }, .sandboxed = true },
+        .{ .call = .{ .id = "shell-run-no-command-sandboxed", .name = "shell", .arguments_json = "{\"action\":\"run\"}" }, .sandboxed = true },
+    };
+    for (cases) |case| {
+        const call = case.call;
+        input.sandbox_policy = if (case.sandboxed) policy else null;
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+            try std.testing.expect(outcome.decision.isDenied());
+            try std.testing.expect(outcome.execution_authority == null);
+            try std.testing.expectEqualStrings(
+                "The tool arguments are not valid for this call.",
+                outcome.tool_failure orelse return error.TestExpectedEqual,
+            );
+        }
+        // The live-authority target and the agent loop's permission error
+        // read the same refusal.
+        const failure = (try permissionTargetResolutionFailureMessageTexts(arena, call, error.InvalidToolArguments)) orelse
+            return error.TestExpectedToolFailure;
+        try std.testing.expectEqualStrings("The tool arguments are not valid for this call.", failure.model);
+    }
+
+    // Every shell refusal, in each of the three modes, leaves the same trace line.
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace_text = try io_mod.readFileToEnd(arena, &file, 64 * 1024);
+    try std.testing.expectEqual(
+        @as(usize, 4 * 3),
+        std.mem.count(u8, trace_text, "event=permission_target_refused tool_name=shell err=InvalidToolArguments"),
+    );
+}
+
+test "a web_fetch URL padded with whitespace is judged by its domain's deny and allow rules" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.web_fetch} };
+    const call: ToolCall = .{ .id = "fetch-padded", .name = "web_fetch", .arguments_json = "{\"url\":\" https://example.com/x \"}" };
+
+    var deny_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &deny_rules };
+    const denied = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
+    try std.testing.expect(denied.tool_failure == null);
+
+    var allow_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .ask },
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = .allow },
+    };
+    input.permission_rules = .{ .rules = &allow_rules };
+    const allowed = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.tool_failure == null);
 }
 
 test "Vision path admission retains the canonical execution targets" {

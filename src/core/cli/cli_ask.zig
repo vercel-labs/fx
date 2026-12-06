@@ -839,6 +839,9 @@ const AskContext = struct {
     /// This run's turn captures, when `workspace_capture` is on (D98).
     turn_capture: turn_capture.TurnCapture = .{},
     requested_resume: ?ResumeTarget = null,
+    /// What a new session starts with (`StartupState.seed_provider`); the
+    /// run's flags then join it as its choices.
+    seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []const u8 = "",
     command_timeout_ms: ?usize = null,
     session: SessionRuntime,
@@ -1147,7 +1150,7 @@ const AskContext = struct {
         }
         const store = &self.v2_store.?;
         const seed_preferences = session_codec.DurableSessionPreferences{
-            .provider = self.provider,
+            .provider = self.seed_provider,
             .model = @constCast(self.seed_model),
             .effort = self.turn_settings.effort,
             .fast_mode = self.turn_settings.fast_mode,
@@ -1384,15 +1387,16 @@ const AskContext = struct {
 
     fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
+        const reviewer = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.cfg.gateway_chat_url,
             .reviewer_model = self.turn_settings.review_model,
+            .gateway_routing = .on(self.provider, self.turn_settings.provider_order, self.turn_settings.provider_strict),
             .cancel_flag = self.cancelFlag(),
         });
     }
@@ -2104,7 +2108,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.command_timeout_ms = options.command_timeout_ms;
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
-    ctx.seed_model = startup.configured_model;
+    ctx.seed_provider = startup.seed_provider;
+    ctx.seed_model = startup.seed_model;
     ctx.requested_resume = options.resume_target;
     ctx.agent_step_limit = startup.agent_step_limit;
     ctx.context_limits = startup.context_limits;
@@ -2151,68 +2156,57 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
-    // Ask flags win over startup and over a resumed session's preferences,
-    // and are the person's choices for the session from this run on, so they
-    // are saved below (`session_codec.RunChoices`).
-    var run_choices: session_codec.RunChoices = .{};
+    // Ask flags win over startup and over a resumed session's preferences.
+    // Each value goes to `session_codec.runChoices` with its source, and what
+    // it returns is saved below as the session's choices.
+    var run_values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
     if (options.provider_override != null) {
-        run_choices.provider = ctx.provider;
-        run_choices.model = ctx.model;
+        run_values.provider = .{ .value = ctx.provider, .source = .flag };
+    } else if (config_runtime.providerEnvOverride() != null) {
+        run_values.provider = .{ .value = ctx.provider, .source = .env };
+    }
+    if (startup.model_source == .process_override) {
+        run_values.model = .{ .value = ctx.model, .source = .env };
     }
     if (options.model_override) |model| {
         ctx.model = model;
-        run_choices.model = model;
+        run_values.model = .{ .value = model, .source = .flag };
     }
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
-        run_choices.effort = effort;
+        run_values.effort = .{ .value = effort, .source = .flag };
     }
     if (options.fast_override) |fast| {
         ctx.turn_settings.fast_mode = fast;
         if (fast) ctx.turn_settings.ultrafast_mode = false;
-        run_choices.fast_mode = fast;
+        run_values.fast_mode = .{ .value = fast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
         // Default fast mode applies to the compiled default model only; an
-        // explicit model override drops it unless --fast restores it.
+        // explicit model override drops it unless --fast restores it, so
+        // the --model flag chose it off.
         ctx.turn_settings.fast_mode = false;
-        run_choices.fast_mode = false;
+        run_values.fast_mode = .{ .value = false, .source = .flag };
     }
     if (options.ultrafast_override) |ultrafast| {
         ctx.turn_settings.ultrafast_mode = ultrafast;
         if (ultrafast) ctx.turn_settings.fast_mode = false;
-        run_choices.ultrafast_mode = ultrafast;
+        run_values.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
         // Ultrafast mode must never follow an explicit model override by default.
         ctx.turn_settings.ultrafast_mode = false;
-        run_choices.ultrafast_mode = false;
+        run_values.ultrafast_mode = .{ .value = false, .source = .flag };
     }
+    const run_choices = session_codec.runChoices(run_values);
     if (options.provider_order_override) |order| {
         ctx.turn_settings.provider_order = order;
     }
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
-    if (options.effort_override) |effort| {
-        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
-            defer alloc.free(message);
-            if (options.output_mode != .json) {
-                try ctx.writeStderr("fx ask: ");
-                try ctx.writeStderr(message);
-                try ctx.writeStderr("\n");
-            }
-            return error.UnavailableReasoningEffort;
-        }
-    }
-    if (run_choices.any()) if (ctx.v2) |v2| {
-        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer ctx.session_write_mutex.unlock(io_mod.getIo());
-        try saveRunChoices(alloc, v2, run_choices);
-    };
-
     if (options.output_mode.isTerminal()) {
         presenter = try ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -2336,6 +2330,34 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
         }
     }
+
+    // The one point where the run's model and its catalog access are final:
+    // after sign-in and Token Pass, and before the first request. The effort
+    // check reads the model's real catalog here, and the run's choices are
+    // saved only once the run goes ahead.
+    if (options.effort_override) |effort| {
+        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
+            defer alloc.free(message);
+            if (options.output_mode != .json) {
+                try ctx.writeStderr("fx ask: ");
+                try ctx.writeStderr(message);
+                try ctx.writeStderr("\n");
+            }
+            return error.UnavailableReasoningEffort;
+        }
+    }
+    if (run_choices.any()) if (ctx.v2) |v2| {
+        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.session_write_mutex.unlock(io_mod.getIo());
+        try saveRunChoices(alloc, v2, run_choices);
+    };
+    if (run_choices.provider_not_kept) |not_kept| if (ctx.v2 != null) {
+        const line = try not_kept.text(alloc);
+        defer alloc.free(line);
+        try ctx.writeStderr("fx ask: note: ");
+        try ctx.writeStderr(line);
+        try ctx.writeStderr("\n");
+    };
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     scope.restored_image_catalog = restored_image_catalog;
@@ -2664,6 +2686,7 @@ fn maybeStartAskTitleTask(
         .credential_source = ctx.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
+        .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
     }) catch return null;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -2990,17 +3013,19 @@ fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: sessi
     try v2.setPreferences(current.withRunChoices(choices));
 }
 
-/// Why `--effort` names a level the run's model does not list, or null. It
-/// runs before any request, after the model is known, as fx acp checks its
-/// own `--effort` (`model_capabilities.chosenEffortRejection`). A catalog that
-/// cannot be read cannot name the levels, so the flag stands, and the turn
-/// fits it as it fits a saved effort. Caller owns the returned text.
+/// Why `--effort` names a level the run's model does not list, or null, by
+/// the decision every host makes (`model_capabilities.effortVerdict`). fx ask
+/// refuses such a run here, before its turn starts, so the refusal exits 2
+/// before any request and before the session records the prompt. Caller
+/// owns the text.
 fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
     if (effort.isDefault()) return null;
     // A cancelled resolve ends the run before its first request anyway.
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
-    if (ctx.capability_resolver.state == .failed) return null;
-    return try model_capabilities.chosenEffortRejection(alloc, capabilities, effort, ctx.model);
+    return switch (try model_capabilities.effortVerdict(alloc, capabilities, ctx.capability_resolver.state != .failed, effort, ctx.model)) {
+        .listed, .catalog_unread => null,
+        .unlisted => |reason| reason,
+    };
 }
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -3882,9 +3907,13 @@ fn commitContextCompaction(
     ctx.session.commitCompactedHistory(ctx.alloc, prepared);
 }
 
-/// Each completed piece is saved before the next request.
-/// A failed stream is traced and left to the commit, which writes every
-/// piece the stream missed or reports the failure itself.
+/// Each completed piece is saved before the next request. A failed write
+/// goes back to the runtime, which decides, as on every host: a failed
+/// prompt write at the turn's start is left to the turn's later writes,
+/// and a failed write of a step's tool calls or of the record before a
+/// request ends the turn, so no tool runs and no request goes out without
+/// its saved fact (`src/core/agent/runtime/orchestrator.zig` test "running
+/// tool calls reach append_turn_piece before they run").
 fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -3897,8 +3926,8 @@ fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !v
         .{ .calls = progress.running_calls, .assistant = progress.running_assistant },
         progress.recovery_record,
     ) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
-        return;
+        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ v2.id(), @errorName(err) });
+        return err;
     };
     // The log now refers to this prompt's images.
     ctx.prompt_snapshot_committed = true;
@@ -5032,7 +5061,7 @@ const AskFlag = enum {
     resume_id,
 };
 
-const ask_flag_ids = cli_flags.idTable(AskFlag, &builtin_commands.ask_options);
+const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
 fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
     var problem: AskUsageProblem = .none;
@@ -5049,7 +5078,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
     var prompt_parts: std.ArrayList([]const u8) = .empty;
     defer prompt_parts.deinit(alloc);
 
-    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    var parser = cli_flags.Parser.init(builtin_commands.ask_options, args);
     while (parser.next() catch {
         problem.* = .{ .flag = parser.failure.? };
         return error.InvalidAskArgs;
@@ -5169,7 +5198,7 @@ fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
 
 fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
     problem.* = .{ .invalid_value = .{
-        .flag = cli_flags.flagName(builtin_commands.ask_options[match.index]),
+        .flag = cli_flags.flagName(builtin_commands.ask_options.flag(match.index)),
         .value = value,
     } };
     return error.InvalidAskArgs;
@@ -5212,7 +5241,7 @@ const ParseErrorMode = enum { text, json, stream_events };
 
 fn parseErrorModeFromArgs(args: []const [:0]const u8) ParseErrorMode {
     var mode: ParseErrorMode = .text;
-    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    var parser = cli_flags.Parser.init(builtin_commands.ask_options, args);
     while (true) {
         const item = (parser.next() catch continue) orelse break;
         const match = switch (item) {
@@ -5829,6 +5858,7 @@ fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provi
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.configured_model = try alloc.dupe(u8, default_model);
+    state.seed_model = try alloc.dupe(u8, default_model);
     return state;
 }
 
@@ -6675,6 +6705,88 @@ test "fx ask refuses a refreshed login on another team" {
     try std.testing.expectError(error.CredentialAuthorityChanged, adoptRefreshedAskCredential(&ctx, alloc, &refreshed));
     try std.testing.expectEqualStrings("stale-token", ctx.api_key);
     try std.testing.expectEqualStrings("team_123", ctx.gateway_team.?);
+}
+
+test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+    const configured_provider = @import("../config/configured_provider.zig");
+    const Reviewer = struct {
+        var calls: usize = 0;
+
+        fn review(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: permission_auto_classifier.ProviderInput,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            calls += 1;
+            return .evidence_incomplete;
+        }
+
+        fn configuredBundle(_: ?*anyopaque, _: *const configured_provider.Definition) provider_set.Bundle {
+            return .{ .permission_reviewer = .{ .review_fn = review } };
+        }
+    };
+    Reviewer.calls = 0;
+
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    var cfg = testConfig();
+    cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
+    cfg.provider_set.definitions = &definitions;
+    cfg.provider_set.configured_fn = Reviewer.configuredBundle;
+    var ctx = AskContext.init(
+        alloc,
+        cfg,
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    const call: ToolCall = .{
+        .id = "review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch review.txt\"}",
+    };
+    const review_turn = TestReviewTurn.init("Create review.txt.", call);
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = review_turn.context(),
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = call.name, .arguments_json = call.arguments_json } },
+    };
+
+    // A ChatGPT token never goes to AI Gateway's reviewer, and the review
+    // is unavailable, which never approves (R4.2, R4.8).
+    ctx.provider = .gateway;
+    ctx.api_key = "tok_test_chatgpt";
+    ctx.credential_source = .chatgpt_subscription;
+    try std.testing.expectEqual(
+        permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing },
+        try ctx.admissionAutoClassifier().review(alloc, request),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Reviewer.calls);
+
+    // An AI Gateway key, a sign-in the host manages, and a custom
+    // connection with no key each still reach their reviewer.
+    ctx.api_key = "tok_test_123";
+    ctx.credential_source = .ai_gateway_api_key;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), Reviewer.calls);
+    ctx.api_key = "";
+    ctx.credential_source = .host_managed;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 2), Reviewer.calls);
+    ctx.provider = model_provider.parse("local").?;
+    ctx.credential_source = .configured;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 3), Reviewer.calls);
 }
 
 test "fx ask ChatGPT route disables Gateway-backed auxiliary providers" {
@@ -7632,6 +7744,8 @@ test "fx ask automatic review observes worker cancellation" {
         "/tmp/workspace",
     );
     defer ctx.deinit();
+    // A sign-in AI Gateway takes, so the review reaches its reviewer.
+    ctx.credential_source = .ai_gateway_api_key;
     ctx.worker.worker_cancel_requested.store(true, .seq_cst);
 
     const call: ToolCall = .{
@@ -11422,6 +11536,53 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
     defer reopened.close();
     const interrupted = (try reopened.interruptedRequest()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, &rec2, &(interrupted.record orelse return error.TestUnexpectedResult));
+}
+
+test "fx ask returns a tool-call write the session refuses to the runtime" {
+    // A refused write: after the close marked the session, the tool calls of
+    // another prompt would supersede its open turn, and the close holds that
+    // end back. `fx ask` used to trace the error and return, so the runtime
+    // ran the tools with no saved intent; now the runtime ends the turn
+    // (`src/core/agent/runtime/orchestrator.zig` test "running tool calls
+    // reach append_turn_piece before they run").
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var permission_state = try ctx.session.snapshotPermissionState(alloc);
+    defer permission_state.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+        .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
+        .language = ctx.session.languageSnapshot(),
+        .permission_state = permission_state,
+    });
+    defer v2.close();
+    ctx.v2 = v2;
+    defer ctx.v2 = null;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.append_turn_piece.?(deps.ctx, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
+    _ = session_adapter.closeOpenTurns();
+    const running = [_]types.ToolCall{.{ .id = "call_1", .name = "write_file", .arguments_json = "{}" }};
+    try std.testing.expectError(error.TurnEndHeld, deps.append_turn_piece.?(deps.ctx, .{
+        .user = .{ .text = @constCast("another prompt") },
+        .execution = .{},
+        .running_calls = &running,
+    }));
 }
 
 const RefusedStderr = struct {

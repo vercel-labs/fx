@@ -127,7 +127,6 @@ test {
     _ = @import("core/app/input_paste_runtime.zig");
     _ = @import("core/app/input_selection_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
-    _ = @import("core/app/launch_effort_runtime.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
@@ -478,6 +477,7 @@ test {
     _ = @import("core/session/session_projection.zig");
     _ = @import("core/session/session_relationship_index_codec.zig");
     _ = @import("core/session/session_replay.zig");
+    _ = @import("core/session/session_sink.zig");
     _ = @import("core/session/session_store.zig");
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/session/session_title_generation.zig");
@@ -493,6 +493,7 @@ test {
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/child_wait.zig");
     _ = @import("core/shared/close_latch.zig");
+    _ = @import("core/shared/cold_blob.zig");
     _ = @import("core/shared/collections.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
     _ = @import("core/shared/debug_trace.zig");
@@ -526,6 +527,7 @@ test {
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
     _ = @import("core/shared/packed_words.zig");
+    _ = @import("core/shared/pgso_inflate.zig");
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
@@ -537,6 +539,7 @@ test {
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");
     _ = @import("core/shared/testing_allocator.zig");
+    _ = @import("core/shared/testing_close_hold.zig");
     _ = @import("core/shared/testing_event.zig");
     _ = @import("core/shared/testing_listener.zig");
     _ = @import("core/shared/testing_pid.zig");
@@ -842,7 +845,7 @@ test {
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/theme_protocol.zig");
-    _ = @import("ui/terminal/title_status.zig");
+    _ = @import("ui/tmux_command.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

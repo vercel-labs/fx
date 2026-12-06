@@ -1560,7 +1560,7 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .credits, .command = "/credits", .aliases = &.{"/balance"}, .help_entry = "/credits (/balance)", .completion_description = "show gateway credits balance", .presentation_category = .account },
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
-const picker_test_slash_registry = command_specs.SlashRegistry{ .commands = picker_test_slash_specs[0..] };
+const picker_test_slash_registry = command_specs.SlashRegistry.fromSpecs(picker_test_slash_specs[0..]);
 
 test "an argument list that overflows shows one row fewer and says how many follow" {
     const alloc = std.testing.allocator;
@@ -1830,7 +1830,7 @@ test "mixed slash completion ranks substring commands before skill metadata" {
     const specs = [_]command_specs.SlashSpec{
         .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename session", .presentation_category = .session },
     };
-    const registry = command_specs.SlashRegistry{ .commands = specs[0..] };
+    const registry = command_specs.SlashRegistry.fromSpecs(specs[0..]);
     const skills = [_]skill_runtime.Skill{.{
         .name = "workflow-helper",
         .description = "manage named workflows",
@@ -1851,7 +1851,7 @@ test "prepared slash menu preserves command-first relevance order" {
     const specs = [_]command_specs.SlashSpec{
         .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename session", .presentation_category = .session },
     };
-    const registry = command_specs.SlashRegistry{ .commands = specs[0..] };
+    const registry = command_specs.SlashRegistry.fromSpecs(specs[0..]);
     const skills = [_]skill_runtime.Skill{.{
         .name = "workflow-helper",
         .description = "manage named workflows",
@@ -1894,7 +1894,7 @@ test "registry-aware mixed slash completion maps skills after injected commands"
     const specs = [_]command_specs.SlashSpec{
         .{ .kind = .help, .command = "/alpha", .help_entry = "/alpha" },
     };
-    const registry = command_specs.SlashRegistry{ .commands = specs[0..] };
+    const registry = command_specs.SlashRegistry.fromSpecs(specs[0..]);
     const skills = [_]skill_runtime.Skill{.{
         .name = "alpha-skill",
         .description = "injected registry coverage",

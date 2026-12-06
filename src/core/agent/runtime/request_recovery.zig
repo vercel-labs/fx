@@ -1803,6 +1803,9 @@ test "a resumed request traces this process's sends beside the try its reports n
 
     var fake = support.FakeAgentRuntimeDeps.init(alloc);
     defer fake.deinit();
+    // A host that saves the record, so the resend's record is live when the
+    // budget drops it.
+    fake.enable_recovery_record = true;
     const deps = fake.deps();
     var cancel_flag = std.atomic.Value(bool).init(false);
     var first: recovery.State = .{};
@@ -1814,6 +1817,7 @@ test "a resumed request traces this process's sends beside the try its reports n
     // The resume is this process's first send and the request's try 2; the
     // budget then ends the request, which clears the module's state.
     _ = try request.start(false, .{ .record = on_the_wire });
+    try std.testing.expect(request.sendRecord() == .save);
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
     try std.testing.expect(request.budgetExhausted());
 
@@ -1827,6 +1831,7 @@ test "a resumed request traces this process's sends beside the try its reports n
     try std.testing.expect(std.mem.find(u8, trace, " attempt=1 try=2 send=true") != null);
     try std.testing.expect(std.mem.find(u8, trace, " attempt=1 try=2 send=false") != null);
     try std.testing.expect(std.mem.find(u8, trace, "cause=server attempt=1 try=2 budget_ms=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=retry_budget_exhausted cause=server attempt=1 try=2") != null);
 }
 
 test "a failure past the retry budget makes no try of its own" {

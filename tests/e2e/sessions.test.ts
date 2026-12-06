@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -2794,6 +2794,57 @@ test("a converted session that never had a turn keeps its old time and place (D1
     expect((await listed()).map((entry: any) => entry.id)).toEqual(before.map((entry: any) => entry.id));
     expect((await listed()).at(-1)).toEqual({ id: empty, updated: old });
     expect(gateway.requests).toHaveLength(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a session's time is its newest message: a later turn with no message moves nothing, and an answer does (D110)", async () => {
+  const fixture = createFixture("fx-v2-message-key-");
+  const gateway = replyToLatest([["Older ask.", "Older answer."], ["Newer ask.", "Newer answer."]]);
+  try {
+    for (const prompt of ["Older ask.", "Newer ask."]) expect((await ask(fixture, gateway, [prompt])).code).toBe(0);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before).toHaveLength(2);
+    const [newer, older] = before;
+    const newestMessage = (id: string) => logLines(fixture.home, id).findLast((line: any) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type))!.ts;
+    expect(older.updated).toBe(newestMessage(older.id));
+    expect(newer.updated).toBe(newestMessage(newer.id));
+
+    // Lines that are no message, written a minute after everything else: a
+    // turn of a tool call and a recovery note, as a retrying model leaves.
+    const appendTurn = (id: string, ts: number, items: [string, unknown][]) => {
+      const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+      const last = kept.at(-1)!.seq;
+      const turn = Math.max(...kept.map((line: any) => line.turn ?? 0)) + 1;
+      rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+        line,
+        { v: 1, seq: 0, ts, kind: "turn_started", turn },
+        ...items.map(([type, data]) => ({ v: 1, seq: 0, ts, kind: "item", turn, type, data })),
+        { v: 1, seq: 0, ts, kind: "turn_committed", turn },
+      ]);
+    };
+    // A log fx cannot read keeps its old entry (D107), which would pass the
+    // first check for the wrong reason: the edited log must read whole.
+    const undamaged = async () => {
+      const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+      expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    };
+    const later = Math.max(older.updated, newer.updated) + 60_000;
+    appendTurn(older.id, later, [["tool_call", { id: "call_1", name: "read" }], ["recovery", {}]]);
+    await undamaged();
+    expect(await listed()).toEqual(before);
+
+    // An answer is a message: the older session leads, at the answer's time.
+    appendTurn(older.id, later + 1_000, [["user", { text: "Again." }], ["assistant", { text: "Again, answered." }]]);
+    await undamaged();
+    expect(await listed()).toEqual([{ id: older.id, updated: later + 1_000 }, newer]);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -6042,6 +6093,28 @@ test("saved text skips a blob that is gone by the time it is read", () => {
   }
 });
 
+test("saved text reads the log before the blobs, so every blob the log names is in it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-log-first-"));
+  try {
+    // fx writes a blob before the log line that names it. Here the log is a
+    // pipe, and its writer can open it only once the helper reads the log:
+    // then it writes the blob, and only after that the line, as fx does. A
+    // helper that listed the blobs first would list them before the blob.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    const log = join(dir, "log.jsonl");
+    expect(Bun.spawnSync(["mkfifo", log]).exitCode).toBe(0);
+    const writer = spawn("/bin/sh", ["-c", 'exec 3>"$1"; printf SAVED_BLOB > "$2/blob"; printf "LOG_NAMES_BLOB\\n" >&3', "sh", log, join(dir, "blobs")], { stdio: "ignore" });
+    const exited = new Promise((resolve) => writer.once("exit", resolve));
+    const text = savedText(home, "session");
+    await exited;
+    expect(text).toContain("LOG_NAMES_BLOB");
+    expect(text).toContain("SAVED_BLOB");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("the saved-text helpers still fail on an error that is not a gone file", async () => {
   const home = mkdtempSync(join(tmpdir(), "fx-saved-text-loop-"));
   try {
@@ -6692,6 +6765,33 @@ test("fx session current reads the session a command of fx's agent runs in, and 
   }
 }, TIMEOUT * 3);
 
+test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+  const fixture = createFixture("fx-v2-current-auto-");
+  const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+    if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+    return run("current-read", "fx session current --json");
+  }, { classifierDecision: "clear" });
+  try {
+    // The agent's bare `fx` is this build, as a person's is the fx they run.
+    const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+    const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+    const read = shellOutput(bodies, "current-read");
+    expect(read).toBeDefined();
+    expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+    const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+    expect(reviewed.some((body: string) => body.includes("fx session current"))).toBe(false);
+    expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";
   // The reviewer's line as fx wrote it, and with the user's request and its
@@ -6759,12 +6859,43 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
         return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
       });
       expect(frames).toHaveLength(0);
+      // An ACP client hears it when it loads the session: as agent text after
+      // the history, or as a Session Notice when it shows notices. One that
+      // resumes without the history and shows no notices gets none, which
+      // would be a stray message. No open asks a model.
+      const text = notice.slice("fx ask: ".length, -1);
+      const clients: { capabilities: object; method: string; kind: string | null }[] = [
+        { capabilities: {}, method: "session/load", kind: "agent_message_chunk" },
+        { capabilities: { session: { notices: {} } }, method: "session/load", kind: "notice" },
+        { capabilities: {}, method: "session/resume", kind: null },
+      ];
+      for (const { capabilities, method, kind } of clients) {
+        const requests = gateway.requests.length;
+        const client = new AcpRpc(fixture, gateway);
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities });
+          expect(initialized.error).toBeUndefined();
+          await client.ok(method, { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+          const told = client.updates.filter((update) => JSON.stringify(update.update ?? {}).includes("can't read what this session's log saved"));
+          expect(told.map((update) => update.update.sessionUpdate)).toEqual(kept || kind === null ? [] : [kind]);
+          if (!kept && kind === "agent_message_chunk") {
+            expect(told[0].update.content.text.trim()).toBe(text);
+            const before = client.updates.slice(0, client.updates.indexOf(told[0]));
+            expect(before.some((update) => update.update?.sessionUpdate === "user_message_chunk")).toBe(true);
+          }
+          if (!kept && kind === "notice") expect(told[0].update.title).toBe(text);
+          expect(gateway.requests.length).toBe(requests);
+          expect(await client.close()).toBe(0);
+        } finally {
+          await client.kill();
+        }
+      }
     } finally {
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-}, TIMEOUT * 15);
+}, TIMEOUT * 20);
 
 test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its workspace, title and model each as

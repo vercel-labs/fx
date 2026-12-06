@@ -10,6 +10,7 @@
 //! offline and without touching the session store.
 
 const std = @import("std");
+const cold_blob = @import("../shared/cold_blob.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const cli_config = @import("cli_config.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -18,7 +19,8 @@ const settings_keys = @import("../config/settings_keys.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const OptionDoc = command_specs.OptionDoc;
-const SubcommandDoc = command_specs.SubcommandDoc;
+const PackedOptionList = command_specs.PackedOptionList;
+const PackedSubcommand = command_specs.PackedSubcommand;
 
 pub const Shell = enum { bash, zsh, fish };
 
@@ -121,13 +123,25 @@ fn placeholderValues(arena: Allocator, usage: []const u8) ![]const []const u8 {
     return list.items;
 }
 
-fn addOptions(model: *Model, arena: Allocator, target: *Node, options: []const OptionDoc) !void {
-    for (options) |doc| {
-        if (doc.replacement != null or doc.hidden) continue;
-        const name = cli_flags.flagName(doc);
+fn packedOptionValues(arena: Allocator, options: PackedOptionList, index: usize) ![]const []const u8 {
+    const packed_values = options.valuesBytes(index);
+    if (packed_values.len > 0) {
+        var list: std.ArrayList([]const u8) = .empty;
+        var iter: command_specs.PackedWordIter = .{ .bytes = packed_values };
+        while (iter.next()) |word| try list.append(arena, word);
+        return list.items;
+    }
+    return placeholderValues(arena, options.flag(index));
+}
+
+fn addOptions(model: *Model, arena: Allocator, target: *Node, options: PackedOptionList) !void {
+    for (0..options.len()) |index| {
+        if (options.replacement(index) != null or options.hidden(index)) continue;
+        const flag = options.flag(index);
+        const name = cli_flags.flagName(flag);
         if (!std.mem.startsWith(u8, name, "-") or std.mem.eql(u8, name, "--")) continue;
-        try addEntry(arena, &target.flags, .{ .name = name, .description = doc.description });
-        try model.noteFlag(arena, name, cli_flags.takesValue(doc), try fixedValues(arena, doc));
+        try addEntry(arena, &target.flags, .{ .name = name, .description = options.description(index) });
+        try model.noteFlag(arena, name, cli_flags.takesValue(flag), try packedOptionValues(arena, options, index));
     }
 }
 
@@ -135,19 +149,25 @@ const help_flag: Entry = .{ .name = "--help", .description = "Show help for this
 
 /// A word offers only the flags it declares, plus `--help`: a parent's flags
 /// may not apply, as `--api-key` doesn't after `fx login codex`.
-fn addSubcommands(model: *Model, arena: Allocator, parent_path: []const u8, subcommands: []const SubcommandDoc) !void {
+fn addSubcommands(
+    model: *Model,
+    arena: Allocator,
+    registry: command_specs.TopLevelRegistry,
+    parent_path: []const u8,
+    subcommands: []const PackedSubcommand,
+) !void {
     for (subcommands) |sub| {
-        const name = sub.name();
+        const name = sub.name(registry.blob);
         {
             const parent = try model.node(arena, parent_path);
-            try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description });
+            try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description.slice(registry.blob) });
         }
         const path = try arena.print("{s} {s}", .{ parent_path, name });
         const child = try model.node(arena, path);
-        try addOptions(model, arena, child, sub.options);
+        try addOptions(model, arena, child, registry.subcommandOptions(sub));
         try addEntry(arena, &child.flags, help_flag);
-        if (sub.takesSettingKey()) child.keys = if (sub.settable_key) .settable else .all;
-        try addSubcommands(model, arena, path, sub.subcommands);
+        if (sub.takesSettingKey(registry.blob)) child.keys = if (sub.settable_key) .settable else .all;
+        try addSubcommands(model, arena, registry, path, registry.subcommandChildren(sub));
     }
 }
 
@@ -156,11 +176,13 @@ fn addSubcommands(model: *Model, arena: Allocator, parent_path: []const u8, subc
 /// The placeholder after the last spelling belongs to every spelling, so `-r`
 /// takes a value too. Only long spellings are offered; a short one is still
 /// read, so the value after it is skipped and completed.
-fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, flag: command_specs.TopLevelFlag, values_by_flag: []const ValueList) !void {
-    const takes_value = std.mem.findScalarLast(u8, flag.usage, ' ') != null and
-        std.mem.findAny(u8, flag.usage, "<[") != null;
-    var values = try placeholderValues(arena, flag.usage);
-    var parts = std.mem.splitSequence(u8, flag.usage, ", ");
+fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, blob: []const u8, flag: command_specs.PackedFlag, values_by_flag: []const ValueList) !void {
+    const usage = flag.usage.slice(blob);
+    const description = flag.description.slice(blob);
+    const takes_value = std.mem.findScalarLast(u8, usage, ' ') != null and
+        std.mem.findAny(u8, usage, "<[") != null;
+    var values = try placeholderValues(arena, usage);
+    var parts = std.mem.splitSequence(u8, usage, ", ");
     while (parts.next()) |part| {
         const end = std.mem.findScalar(u8, part, ' ') orelse part.len;
         const name = part[0..end];
@@ -169,26 +191,27 @@ fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, flag: command_s
             if (values.len == 0 and std.mem.eql(u8, entry.flag, name)) values = entry.values;
         }
         if (std.mem.startsWith(u8, name, "--")) {
-            try addEntry(arena, &root.flags, .{ .name = name, .description = flag.description });
+            try addEntry(arena, &root.flags, .{ .name = name, .description = description });
         }
         try model.noteFlag(arena, name, takes_value, values);
     }
 }
 
-fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch_options: []const OptionDoc) !Model {
+fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch_options: PackedOptionList) !Model {
     var model: Model = .{};
     _ = try model.node(arena, "");
 
     for (registry.specs) |spec| {
-        if (spec.hidden_from_top_level_help) continue;
+        if (registry.skipsKind(spec.kind) or spec.hidden_from_top_level_help) continue;
+        const token = spec.token.slice(registry.blob);
         {
             const root = try model.node(arena, "");
-            try addEntry(arena, &root.words, .{ .name = spec.token, .description = spec.summary });
+            try addEntry(arena, &root.words, .{ .name = token, .description = spec.summary.slice(registry.blob) });
         }
-        const command = try model.node(arena, spec.token);
-        try addOptions(&model, arena, command, spec.options);
+        const command = try model.node(arena, token);
+        try addOptions(&model, arena, command, registry.specOptions(spec));
         try addEntry(arena, &command.flags, help_flag);
-        try addSubcommands(&model, arena, spec.token, spec.subcommands);
+        try addSubcommands(&model, arena, registry, token, registry.specSubcommands(spec));
     }
 
     // The launch flags' values, such as `--permission-mode`'s, also complete
@@ -197,7 +220,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     var scratch: Node = .{ .path = "" };
     try addOptions(&launch_model, arena, &scratch, launch_options);
     const root = try model.node(arena, "");
-    for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, flag, launch_model.values.items);
+    for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, registry.blob, flag, launch_model.values.items);
 
     for (settings_keys.keys) |key| {
         // Old names, maps, a key fx refuses, and `$schema`, which is for
@@ -220,153 +243,111 @@ pub fn writeScript(
     writer: *Writer,
     shell: Shell,
     registry: command_specs.TopLevelRegistry,
-    launch_options: []const OptionDoc,
+    launch_options: PackedOptionList,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const model = try buildModel(arena_state.allocator(), registry, launch_options);
-    switch (shell) {
-        .bash => try writeBash(writer, &model),
-        .zsh => try writeZsh(writer, &model),
-        .fish => try writeFish(writer, &model),
+    try writeTemplated(writer, shell, &model);
+}
+
+const Slot = enum {
+    words,
+    flags,
+    values,
+    takes_value,
+    takes_key,
+    keys,
+    takes_settable_key,
+    settable_keys,
+};
+
+const slot_markers = [_]struct { marker: []const u8, slot: Slot }{
+    .{ .marker = "@@WORDS@@", .slot = .words },
+    .{ .marker = "@@FLAGS@@", .slot = .flags },
+    .{ .marker = "@@VALUES@@", .slot = .values },
+    .{ .marker = "@@TAKES_VALUE@@", .slot = .takes_value },
+    .{ .marker = "@@TAKES_KEY@@", .slot = .takes_key },
+    .{ .marker = "@@KEYS@@", .slot = .keys },
+    .{ .marker = "@@TAKES_SETTABLE_KEY@@", .slot = .takes_settable_key },
+    .{ .marker = "@@SETTABLE_KEYS@@", .slot = .settable_keys },
+};
+
+fn writeTemplated(w: *Writer, shell: Shell, model: *const Model) !void {
+    var rest = cold_blob.completion_scripts.slice(@backingInt(shell));
+    for (slot_markers) |entry| {
+        const at = std.mem.find(u8, rest, entry.marker) orelse unreachable;
+        try w.writeAll(rest[0..at]);
+        try writeSlot(w, shell, model, entry.slot);
+        rest = rest[at + entry.marker.len ..];
+    }
+    try w.writeAll(rest);
+}
+
+fn writeSlot(w: *Writer, shell: Shell, model: *const Model, slot: Slot) !void {
+    switch (slot) {
+        .words => for (model.nodes.items) |n| {
+            if (n.words.items.len == 0) continue;
+            try writeEntryCase(w, shell, n.path, n.words.items);
+        },
+        .flags => for (model.nodes.items) |n| {
+            if (n.flags.items.len == 0) continue;
+            try writeEntryCase(w, shell, n.path, n.flags.items);
+        },
+        .values => for (model.values.items) |entry| {
+            switch (shell) {
+                .bash => {
+                    try w.print("        {s}) echo '", .{entry.flag});
+                    try writeWords(w, entry.values);
+                    try w.writeAll("' ;;\n");
+                },
+                .zsh => {
+                    try w.print("        {s}) reply=(", .{entry.flag});
+                    try writeWords(w, entry.values);
+                    try w.writeAll(") ;;\n");
+                },
+                .fish => {
+                    try w.print("        case {s}\n            printf '%s\\n' ", .{entry.flag});
+                    try writeWords(w, entry.values);
+                    try w.writeByte('\n');
+                },
+            }
+        },
+        .takes_value => switch (shell) {
+            .bash, .zsh => try writeAlternatives(w, model.value_flags.items, false),
+            .fish => try writeWords(w, model.value_flags.items),
+        },
+        .takes_key => switch (shell) {
+            .bash, .zsh => try writeKeyPaths(w, model, true, .all),
+            .fish => try writeFishKeyPaths(w, model, .all),
+        },
+        .keys => try writeWords(w, model.setting_keys.items),
+        .takes_settable_key => switch (shell) {
+            .bash, .zsh => try writeKeyPaths(w, model, true, .settable),
+            .fish => try writeFishKeyPaths(w, model, .settable),
+        },
+        .settable_keys => try writeWords(w, model.settable_keys.items),
     }
 }
 
-// -- bash ---------------------------------------------------------------------
-
-fn writeBash(w: *Writer, model: *const Model) !void {
-    try w.writeAll(
-        \\# bash completion for fx. Load it with:
-        \\#   eval "$(fx completion bash)"
-        \\# bash 3.2, the macOS default, loads nothing through source <(...).
-        \\
-        \\_fx_words() {
-        \\    case "$1" in
-        \\
-    );
-    for (model.nodes.items) |n| {
-        if (n.words.items.len == 0) continue;
-        try w.print("        '{s}') echo '", .{n.path});
-        try writeNames(w, n.words.items);
-        try w.writeAll("' ;;\n");
+fn writeEntryCase(w: *Writer, shell: Shell, path: []const u8, entries: []const Entry) !void {
+    switch (shell) {
+        .bash => {
+            try w.print("        '{s}') echo '", .{path});
+            try writeNames(w, entries);
+            try w.writeAll("' ;;\n");
+        },
+        .zsh => {
+            try w.print("        '{s}') reply=(", .{path});
+            try writeZshEntries(w, entries);
+            try w.writeAll(") ;;\n");
+        },
+        .fish => {
+            try w.print("        case '{s}'\n            printf '%s\\t%s\\n'", .{path});
+            try writeFishEntries(w, entries);
+            try w.writeByte('\n');
+        },
     }
-    try w.writeAll(
-        \\    esac
-        \\}
-        \\
-        \\_fx_flags() {
-        \\    case "$1" in
-        \\
-    );
-    for (model.nodes.items) |n| {
-        if (n.flags.items.len == 0) continue;
-        try w.print("        '{s}') echo '", .{n.path});
-        try writeNames(w, n.flags.items);
-        try w.writeAll("' ;;\n");
-    }
-    try w.writeAll(
-        \\    esac
-        \\}
-        \\
-        \\_fx_values() {
-        \\    case "$1" in
-        \\
-    );
-    for (model.values.items) |entry| {
-        try w.print("        {s}) echo '", .{entry.flag});
-        try writeWords(w, entry.values);
-        try w.writeAll("' ;;\n");
-    }
-    try w.writeAll(
-        \\    esac
-        \\}
-        \\
-        \\_fx_takes_value() {
-        \\    case "$1" in
-        \\        
-    );
-    try writeAlternatives(w, model.value_flags.items, false);
-    try w.writeAll(
-        \\) return 0 ;;
-        \\    esac
-        \\    return 1
-        \\}
-        \\
-        \\_fx_takes_key() {
-        \\    case "$1" in
-        \\        
-    );
-    try writeKeyPaths(w, model, true, .all);
-    try w.writeAll(
-        \\) return 0 ;;
-        \\    esac
-        \\    return 1
-        \\}
-        \\
-        \\_fx_keys='
-    );
-    try writeWords(w, model.setting_keys.items);
-    try w.writeAll(
-        \\'
-        \\
-        \\_fx_takes_settable_key() {
-        \\    case "$1" in
-        \\        
-    );
-    try writeKeyPaths(w, model, true, .settable);
-    try w.writeAll(
-        \\) return 0 ;;
-        \\    esac
-        \\    return 1
-        \\}
-        \\
-        \\_fx_settable_keys='
-    );
-    try writeWords(w, model.settable_keys.items);
-    try w.writeAll(
-        \\'
-        \\
-        \\_fx() {
-        \\    local cur="${COMP_WORDS[COMP_CWORD]}" prev='' path='' word words i extra=0 skip=0
-        \\    (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
-        \\    for (( i = 1; i < COMP_CWORD; i++ )); do
-        \\        word="${COMP_WORDS[i]}"
-        \\        if (( skip )); then skip=0; continue; fi
-        \\        case "$word" in
-        \\            --*=*) continue ;;
-        \\            -*) _fx_takes_value "$word" && skip=1; continue ;;
-        \\        esac
-        \\        words=" $(_fx_words "$path") "
-        \\        if (( extra == 0 )) && [[ "$words" == *" $word "* ]]; then
-        \\            path="${path:+$path }$word"
-        \\        else
-        \\            extra=$((extra + 1))
-        \\        fi
-        \\    done
-        \\    COMPREPLY=()
-        \\    if (( skip )); then
-        \\        words="$(_fx_values "$prev")"
-        \\        [[ -n "$words" ]] && COMPREPLY=($(compgen -W "$words" -- "$cur"))
-        \\        return 0
-        \\    fi
-        \\    if [[ "$cur" == -* ]]; then
-        \\        COMPREPLY=($(compgen -W "$(_fx_flags "$path")" -- "$cur"))
-        \\        return 0
-        \\    fi
-        \\    (( extra > 0 )) && return 0
-        \\    if _fx_takes_settable_key "$path"; then
-        \\        COMPREPLY=($(compgen -W "$_fx_settable_keys" -- "$cur"))
-        \\    elif _fx_takes_key "$path"; then
-        \\        COMPREPLY=($(compgen -W "$_fx_keys" -- "$cur"))
-        \\    else
-        \\        COMPREPLY=($(compgen -W "$(_fx_words "$path")" -- "$cur"))
-        \\    fi
-        \\    return 0
-        \\}
-        \\
-        \\complete -o default -F _fx fx
-        \\
-    );
 }
 
 fn writeNames(w: *Writer, entries: []const Entry) !void {
@@ -413,146 +394,6 @@ fn writeKeyPaths(w: *Writer, model: *const Model, quote: bool, list: KeyList) !v
     if (first) try w.writeAll("''");
 }
 
-// -- zsh ----------------------------------------------------------------------
-
-fn writeZsh(w: *Writer, model: *const Model) !void {
-    try w.writeAll(
-        \\# zsh completion for fx. Load it after compinit with:
-        \\#   source <(fx completion zsh)
-        \\
-        \\_fx_words() {
-        \\    case "$1" in
-        \\
-    );
-    for (model.nodes.items) |n| {
-        if (n.words.items.len == 0) continue;
-        try w.print("        '{s}') reply=(", .{n.path});
-        try writeZshEntries(w, n.words.items);
-        try w.writeAll(") ;;\n");
-    }
-    try w.writeAll(
-        \\        *) reply=() ;;
-        \\    esac
-        \\}
-        \\
-        \\_fx_flags() {
-        \\    case "$1" in
-        \\
-    );
-    for (model.nodes.items) |n| {
-        if (n.flags.items.len == 0) continue;
-        try w.print("        '{s}') reply=(", .{n.path});
-        try writeZshEntries(w, n.flags.items);
-        try w.writeAll(") ;;\n");
-    }
-    try w.writeAll(
-        \\        *) reply=() ;;
-        \\    esac
-        \\}
-        \\
-        \\_fx_values() {
-        \\    case "$1" in
-        \\
-    );
-    for (model.values.items) |entry| {
-        try w.print("        {s}) reply=(", .{entry.flag});
-        try writeWords(w, entry.values);
-        try w.writeAll(") ;;\n");
-    }
-    try w.writeAll(
-        \\        *) reply=() ;;
-        \\    esac
-        \\}
-        \\
-        \\_fx_takes_value() {
-        \\    case "$1" in
-        \\        
-    );
-    try writeAlternatives(w, model.value_flags.items, false);
-    try w.writeAll(
-        \\) return 0 ;;
-        \\    esac
-        \\    return 1
-        \\}
-        \\
-        \\_fx_takes_key() {
-        \\    case "$1" in
-        \\        
-    );
-    try writeKeyPaths(w, model, true, .all);
-    try w.writeAll(
-        \\) return 0 ;;
-        \\    esac
-        \\    return 1
-        \\}
-        \\
-        \\_fx_keys=(
-    );
-    try writeWords(w, model.setting_keys.items);
-    try w.writeAll(
-        \\)
-        \\
-        \\_fx_takes_settable_key() {
-        \\    case "$1" in
-        \\        
-    );
-    try writeKeyPaths(w, model, true, .settable);
-    try w.writeAll(
-        \\) return 0 ;;
-        \\    esac
-        \\    return 1
-        \\}
-        \\
-        \\_fx_settable_keys=(
-    );
-    try writeWords(w, model.settable_keys.items);
-    try w.writeAll(
-        \\)
-        \\
-        \\_fx() {
-        \\    local word path='' i extra=0 skip=0
-        \\    local -a reply names
-        \\    for (( i = 2; i < CURRENT; i++ )); do
-        \\        word=${words[i]}
-        \\        if (( skip )); then skip=0; continue; fi
-        \\        case $word in
-        \\            --*=*) continue ;;
-        \\            -*) _fx_takes_value "$word" && skip=1; continue ;;
-        \\        esac
-        \\        _fx_words "$path"
-        \\        names=(${reply%%:*})
-        \\        if (( extra == 0 && ${names[(Ie)$word]} )); then
-        \\            path=${path:+$path }$word
-        \\        else
-        \\            extra=$((extra + 1))
-        \\        fi
-        \\    done
-        \\    if (( skip )); then
-        \\        _fx_values "${words[CURRENT-1]}"
-        \\        if (( ${#reply} )); then compadd -a reply; else _files; fi
-        \\        return
-        \\    fi
-        \\    if [[ ${words[CURRENT]} == -* ]]; then
-        \\        _fx_flags "$path"
-        \\        _describe -t options 'fx option' reply
-        \\        return
-        \\    fi
-        \\    if (( extra > 0 )); then _files; return; fi
-        \\    if _fx_takes_settable_key "$path"; then compadd -a _fx_settable_keys; return; fi
-        \\    if _fx_takes_key "$path"; then compadd -a _fx_keys; return; fi
-        \\    _fx_words "$path"
-        \\    if (( ${#reply} )); then _describe -t commands 'fx command' reply; else _files; fi
-        \\}
-        \\
-        \\if (( $+functions[compdef] )); then
-        \\    compdef _fx fx
-        \\else
-        \\    print -u2 'fx completion: run compinit before loading this script'
-        \\fi
-        \\
-    );
-}
-
 /// `'name:description'` items for `_describe`, quoted for zsh.
 fn writeZshEntries(w: *Writer, entries: []const Entry) !void {
     for (entries, 0..) |entry, i| {
@@ -565,160 +406,6 @@ fn writeZshEntries(w: *Writer, entries: []const Entry) !void {
         }
         try w.writeByte('\'');
     }
-}
-
-// -- fish ---------------------------------------------------------------------
-
-fn writeFish(w: *Writer, model: *const Model) !void {
-    try w.writeAll(
-        \\# fish completion for fx. Load it with:
-        \\#   fx completion fish | source
-        \\
-        \\function __fx_words
-        \\    switch $argv[1]
-        \\
-    );
-    for (model.nodes.items) |n| {
-        if (n.words.items.len == 0) continue;
-        try w.print("        case '{s}'\n            printf '%s\\t%s\\n'", .{n.path});
-        try writeFishEntries(w, n.words.items);
-        try w.writeByte('\n');
-    }
-    try w.writeAll(
-        \\    end
-        \\end
-        \\
-        \\function __fx_flags
-        \\    switch $argv[1]
-        \\
-    );
-    for (model.nodes.items) |n| {
-        if (n.flags.items.len == 0) continue;
-        try w.print("        case '{s}'\n            printf '%s\\t%s\\n'", .{n.path});
-        try writeFishEntries(w, n.flags.items);
-        try w.writeByte('\n');
-    }
-    try w.writeAll(
-        \\    end
-        \\end
-        \\
-        \\function __fx_values
-        \\    switch $argv[1]
-        \\
-    );
-    for (model.values.items) |entry| {
-        try w.print("        case {s}\n            printf '%s\\n' ", .{entry.flag});
-        try writeWords(w, entry.values);
-        try w.writeByte('\n');
-    }
-    try w.writeAll(
-        \\    end
-        \\end
-        \\
-        \\function __fx_takes_value
-        \\    contains -- $argv[1] 
-    );
-    try writeWords(w, model.value_flags.items);
-    try w.writeAll(
-        \\
-        \\end
-        \\
-        \\function __fx_takes_key
-        \\    contains -- $argv[1] 
-    );
-    try writeFishKeyPaths(w, model, .all);
-    try w.writeAll(
-        \\
-        \\end
-        \\
-        \\set -g __fx_keys 
-    );
-    try writeWords(w, model.setting_keys.items);
-    try w.writeAll(
-        \\
-        \\
-        \\function __fx_takes_settable_key
-        \\    contains -- $argv[1] 
-    );
-    try writeFishKeyPaths(w, model, .settable);
-    try w.writeAll(
-        \\
-        \\end
-        \\
-        \\set -g __fx_settable_keys 
-    );
-    try writeWords(w, model.settable_keys.items);
-    try w.writeAll(
-        \\
-        \\
-        \\function __fx_complete
-        \\    set -l tokens (commandline -opc)
-        \\    set -l cur (commandline -ct)
-        \\    set -e tokens[1]
-        \\    set -l path ''
-        \\    set -l extra 0
-        \\    set -l skip 0
-        \\    set -l prev ''
-        \\    for word in $tokens
-        \\        set prev $word
-        \\        if test $skip = 1
-        \\            set skip 0
-        \\            continue
-        \\        end
-        \\        switch $word
-        \\            case '--*=*'
-        \\                continue
-        \\            case '-*'
-        \\                __fx_takes_value $word; and set skip 1
-        \\                continue
-        \\        end
-        \\        set -l names (__fx_words "$path" | string replace -r '\t.*' '')
-        \\        if test $extra = 0; and contains -- $word $names
-        \\            if test -z "$path"
-        \\                set path $word
-        \\            else
-        \\                set path "$path $word"
-        \\            end
-        \\        else
-        \\            set extra (math $extra + 1)
-        \\        end
-        \\    end
-        \\    if test $skip = 1
-        \\        set -l values (__fx_values $prev)
-        \\        if test (count $values) -gt 0
-        \\            printf '%s\n' $values
-        \\        else
-        \\            __fish_complete_path $cur
-        \\        end
-        \\        return
-        \\    end
-        \\    if string match -q -- '-*' $cur
-        \\        __fx_flags "$path"
-        \\        return
-        \\    end
-        \\    if test $extra -gt 0
-        \\        __fish_complete_path $cur
-        \\        return
-        \\    end
-        \\    if __fx_takes_settable_key "$path"
-        \\        printf '%s\n' $__fx_settable_keys
-        \\        return
-        \\    end
-        \\    if __fx_takes_key "$path"
-        \\        printf '%s\n' $__fx_keys
-        \\        return
-        \\    end
-        \\    set -l words (__fx_words "$path")
-        \\    if test (count $words) -gt 0
-        \\        printf '%s\n' $words
-        \\    else
-        \\        __fish_complete_path $cur
-        \\    end
-        \\end
-        \\
-        \\complete -c fx -f -a '(__fx_complete)'
-        \\
-    );
 }
 
 /// ` name 'description'` pairs for `printf '%s\t%s\n'`, quoted for fish.
@@ -781,14 +468,14 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
             .{ .usage = "trust", .description = "", .subcommands = &.{.{ .usage = "reset", .description = "Forget" }} },
         },
     }};
-    const registry: command_specs.TopLevelRegistry = .{
+    const registry = command_specs.TopLevelRegistry.fromSpec(.{
         .specs = &specs,
         .description = "",
         .interactive_hint = "",
         .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
-    };
-    const launch = [_]OptionDoc{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }};
-    const model = try buildModel(arena, registry, &launch);
+    });
+    const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
+    const model = try buildModel(arena, registry, launch);
 
     var get: ?Node = null;
     var reset: ?Node = null;
@@ -821,4 +508,51 @@ test "descriptions are quoted for each shell" {
     w = .fixed(&buffer);
     try writeEscaped(&w, "it's \\n", .fish);
     try std.testing.expectEqualStrings("it\\'s \\\\n", w.buffered());
+}
+
+test "completion script templates inflate byte for byte with pinned SHA-256" {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const cases = [_]struct {
+        shell: Shell,
+        expected: []const u8,
+        digest: [Sha256.digest_length]u8,
+    }{
+        .{
+            .shell = .bash,
+            .expected = @embedFile("completion_bash_template.txt"),
+            .digest = .{
+                0xf5, 0xff, 0xe2, 0xd2, 0xdd, 0x84, 0x31, 0xfe,
+                0x92, 0xbb, 0x1a, 0x9f, 0xa3, 0x76, 0x68, 0x46,
+                0x95, 0xc0, 0x8c, 0xd1, 0x66, 0xaf, 0x77, 0x9e,
+                0x97, 0xaf, 0xdd, 0xe7, 0xad, 0x6b, 0x82, 0xc8,
+            },
+        },
+        .{
+            .shell = .zsh,
+            .expected = @embedFile("completion_zsh_template.txt"),
+            .digest = .{
+                0x01, 0x0b, 0x4b, 0x89, 0xdc, 0x3f, 0x7b, 0x9e,
+                0xae, 0xea, 0xc0, 0x1b, 0x18, 0xca, 0x30, 0x3c,
+                0x28, 0x16, 0x58, 0xcd, 0xd3, 0xe7, 0xae, 0x0e,
+                0x52, 0x40, 0x5c, 0x9d, 0x04, 0xbe, 0xad, 0x5c,
+            },
+        },
+        .{
+            .shell = .fish,
+            .expected = @embedFile("completion_fish_template.txt"),
+            .digest = .{
+                0x4f, 0xd6, 0x7f, 0x6c, 0xa3, 0xe9, 0x85, 0xa4,
+                0x40, 0xb3, 0xf9, 0x21, 0x21, 0xef, 0xd1, 0x41,
+                0x84, 0x42, 0x79, 0x2a, 0xc4, 0xf3, 0x83, 0x75,
+                0x4f, 0xa4, 0x5a, 0x86, 0x7c, 0xf0, 0x45, 0xc5,
+            },
+        },
+    };
+    for (cases) |c| {
+        const inflated = cold_blob.completion_scripts.slice(@backingInt(c.shell));
+        try std.testing.expectEqualStrings(c.expected, inflated);
+        var actual: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(inflated, &actual, .{});
+        try std.testing.expectEqualSlices(u8, &c.digest, &actual);
+    }
 }

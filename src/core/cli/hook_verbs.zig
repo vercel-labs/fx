@@ -86,7 +86,7 @@ fn writeUsage(ctx: Context) !void {
 
 /// What is wrong with the flags in `args`, or null when they are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, args: []const [:0]const u8) !?[]u8 {
-    const parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, args);
+    const parser: cli_flags.Parser = .init(builtin_commands.hook_parse_options, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -109,7 +109,7 @@ fn writeFlagProblem(alloc: Allocator, ctx: Context, args: []const [:0]const u8) 
 /// flag text is compared by hand.
 fn requestsJson(args: []const [:0]const u8) bool {
     for (args) |arg| {
-        var parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, &.{arg});
+        var parser: cli_flags.Parser = .init(builtin_commands.hook_parse_options, &.{arg});
         // A flag the parser rejects is reported by the full parse, so this look only skips the argument.
         const item = (parser.next() catch null) orelse continue;
         switch (item) {
@@ -152,7 +152,7 @@ const HookOptions = struct {
 };
 
 const HookFlag = enum { json, match, input, limit };
-const hook_flag_ids = cli_flags.idTable(HookFlag, &builtin_commands.hook_parse_options);
+const hook_flag_ids = cli_flags.idTable(HookFlag, builtin_commands.hook_parse_options);
 
 /// Reads the words after `fx hook`. `ls` names the list action, as `fx sessions ls` does.
 pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNeedsCommand, UnknownHookCommand, HookNeedsId, HookTrustTakesNoId, HookTestNeedsEvent, InvalidHookLimit, TooManyHookArgs }!HookOptions {
@@ -162,7 +162,7 @@ pub fn parseHookArgs(args: []const [:0]const u8) error{ InvalidHookFlag, HookNee
     var match_value: ?[]const u8 = null;
     var input_value: ?[]const u8 = null;
     var limit_value: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.hook_parse_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.hook_parse_options, args);
     while (parser.next() catch return error.InvalidHookFlag) |item| switch (item) {
         .option => |found| switch (hook_flag_ids[found.index].?) {
             .json => json = true,

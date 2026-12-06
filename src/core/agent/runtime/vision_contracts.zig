@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const stream_provider = @import("../stream_provider.zig");
 const model_provider = @import("../../config/model_provider.zig");
@@ -434,7 +435,7 @@ fn write_vision_result_json(
     try writer.writeAll("{\"images\":[");
     for (result.images, 0..) |image, index| {
         if (index > 0) try writer.writeByte(',');
-        try writer.print("{{\"image_id\":{d},", .{image.image_id});
+        try fmt_rt.print(writer, "{{\"image_id\":{d},", .{image.image_id});
         switch (image.outcome) {
             .ok => |evidence| {
                 try writer.writeAll("\"status\":\"ok\",\"summary\":");
@@ -470,7 +471,8 @@ fn write_failure_diagnostic(
             "Vision received an invalid provider response after one retry.",
             writer,
         ),
-        .output_limit_exceeded => |limit| try writer.print(
+        .output_limit_exceeded => |limit| try fmt_rt.print(
+            writer,
             "\"Vision produced {d} bytes; the configured budget is {d} bytes.\"",
             .{ limit.observed_bytes, limit.configured_bytes },
         ),
@@ -567,7 +569,7 @@ fn withSortedReferences(
     const references = try project_image_references(alloc, entries[0..unique]);
     defer alloc.free(references);
     if (content.len == 0) return try alloc.dupe(u8, references);
-    return try alloc.print("{s}\n\n{s}", .{ content, references });
+    return try fmt_rt.allocPrint(alloc, "{s}\n\n{s}", .{ content, references });
 }
 
 /// Projects an eligible text-only request without carrying filesystem-backed

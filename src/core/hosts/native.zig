@@ -4,6 +4,8 @@ const host = @import("host.zig");
 const native_secret_store = @import("native_secret_store.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
@@ -33,16 +35,18 @@ fn runClipboardCopy(
     text: []const u8,
 ) host.ClipboardError!void {
     const io = io_mod.getIo();
-    var child = std.process.spawn(io, .{
+    const spawned = process_group.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }) catch |err| {
+    }, .{}) catch |err| {
         debug_trace.logf("host", "clipboard copy spawn failed err={s}", .{@errorName(err)});
         return error.CopyFailed;
     };
+    var child = spawned.child;
     defer child_wait.killAndReap(&child, "clipboard copy");
+    defer process_group.release(spawned.slot);
 
     const stdin = child.stdin orelse {
         debug_trace.logf("host", "clipboard copy failed reason=stdin_unavailable", .{});
@@ -172,16 +176,20 @@ fn run_clipboard_process(
     argv: []const []const u8,
     deadline: std.Io.Clock.Timestamp,
 ) !ClipboardProcessResult {
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-    });
+    }, .{});
+    var child = spawned.child;
     defer child_wait.killAndReap(&child, "clipboard file copy");
+    defer process_group.release(spawned.slot);
     defer close_clipboard_process_streams(&child);
 
     const term = try child_wait.waitWithDeadline(&child, deadline);
+    // Reaped, so its id is free: the listing ends before the output is read.
+    process_group.release(spawned.slot);
     const stderr = try collect_clipboard_process_output(alloc, &child, deadline);
     return .{
         .term = term,
@@ -301,13 +309,15 @@ fn run_clipboard_read(
     deadline: std.Io.Clock.Timestamp,
     max_stdout_bytes: usize,
 ) !ClipboardReadResult {
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-    });
+    }, .{});
+    var child = spawned.child;
     defer child_wait.killAndReap(&child, "clipboard text read");
+    defer process_group.release(spawned.slot);
     defer close_clipboard_process_streams(&child);
 
     const output = try collect_clipboard_read_output(alloc, &child, deadline, max_stdout_bytes);
@@ -648,4 +658,31 @@ test "native clipboard copy delivers a large text in order to a helper that read
     const copied = try tmp.dir.readFileAlloc(io, "copied.bin", alloc, .limited(one_mebibyte_bytes + 1));
     defer alloc.free(copied);
     try std.testing.expectEqualSlices(u8, text, copied);
+}
+
+test "the clipboard helpers hold at the process door once a close saved" {
+    const Copy = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            runClipboardCopy(&.{ "/bin/sh", "-c", "exit 0" }, testReadDeadline(5000), "text") catch return;
+        }
+    };
+    const FileCopy = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const result = run_clipboard_process(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, testReadDeadline(5000)) catch return;
+            std.testing.allocator.free(result.stderr);
+        }
+    };
+    const Read = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const result = run_clipboard_read(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, testReadDeadline(5000), 1024) catch return;
+            std.testing.allocator.free(result.text);
+            std.testing.allocator.free(result.stderr);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Copy.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(FileCopy.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Read.run, .{}));
 }

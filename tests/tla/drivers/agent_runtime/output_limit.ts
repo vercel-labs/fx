@@ -29,7 +29,7 @@
 //   bun tests/tla/drivers/agent_runtime/output_limit.ts
 //   bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
 //   bun tests/tla/drivers/agent_runtime/output_limit.ts --depth 2 --random 100 --seed 7 --jobs 8
-//   FX_BIN=/path/to/old/fx bun tests/tla/drivers/agent_runtime/output_limit.ts --no-check
+//   FX_TLA_BIN=/path/to/old/fx bun tests/tla/drivers/agent_runtime/output_limit.ts --no-check
 //
 // Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
 // model cannot produce, 2 a toolchain, build, or harness failure.

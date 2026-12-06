@@ -7,6 +7,7 @@
 //! `tests/tla/usage/UsageModel.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
@@ -240,7 +241,7 @@ fn validEntry(entry: Entry) bool {
 }
 
 fn fileName(buf: *[80]u8, identity: Identity, suffix: []const u8) []const u8 {
-    return std.mem.print(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
+    return fmt_rt.bufPrint(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
 }
 
 /// Reads the stored entry for `identity` from `fx_dir` (`~/.fx`), or null.
