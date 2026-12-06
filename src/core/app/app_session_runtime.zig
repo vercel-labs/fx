@@ -994,8 +994,14 @@ pub fn Runtime(comptime App: type) type {
                 return error.SessionPreferencesUnavailable;
             var preferences = try seed.dupe(app.alloc);
             defer preferences.deinit(app.alloc);
+            // A later instance starts in its own profile's model and effort,
+            // which its run takes from its session. The launch profile is a
+            // settings source: it reaches the first agent's run through the
+            // launch's process overrides while it is active, and its session
+            // keeps only what it keeps without one (ruling A of FXC-3190).
+            const later_instance = if (comptime @hasField(App, "main_agent")) agent != &app.main_agent else true;
             if (comptime agents.hasAgentField(App, "profile")) {
-                if (start == .instance_start) {
+                if (start == .instance_start and later_instance) {
                     const profile = &agent.profile.profile;
                     if (profile.model) |model| {
                         const owned = try app.alloc.dupe(u8, model);

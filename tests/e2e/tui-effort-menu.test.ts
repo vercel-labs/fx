@@ -508,8 +508,14 @@ test.skipIf(!tmuxAvailable())("a launch --effort the model lists goes out with t
 
 /// Launches fx with `args`, sends one prompt, and quits. Returns the shell
 /// and the model and effort the prompt's request carried.
-async function askOnce(args: string, env: Record<string, string | undefined>, reuse?: Shell, catalogFor?: typeof catalog) {
-  const current = await launch({ args, env, reuse, catalog: catalogFor });
+async function askOnce(
+  args: string,
+  env: Record<string, string | undefined>,
+  reuse?: Shell,
+  catalogFor?: typeof catalog,
+  prepare?: (workspace: string) => void,
+) {
+  const current = await launch({ args, env, reuse, catalog: catalogFor, prepare });
   await current.session.sendText("question");
   await current.session.waitForReplyAndTurnEnd("ANSWER", 10_000);
   await current.session.waitForComposer(10_000);
@@ -547,6 +553,24 @@ test.skipIf(!tmuxAvailable())("FX_MODEL chooses the model for its launch only, a
   const resumed = await askOnce("--resume last", { FX_MODEL: undefined }, first.current);
   expect(resumed.model).not.toBe(MODEL);
 }, TIMEOUT * 2);
+
+// A launch profile is a settings source: its model and effort apply while it
+// is active, and the session keeps only what it keeps without one.
+test.skipIf(!tmuxAvailable())("a launch profile's model and effort apply while it is active, and the session does not keep them", async () => {
+  const env = { FX_MODEL: undefined };
+  const profile = (workspace: string) => {
+    const dir = join(workspace, "..", "home", ".fx", "agents", "picky");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "profile.json"), JSON.stringify({ description: "picky", model: MODEL, effort: "low" }));
+  };
+  const first = await askOnce("--profile picky", env, undefined, undefined, profile);
+  expect([first.model, first.reasoning]).toEqual([MODEL, "low"]);
+  const resumed = await askOnce("--resume last", env, first.current);
+  expect(resumed.model).not.toBe(MODEL);
+  expect(resumed.reasoning).toBe("default");
+  const again = await askOnce("--resume last --profile picky", env, first.current);
+  expect([again.model, again.reasoning]).toEqual([MODEL, "low"]);
+}, TIMEOUT * 3);
 
 // A launch --effort is the session's only once a turn's check accepts it: one
 // the model does not list runs the turn at the session's effort, and no
