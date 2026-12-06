@@ -13,8 +13,8 @@ const process_group = @import("../core/shared/process_group.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Test builds only: the socket of the test's own tmux server, a path in the
-/// test's `std.testing.tmpDir`. With none, `run` starts no process.
+/// Test builds only: the socket of the test's own tmux server, a path right in
+/// the test's `std.testing.tmpDir` folder. With none, `run` starts no process.
 pub var test_socket: if (builtin.is_test) ?[]const u8 else void = if (builtin.is_test) null else {};
 
 /// Test builds only: takes each call in place of tmux. It gets the tmux
@@ -24,8 +24,6 @@ pub const TestRunner = *const fn (Allocator, []const []const u8) anyerror!void;
 pub var test_runner: if (builtin.is_test) ?TestRunner else void = if (builtin.is_test) null else {};
 
 const max_argv = 16;
-// std.testing.tmpDir makes each test's folder here, under the working folder.
-const test_tmp_folder = "/.zig-cache/tmp/";
 
 /// Runs `tmux` with `args` through the process door, which holds it once a
 /// close saved. The caller owns the result's stdout and stderr.
@@ -43,12 +41,29 @@ pub fn run(alloc: Allocator, args: []const []const u8) !std.process.RunResult {
 }
 
 /// The socket a call names: none outside tests, and in a test only a socket
-/// in the test's own tmp folder.
+/// right in the test's own tmp folder.
 fn socketFor(comptime is_test: bool, socket: ?[]const u8) error{TmuxServerNotPrivate}!?[]const u8 {
     if (!is_test) return null;
     const path = socket orelse return error.TmuxServerNotPrivate;
-    if (std.mem.find(u8, path, test_tmp_folder) == null) return error.TmuxServerNotPrivate;
+    if (!inTestTmpFolder(path)) return error.TmuxServerNotPrivate;
     return path;
+}
+
+/// Whether `path` is `.../.zig-cache/tmp/<folder>/<name>`, where
+/// std.testing.tmpDir makes each test's folder, with no empty, `.`, or `..`
+/// part that could lead out of it to another server's socket.
+fn inTestTmpFolder(path: []const u8) bool {
+    const body = if (std.mem.startsWith(u8, path, "/")) path[1..] else path;
+    var parts = std.mem.splitScalar(u8, body, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    var last = std.mem.splitBackwardsScalar(u8, body, '/');
+    _ = last.next() orelse return false; // the socket's name
+    _ = last.next() orelse return false; // the test's folder
+    const tmp = last.next() orelse return false;
+    const cache = last.next() orelse return false;
+    return std.mem.eql(u8, tmp, "tmp") and std.mem.eql(u8, cache, ".zig-cache");
 }
 
 /// `tmux`, then `-S socket` when there is a socket, then `args`, in `buf`.
@@ -86,9 +101,23 @@ test "a tmux call names a private socket only in a test build" {
         try argvFor(&buf, try socketFor(true, "/x/.zig-cache/tmp/a/s"), &args),
     );
     // No socket, or one outside the test's tmp folder, such as the default
-    // server's or the one TMUX names, is refused.
+    // server's or the one TMUX names, is refused, also by a path that leads
+    // out of the folder.
     try std.testing.expectError(error.TmuxServerNotPrivate, socketFor(true, null));
-    try std.testing.expectError(error.TmuxServerNotPrivate, socketFor(true, "/tmp/tmux-1000/default"));
+    for ([_][]const u8{
+        "/tmp/tmux-1000/default",
+        "/x/.zig-cache/tmp/a/../../../tmp/tmux-1000/default",
+        "/x/.zig-cache/tmp/../../tmp/tmux-1000/default",
+        "/x/.zig-cache/tmp/a/./s",
+        "/x/.zig-cache/tmp/a/b/s",
+        "/x/.zig-cache/tmp/a/",
+        "/x/.zig-cache/tmp/s",
+        "/x/.zig-cache/tmp//s",
+        "",
+    }) |path| {
+        try std.testing.expectError(error.TmuxServerNotPrivate, socketFor(true, path));
+    }
+    try std.testing.expectEqualStrings(".zig-cache/tmp/a/s", (try socketFor(true, ".zig-cache/tmp/a/s")).?);
 
     const many: [max_argv][]const u8 = @splat("x");
     try std.testing.expectError(error.TooManyTmuxArgs, argvFor(&buf, null, &many));
@@ -108,4 +137,36 @@ test "a tmux call in a test with no private server starts nothing" {
         }
     };
     try std.testing.expect(!try testing_close_hold.heldAfterSave(List.start, .{}));
+}
+
+test "a tmux call in a test reaches the test's own server" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(folder);
+    const socket = try std.Io.Dir.path.join(std.testing.allocator, &.{ folder, "s" });
+    defer std.testing.allocator.free(socket);
+    test_socket = socket;
+    defer test_socket = null;
+
+    // Starts a server of the test's own on the socket; with no tmux, or a
+    // folder whose path is past the socket length limit, the test skips.
+    const started = run(std.testing.allocator, &.{ "-f", "/dev/null", "new-session", "-d", "-s", "own", "sleep 30" }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    std.testing.allocator.free(started.stdout);
+    std.testing.allocator.free(started.stderr);
+    if (started.term != .exited or started.term.exited != 0) return error.SkipZigTest;
+    defer if (run(std.testing.allocator, &.{"kill-server"})) |stopped| {
+        std.testing.allocator.free(stopped.stdout);
+        std.testing.allocator.free(stopped.stderr);
+    } else |_| {};
+
+    // The server that answers is the one on the test's socket, so the command
+    // run started named it.
+    const answered = try run(std.testing.allocator, &.{ "display-message", "-p", "#{socket_path}" });
+    defer std.testing.allocator.free(answered.stdout);
+    defer std.testing.allocator.free(answered.stderr);
+    try std.testing.expectEqualStrings(socket, std.mem.trim(u8, answered.stdout, " \t\r\n"));
 }

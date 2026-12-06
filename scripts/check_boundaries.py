@@ -201,6 +201,34 @@ ACTS = (
     r"Allocator",
 )
 
+# tmux's commands and their aliases, longest first, so a shell command's
+# text names one whole. The tmux-door rule reads tmux as a program before one
+# of them. It cannot read a name built at comptime, such as "tm" ++ "ux", or
+# written with an escape; a review still checks those.
+TMUX_COMMANDS = tuple(
+    sorted(
+        set(
+            (
+                "attach-session attach bind-key bind break-pane breakp capture-pane capturep choose-tree "
+                "clear-history clearhist copy-mode delete-buffer deleteb detach-client detach display-message "
+                "display display-panes displayp find-window findw has-session has join-pane joinp kill-pane killp "
+                "kill-server kill-session kill-window killw last-pane lastp last-window link-window linkw "
+                "list-buffers lsb list-clients lsc list-commands lscm list-keys lsk list-panes lsp list-sessions ls "
+                "list-windows lsw load-buffer loadb lock-server lock move-pane movep move-window movew new-session "
+                "new new-window neww paste-buffer pasteb pipe-pane pipep refresh-client refresh rename-session "
+                "rename rename-window renamew resize-pane resizep resize-window resizew respawn-pane respawnp "
+                "respawn-window respawnw rotate-window rotatew run-shell run save-buffer saveb select-layout selectl "
+                "select-pane selectp select-window selectw send-keys send set-buffer setb set-environment setenv "
+                "set-hook set-option set set-window-option setw show-buffer showb show-environment showenv "
+                "show-messages showmsgs show-options show show-window-options showw source-file source "
+                "split-window splitw start-server start switch-client switchc unbind-key unbind unlink-window "
+                "unlinkw wait-for wait"
+            ).split()
+        ),
+        key=lambda name: (-len(name), name),
+    )
+)
+
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
@@ -351,15 +379,24 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
         Scan(
             "src",
             (
-                # tmux as a command's name, the first word of an argv or a
-                # constant that holds it: `.{ "tmux", ...`, `= "tmux";`.
-                r'(?:^|[{,=])\s*"tmux"\s*[,};]',
-                # tmux in a shell command's text, with a flag or a command:
-                # "tmux -L x ls", "tmux kill-server". A message that names
-                # tmux, such as "tmux can't pass images", is not one.
-                r'(?:^|[({,=])\s*"tmux\s+(?:-[A-Za-z]\b|[a-z]+-[a-z]+\b)',
+                # tmux as a program's name: the first word of an argv, also
+                # after env, exec, or the like, a constant, a default, a
+                # return value, an argv append, or a call's first argument
+                # before its arguments.
+                r'(?:^|\{)\s*"tmux"\s*[,}]',
+                r'"(?:env|exec|nohup|setsid|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
+                r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
+                r'\b(?:return|orelse)\s+"tmux"',
+                r'\bappend\w*\([^;\n]*"tmux"\s*\)',
+                r'\w\(\s*"tmux"\s*,\s*&',
                 # tmux by its path: "/usr/bin/tmux".
                 r'/tmux"',
+                # tmux in a shell command's text, in a string or a multiline
+                # string, with a flag or one of its commands: "tmux -L x ls",
+                # "cd /tmp && tmux kill-server", "tmux clearhist". A message
+                # that names tmux, such as "tmux allow-passthrough is off", is
+                # not one.
+                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')\b)',
             ),
             "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
             "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "

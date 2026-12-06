@@ -910,6 +910,51 @@ class TmuxDoorTests(unittest.TestCase):
             self.assertNotIn(line, result.stderr)
 
 
+    def test_more_forms_of_a_tmux_call_are_found_and_names_that_run_nothing_are_not(self) -> None:
+        # The forms the test-review of #4482 found missed, and the names it
+        # found flagged that run nothing.
+        found = (
+            'try argv.append(gpa, "tmux");',
+            'argv.appendAssumeCapacity("tmux");',
+            '_ = try runProgram("tmux", &.{"kill-server"});',
+            'const exe = io_mod.getenv("FX_TMUX") orelse "tmux";',
+            'if (ok) return "tmux";',
+            'const exe = "tmux";',
+            '_ = .{ "env", "-u", "TMUX", "tmux", "ls" };',
+            '_ = .{ "sh", "-c", "tmux clearhist -t %0" };',
+            '_ = .{ "sh", "-c", "tmux capturep -p -t %0" };',
+            '_ = .{ "sh", "-c", "tmux ls" };',
+            '_ = .{ "sh", "-c", "tmux attach" };',
+            "_ = .{ \"sh\", \"-c\", \"tmux run 'clear-history'\" };",
+            '_ = .{ "sh", "-c", "exec tmux kill-server" };',
+            '_ = .{ "sh", "-c", "cd /tmp && tmux kill-server" };',
+            '_ = .{ "sh", "-c", "TMUX= tmux kill-server" };',
+            '_ = .{ "sh", "-c", "tmux -2 kill-server" };',
+            '_ = .{ "sh", "-c", "/usr/bin/tmux kill-server" };',
+            "    \\\\tmux kill-server",
+        )
+        clean = (
+            'const supported = std.mem.startsWith(u8, term, "tmux");',
+            'const note = "tmux can\'t pass clipboard images to fx";',
+            '_ = supportedFor(.{ .term = "tmux", .term_program = "ghostty" });',
+            '_ = restore(.{ .tmux = "tmux" });',
+            'const hint = "tmux allow-passthrough is off, so images do not show";',
+            '_ = normalExitRestoreSequenceWithProgress("tmux", true);',
+        )
+        lines = ['const std = @import("std");', "fn found() !void {"]
+        lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]
+        repo = Repo(self)
+        repo.write({"src/ui/forms.zig": "\n".join(lines) + "\n"})
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        reported = {int(line.split(":")[1]) for line in stderr.splitlines() if line.startswith("src/ui/forms.zig:")}
+        found_lines = set(range(3, 3 + len(found) - 1)) | {3 + len(found)}
+        clean_start = 3 + len(found) + 4
+        self.assertEqual(found_lines, reported, stderr)
+        self.assertFalse(reported & set(range(clean_start, clean_start + len(clean))), stderr)
+
+
 class NameFrontDoorTests(unittest.TestCase):
     """Only toolbox.zig compares a name with the toolbox tool's (the #3890
     deep review): everyone else asks isCall or isAdvertised."""

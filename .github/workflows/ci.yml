@@ -85,10 +85,12 @@ jobs:
       # where Ubuntu's global zshrc runs compinit, and on this runner compinit
       # aborts and writes an error to stderr, so the job turns it off. The
       # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too.
+      # zsh too. The tmux door's test in src/ui/tmux_command.zig starts a
+      # server of its own on a private socket, and skips without tmux.
       - name: Install zsh
         run: |
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Test
