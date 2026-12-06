@@ -25,6 +25,7 @@ const settings_schema = @import("../config/settings_schema.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const collections = @import("../shared/collections.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -199,7 +200,7 @@ pub const LaunchModifiers = struct {
         for (self.additional_directories) |path| alloc.free(path);
         if (self.additional_directories.len > 0) alloc.free(self.additional_directories);
         if (self.model_override) |model| alloc.free(model);
-        if (self.provider_order_override) |order| freeProviderOrderOverride(alloc, order);
+        if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
         self.* = .{};
     }
@@ -223,19 +224,14 @@ pub const LaunchModifiers = struct {
     }
 };
 
-fn freeProviderOrderOverride(alloc: Allocator, order: []const []const u8) void {
-    for (order) |slug| alloc.free(@constCast(slug));
-    if (order.len > 0) alloc.free(order);
-}
-
 /// Parses one `--provider-order` value, replacing any earlier occurrence.
 /// The returned slice is owned by `alloc`.
 fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]const u8) ![][]const u8 {
-    const parsed: [][]const u8 = switch (config_runtime.parseProviderOrderList(alloc, raw)) {
-        .ok => |maybe| maybe orelse return error.InvalidProviderOrderValue,
-        .invalid => return error.InvalidProviderOrderValue,
+    const parsed = switch (try provider_order.parse(alloc, raw)) {
+        .list => |list| list,
+        .unset, .invalid => return error.InvalidProviderOrderValue,
     };
-    if (previous) |old| freeProviderOrderOverride(alloc, old);
+    if (previous) |old| provider_order.free(alloc, old);
     return parsed;
 }
 
@@ -681,7 +677,7 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     var modifiers: LaunchModifiers = .{};
     errdefer {
         if (modifiers.model_override) |model| alloc.free(model);
-        if (modifiers.provider_order_override) |order| freeProviderOrderOverride(alloc, order);
+        if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
     }
 
@@ -5680,8 +5676,8 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => "--provider accepts " ++ provider_catalog.provider_name_list ++ ", or a configured provider name",
-        error.InvalidProviderOrderValue => "--provider-order accepts comma-separated provider slugs (letters, digits, '-')",
-        error.InvalidPermissionModeValue => "--permission-mode accepts ask, auto, or full-access",
+        error.InvalidProviderOrderValue => "--provider-order accepts " ++ provider_order.text_rule,
+        error.InvalidPermissionModeValue => "--permission-mode accepts " ++ types.PermissionMode.names,
         error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox or <tool>=direct",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
         error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox or direct",
