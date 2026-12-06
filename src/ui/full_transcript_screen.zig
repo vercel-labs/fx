@@ -4710,7 +4710,6 @@ const PagedLiteralCommandRecord = struct {
     row_width: u16 = 0,
     last_space_byte: ?usize = null,
     zero_width_run_bytes: usize = 0,
-    emitted_any: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4819,7 +4818,6 @@ const PagedLiteralCommandRecord = struct {
         self.row_width = 0;
         self.last_space_byte = null;
         self.zero_width_run_bytes = 0;
-        self.emitted_any = true;
     }
 
     /// The rows the record holds, through the shared renderer. The caller
@@ -4850,7 +4848,6 @@ const PagedLiteralCommandRecord = struct {
         self.row_width = 0;
         self.last_space_byte = null;
         self.zero_width_run_bytes = 0;
-        self.emitted_any = false;
     }
 
     fn appendVisibleUnit(
@@ -4928,7 +4925,6 @@ const PagedLiteralCommandRecord = struct {
         try self.pending_row.appendSlice(alloc, content);
         self.pending_separator_spaces = separator_spaces;
         self.pending_valid = true;
-        self.emitted_any = true;
     }
 
     fn emitPendingRow(self: *PagedLiteralCommandRecord) !void {
