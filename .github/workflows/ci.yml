@@ -152,6 +152,9 @@ jobs:
       - name: Check compactor boundary
         run: ./scripts/check-compactor-boundary.sh
 
+      - name: Check control-file guard boundary
+        run: ./scripts/check-control-files-boundary.sh
+
       - name: Check indexer boundary
         run: ./scripts/check-indexer-boundary.sh
 
@@ -227,6 +230,8 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
+      - name: Model-check the control-file guard and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/control_files/check.sh
 
       - name: Model-check ACP EOF outbound requests
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
@@ -1795,6 +1800,7 @@ jobs:
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
+            tests/tla/control_files/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
             tests/tla/managed_execution/check.sh

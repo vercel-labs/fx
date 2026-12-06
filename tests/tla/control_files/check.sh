@@ -1,0 +1,90 @@
+#!/bin/sh
+# Model-check the control-file guard with TLC and require each config's
+# verdict: ControlGuard.tla (one fx run) and RecordWriter.tla (several runs
+# sharing the record). Each header names the code it follows.
+#
+# design.cfg is the guard as the code builds it and must pass every rule.
+# current-today.cfg is fx with no guard and must break NoAgentGrantHonored.
+# Each mutant-*.cfg plants one defect, or leaves out one rule the code has,
+# and the rule it names must catch it:
+#
+#   load-only                  no check after a tool step                NarrowingTakesEffect
+#   skip-terminal-input        terminal input is not an agent step       NoAgentGuardOff
+#   headless-honors            fx ask accepts a change it did not see    NoAgentGrantHonored
+#   hint-grants                another run's accept counts (a hint)      NoAgentGrantHonored
+#   no-lock                    a put-back does not re-read under the lock  PersonChangeNeverLost
+#   restore-tree               a mod store tree is "restored" and loaded NoAgentGrantHonored
+#   no-held-copy               a put-back keeps no held copy             PersonChangeNeverLost
+#   no-rename                  a put-back rewrites the file in place     NoTornFile
+#   stop-no-compare            stop marks a clean exit while a file or
+#                              store tree differs                        NoAgentGrantHonored
+#   no-reap-check              no check when the last agent child ends   NarrowingTakesEffect
+#   no-step-counter            a check in the middle of a step is not
+#                              agent_active                              NoAgentGuardOff
+#   unclean-narrowing-accepted after an unclean exit a guard's removal
+#                              is taken unasked                          NoAgentGuardOff
+#   link-step-retakes-tree     a person's step on the mod links takes
+#                              the store trees as they are now           NoAgentGrantHonored
+#
+# gap-escape-after-exit lets an escaped process write while no fx runs: the
+# gap that only an OS sandbox closes. gap-load-reads-after-check drops the
+# read-checked rule, as the code is now: a loader reads the files after
+# checkBeforeLoad and mayLoad, so a write between them is loaded. Both must
+# break NoAgentGrantHonored.
+# simulate-ideal (no crash, no escaped process) and simulate-nonideal run
+# random behaviors with bigger bounds; SIM_RUNS sets how many (default 20000).
+#
+# writer-design.cfg is the record's writer claim as the code builds it and
+# must pass; writer-liveness.cfg checks that a dead writer's claim passes on
+# (WriterTakesOver). Each writer-mutant-* config plants one defect, or leaves
+# out one rule the code has:
+#
+#   no-peer-asks      a start while another run lives is a clean window   NoAgentGrantHonored
+#   secondary-writes  a run that started while another lived may take
+#                     the claim and write accepted.json                   NoAgentGrantHonored
+#   no-peer-rules     both rules left out                                 NoAgentGrantHonored
+#   no-claim-check    a younger run writes with no claim check            RecordOnlyFromWriter
+#   pid-only          liveness by pid alone: a reused pid keeps a dead
+#                     run's marker alive                                  NoAgentGrantHonored
+#   no-lock           no writer.lock at start or at the claim             OneWriter
+#
+# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
+#
+# Usage:
+#   ./check.sh
+#   ./check.sh design writer-design
+#   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
+set -eu
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
+. ../lib/tlc.sh
+sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
+tlc_verdicts "$@" <<VERDICTS
+ControlGuard design -
+ControlGuard current-today NoAgentGrantHonored
+ControlGuard mutant-load-only NarrowingTakesEffect
+ControlGuard mutant-skip-terminal-input NoAgentGuardOff
+ControlGuard mutant-headless-honors NoAgentGrantHonored
+ControlGuard mutant-hint-grants NoAgentGrantHonored
+ControlGuard mutant-no-lock PersonChangeNeverLost
+ControlGuard mutant-restore-tree NoAgentGrantHonored
+ControlGuard mutant-no-held-copy PersonChangeNeverLost
+ControlGuard mutant-no-rename NoTornFile
+ControlGuard mutant-stop-no-compare NoAgentGrantHonored
+ControlGuard mutant-no-reap-check NarrowingTakesEffect
+ControlGuard mutant-no-step-counter NoAgentGuardOff
+ControlGuard mutant-unclean-narrowing-accepted NoAgentGuardOff
+ControlGuard mutant-link-step-retakes-tree NoAgentGrantHonored
+ControlGuard gap-escape-after-exit NoAgentGrantHonored
+ControlGuard gap-load-reads-after-check NoAgentGrantHonored
+ControlGuard simulate-ideal simulate $sim
+ControlGuard simulate-nonideal simulate $sim
+RecordWriter writer-design -
+RecordWriter writer-liveness -
+RecordWriter writer-mutant-no-peer-asks NoAgentGrantHonored
+RecordWriter writer-mutant-secondary-writes NoAgentGrantHonored
+RecordWriter writer-mutant-no-peer-rules NoAgentGrantHonored
+RecordWriter writer-mutant-no-claim-check RecordOnlyFromWriter
+RecordWriter writer-mutant-pid-only NoAgentGrantHonored
+RecordWriter writer-mutant-no-lock OneWriter
+VERDICTS

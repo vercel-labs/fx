@@ -23,6 +23,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const control_files = @import("../control_files/control_files.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
@@ -367,6 +368,13 @@ pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8)
     };
 }
 
+/// Whether the person's own profiles (`~/.fx/agents/`) may be read: false while a change to them was made outside fx's
+/// steps and is held or waits for the person. A profile then fails to load rather than run from the changed files.
+fn homeProfilesMayLoad() bool {
+    control_files.checkBeforeLoad();
+    return control_files.mayLoad(.agents);
+}
+
 /// Loads the profile named `name`: the user's own, then enabled mods in name
 /// order, then the repository's, then fx's. `main` is always fx's own. On
 /// failure, `failure` holds a message for the user. The result belongs to
@@ -377,7 +385,13 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     // The profile keeps its name, so it is `arena`'s like the rest of it,
     // not the caller's.
     const owned = try arena.dupe(u8, name);
-    if (roots.home) |dir| if (try readProfile(arena, dir, owned, .home, roots.fileRoot(.home, dir), failure)) |profile| return profile;
+    if (roots.home) |dir| {
+        if (!homeProfilesMayLoad()) {
+            debug_trace.eventf("profile", "profile_held", .{}, "name={s} reason=control_file_changed", .{name});
+            return fail(arena, failure, "fx did not load profile {s}: its files changed outside fx's steps.", .{name});
+        }
+        if (try readProfile(arena, dir, owned, .home, roots.fileRoot(.home, dir), failure)) |profile| return profile;
+    }
     if (try loadFromConfiguredMods(arena, roots, owned, failure)) |profile| return profile;
     if (roots.project) |dir| if (try readProfile(arena, dir, owned, .project, roots.fileRoot(.project, dir), failure)) |profile| return profile;
     if (builtin(name)) |profile| return profile;

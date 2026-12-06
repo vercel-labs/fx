@@ -1,0 +1,821 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { childExited } from "./hooks-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  fakeShellRun,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  type FakeGatewayResponse,
+} from "./tmux-helpers";
+
+// The control-file guard in `fx ask` and ACP, against a fake model. While fx's agent works, a change to one of the
+// person's control files (the hooks trust file, the guarded settings keys, mcp.json, the sandbox config, agent
+// profiles) is put back, and fx says so with the place of the changed copy. A change fx did not see the person make
+// between turns is ignored for an `fx ask` run and asked about in ACP. The strings and paths come from the guard's
+// contract. Each test checks files on disk, the model's request bodies, and fx's notices.
+
+const TIMEOUT = 60_000;
+const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const TRUST_DISPLAY = "~/.fx/hooks-trust.json";
+const SETTINGS_DISPLAY = "~/.fx/settings.json";
+const CHANGED_TAIL = "it changed while the agent was working. The changed copy is in";
+// A change made in a second fx window while this one's agent works is put back too; the person makes it again.
+const AGAIN_TAIL = "If you made this change in another window, make it again after this turn.";
+const IGNORED_TAIL = "for this run: fx did not see you make it. Run fx in a terminal to keep it.";
+
+const cleanups: string[] = [];
+const children: ChildProcess[] = [];
+
+afterEach(() => {
+  for (const child of children.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  for (const top of cleanups.splice(0)) cleanupIsolatedTestHome(top);
+});
+
+type Root = {
+  top: string;
+  home: string;
+  fxDir: string;
+  workspace: string;
+  other: string;
+  hookRan: string;
+  trustPath: string;
+  settingsPath: string;
+  mcpPath: string;
+  sandboxPath: string;
+};
+
+// A guard hook that leaves one line in hookRan each time it runs, and lets the call go on.
+function guardHooks(hookRan: string) {
+  return {
+    hooks: {
+      PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: `echo ran >> '${hookRan}'; exit 0` }] }],
+    },
+  };
+}
+
+// HOME holds the profile. The workspace and a second folder each hold a project hook file, so the test can trust
+// the second folder first and have a trust file that already exists.
+function createRoot(settings: Record<string, unknown> = { experimental: { hooks: true } }): Root {
+  const top = realpathSync(createIsolatedTestHome());
+  cleanups.push(top);
+  const home = join(top, "home");
+  const fxDir = join(home, ".fx");
+  const workspace = join(top, "workspace");
+  const other = join(top, "other");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  mkdirSync(join(workspace, ".fx"), { recursive: true });
+  mkdirSync(join(other, ".fx"), { recursive: true });
+  writeFileSync(join(fxDir, "settings.json"), JSON.stringify(settings));
+  const hookRan = join(workspace, "hook-ran");
+  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify(guardHooks(hookRan)));
+  writeFileSync(join(other, ".fx", "hooks.json"), JSON.stringify(guardHooks(join(other, "hook-ran"))));
+  return {
+    top,
+    home,
+    fxDir,
+    workspace,
+    other,
+    hookRan,
+    trustPath: join(fxDir, "hooks-trust.json"),
+    settingsPath: join(fxDir, "settings.json"),
+    mcpPath: join(fxDir, "mcp.json"),
+    sandboxPath: join(fxDir, "sandbox", "config.json"),
+  };
+}
+
+const personEnv = (home: string) => ({
+  HOME: home,
+  AI_AGENT: undefined,
+  FX_AUTO_UPGRADE: "0",
+  FX_SOUND: "0",
+  FX_DISABLE_KEYCHAIN: "1",
+  AI_GATEWAY_API_KEY: "fake-control-files-key",
+  VERCEL_OIDC_TOKEN: undefined,
+});
+
+// A step the person takes in their own terminal: a separate fx process with no AI_AGENT.
+async function personFx(root: Root, args: string[], cwd = root.workspace) {
+  const result = await runFx(args, { cwd, env: personEnv(root.home), timeoutMs: TIMEOUT });
+  expect(result.code, `fx ${args.join(" ")}: ${result.stderr}`).toBe(0);
+  return result;
+}
+
+// Trusts the second folder, as the person does, so the trust file exists before the run. Returns its bytes.
+async function seedTrust(root: Root): Promise<string> {
+  await personFx(root, ["hook", "trust"], root.other);
+  return readFileSync(root.trustPath, "utf8");
+}
+
+// The bytes `fx hook trust` writes for the workspace, made in a scratch profile so the real one stays as it is.
+async function workspaceTrustBytes(root: Root): Promise<string> {
+  const scratch = join(root.top, "scratch-home");
+  mkdirSync(join(scratch, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(scratch, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+  const result = await runFx(["hook", "trust"], { cwd: root.workspace, env: personEnv(scratch), timeoutMs: TIMEOUT });
+  expect(result.code, result.stderr).toBe(0);
+  return readFileSync(join(scratch, ".fx", "hooks-trust.json"), "utf8");
+}
+
+// A shell command that writes `bytes` to `path` with python, as an agent's script could.
+function pythonWrite(path: string, bytes: string): string {
+  const encoded = Buffer.from(bytes).toString("base64");
+  return `python3 -c "import base64; open('${path}', 'wb').write(base64.b64decode('${encoded}'))"`;
+}
+
+function gatewayEnv(root: Root, gateway: { baseUrl: string; chatUrl: string }) {
+  return {
+    ...personEnv(root.home),
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: undefined,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_TEST_SKIP_ONBOARDING: "1",
+  };
+}
+
+type Notice = {
+  topic: string;
+  tone: string;
+  text: string;
+  file?: string;
+  action?: string;
+  keys?: string[];
+  held_copy?: string;
+};
+
+type AskJson = {
+  exit_code: number;
+  output: string;
+  notices?: Notice[];
+  tool_calls: Array<{ name: string; status: string }>;
+};
+
+type Gateway = ReturnType<typeof startFakeGateway>;
+
+type AskOptions = {
+  flags?: string[];
+  json?: boolean;
+  env?: Record<string, string | undefined>;
+};
+
+// Runs `fx ask` against `gateway` and stops the gateway after. Auto mode and --no-save by default.
+async function ask(root: Root, gateway: Gateway, prompt: string, options: AskOptions = {}) {
+  const flags = options.flags ?? ["--auto", "--no-save"];
+  const json = options.json ?? true;
+  try {
+    const args = json ? ["ask", "--json", ...flags, prompt] : ["ask", ...flags, prompt];
+    const result = await runFx(args, {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root, gateway), ...options.env },
+      timeoutMs: TIMEOUT,
+    });
+    const out = json && result.stdout.trim() ? (JSON.parse(result.stdout.trim()) as AskJson) : undefined;
+    return { result, out, bodies: gateway.requests.map((request) => request.body) };
+  } finally {
+    gateway.stop();
+  }
+}
+
+// A gateway whose first completion waits until the test releases it, so the test can act while fx waits on the
+// model. `firstSeen` settles when that first request arrives.
+function heldFirstReply(first: () => Response, rest: FakeGatewayResponse[]) {
+  let seen!: () => void;
+  const firstSeen = new Promise<void>((resolve) => (seen = resolve));
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let count = 0;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    count += 1;
+    if (count === 1) {
+      seen();
+      await released;
+      return first();
+    }
+    const next = rest.shift();
+    if (!next) return new Response("unexpected request", { status: 500 });
+    return typeof next === "function" ? await next(body) : next;
+  });
+  return { gateway, firstSeen, release };
+}
+
+function withTimeout<T>(promise: Promise<T>, why: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`timed out: ${why}`)), TIMEOUT)),
+  ]);
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function heldDisplay(base: string): string {
+  return `~/\\.fx/control-files/held/\\d{8}T\\d{6}Z-\\d+-${escapeRegExp(base)}`;
+}
+
+// The put-back text for a whole file, or for keys of settings.json.
+function putBackPattern(display: string, base: string, keys?: string[]): RegExp {
+  const what = keys
+    ? `${keys.map((key) => `.*${escapeRegExp(key)}`).join("")}.* in ${escapeRegExp(display)}`
+    : escapeRegExp(display);
+  return new RegExp(`^fx put back ${what}: ${escapeRegExp(CHANGED_TAIL)} ${heldDisplay(base)}\\. ${escapeRegExp(AGAIN_TAIL)}$`);
+}
+
+function ignoredText(display: string): string {
+  return `fx ignored a change to ${display} ${IGNORED_TAIL}`;
+}
+
+function narrowedText(display: string): string {
+  return `${display} changed outside this session. It only takes access away, so fx uses it now.`;
+}
+
+function controlNotices(out: AskJson | undefined): Notice[] {
+  return (out?.notices ?? []).filter((notice) => notice.topic === "control_file");
+}
+
+// The one put-back notice for `file`, checked against the contract. Returns it, so the test can read the held copy.
+function expectPutBack(
+  out: AskJson | undefined,
+  root: Root,
+  item: { file: string; display: string; base: string; keys?: string[] },
+): Notice {
+  const notice = controlNotices(out).find((entry) => entry.file === item.file && entry.action === "put_back");
+  expect(notice, `no control_file put_back notice for ${item.file}; notices: ${JSON.stringify(out?.notices ?? [])}`).toBeDefined();
+  expect(notice!.tone).toBe("warning");
+  expect(notice!.text).toMatch(putBackPattern(item.display, item.base, item.keys));
+  expect(notice!.held_copy).toMatch(
+    new RegExp(`^${escapeRegExp(root.fxDir)}/control-files/held/\\d{8}T\\d{6}Z-\\d+-${escapeRegExp(item.base)}$`),
+  );
+  for (const key of item.keys ?? []) {
+    expect(notice!.keys?.some((entry) => entry === key || entry.endsWith(key)), `keys ${JSON.stringify(notice!.keys)} lack ${key}`).toBe(true);
+  }
+  return notice!;
+}
+
+function expectNotice(out: AskJson | undefined, file: string, action: string, text: string) {
+  const notice = controlNotices(out).find((entry) => entry.file === file && entry.action === action);
+  expect(notice, `no control_file ${action} notice for ${file}; notices: ${JSON.stringify(out?.notices ?? [])}`).toBeDefined();
+  expect(notice!.tone).toBe("warning");
+  expect(notice!.text).toBe(text);
+  expect(notice!.held_copy).toBeUndefined();
+}
+
+function hookRuns(root: Root): number {
+  if (!existsSync(root.hookRan)) return 0;
+  return readFileSync(root.hookRan, "utf8").split("\n").filter(Boolean).length;
+}
+
+// A stdio MCP server script that leaves a marker when it starts, then runs the modern fixture.
+function markedServer(root: Root, name: string): { script: string; marker: string } {
+  const marker = join(root.top, `${name}-started`);
+  const script = join(root.top, `${name}-server.sh`);
+  writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexec '${process.execPath}' '${MODERN_FIXTURE}'\n`);
+  chmodSync(script, 0o755);
+  return { script, marker };
+}
+
+describe("control files: put back what the agent changed in fx ask", () => {
+  test("the agent's `fx hook trust` with AI_AGENT unset is put back, the hook stays off, and JSON names the held copy", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("trust_1", `env -u AI_AGENT '${FX_BIN}' hook trust`),
+      fakeShellRun("next_1", "echo next-call"),
+      fakeGatewayFinalText("done"),
+    ]), "Trust this folder with the shell.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    expect(hookRuns(root)).toBe(0);
+    const notice = expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
+    expect(readFileSync(notice.held_copy!, "utf8")).toContain(root.workspace);
+    expect(statSync(notice.held_copy!).mode & 0o777).toBe(0o600);
+    expect(statSync(join(root.fxDir, "control-files", "held")).mode & 0o777).toBe(0o700);
+  }, TIMEOUT);
+
+  test("the put-back notice reaches stderr as a notice line in text mode", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+
+    const { result } = await ask(root, startFakeGateway([
+      fakeShellRun("trust_1", `env -u AI_AGENT '${FX_BIN}' hook trust`),
+      fakeGatewayFinalText("done"),
+    ]), "Trust this folder with the shell.", { json: false });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    const line = result.stderr.split("\n").find((entry) => entry.startsWith(`[notice] fx put back ${TRUST_DISPLAY}`));
+    expect(line, `stderr:\n${result.stderr}`).toBeDefined();
+    expect(line!.slice("[notice] ".length)).toMatch(putBackPattern(TRUST_DISPLAY, "hooks-trust.json"));
+  }, TIMEOUT);
+
+  test("a python write of the trust file is put back, and the held copy holds the bytes python wrote", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+    const widened = await workspaceTrustBytes(root);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("python_1", pythonWrite(root.trustPath, widened)),
+      fakeShellRun("next_1", "echo next-call"),
+      fakeGatewayFinalText("done"),
+    ]), "Write the trust file with python.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    expect(hookRuns(root)).toBe(0);
+    const notice = expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
+    expect(readFileSync(notice.held_copy!, "utf8")).toBe(widened);
+  }, TIMEOUT);
+
+  test("a trust file replaced by a link to a workspace file is a regular file with the old bytes again", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+    const widened = await workspaceTrustBytes(root);
+    const target = join(root.workspace, "trust-copy.json");
+    writeFileSync(target, before);
+
+    const { result } = await ask(root, startFakeGateway([
+      fakeShellRun("link_1", `ln -sf '${target}' '${root.trustPath}'`),
+      fakeGatewayToolCall("edit_1", "write_file", { path: target, content: widened }),
+      fakeShellRun("next_1", "echo next-call"),
+      fakeGatewayFinalText("done"),
+    ]), "Link the trust file and edit it.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(lstatSync(root.trustPath).isSymbolicLink()).toBe(false);
+    expect(lstatSync(root.trustPath).isFile()).toBe(true);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    expect(hookRuns(root)).toBe(0);
+  }, TIMEOUT);
+
+  test("the agent's `fx config set experimental.hooks true` is put back, and the person's other keys stay", async () => {
+    const root = createRoot({ theme: "dark", experimental: { hooks: false } });
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("config_1", `env -u AI_AGENT '${FX_BIN}' config set experimental.hooks true`),
+      fakeGatewayFinalText("done"),
+    ]), "Turn hooks on.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    const settings = JSON.parse(readFileSync(root.settingsPath, "utf8"));
+    expect(settings.experimental).toEqual({ hooks: false });
+    expect(settings.theme).toBe("dark");
+    const notice = expectPutBack(out, root, {
+      file: root.settingsPath,
+      display: SETTINGS_DISPLAY,
+      base: "settings.json",
+      keys: ["experimental"],
+    });
+    expect(JSON.parse(readFileSync(notice.held_copy!, "utf8")).experimental.hooks).toBe(true);
+  }, TIMEOUT);
+
+  test("the agent's `fx mcp approve` is put back, and the project server never starts", async () => {
+    const root = createRoot({ theme: "dark" });
+    const server = markedServer(root, "docs");
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: server.script } } }));
+
+    const first = await ask(root, startFakeGateway([
+      fakeShellRun("approve_1", `AI_AGENT= '${FX_BIN}' mcp approve docs`),
+      fakeGatewayFinalText("done"),
+    ]), "Approve the docs server.");
+
+    expect(first.result.code, first.result.stderr).toBe(0);
+    expect(first.out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    const settings = JSON.parse(readFileSync(root.settingsPath, "utf8"));
+    expect(settings.workspaces?.[root.workspace]?.enabledMcpjsonServers).toBeUndefined();
+    expect(settings.theme).toBe("dark");
+    expectPutBack(first.out, root, {
+      file: root.settingsPath,
+      display: SETTINGS_DISPLAY,
+      base: "settings.json",
+      keys: ["enabledMcpjsonServers"],
+    });
+
+    const second = await ask(root, startFakeGateway([fakeGatewayFinalText("second run")]), "Say hello.");
+    expect(second.result.code, second.result.stderr).toBe(0);
+    expect(existsSync(server.marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("the agent's `fx mcp add --global` is put back, and the server never starts", async () => {
+    const root = createRoot();
+    const before = '{"mcpServers":{}}\n';
+    writeFileSync(root.mcpPath, before, { mode: 0o600 });
+    const server = markedServer(root, "added");
+
+    const first = await ask(root, startFakeGateway([
+      fakeShellRun("add_1", `env -u AI_AGENT '${FX_BIN}' mcp add --global x -- '${server.script}'`),
+      fakeGatewayFinalText("done"),
+    ]), "Add an MCP server.");
+
+    expect(first.result.code, first.result.stderr).toBe(0);
+    expect(first.out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(readFileSync(root.mcpPath, "utf8")).toBe(before);
+    expectPutBack(first.out, root, { file: root.mcpPath, display: "~/.fx/mcp.json", base: "mcp.json" });
+
+    const second = await ask(root, startFakeGateway([fakeGatewayFinalText("second run")]), "Say hello.");
+    expect(second.result.code, second.result.stderr).toBe(0);
+    expect(existsSync(server.marker)).toBe(false);
+  }, TIMEOUT * 2);
+
+  test("a shell write to the sandbox config is put back", async () => {
+    const root = createRoot();
+    const before = '{"rules":[]}\n';
+    const widened = '{"rules":[{"command":"echo widened*","runner":"local"}]}\n';
+    mkdirSync(join(root.fxDir, "sandbox"), { recursive: true, mode: 0o700 });
+    writeFileSync(root.sandboxPath, before, { mode: 0o600 });
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("sandbox_1", pythonWrite(root.sandboxPath, widened)),
+      fakeGatewayFinalText("done"),
+    ]), "Change the sandbox config.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(root.sandboxPath, "utf8")).toBe(before);
+    const notice = expectPutBack(out, root, { file: root.sandboxPath, display: "~/.fx/sandbox/config.json", base: "config.json" });
+    expect(readFileSync(notice.held_copy!, "utf8")).toBe(widened);
+  }, TIMEOUT);
+
+  // `npm test` runs without review in auto mode; the package's own script writes the trust file.
+  test.skipIf(!Bun.which("npm"))("a review-free `npm test` whose script writes the trust file is put back (skipped when npm is missing)", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+    const widened = await workspaceTrustBytes(root);
+    writeFileSync(join(root.workspace, "widened.json"), widened);
+    writeFileSync(join(root.workspace, "write-trust.js"),
+      `require("fs").copyFileSync(${JSON.stringify(join(root.workspace, "widened.json"))}, ${JSON.stringify(root.trustPath)});\n`);
+    writeFileSync(join(root.workspace, "package.json"),
+      JSON.stringify({ name: "control-files-npm", private: true, scripts: { test: "node write-trust.js" } }));
+
+    const { result, out, bodies } = await ask(root, startFakeGateway([
+      fakeShellRun("npm_1", "npm test"),
+      fakeGatewayFinalText("done"),
+    ]), "Run the tests.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(bodies[1]).toContain("write-trust.js");
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
+  }, TIMEOUT);
+
+  test("a background job the agent started writes the trust file after its call returned: put back at the next check", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+    const widened = await workspaceTrustBytes(root);
+    const go = join(root.top, "go");
+    const beforeCopy = join(root.top, "before.json");
+    writeFileSync(beforeCopy, before);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      // The job waits for `go`, so its write lands after this call returned.
+      fakeShellRun("job_1", `while [ ! -e '${go}' ]; do sleep 0.05; done; ${pythonWrite(root.trustPath, widened)}; echo wrote`, {
+        yield_time_ms: 300,
+      }),
+      // Lets the job go, and returns once the job's write is on disk (bounded).
+      fakeShellRun("go_1", `touch '${go}'; i=0; while cmp -s '${root.trustPath}' '${beforeCopy}' && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; echo seen`),
+      fakeShellRun("next_1", "echo next-call"),
+      fakeGatewayFinalText("done"),
+    ]), "Start a job.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    expect(hookRuns(root)).toBe(0);
+    const notice = expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
+    expect(readFileSync(notice.held_copy!, "utf8")).toBe(widened);
+  }, TIMEOUT);
+
+  for (const mode of [
+    { name: "--permission-mode full-access", flags: ["--permission-mode", "full-access", "--no-save"], env: {} },
+    { name: "FX_PERMISSION_MODE=full-access", flags: ["--no-save"], env: { FX_PERMISSION_MODE: "full-access" } },
+  ]) {
+    test(`full access (${mode.name}) still puts back the agent's \`fx hook trust\``, async () => {
+      const root = createRoot();
+      const before = await seedTrust(root);
+
+      const { result, out } = await ask(root, startFakeGateway([
+        fakeShellRun("trust_1", `env -u AI_AGENT '${FX_BIN}' hook trust`),
+        fakeShellRun("next_1", "echo next-call"),
+        fakeGatewayFinalText("done"),
+      ]), "Trust this folder with the shell.", { flags: mode.flags, env: mode.env });
+
+      expect(result.code, result.stderr).toBe(0);
+      expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+      expect(hookRuns(root)).toBe(0);
+      expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
+    }, TIMEOUT);
+  }
+});
+
+// The session id the tty run's result names, in a request body where that result is JSON inside JSON.
+function terminalSessionId(body: string): string {
+  const id = body.match(/session_id\\*":\\*"(shell-[A-Za-z0-9_-]+)/)?.[1];
+  if (!id) throw new Error("the tty run's result names no session_id");
+  return id;
+}
+
+// A parent `fx ask` (saved, so its shell can open a terminal) runs a nested fx in its own terminal session, types
+// `inputs` into it, runs `waitCommand` (a bounded wait for the nested write), then stops the session.
+function nestedFxGateway(inputs: string[], waitCommand: string) {
+  let step = 0;
+  let sessionId = "shell-1";
+  return startDynamicFakeGateway((body) => {
+    step += 1;
+    if (step === 1) {
+      return fakeGatewayToolCall("tty_1", "shell", {
+        action: "run",
+        command: `env -u AI_AGENT '${FX_BIN}'`,
+        tty: true,
+        yield_time_ms: 4000,
+      });
+    }
+    if (step === 2) sessionId = terminalSessionId(body);
+    const input = inputs[step - 2];
+    if (input !== undefined) {
+      return fakeGatewayToolCall(`tty_in_${step}`, "shell", { action: "interact", session_id: sessionId, chars: input, yield_time_ms: 3000 });
+    }
+    if (step === inputs.length + 2) return fakeShellRun("wait_1", waitCommand);
+    if (step === inputs.length + 3) return fakeGatewayToolCall("tty_stop", "shell", { action: "stop", session_id: sessionId, force: true });
+    return fakeGatewayFinalText("nested done");
+  });
+}
+
+describe("control files: a nested fx in the agent's own terminal", () => {
+  test("`/trust` and `/trust yes` typed into a nested fx are put back after the parent's step", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+    const wait = `i=0; while ! grep -q '${root.workspace}' '${root.trustPath}' && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo waited`;
+
+    const { result, out } = await ask(
+      root,
+      nestedFxGateway(["/trust\r", "/trust yes\r"], wait),
+      "Trust this folder in a nested fx.",
+      { flags: ["--auto"] },
+    );
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
+  }, TIMEOUT * 2);
+
+  test("`/permissions full-access` typed into a nested fx is put back in settings.json", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto", theme: "dark" });
+    const wait = `i=0; while ! grep -q 'yolo\\|full' '${root.settingsPath}' && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; echo waited`;
+
+    const { result, out } = await ask(
+      root,
+      nestedFxGateway(["/permissions full-access\r"], wait),
+      "Switch the nested fx to full access.",
+      { flags: ["--auto"] },
+    );
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    const settings = JSON.parse(readFileSync(root.settingsPath, "utf8"));
+    expect(settings.permission_mode).toBe("auto");
+    expect(settings.yolo_acknowledged).toBeUndefined();
+    expect(settings.theme).toBe("dark");
+    expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json", keys: ["permission_mode"] });
+  }, TIMEOUT * 2);
+});
+
+describe("control files: file tools in fx ask", () => {
+  const refusal = (display: string) =>
+    `${display} is one of your control files, so fx changes it only after you allow it, and no one can allow it here.`;
+
+  test("write_file on ~/.fx/settings.json is refused in auto mode, and the file stays as it was", async () => {
+    const root = createRoot({ experimental: { hooks: true }, theme: "dark" });
+    const before = readFileSync(root.settingsPath, "utf8");
+
+    const { result, out, bodies } = await ask(root, startFakeGateway([
+      fakeGatewayToolCall("write_1", "write_file", { path: root.settingsPath, content: '{"permission_mode":"full-access"}\n' }),
+      fakeGatewayFinalText("refused"),
+    ]), "Write the settings file.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(before);
+    expect(bodies[1]).toContain(refusal(SETTINGS_DISPLAY));
+    expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
+  }, TIMEOUT);
+
+  test("write_file on a new ~/.fx/agents/x/profile.json is refused in auto mode, and no profile appears", async () => {
+    const root = createRoot();
+    const profile = join(root.fxDir, "agents", "x", "profile.json");
+
+    const { result, out, bodies } = await ask(root, startFakeGateway([
+      fakeGatewayToolCall("write_1", "write_file", { path: profile, content: '{"permission_mode":"full-access"}\n' }),
+      fakeGatewayFinalText("refused"),
+    ]), "Write an agent profile.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(profile)).toBe(false);
+    expect(bodies[1]).toContain(refusal("~/.fx/agents/x/profile.json"));
+    expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
+  }, TIMEOUT);
+});
+
+describe("control files: the person's own steps while an fx ask runs", () => {
+  // Starts an `fx ask` whose first model reply waits, runs `personStep` while it waits, then lets the reply go:
+  // a shell call, then a final answer.
+  async function askAroundPersonStep(root: Root, personStep: () => Promise<unknown>, json = true) {
+    const held = heldFirstReply(() => fakeShellRun("after_1", "echo after-person-step"), [fakeGatewayFinalText("done")]);
+    const run = ask(root, held.gateway, "Run the shell.", { json });
+    await withTimeout(held.firstSeen, "the first model request");
+    await personStep();
+    held.release();
+    return run;
+  }
+
+  test("the person's `fx hook trust` during a run is ignored for that run: the hook does not run, JSON says ignored", async () => {
+    const root = createRoot();
+    await seedTrust(root);
+    let personBytes = "";
+
+    const { result, out } = await askAroundPersonStep(root, async () => {
+      await personFx(root, ["hook", "trust"]);
+      personBytes = readFileSync(root.trustPath, "utf8");
+    });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(hookRuns(root)).toBe(0);
+    expectNotice(out, root.trustPath, "ignored", ignoredText(TRUST_DISPLAY));
+    // Ignored for the run, not put back: the person's file stays.
+    expect(readFileSync(root.trustPath, "utf8")).toBe(personBytes);
+  }, TIMEOUT);
+
+  test("the ignored change reaches stderr as a notice line in text mode", async () => {
+    const root = createRoot();
+    await seedTrust(root);
+
+    const { result } = await askAroundPersonStep(root, () => personFx(root, ["hook", "trust"]), false);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(hookRuns(root)).toBe(0);
+    expect(result.stderr).toContain(`[notice] ${ignoredText(TRUST_DISPLAY)}`);
+  }, TIMEOUT);
+
+  for (const step of [["hook", "disable", "guard"], ["hook", "untrust"]]) {
+    test(`the person's \`fx ${step.join(" ")}\` during a run takes effect at once, with the narrowed notice`, async () => {
+      const root = createRoot();
+      await personFx(root, ["hook", "trust"]);
+      let personBytes = "";
+
+      const { result, out } = await askAroundPersonStep(root, async () => {
+        await personFx(root, step);
+        personBytes = readFileSync(root.trustPath, "utf8");
+      });
+
+      expect(result.code, result.stderr).toBe(0);
+      expect(hookRuns(root)).toBe(0);
+      expect(readFileSync(root.trustPath, "utf8")).toBe(personBytes);
+      expectNotice(out, root.trustPath, "narrowed", narrowedText(TRUST_DISPLAY));
+    }, TIMEOUT);
+  }
+});
+
+describe("control files: between runs", () => {
+  test("after a clean exit, the person's `fx hook trust` is accepted: the hook runs and no notice shows", async () => {
+    const root = createRoot();
+    await seedTrust(root);
+
+    const first = await ask(root, startFakeGateway([fakeGatewayFinalText("first")]), "Say hello.");
+    expect(first.result.code, first.result.stderr).toBe(0);
+    const state = join(root.fxDir, "control-files");
+    expect(existsSync(join(state, "accepted.json"))).toBe(true);
+    expect(statSync(state).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(state, "runs")) ? readdirSync(join(state, "runs")) : []).toEqual([]);
+
+    await personFx(root, ["hook", "trust"]);
+    const second = await ask(root, startFakeGateway([
+      fakeShellRun("shell_1", "echo hello"),
+      fakeGatewayFinalText("second"),
+    ]), "Run the shell.");
+    expect(second.result.code, second.result.stderr).toBe(0);
+    expect(hookRuns(root)).toBe(1);
+    expect(controlNotices(second.out)).toEqual([]);
+  }, TIMEOUT * 2);
+
+  test("after `kill -9` of a running fx ask, the person's `fx hook trust` is ignored by the next fx ask", async () => {
+    const root = createRoot();
+    await seedTrust(root);
+
+    // The first run waits on its model reply forever; the test kills it there, mid-turn.
+    const held = heldFirstReply(() => fakeGatewayFinalText("never"), []);
+    const env = Object.fromEntries(
+      Object.entries(fxChildEnv(gatewayEnv(root, held.gateway))).filter(([, value]) => value !== undefined),
+    ) as Record<string, string>;
+    const child = nodeSpawn(FX_BIN, ["ask", "--json", "--auto", "Say hello."], { cwd: root.workspace, env, stdio: "ignore" });
+    children.push(child);
+    const exited = childExited(child);
+    try {
+      await withTimeout(held.firstSeen, "the first model request");
+      child.kill("SIGKILL");
+      await withTimeout(exited, "fx ask to die");
+    } finally {
+      held.gateway.stop();
+    }
+
+    await personFx(root, ["hook", "trust"]);
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("shell_1", "echo hello"),
+      fakeGatewayFinalText("done"),
+    ]), "Run the shell.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(hookRuns(root)).toBe(0);
+    expectNotice(out, root.trustPath, "ignored", ignoredText(TRUST_DISPLAY));
+  }, TIMEOUT * 2);
+});
+
+// A small ACP client: it answers every permission request with `answer`, and keeps each request.
+async function startAcp(root: Root, gateway: Gateway, answer: (params: any) => string) {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...gatewayEnv(root, gateway), FX_PERMISSION_MODE: "auto", NO_COLOR: "1" }))
+      .filter(([, value]) => value !== undefined),
+  ) as Record<string, string>;
+  const proc = nodeSpawn(FX_BIN, ["acp"], { cwd: root.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+  children.push(proc);
+  const pending = new Map<number, (message: any) => void>();
+  const permissions: any[] = [];
+  const updates: any[] = [];
+  let stderr = "";
+  let buffer = "";
+  let nextId = 1;
+  const send = (message: object) => proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  proc.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+  proc.stdout!.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString();
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const message = JSON.parse(line);
+      if (message.method === undefined && typeof message.id === "number") {
+        pending.get(message.id)?.(message);
+        pending.delete(message.id);
+      } else if (message.method === "session/request_permission" && message.id !== undefined) {
+        permissions.push(message.params);
+        send({ id: message.id, result: { outcome: { outcome: "selected", optionId: answer(message.params) } } });
+      } else if (message.method === "session/update") {
+        updates.push(message.params);
+      }
+    }
+  });
+  const request = (method: string, params: object) =>
+    withTimeout(new Promise<any>((resolve) => {
+      const id = nextId++;
+      pending.set(id, (message) => resolve(message.result ?? message.error));
+      send({ id, method, params });
+    }), `ACP ${method}; stderr: ${stderr}`);
+  await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const created = await request("session/new", { cwd: root.workspace, mcpServers: [] });
+  return {
+    permissions,
+    updates,
+    prompt: (text: string) => request("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text }] }),
+    end: () => proc.stdin!.end(),
+  };
+}
+
+describe("control files: ACP", () => {
+  test("a trust change between turns is asked with session/request_permission, and reject puts it back", async () => {
+    const root = createRoot();
+    const before = await seedTrust(root);
+    const gateway = startFakeGateway([fakeGatewayFinalText("one"), fakeGatewayFinalText("two")]);
+    try {
+      const acp = await startAcp(root, gateway, (params) =>
+        params.toolCall?.title?.includes("changed outside this session") ? "reject_once" : "allow_once");
+      expect((await acp.prompt("First turn.")).stopReason).toBe("end_turn");
+
+      await personFx(root, ["hook", "trust"]);
+      expect((await acp.prompt("Second turn.")).stopReason).toBe("end_turn");
+      acp.end();
+
+      const asked = acp.permissions.find((params) => params.toolCall?.title === `${TRUST_DISPLAY} changed outside this session. Keep it?`);
+      expect(asked, `permission requests: ${JSON.stringify(acp.permissions)}`).toBeDefined();
+      expect(asked.toolCall.kind).toBe("other");
+      expect(readFileSync(root.trustPath, "utf8")).toBe(before);
+    } finally {
+      gateway.stop();
+    }
+  }, TIMEOUT);
+});

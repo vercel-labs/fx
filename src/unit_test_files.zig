@@ -101,6 +101,7 @@ test {
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
+    _ = @import("core/app/app_control_files_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_host_config_runtime.zig");
@@ -254,6 +255,7 @@ test {
     _ = @import("core/hooks/definitions.zig");
     _ = @import("core/hooks/prompt.zig");
     _ = @import("core/hooks/runtime.zig");
+    _ = @import("core/control_files/control_files.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
     _ = @import("core/hooks_host/folder_trust.zig");

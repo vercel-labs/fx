@@ -54,6 +54,7 @@ const permission_auto_classifier = @import("../core/permissions/auto_classifier.
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
+const control_files = @import("../core/control_files/control_files.zig");
 const permission_prompter = @import("../core/permissions/permission_prompter.zig");
 const mcp_call_capability = @import("../core/tooling/mcp_call_capability.zig");
 const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
@@ -3568,6 +3569,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_system_notice = pushSystemNotice,
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
+        .ask_control_file = askControlFile,
         .push_context_notice = pushContextNotice,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
@@ -4083,6 +4085,25 @@ fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
     const end = std.mem.findScalar(u8, rest, ':') orelse return null;
     if (end == 0) return null;
     return rest[0..end];
+}
+
+/// Asks the editor's person through `session/request_permission`: allowing keeps a control file's change, rejecting
+/// puts it back. Before `initialize` no one can answer, so the guard keeps holding the change.
+fn askControlFile(raw_ctx: *anyopaque, alloc: Allocator, question: control_files.Question) !bool {
+    if (comptime host_target.is_wasm) return error.NoPersonAnswers;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (!ctx.state.initialized) return error.NoPersonAnswers;
+    const call_id = try alloc.print("control-file-{d}", .{question.id});
+    var response = try requestAcpPermission(
+        raw_ctx,
+        alloc,
+        .{ .label = question.label, .amendment_allowed = false },
+        .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
+        null,
+        null,
+    );
+    defer response.deinit();
+    return !response.decision.isDenied();
 }
 
 fn requestAcpPermission(

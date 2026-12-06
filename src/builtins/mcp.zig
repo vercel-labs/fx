@@ -242,6 +242,11 @@ pub fn loadHost(
     builtins: tool_dispatch.Registry,
     extras: mcp_host.Extras,
 ) !?*mcp_host.Host {
+    if (!mcp_host.configMayLoad()) {
+        // The servers that run now keep running; the changed config waits for the person (put back or kept).
+        debug_trace.logf("mcp", "MCP config not loaded reason=control_file_changed kept_current={}", .{extras.reuse != null});
+        return extras.reuse;
+    }
     var loaded = try loadNativeConfigs(alloc, workspace_root);
     defer loaded.deinit(alloc);
     const home = io_mod.homeDir() orelse return null;

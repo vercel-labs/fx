@@ -11,6 +11,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
@@ -564,6 +565,8 @@ pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store
 
     try std.Io.Dir.renameAbsolute(temp.name, file_path, io);
     cleanup = false;
+    // Every trust write in fx is a person's step (`fx hook`, `/trust`), so its result is the accepted state.
+    control_files.accept(.hooks_trust);
 }
 
 /// The store as the JSON text `save` writes. The caller owns the result.

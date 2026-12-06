@@ -27,6 +27,8 @@ const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_files = @import("../control_files/control_files.zig");
+const control_file_writers = @import("../config/control_file_writers.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -667,6 +669,7 @@ pub fn Runtime(comptime App: type) type {
                     break :blk null;
                 };
             }
+            if (comptime !host_target.is_wasm) control_files.start(std.heap.c_allocator, .tui, control_file_writers.writers(), null);
             try deps.initialize_persistence(
                 app,
                 app.requested_resume != null,

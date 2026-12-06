@@ -182,6 +182,15 @@ pub const State = struct {
         // the next check instead of going unnoticed.
         self.host_config_stamp = configStamp(alloc, home, workspace_root);
         self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true }));
+        self.forgetStampWhileHeld();
+    }
+
+    /// A load the control-file guard held read nothing, so the stamp it took must not stop the next refresh: it loads
+    /// again once the person kept the change or fx put it back.
+    fn forgetStampWhileHeld(self: *State) void {
+        if (!mcp_host.configHeld()) return;
+        debug_trace.logf("mcp", "MCP config held reason=control_file_changed next_refresh=loads", .{});
+        self.host_config_stamp = null;
     }
 
     pub const RefreshCheck = enum {
@@ -217,6 +226,7 @@ pub const State = struct {
             const sink = self.host_sink orelse return true;
             sink.push(std.heap.c_allocator.print("The MCP config changed, but fx couldn't load it: {s}. Your current servers are still active.", .{mcp_verbs.describe(err)}) catch return true, true);
         };
+        self.forgetStampWhileHeld();
         return true;
     }
 

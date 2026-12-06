@@ -1,0 +1,274 @@
+//! The control-file guard's front door: keeps the person's control files as the person last accepted them while fx's
+//! agent runs (`RULES.md` R4.3). fx has no sandbox for the agent's commands, so the guard does not read commands: it
+//! compares the files themselves after each agent action, puts back what the agent changed, and asks the person about
+//! a change it did not see them make. It works the same in every permission mode.
+//!
+//! Outside code imports only this file (`scripts/check-control-files-boundary.sh`). One guard runs per process, started
+//! by the surface that runs agents (the terminal, `fx ask`, ACP) and ended by its exit; every other call is a no-op
+//! without one.
+
+const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const host_target = @import("../hosts/target.zig");
+const process_group = @import("../shared/process_group.zig");
+const items = @import("items.zig");
+const guard_mod = @import("guard.zig");
+const plan = @import("plan.zig");
+const put_back = @import("put_back.zig");
+
+pub const Item = items.Item;
+pub const Surface = plan.Surface;
+pub const Notice = guard_mod.Notice;
+pub const NoticeAction = guard_mod.NoticeAction;
+pub const Question = guard_mod.Question;
+pub const Outcome = guard_mod.Outcome;
+pub const AcceptedBytes = guard_mod.AcceptedBytes;
+pub const Writers = put_back.Writers;
+pub const Lock = put_back.Lock;
+pub const KeyValue = put_back.KeyValue;
+pub const applyKeyValues = put_back.applyKeyValues;
+pub const guarded_settings_keys = items.guarded_settings_keys;
+/// The tool name of a control-file question, as the permission prompt shows it.
+pub const question_tool_name = "control_file";
+
+/// libfx starts no process and has no profile folder of the terminal's, so every call is a no-op there.
+const is_wasm = host_target.is_wasm;
+
+var current: std.atomic.Value(?*guard_mod.Guard) = .init(null);
+
+/// Starts this process's guard. It reads nothing yet: the first check takes the snapshot, off the input path
+/// (`RULES.md` R2.2). `home` is the surface's own home folder when it has one apart from the process's, as ACP's
+/// override. Without a home folder there are no control files, and fx runs without a guard.
+pub fn start(gpa: std.mem.Allocator, surface: Surface, writers: Writers, home_override: ?[]const u8) void {
+    if (comptime is_wasm) return;
+    if (current.load(.acquire) != null) return;
+    const home = home_override orelse io_mod.homeDir() orelse return;
+    const root = (profile_paths.activeRoot(gpa, home) catch null) orelse return;
+    defer gpa.free(root);
+    const guard = guard_mod.Guard.init(gpa, .{
+        .surface = surface,
+        .writers = writers,
+        .profile_root = root,
+        .home = home,
+        .fx_home_set = profile_paths.fxHomeActive(),
+    }) catch |err| {
+        debug_trace.logf("control_files", "guard not started err={s}", .{@errorName(err)});
+        return;
+    };
+    current.store(guard, .release);
+    process_group.setAgentChildrenGone(checkAtReap);
+}
+
+/// Ends this process's guard at fx's exit: a run whose agent processes are gone is recorded as a clean exit.
+pub fn stop() void {
+    if (comptime is_wasm) return;
+    process_group.setAgentChildrenGone(null);
+    const guard = current.swap(null, .acq_rel) orelse return;
+    guard.deinit();
+}
+
+pub fn running() bool {
+    if (comptime is_wasm) return false;
+    return current.load(.acquire) != null;
+}
+
+/// Counts an agent tool step. The agent loop calls it right before a step runs, and `noteAgentStepEnd` once the step's
+/// calls returned: until then every check counts as the agent's.
+pub fn noteAgentStep() void {
+    if (comptime is_wasm) return;
+    guard_mod.noteAgentStep();
+}
+
+pub fn noteAgentStepEnd() void {
+    if (comptime is_wasm) return;
+    guard_mod.noteAgentStepEnd();
+}
+
+/// The last agent-owned process ended: what it wrote is judged now, as the agent's, so the person's change after it is
+/// not (`tests/tla/control_files/ControlGuard.tla` mutant-no-reap-check). Runs on the thread that reaped it, and asks
+/// nothing: its notices and questions come with the next check.
+fn checkAtReap() void {
+    const guard = current.load(.acquire) orelse return;
+    var arena_state = std.heap.ArenaAllocator.init(guard.gpa);
+    defer arena_state.deinit();
+    guard.checkAndKeep(arena_state.allocator()) catch |err| {
+        debug_trace.logf("control_files", "check at reap failed err={s}", .{@errorName(err)});
+    };
+}
+
+/// Where in a turn a check runs, for its trace line.
+pub const Point = enum { turn_start, before_step, after_step, before_load, idle_tick };
+
+/// Compares every control file and carries out the guard's plan. Runs off the input path: on the agent's worker, or
+/// in a job. Notices and questions belong to `arena`.
+pub fn check(arena: std.mem.Allocator, point: Point) Outcome {
+    if (comptime is_wasm) return .{};
+    const guard = current.load(.acquire) orelse return .{};
+    return guard.check(arena) catch |err| {
+        debug_trace.logf("control_files", "check failed point={s} err={s}", .{ @tagName(point), @errorName(err) });
+        return .{};
+    };
+}
+
+/// The check a loader runs right before it reads a control file (hooks, MCP, profiles, mods, the sandbox rules). It
+/// waits on nothing and writes nothing, so a loader on the UI thread may call it: a file that moved is held from loads
+/// until the agent loop's or the idle tick's next `check` plans it.
+pub fn checkBeforeLoad() void {
+    if (comptime is_wasm) return;
+    const guard = current.load(.acquire) orelse return;
+    guard.checkBeforeLoad();
+}
+
+/// The person answered question `id`: keep the change, or put it back.
+pub fn answer(arena: std.mem.Allocator, id: u32, keep: bool) Outcome {
+    if (comptime is_wasm) return .{};
+    const guard = current.load(.acquire) orelse return .{};
+    return guard.answer(arena, id, keep) catch |err| {
+        debug_trace.logf("control_files", "answer failed id={d} err={s}", .{ id, @errorName(err) });
+        return .{};
+    };
+}
+
+/// A person's step in this process wrote `item` (`/trust`, `/permissions`, `/mcp approve`, `/allowlist`, the person's
+/// `/hook`): its new state is the accepted one. Called under the file's writer lock, right after the write. It takes
+/// no lock of the guard's, so it never waits on a check.
+pub fn accept(item: Item) void {
+    if (comptime is_wasm) return;
+    guard_mod.notePersonWrite(item);
+}
+
+/// Whether loaders may read `item` from disk now.
+pub fn mayLoad(item: Item) bool {
+    if (comptime is_wasm) return true;
+    const guard = current.load(.acquire) orelse return true;
+    return guard.mayLoad(item);
+}
+
+/// `mayLoad` for a loader on the UI thread: never waits; "not now" while a check runs.
+pub fn mayLoadNow(item: Item) bool {
+    if (comptime is_wasm) return true;
+    const guard = current.load(.acquire) orelse return true;
+    return guard.mayLoadNow(item);
+}
+
+/// Whether the mod `name` may load.
+pub fn mayLoadMod(name: []const u8) bool {
+    if (comptime is_wasm) return true;
+    const guard = current.load(.acquire) orelse return true;
+    return guard.mayLoadMod(name);
+}
+
+/// The bytes a loader uses for a whole-file item: the accepted ones, from memory, so nothing written after the check
+/// reaches the load; `.disk` before the guard's first check.
+pub fn acceptedBytes(alloc: std.mem.Allocator, item: Item) !AcceptedBytes {
+    if (comptime is_wasm) return .disk;
+    const guard = current.load(.acquire) orelse return .disk;
+    return guard.acceptedBytes(alloc, item);
+}
+
+pub const PathClass = enum {
+    /// Not a control file.
+    free,
+    /// A control file: only the person changes it, so file tools always ask the person and never run where no person
+    /// answers.
+    person_only,
+    /// `hooks-trust.json`: no file tool changes it, in any mode.
+    refused,
+};
+
+/// What `target`, a canonical path from the file tools' resolver, is. The profile root's folder is resolved the way a
+/// target is, so a symlinked parent cannot hide a control file; names compare without case, because on macOS a name
+/// that differs only in case can be the same file.
+pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
+    if (comptime is_wasm) return .free;
+    const home = io_mod.homeDir() orelse return .free;
+    const raw_root = (try profile_paths.activeRoot(alloc, home)) orelse return .free;
+    defer alloc.free(raw_root);
+    const root = io_mod.realpathAlloc(alloc, raw_root) catch try alloc.dupe(u8, raw_root);
+    defer alloc.free(root);
+    const real_home = io_mod.realpathAlloc(alloc, home) catch try alloc.dupe(u8, home);
+    defer alloc.free(real_home);
+    for (items.all) |item| {
+        const path = try items.path(alloc, item, root, real_home);
+        defer alloc.free(path);
+        const matches = switch (items.spec(item).kind) {
+            .whole_file, .keys => std.ascii.eqlIgnoreCase(target, path),
+            .agents, .mods => isSameOrInside(path, target),
+        };
+        if (!matches) continue;
+        return if (item == .hooks_trust) .refused else .person_only;
+    }
+    return .free;
+}
+
+/// The tool error for a file tool on control file `target` where no person can answer, as in `fx ask`. The caller
+/// owns the result.
+pub fn noPersonRefusal(alloc: std.mem.Allocator, target: []const u8) ![]u8 {
+    const shown = try displayTarget(alloc, target);
+    defer alloc.free(shown);
+    return alloc.print(
+        "{f} is one of your control files, so fx changes it only after you allow it, and no one can allow it here.",
+        .{text_utils.terminalSafe(shown)},
+    );
+}
+
+/// How the person reads `target`: under `~/.fx` (or `$FX_HOME`) or `~`, else as it is.
+fn displayTarget(alloc: std.mem.Allocator, target: []const u8) ![]u8 {
+    const home = io_mod.homeDir() orelse return alloc.dupe(u8, target);
+    if (try profile_paths.activeRoot(alloc, home)) |raw_root| {
+        defer alloc.free(raw_root);
+        const root = io_mod.realpathAlloc(alloc, raw_root) catch try alloc.dupe(u8, raw_root);
+        defer alloc.free(root);
+        if (isSameOrInside(root, target)) {
+            const shown_root = if (profile_paths.fxHomeActive()) "$FX_HOME" else "~/.fx";
+            return alloc.print("{s}{s}", .{ shown_root, target[root.len..] });
+        }
+    }
+    const real_home = io_mod.realpathAlloc(alloc, home) catch try alloc.dupe(u8, home);
+    defer alloc.free(real_home);
+    if (isSameOrInside(real_home, target)) return alloc.print("~{s}", .{target[real_home.len..]});
+    return alloc.dupe(u8, target);
+}
+
+fn isSameOrInside(folder: []const u8, target: []const u8) bool {
+    if (target.len < folder.len) return false;
+    if (!std.ascii.eqlIgnoreCase(target[0..folder.len], folder)) return false;
+    return target.len == folder.len or target[folder.len] == '/';
+}
+
+test {
+    _ = @import("items.zig");
+    _ = @import("plan.zig");
+    _ = @import("keys.zig");
+    _ = @import("narrows.zig");
+    _ = @import("compare.zig");
+    _ = @import("observe.zig");
+    _ = @import("record.zig");
+    _ = @import("run_id.zig");
+    _ = @import("put_back.zig");
+    _ = @import("guard.zig");
+}
+
+test "control files are classified under the profile and home folders, and other paths are free" {
+    const alloc = std.testing.allocator;
+    const home = io_mod.homeDir() orelse return error.SkipZigTest;
+    const raw_root = (try profile_paths.activeRoot(alloc, home)) orelse return error.SkipZigTest;
+    defer alloc.free(raw_root);
+    const root = io_mod.realpathAlloc(alloc, raw_root) catch try alloc.dupe(u8, raw_root);
+    defer alloc.free(root);
+    const trust = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
+    defer alloc.free(trust);
+    try std.testing.expectEqual(PathClass.refused, try classifyPath(alloc, trust));
+    const profile = try std.Io.Dir.path.join(alloc, &.{ root, "agents", "x", "profile.json" });
+    defer alloc.free(profile);
+    try std.testing.expectEqual(PathClass.person_only, try classifyPath(alloc, profile));
+    const settings = try std.Io.Dir.path.join(alloc, &.{ root, "settings.json" });
+    defer alloc.free(settings);
+    try std.testing.expectEqual(PathClass.person_only, try classifyPath(alloc, settings));
+    const beside = try std.Io.Dir.path.join(alloc, &.{ root, "agents-notes.txt" });
+    defer alloc.free(beside);
+    try std.testing.expectEqual(PathClass.free, try classifyPath(alloc, beside));
+}

@@ -30,6 +30,7 @@ const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const control_files = @import("../control_files/control_files.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
@@ -451,6 +452,8 @@ pub fn Bindings(comptime App: type) type {
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
                 .push_hook_notice = agentPushHookNotice,
+                .push_control_file_notice = agentPushControlFileNotice,
+                .ask_control_file = agentAskControlFile,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
@@ -1467,6 +1470,34 @@ pub fn Bindings(comptime App: type) type {
                 .tone = .neutral,
                 .body = text,
             });
+        }
+
+        fn agentPushControlFileNotice(ctx: *anyopaque, notice: control_files.Notice) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            // The guard makes the paths and names in its text terminal-safe where it builds them (R4.6).
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
+                .topic = "control_file",
+                .tone = if (notice.action == .narrowed) .neutral else .warning,
+                .body = notice.text,
+            });
+        }
+
+        /// Asks the person on the agent's own permission prompt: allowing keeps the change, denying puts it back.
+        fn agentAskControlFile(ctx: *anyopaque, alloc: std.mem.Allocator, question: control_files.Question) !bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            // A test app's fake worker has no prompt, so no one keeps the change.
+            if (comptime @TypeOf(agent.worker) != worker_runtime.WorkerRuntime) return false;
+            const call_id = try alloc.print("control-file-{d}", .{question.id});
+            var response = try tool_admission.workerPrompter(&agent.worker).request(
+                alloc,
+                .{ .label = question.label, .amendment_allowed = false },
+                .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
+                null,
+                null,
+            );
+            defer response.deinit();
+            return !response.decision.isDenied();
         }
 
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {

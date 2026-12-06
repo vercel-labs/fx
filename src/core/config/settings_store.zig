@@ -20,6 +20,7 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
 const themes = @import("../themes/themes.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -591,6 +592,33 @@ pub const Store = struct {
         };
     }
 
+    /// Writes the guarded keys in `values` back into settings.json for the control-file guard, under the store's
+    /// lock, keeping every other key. It skips the commit path on purpose: that path tells the guard a person's step
+    /// wrote the file, and this write is the guard's own put-back.
+    pub fn putBackGuardedKeys(self: *Store, alloc: Allocator, values: []const control_files.KeyValue) !void {
+        if (self.mode != .writable or self.durable_home == null) return error.SettingsStoreUnavailable;
+        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
+            error.LockBusy => return error.SettingsLockBusy,
+            error.LockUnsupported => return error.SettingsLockUnsupported,
+            else => return err,
+        };
+        defer lock.release();
+        var primary = try self.loadRawPrimary(alloc);
+        defer primary.deinit(alloc);
+        const existing = switch (primary) {
+            .absent => null,
+            .oversized => return error.SettingsPrimaryTooLarge,
+            .bytes => |bytes| bytes,
+        };
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const candidate = try control_files.applyKeyValues(arena_state.allocator(), existing, values);
+        if (candidate.len > max_settings_bytes) return error.SettingsTooLarge;
+        if (existing) |bytes| self.createBackupBestEffort(alloc, bytes);
+        try io_mod.durableReplaceVerifiedWithOps(alloc, &self.durable_home.?, "settings.json", candidate, .{});
+        debug_trace.logf("config", "settings operation=control_file_put_back keys={d} outcome=committed", .{values.len});
+    }
+
     fn applyMutationImpl(
         self: *Store,
         alloc: Allocator,
@@ -717,6 +745,9 @@ pub const Store = struct {
                 error.DurableReplacePreRenameFailed => return error.SettingsCommitFailed,
                 else => return err,
             };
+            // Only fx's own steps commit through here; the guard's put-back has its own writer, so this never runs
+            // inside a guard check.
+            control_files.accept(.settings);
             self.commit_count += 1;
             debug_trace.logf(
                 "config",

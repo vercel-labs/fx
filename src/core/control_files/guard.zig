@@ -1,0 +1,1065 @@
+//! The one owner of the guard's state in this process: the accepted state of each control file, what is held or
+//! waiting for the person's answer, and the agent activity since the last check. One instance per process, because
+//! one process has one profile folder and every agent, loader and person step in it must agree (`RULES.md` R1.8).
+//! Every decision comes from `plan.zig`; this file reads, carries out, and reports
+//! (`tests/tla/control_files/ControlGuard.tla`).
+
+const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const items = @import("items.zig");
+const keys = @import("keys.zig");
+const observe = @import("observe.zig");
+const compare = @import("compare.zig");
+const plan = @import("plan.zig");
+const put_back = @import("put_back.zig");
+const record = @import("record.zig");
+const run_id = @import("run_id.zig");
+
+const Allocator = std.mem.Allocator;
+const Item = items.Item;
+const item_count = items.all.len;
+
+pub const NoticeAction = enum { put_back, ignored, held, narrowed };
+
+/// One line the person sees. Strings belong to the arena the caller passed.
+pub const Notice = struct {
+    action: NoticeAction,
+    item: Item,
+    /// The absolute path of the control file.
+    file: []const u8,
+    /// The guarded keys that changed, for a settings file.
+    keys: []const []const u8 = &.{},
+    /// The absolute path of the changed copy fx kept, for a put-back.
+    held_copy: ?[]const u8 = null,
+    text: []const u8,
+};
+
+/// A change only the person may keep. Strings belong to the arena the caller passed.
+pub const Question = struct {
+    id: u32,
+    item: Item,
+    label: []const u8,
+};
+
+pub const Outcome = struct {
+    notices: []const Notice = &.{},
+    questions: []const Question = &.{},
+};
+
+const State = enum { accepted, held, asking };
+
+const Slot = struct {
+    path: []u8,
+    accepted: ?observe.Observation = null,
+    state: State = .accepted,
+    /// What fx found while the item is held or asked about, so the same change is reported once.
+    pending: ?observe.Observation = null,
+    question_id: u32 = 0,
+    /// A load's check saw the file move since the last full check: loaders use the accepted state until a full check
+    /// plans the change.
+    stale: bool = false,
+    /// The `person_writes` count this slot's accepted state already holds.
+    seen_person_writes: u64 = 0,
+    /// For mods: the names held until the person keeps them. Owned.
+    held_mods: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *Slot, gpa: Allocator) void {
+        gpa.free(self.path);
+        if (self.accepted) |*value| value.deinit();
+        if (self.pending) |*value| value.deinit();
+        for (self.held_mods.items) |name| gpa.free(name);
+        self.held_mods.deinit(gpa);
+    }
+
+    fn replaceAccepted(self: *Slot, value: observe.Observation) void {
+        if (self.accepted) |*old| old.deinit();
+        self.accepted = value;
+    }
+
+    fn clearPending(self: *Slot, gpa: Allocator) void {
+        if (self.pending) |*value| value.deinit();
+        self.pending = null;
+        self.state = .accepted;
+        for (self.held_mods.items) |name| gpa.free(name);
+        self.held_mods.clearRetainingCapacity();
+    }
+};
+
+pub const Config = struct {
+    surface: plan.Surface,
+    writers: put_back.Writers = .{},
+    /// The profile root (`~/.fx` or `$FX_HOME`), resolved.
+    profile_root: []const u8,
+    home: []const u8,
+    fx_home_set: bool = false,
+};
+
+/// Agent tool steps begun in this process. A step bumps it before it runs.
+var agent_steps = std.atomic.Value(u64).init(0);
+/// Agent tool steps running now. A check while one runs, as a loader's in the middle of a step, keeps the window the
+/// agent's (`tests/tla/control_files/ControlGuard.tla` mutant-no-step-counter).
+var agent_steps_running = std.atomic.Value(u32).init(0);
+
+/// Writes by a person's step, per item. `accept` bumps it inside the file's writer lock and takes no lock of the
+/// guard's, so a person's step (writer lock, then this) and a put-back (guard mutex, then writer lock) never wait on
+/// each other. The guard reads it before it plans and again under the writer lock, so a person's write is accepted,
+/// never put back.
+var person_writes: [item_count]std.atomic.Value(u64) = @splat(.init(0));
+
+pub fn notePersonWrite(item: Item) void {
+    _ = person_writes[@backingInt(item)].fetchAdd(1, .seq_cst);
+}
+
+pub fn noteAgentStep() void {
+    _ = agent_steps_running.fetchAdd(1, .seq_cst);
+    _ = agent_steps.fetchAdd(1, .seq_cst);
+}
+
+pub fn noteAgentStepEnd() void {
+    var running = agent_steps_running.load(.seq_cst);
+    while (running > 0) running = agent_steps_running.cmpxchgWeak(running, running - 1, .seq_cst, .seq_cst) orelse return;
+}
+
+pub const Guard = struct {
+    gpa: Allocator,
+    mutex: std.Io.Mutex = .init,
+    config: Config,
+    profile_root: []u8,
+    home: []u8,
+    record_folder: []u8,
+    slots: [item_count]Slot,
+    started: bool = false,
+    /// This process's run, which names its marker and its claim to write the record.
+    run: run_id.RunId,
+    /// This run holds the claim to write `accepted.json`; a run that does not tries again at each check.
+    writer: bool = false,
+    /// Another run lived when this one started, as a nested fx in an agent's terminal does: this run never writes the
+    /// record and never marks a clean exit, so nothing it accepted becomes the next start's baseline
+    /// (`tests/tla/control_files/RecordWriter.tla` writer-mutant-secondary-writes).
+    secondary: bool = false,
+    marker: ?[]u8 = null,
+    /// Startup found a run that did not end cleanly; its markers go once nothing is held.
+    unclean_past: bool = false,
+    seen_steps: u64 = 0,
+    seen_child_starts: u64 = 0,
+    children_alive_at_check: bool = false,
+    held_sequence: u32 = 0,
+    /// A load's check took a change in memory; the next full check saves the record.
+    record_dirty: bool = false,
+    next_question_id: u32 = 1,
+    /// Notices from checks a loader ran, which has no place to show them; the next `check` returns them. Owned.
+    kept_notices: std.heap.ArenaAllocator,
+    kept: std.ArrayList(Notice) = .empty,
+
+    pub fn init(gpa: Allocator, config: Config) !*Guard {
+        const self = try gpa.create(Guard);
+        errdefer gpa.destroy(self);
+        const profile_root = try gpa.dupe(u8, config.profile_root);
+        errdefer gpa.free(profile_root);
+        const home = try gpa.dupe(u8, config.home);
+        errdefer gpa.free(home);
+        const record_folder = try record.folder(gpa, profile_root);
+        errdefer gpa.free(record_folder);
+        var slots: [item_count]Slot = undefined;
+        var made: usize = 0;
+        errdefer for (slots[0..made]) |*slot| slot.deinit(gpa);
+        for (items.all, 0..) |item, index| {
+            slots[index] = .{ .path = try items.path(gpa, item, profile_root, home) };
+            made += 1;
+        }
+        self.* = .{
+            .gpa = gpa,
+            .config = config,
+            .profile_root = profile_root,
+            .home = home,
+            .record_folder = record_folder,
+            .slots = slots,
+            .run = run_id.current(),
+            .kept_notices = .init(gpa),
+        };
+        self.config.profile_root = profile_root;
+        self.config.home = home;
+        return self;
+    }
+
+    /// Ends the guard. A run with no agent-owned process alive is a clean exit: its marker goes.
+    pub fn deinit(self: *Guard) void {
+        const gpa = self.gpa;
+        if (self.started) {
+            // The exit is clean only when no agent process lives and every file is as accepted: a change fx did not
+            // see yet makes the next start ask (`tests/tla/control_files/ControlGuard.tla` mutant-stop-no-compare).
+            const clean = !self.secondary and process_group.liveAgentChildren() == 0 and self.allAsAccepted();
+            self.saveRecord();
+            if (self.marker) |marker| {
+                if (clean) record.removeMarker(marker);
+                gpa.free(marker);
+            }
+            if (self.writer) record.releaseClaim(gpa, self.record_folder, self.run);
+        }
+        for (&self.slots) |*slot| slot.deinit(gpa);
+        self.kept_notices.deinit();
+        gpa.free(self.record_folder);
+        gpa.free(self.home);
+        gpa.free(self.profile_root);
+        gpa.destroy(self);
+    }
+
+    fn lock(self: *Guard) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+    }
+
+    fn unlock(self: *Guard) void {
+        self.mutex.unlock(io_mod.getIo());
+    }
+
+    /// Compares every control file with its accepted state and carries out the plan for each change. Notices and
+    /// questions are copied into `arena`.
+    pub fn check(self: *Guard, arena: Allocator) !Outcome {
+        self.lock();
+        defer self.unlock();
+        var out: Collector = .{ .arena = arena };
+        for (self.kept.items) |notice| try out.notices.append(arena, try copyNotice(arena, notice));
+        self.kept = .empty;
+        _ = self.kept_notices.reset(.free_all);
+        try self.checkLocked(arena, &out);
+        return out.outcome();
+    }
+
+    /// The check a loader runs right before it reads a control file. Loaders run on any thread, the UI's too, so it
+    /// waits on nothing and writes nothing (`RULES.md` R2.1): when another check runs it does nothing. A file that
+    /// moved is read: a narrowing the plan takes is taken now, in memory, so it holds for this load (T5), and anything
+    /// else is marked, so loaders use the accepted state until a full check plans it. A person's own write in this
+    /// process is left to that check, which accepts it.
+    pub fn checkBeforeLoad(self: *Guard) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.unlock();
+        if (!self.started) return;
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const window: plan.Window = if (self.agentActivePeek()) .agent_active else .between_turns;
+        for (items.all, 0..) |item, index| {
+            const slot = &self.slots[index];
+            if (slot.state != .accepted or slot.stale) continue;
+            if (person_writes[index].load(.seq_cst) != slot.seen_person_writes) continue;
+            if (observe.unchangedSince(item, slot.path, &slot.accepted.?)) continue;
+            self.takeNarrowingNow(arena, item, window) catch {
+                slot.stale = true;
+            };
+        }
+    }
+
+    /// For `checkBeforeLoad`: takes a moved item that did not change or only narrows as the plan allows, and marks
+    /// anything else stale. Writes no file.
+    fn takeNarrowingNow(self: *Guard, arena: Allocator, item: Item, window: plan.Window) !void {
+        const slot = &self.slots[@backingInt(item)];
+        var now = try observe.read(self.gpa, item, slot.path);
+        const result = compare.change(arena, item, slot.accepted.?.entries, now.entries) catch |err| {
+            now.deinit();
+            return err;
+        };
+        const action = plan.plan(.{
+            .change = result.change,
+            .window = window,
+            .surface = self.config.surface,
+            .restorable = item != .mods and now.complete and slot.accepted.?.complete,
+            .narrowing_removes_guard = item == .hooks_trust or item == .hooks,
+        });
+        if (result.change == .none or (result.change == .narrows and action == .accept)) {
+            slot.replaceAccepted(now);
+            self.record_dirty = true;
+            if (result.change == .narrows) {
+                var out: Collector = .{ .arena = arena };
+                try out.add(self, .narrowed, item, result.changed_keys, null);
+                const kept_arena = self.kept_notices.allocator();
+                for (out.notices.items) |notice| try self.kept.append(kept_arena, try copyNotice(kept_arena, notice));
+            }
+            return;
+        }
+        now.deinit();
+        slot.stale = true;
+    }
+
+    /// `agentActive` without starting the next window.
+    fn agentActivePeek(self: *Guard) bool {
+        return agent_steps_running.load(.seq_cst) > 0 or
+            agent_steps.load(.seq_cst) != self.seen_steps or
+            process_group.agentChildStarts() != self.seen_child_starts or
+            process_group.liveAgentChildren() > 0 or
+            self.children_alive_at_check;
+    }
+
+    /// A full check from a thread that shows nothing, such as the one that released the last agent process: its
+    /// notices wait for the next `check`, and a question found here is asked by that check. It waits for a running
+    /// check, so the agent's window always ends here; the threads that release processes take no lock of the guard's.
+    pub fn checkAndKeep(self: *Guard, arena: Allocator) !void {
+        self.lock();
+        defer self.unlock();
+        // Before the first check nothing is held, and a loader at startup must not take the snapshot before the first
+        // paint (`RULES.md` R2.2): the agent loop's first check takes it.
+        if (!self.started) return;
+        var out: Collector = .{ .arena = arena };
+        try self.checkLocked(arena, &out);
+        const kept_arena = self.kept_notices.allocator();
+        for (out.notices.items) |notice| try self.kept.append(kept_arena, try copyNotice(kept_arena, notice));
+        // A question found here waits for the next check, which asks it; until then the item is held.
+        for (out.questions.items) |question| self.slots[@backingInt(question.item)].question_id = 0;
+    }
+
+    fn checkLocked(self: *Guard, arena: Allocator, out: *Collector) !void {
+        if (!self.started) {
+            try self.startLocked(arena, out);
+            return;
+        }
+        const window: plan.Window = if (self.agentActive()) .agent_active else .between_turns;
+        for (items.all) |item| {
+            self.checkItem(arena, out, item, window) catch |err| {
+                debug_trace.logf("control_files", "check failed item={s} err={s}", .{ @tagName(item), @errorName(err) });
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            };
+        }
+        // A question a loader's check found and could not ask is asked now.
+        for (items.all, 0..) |item, index| {
+            const slot = &self.slots[index];
+            if (slot.state != .asking or slot.question_id != 0) continue;
+            slot.question_id = self.next_question_id;
+            self.next_question_id += 1;
+            const pending = slot.pending orelse continue;
+            const result = try compare.change(arena, item, slot.accepted.?.entries, pending.entries);
+            try out.ask(self, slot.question_id, item, result.changed_keys);
+        }
+        // When the run that wrote the record ended, the next live run takes its place here.
+        if (!self.writer or self.record_dirty) self.saveRecord();
+    }
+
+    /// Whether every item is now as accepted, read in full, mod trees too, with nothing held or waiting for an answer.
+    fn allAsAccepted(self: *Guard) bool {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        for (items.all, 0..) |item, index| {
+            const slot = &self.slots[index];
+            _ = self.takePersonWrite(item) catch return false;
+            if (slot.state != .accepted or slot.held_mods.items.len > 0) return false;
+            var now = observe.read(self.gpa, item, slot.path) catch return false;
+            defer now.deinit();
+            const result = compare.change(arena, item, slot.accepted.?.entries, now.entries) catch return false;
+            if (result.change != .none) return false;
+        }
+        return true;
+    }
+
+    /// Whether an agent action ran, or an agent-owned process lived, since the last check. Reading it starts the next
+    /// window.
+    fn agentActive(self: *Guard) bool {
+        const running = agent_steps_running.load(.seq_cst) > 0;
+        const steps = agent_steps.load(.seq_cst);
+        const starts = process_group.agentChildStarts();
+        const alive = process_group.liveAgentChildren() > 0;
+        const active = running or steps != self.seen_steps or starts != self.seen_child_starts or alive or self.children_alive_at_check;
+        self.seen_steps = steps;
+        self.seen_child_starts = starts;
+        self.children_alive_at_check = alive;
+        return active;
+    }
+
+    fn startLocked(self: *Guard, arena: Allocator, out: *Collector) !void {
+        self.started = true;
+        self.seen_steps = agent_steps.load(.seq_cst);
+        self.seen_child_starts = process_group.agentChildStarts();
+        const started = record.startRun(self.gpa, self.record_folder, self.run) catch |err| blk: {
+            debug_trace.logf("control_files", "run marker not written err={s}", .{@errorName(err)});
+            break :blk null;
+        };
+        const past = if (started) |value| value.past else record.PastRuns{ .unclean = true };
+        self.marker = if (started) |value| value.marker else null;
+        self.unclean_past = past.unclean;
+        self.secondary = past.peers or started == null;
+        const saved = try record.readAccepted(arena, self.record_folder);
+        // A change found while another run lives may be its agent's, not yet put back: it is not a clean window
+        // (`tests/tla/control_files/RecordWriter.tla` writer-mutant-no-peer-asks).
+        const window: plan.Window = if (past.unclean or past.peers) .after_unclean_exit else .after_clean_exit;
+        for (items.all, 0..) |item, index| {
+            const slot = &self.slots[index];
+            slot.seen_person_writes = person_writes[index].load(.seq_cst);
+            var now = try observe.read(self.gpa, item, slot.path);
+            const recorded = if (saved) |value| value[index] else null;
+            const entries = recorded orelse {
+                slot.replaceAccepted(now);
+                continue;
+            };
+            const result = try compare.change(arena, item, entries, now.entries);
+            if (result.change == .none) {
+                slot.replaceAccepted(now);
+                continue;
+            }
+            slot.replaceAccepted(try fromEntries(self.gpa, entries));
+            try self.carryOut(arena, out, item, &now, result, window, 0);
+        }
+        self.forgetPastIfAnswered();
+        self.saveRecord();
+    }
+
+    fn checkItem(self: *Guard, arena: Allocator, out: *Collector, item: Item, window: plan.Window) !void {
+        const slot = &self.slots[@backingInt(item)];
+        slot.stale = false;
+        if (try self.takePersonWrite(item)) return;
+        const accepted = &slot.accepted.?;
+        if (slot.state == .accepted and observe.unchangedSince(item, slot.path, accepted)) return;
+        var now = try observe.read(self.gpa, item, slot.path);
+        if (slot.pending) |*pending| {
+            if (observe.sameContent(pending.entries, now.entries)) {
+                now.deinit();
+                return;
+            }
+        }
+        const result = try compare.change(arena, item, accepted.entries, now.entries);
+        if (result.change == .none) {
+            slot.clearPending(self.gpa);
+            slot.replaceAccepted(now);
+            return;
+        }
+        try self.carryOut(arena, out, item, &now, result, window, 0);
+    }
+
+    /// How many times one check plans an item again when it changed while fx put it back.
+    const max_put_back_tries = 3;
+
+    /// Plans and carries out one changed item. Takes `now`: it is kept or freed.
+    fn carryOut(self: *Guard, arena: Allocator, out: *Collector, item: Item, now: *observe.Observation, result: compare.Result, window: plan.Window, tries: u32) !void {
+        const slot = &self.slots[@backingInt(item)];
+        const accepted = &slot.accepted.?;
+        const facts: plan.Facts = .{
+            .change = result.change,
+            .window = window,
+            .surface = self.config.surface,
+            .restorable = item != .mods and now.complete and accepted.complete,
+            .narrowing_removes_guard = item == .hooks_trust or item == .hooks,
+        };
+        const action = plan.plan(facts);
+        debug_trace.logf("control_files", "change item={s} change={s} window={s} action={s}", .{ @tagName(item), @tagName(result.change), @tagName(window), @tagName(action) });
+        switch (action) {
+            .unchanged => now.deinit(),
+            .accept => {
+                slot.clearPending(self.gpa);
+                slot.replaceAccepted(now.*);
+                if (result.change == .narrows and window == .between_turns) try out.add(self, .narrowed, item, result.changed_keys, null);
+                self.saveRecord();
+            },
+            .put_back => {
+                defer now.deinit();
+                const done = self.putBack(arena, item, now) catch |err| {
+                    debug_trace.logf("control_files", "put back failed item={s} err={s}: holding it", .{ @tagName(item), @errorName(err) });
+                    try self.hold(arena, out, item, try copyObservation(self.gpa, now), result);
+                    return;
+                };
+                switch (done) {
+                    .put_back => |held_copy| try out.add(self, .put_back, item, result.changed_keys, held_copy),
+                    .person_wrote => {},
+                    // The file changed again while fx put it back: plan what is there now, in the same window, so the
+                    // agent's newer write is not taken for an outside change (`tests/tla/control_files/ControlGuard.tla` PersonChangeNeverLost).
+                    .changed_again => {
+                        if (tries + 1 >= max_put_back_tries) {
+                            try self.hold(arena, out, item, try copyObservation(self.gpa, now), result);
+                            return;
+                        }
+                        var again = try observe.read(self.gpa, item, slot.path);
+                        const again_result = compare.change(arena, item, accepted.entries, again.entries) catch |err| {
+                            again.deinit();
+                            return err;
+                        };
+                        if (again_result.change == .none) {
+                            again.deinit();
+                            return;
+                        }
+                        try self.carryOut(arena, out, item, &again, again_result, window, tries + 1);
+                    },
+                }
+            },
+            .hold => try self.hold(arena, out, item, now.*, result),
+            .ask => {
+                if (slot.pending) |*old| old.deinit();
+                slot.pending = now.*;
+                slot.state = .asking;
+                slot.question_id = self.next_question_id;
+                self.next_question_id += 1;
+                try out.ask(self, slot.question_id, item, result.changed_keys);
+            },
+        }
+    }
+
+    fn hold(self: *Guard, arena: Allocator, out: *Collector, item: Item, now: observe.Observation, result: compare.Result) !void {
+        const slot = &self.slots[@backingInt(item)];
+        if (slot.pending) |*old| old.deinit();
+        slot.pending = now;
+        slot.state = .held;
+        if (item == .mods) {
+            for (try compare.changedMods(arena, slot.accepted.?.entries, now.entries)) |name| {
+                try slot.held_mods.append(self.gpa, try self.gpa.dupe(u8, name));
+                try out.addMod(self, name);
+            }
+            return;
+        }
+        try out.add(self, .ignored, item, result.changed_keys, null);
+    }
+
+    const PutBack = union(enum) {
+        /// The held copy's path, owned by the arena.
+        put_back: []const u8,
+        /// A person's step wrote the file first: its state is accepted.
+        person_wrote,
+        /// The file is not what fx planned for any more.
+        changed_again,
+    };
+
+    /// Keeps a copy of `now`, writes the accepted state back, and reads it again, all under the file's writer lock.
+    fn putBack(self: *Guard, arena: Allocator, item: Item, now: *const observe.Observation) !PutBack {
+        const slot = &self.slots[@backingInt(item)];
+        const accepted = &slot.accepted.?;
+        const writer_lock = if (self.config.writers.lock_fn) |lock_fn| try lock_fn(self.config.writers.context, self.gpa, item, slot.path) else null;
+        defer if (writer_lock) |held| held.release();
+        // A person's step that wrote the file before this lock was taken wins: its write is accepted.
+        if (try self.takePersonWrite(item)) return .person_wrote;
+        var again = try observe.read(self.gpa, item, slot.path);
+        defer again.deinit();
+        if (!observe.sameContent(again.entries, now.entries)) return .changed_again;
+
+        self.held_sequence += 1;
+        const held_copy = switch (items.spec(item).kind) {
+            .whole_file, .keys => try self.putBackFile(arena, item, slot.path, accepted, now),
+            .agents => try self.putBackProfiles(arena, slot.path, accepted, now),
+            .mods => unreachable,
+        };
+        slot.clearPending(self.gpa);
+        slot.replaceAccepted(try observe.read(self.gpa, item, slot.path));
+        self.saveRecord();
+        return .{ .put_back = held_copy };
+    }
+
+    fn putBackFile(self: *Guard, arena: Allocator, item: Item, path: []const u8, accepted: *const observe.Observation, now: *const observe.Observation) ![]const u8 {
+        const base = std.Io.Dir.path.basename(path);
+        const held_copy = try put_back.heldPath(arena, self.record_folder, self.held_sequence, base);
+        try put_back.keepCopy(self.gpa, held_copy, try put_back.changedBytes(arena, now));
+        const accepted_bytes = accepted.fileBytes();
+        const now_bytes = now.fileBytes();
+        const keyed = items.spec(item).kind == .keys and now_bytes != null and accepted_bytes != null;
+        if (!keyed) {
+            try put_back.writeWhole(self.gpa, path, accepted_bytes);
+            return held_copy;
+        }
+        const values = try put_back.keyValues(arena, item, accepted_bytes, now_bytes);
+        if (item == .settings) {
+            if (self.config.writers.put_back_settings_fn) |write| {
+                try write(self.config.writers.context, self.gpa, values);
+                return held_copy;
+            }
+        }
+        // `~/.claude/settings.json` has no writer in fx: write it in place, keeping its mode.
+        try io_mod.writeFileAtomic(self.gpa, path, try put_back.applyKeyValues(arena, now_bytes, values));
+        return held_copy;
+    }
+
+    /// Puts each changed profile file back, and moves a new profile folder or file aside into the held folder. Returns
+    /// the first held copy.
+    fn putBackProfiles(self: *Guard, arena: Allocator, root: []const u8, accepted: *const observe.Observation, now: *const observe.Observation) ![]const u8 {
+        var first: ?[]const u8 = null;
+        for (now.entries) |entry| {
+            const before = findEntry(accepted.entries, entry.rel);
+            if (before != null and before.?.kind == entry.kind and std.mem.eql(u8, before.?.bytes, entry.bytes)) continue;
+            const full = try std.Io.Dir.path.join(arena, &.{ root, entry.rel });
+            const base = try std.mem.replaceOwned(u8, arena, entry.rel, "/", "-");
+            const held_copy = try put_back.heldPath(arena, self.record_folder, self.held_sequence, try arena.print("agents-{s}", .{base}));
+            if (first == null) first = held_copy;
+            if (before == null) {
+                // A new folder or file: moved aside whole, so nothing of it stays where profiles load from.
+                if (observe.lstat(full) != null) try put_back.moveAside(self.gpa, full, held_copy);
+                continue;
+            }
+            if (entry.kind == .file) try put_back.keepCopy(self.gpa, held_copy, entry.bytes);
+            if (before.?.kind == .file) try put_back.writeWhole(self.gpa, full, before.?.bytes);
+        }
+        for (accepted.entries) |entry| {
+            if (findEntry(now.entries, entry.rel) != null or entry.kind != .file) continue;
+            const full = try std.Io.Dir.path.join(arena, &.{ root, entry.rel });
+            try put_back.writeWhole(self.gpa, full, entry.bytes);
+        }
+        return first orelse try put_back.heldPath(arena, self.record_folder, self.held_sequence, "agents");
+    }
+
+    /// The person answered question `id`: keep the change, or put it back.
+    pub fn answer(self: *Guard, arena: Allocator, id: u32, keep: bool) !Outcome {
+        self.lock();
+        defer self.unlock();
+        var out: Collector = .{ .arena = arena };
+        for (items.all, 0..) |item, index| {
+            const slot = &self.slots[index];
+            if (slot.state != .asking or slot.question_id != id) continue;
+            var pending = slot.pending.?;
+            slot.pending = null;
+            slot.state = .accepted;
+            if (keep) {
+                slot.replaceAccepted(pending);
+                self.saveRecord();
+            } else if (item == .mods) {
+                try self.hold(arena, &out, item, pending, .{ .change = .widens });
+            } else {
+                defer pending.deinit();
+                const result = try compare.change(arena, item, slot.accepted.?.entries, pending.entries);
+                switch (try self.putBack(arena, item, &pending)) {
+                    .put_back => |held_copy| try out.add(self, .put_back, item, result.changed_keys, held_copy),
+                    .person_wrote => {},
+                    // The person changed it again while answering: the next check plans what is there.
+                    .changed_again => {},
+                }
+            }
+        }
+        self.forgetPastIfAnswered();
+        return out.outcome();
+    }
+
+    /// When a person's step wrote `item` since this slot last looked, its state on disk becomes the accepted one and
+    /// nothing of it stays held. Returns whether it did.
+    fn takePersonWrite(self: *Guard, item: Item) !bool {
+        const slot = &self.slots[@backingInt(item)];
+        const writes = person_writes[@backingInt(item)].load(.seq_cst);
+        if (writes == slot.seen_person_writes) return false;
+        slot.seen_person_writes = writes;
+        slot.stale = false;
+        slot.clearPending(self.gpa);
+        var now = try observe.read(self.gpa, item, slot.path);
+        errdefer now.deinit();
+        if (item == .mods) if (slot.accepted) |*accepted| try keepAcceptedTrees(&now, accepted);
+        slot.replaceAccepted(now);
+        self.saveRecord();
+        return true;
+    }
+
+    /// Whether loaders may use `item` from disk now: false while a change of it is held or waits for the person.
+    pub fn mayLoad(self: *Guard, item: Item) bool {
+        self.lock();
+        defer self.unlock();
+        return self.loadable(item);
+    }
+
+    /// `mayLoad` for a loader on the UI thread: it never waits, and while another check runs the answer is "not now".
+    pub fn mayLoadNow(self: *Guard, item: Item) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.unlock();
+        return self.loadable(item);
+    }
+
+    fn loadable(self: *Guard, item: Item) bool {
+        if (item == .mods) return true;
+        const slot = &self.slots[@backingInt(item)];
+        return slot.state == .accepted and !slot.stale;
+    }
+
+    /// Whether the mod `name` may load: it is not held, and its link and tree are as accepted. A tree changed since,
+    /// which fx cannot put back, is held from here on, and the next check says so.
+    pub fn mayLoadMod(self: *Guard, name: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        const slot = &self.slots[@backingInt(Item.mods)];
+        for (slot.held_mods.items) |held| {
+            if (std.mem.eql(u8, held, name)) return false;
+        }
+        if (!self.started) return true;
+        _ = self.takePersonWrite(.mods) catch return false;
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const now = (observe.readModLink(arena, slot.path, name) catch return false) orelse return true;
+        if (findEntry(slot.accepted.?.entries, name)) |before| {
+            if (before.kind == now.kind and std.mem.eql(u8, before.bytes, now.bytes)) return true;
+        }
+        const held_name = self.gpa.dupe(u8, name) catch return false;
+        slot.held_mods.append(self.gpa, held_name) catch {
+            self.gpa.free(held_name);
+            return false;
+        };
+        var out: Collector = .{ .arena = arena };
+        out.addMod(self, name) catch return false;
+        const kept_arena = self.kept_notices.allocator();
+        for (out.notices.items) |notice| self.kept.append(kept_arena, copyNotice(kept_arena, notice) catch return false) catch return false;
+        return false;
+    }
+
+    /// The bytes a loader uses for a whole-file `item`: the accepted ones, from memory, so no write after the check can
+    /// reach the load (`tests/tla/control_files/ControlGuard.tla` gap-load-reads-after-check). A person's write in this
+    /// process is taken first. `.disk` before the first check, and for a file fx keeps no bytes of (too big, not a
+    /// regular file) while nothing of it is held. The caller owns the bytes.
+    pub fn acceptedBytes(self: *Guard, alloc: Allocator, item: Item) !AcceptedBytes {
+        self.lock();
+        defer self.unlock();
+        if (!self.started) return .disk;
+        _ = try self.takePersonWrite(item);
+        const slot = &self.slots[@backingInt(item)];
+        const entry = slot.accepted.?.single() orelse return .absent;
+        if (entry.kind != .file) return if (self.loadable(item)) .disk else .absent;
+        return .{ .bytes = try alloc.dupe(u8, entry.bytes) };
+    }
+
+    fn forgetPastIfAnswered(self: *Guard) void {
+        if (!self.unclean_past) return;
+        for (self.slots) |slot| if (slot.state != .accepted) return;
+        _ = record.pastRuns(self.gpa, self.record_folder, self.marker, true) catch |err| {
+            debug_trace.logf("control_files", "stale run markers kept err={s}", .{@errorName(err)});
+            return;
+        };
+        self.unclean_past = false;
+    }
+
+    fn saveRecord(self: *Guard) void {
+        self.record_dirty = false;
+        if (self.secondary) return;
+        var lists: [item_count]?[]const observe.Entry = @splat(null);
+        for (self.slots, 0..) |slot, index| {
+            if (slot.accepted) |accepted| if (accepted.complete) {
+                lists[index] = accepted.entries;
+            };
+        }
+        self.writer = record.writeAcceptedAsWriter(self.gpa, self.record_folder, self.run, &lists) catch |err| blk: {
+            debug_trace.logf("control_files", "accepted record not saved err={s}", .{@errorName(err)});
+            break :blk false;
+        };
+    }
+
+    /// The display path of `path` under the profile root or home: `~/.fx/...`, `$FX_HOME/...`, `~/...`.
+    fn shown(self: *Guard, arena: Allocator, path: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, path, self.profile_root)) {
+            return arena.print("{s}{s}", .{ if (self.config.fx_home_set) "$FX_HOME" else "~/.fx", path[self.profile_root.len..] });
+        }
+        if (std.mem.startsWith(u8, path, self.home)) return arena.print("~{s}", .{path[self.home.len..]});
+        return path;
+    }
+};
+
+pub const AcceptedBytes = union(enum) {
+    disk,
+    absent,
+    bytes: []u8,
+};
+
+fn copyNotice(arena: Allocator, notice: Notice) !Notice {
+    const copied_keys = try arena.alloc([]const u8, notice.keys.len);
+    for (notice.keys, copied_keys) |key, *copy| copy.* = try arena.dupe(u8, key);
+    return .{
+        .action = notice.action,
+        .item = notice.item,
+        .file = try arena.dupe(u8, notice.file),
+        .keys = copied_keys,
+        .held_copy = if (notice.held_copy) |path| try arena.dupe(u8, path) else null,
+        .text = try arena.dupe(u8, notice.text),
+    };
+}
+
+/// A person's step that changed some mod links accepts those links, not a tree the agent changed behind a link the step
+/// left alone: that link keeps its accepted digest, so the tree is still held before it loads.
+fn keepAcceptedTrees(now: *observe.Observation, accepted: *const observe.Observation) !void {
+    const arena = now.arena.allocator();
+    const copies = try arena.dupe(observe.Entry, now.entries);
+    for (copies) |*entry| {
+        const before = findEntry(accepted.entries, entry.rel) orelse continue;
+        if (before.kind != .link or entry.kind != .link) continue;
+        if (std.mem.eql(u8, linkTarget(before.bytes), linkTarget(entry.bytes))) entry.bytes = try arena.dupe(u8, before.bytes);
+    }
+    now.entries = copies;
+}
+
+/// A mod entry's link target, without the tree digest `observe.readModLink` adds after a newline.
+fn linkTarget(bytes: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, bytes, '\n') orelse bytes.len;
+    return bytes[0..end];
+}
+
+fn findEntry(entries: []const observe.Entry, rel: []const u8) ?observe.Entry {
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.rel, rel)) return entry;
+    }
+    return null;
+}
+
+/// An observation that holds `entries` as they were recorded. The caller frees it.
+fn fromEntries(gpa: Allocator, entries: []const observe.Entry) !observe.Observation {
+    var value: observe.Observation = .{ .arena = .init(gpa) };
+    errdefer value.arena.deinit();
+    const arena = value.arena.allocator();
+    const copies = try arena.alloc(observe.Entry, entries.len);
+    for (entries, copies) |entry, *copy| {
+        copy.* = entry;
+        copy.rel = try arena.dupe(u8, entry.rel);
+        copy.bytes = try arena.dupe(u8, entry.bytes);
+    }
+    value.entries = copies;
+    return value;
+}
+
+fn copyObservation(gpa: Allocator, value: *const observe.Observation) !observe.Observation {
+    var copy = try fromEntries(gpa, value.entries);
+    copy.root_stat = value.root_stat;
+    copy.complete = value.complete;
+    return copy;
+}
+
+/// Builds the notices and questions of one check, in its arena.
+const Collector = struct {
+    arena: Allocator,
+    notices: std.ArrayList(Notice) = .empty,
+    questions: std.ArrayList(Question) = .empty,
+
+    fn outcome(self: *Collector) Outcome {
+        return .{ .notices = self.notices.items, .questions = self.questions.items };
+    }
+
+    fn subject(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) ![]const u8 {
+        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        if (changed_keys.len == 0) return file;
+        return self.arena.print("{f} in {s}", .{ text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)), file });
+    }
+
+    fn add(self: *Collector, guard: *Guard, action: NoticeAction, item: Item, changed_keys: []const []const u8, held_copy: ?[]const u8) !void {
+        const path = guard.slots[@backingInt(item)].path;
+        const file = try guard.shown(self.arena, path);
+        const subject_text = try self.subject(guard, item, changed_keys);
+        const text = switch (action) {
+            .put_back => try self.arena.print("fx put back {s}: it changed while the agent was working. The changed copy is in {f}. If you made this change in another window, make it again after this turn.", .{ subject_text, text_utils.terminalSafe(try guard.shown(self.arena, held_copy.?)) }),
+            .ignored => try self.arena.print("fx ignored a change to {s} for this run: fx did not see you make it. Run fx in a terminal to keep it.", .{subject_text}),
+            .narrowed => try self.arena.print("{s} changed outside this session. It only takes access away, so fx uses it now.", .{file}),
+            .held => unreachable,
+        };
+        try self.notices.append(self.arena, .{
+            .action = action,
+            .item = item,
+            .file = try self.arena.dupe(u8, path),
+            .keys = try self.arena.dupe([]const u8, changed_keys),
+            .held_copy = held_copy,
+            .text = text,
+        });
+    }
+
+    fn addMod(self: *Collector, guard: *Guard, name: []const u8) !void {
+        try self.notices.append(self.arena, .{
+            .action = .held,
+            .item = .mods,
+            .file = try std.Io.Dir.path.join(self.arena, &.{ guard.slots[@backingInt(Item.mods)].path, name }),
+            .text = try self.arena.print("fx did not load the mod {f}: its files changed while the agent was working.", .{text_utils.terminalSafe(name)}),
+        });
+    }
+
+    fn ask(self: *Collector, guard: *Guard, id: u32, item: Item, changed_keys: []const []const u8) !void {
+        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        const label = if (changed_keys.len == 0)
+            try self.arena.print("{s} changed outside this session. Keep it?", .{file})
+        else
+            try self.arena.print("{s} changed outside this session: {f}. Keep it?", .{ file, text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)) });
+        try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label });
+    }
+};
+
+test "an agent's change is put back with a held copy, and a person's change between turns is asked or held" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[]}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+    defer guard.deinit();
+    _ = try guard.check(arena);
+
+    // The agent trusts a folder through its shell.
+    noteAgentStep();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[\"/w\"]}" });
+    noteAgentStepEnd();
+    const put = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), put.notices.len);
+    try std.testing.expectEqual(NoticeAction.put_back, put.notices[0].action);
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"version\":1,\"folders\":[]}", try tmp.dir.readFile(io_mod.getIo(), "home/.fx/hooks-trust.json", &buffer));
+    try std.testing.expectEqualStrings("{\"version\":1,\"folders\":[\"/w\"]}", try std.Io.Dir.cwd().readFile(io_mod.getIo(), put.notices[0].held_copy.?, &buffer));
+    // A put-back leaves nothing to report on the next check.
+    try std.testing.expectEqual(@as(usize, 0), (try guard.check(arena)).notices.len);
+
+    // The person trusts it between turns: headless, the change is held for the run and loaders read the accepted bytes.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[\"/p\"]}" });
+    const held = try guard.check(arena);
+    try std.testing.expectEqual(NoticeAction.ignored, held.notices[0].action);
+    try std.testing.expect(!guard.mayLoad(.hooks_trust));
+    const bytes = try guard.acceptedBytes(alloc, .hooks_trust);
+    defer alloc.free(bytes.bytes);
+    try std.testing.expectEqualStrings("{\"version\":1,\"folders\":[]}", bytes.bytes);
+    try std.testing.expectEqual(@as(usize, 0), (try guard.check(arena)).notices.len);
+
+    // Untrusting narrows: taken at once.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1}" });
+    const narrowed = try guard.check(arena);
+    try std.testing.expectEqual(NoticeAction.narrowed, narrowed.notices[0].action);
+    try std.testing.expect(guard.mayLoad(.hooks_trust));
+}
+
+test "the person's answer keeps or puts back a change asked about in the terminal" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = "{\"theme\":\"dark\",\"permission_mode\":\"auto\"}" });
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    _ = try guard.check(arena);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = "{\"theme\":\"light\",\"permission_mode\":\"full-access\"}" });
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    try std.testing.expect(std.mem.endsWith(u8, asked.questions[0].label, "changed outside this session: permission_mode. Keep it?"));
+    try std.testing.expect(!guard.mayLoad(.settings));
+    const answered = try guard.answer(arena, asked.questions[0].id, false);
+    try std.testing.expectEqual(NoticeAction.put_back, answered.notices[0].action);
+    var buffer: [256]u8 = undefined;
+    const text = try tmp.dir.readFile(io_mod.getIo(), "home/.fx/settings.json", &buffer);
+    try std.testing.expect(std.mem.find(u8, text, "\"auto\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"light\"") != null);
+    try std.testing.expect(guard.mayLoad(.settings));
+}
+
+test "after a clean exit a change is accepted, after an unclean one it is held headless" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{}" });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+        _ = try first.check(arena);
+        first.deinit();
+    }
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}" });
+    {
+        const second = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+        defer second.deinit();
+        try std.testing.expectEqual(@as(usize, 0), (try second.check(arena)).notices.len);
+        try std.testing.expect(second.mayLoad(.mcp));
+    }
+    // A run that left its marker behind, as a kill -9 does.
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 5 });
+    defer alloc.free(stale);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"b\":{\"command\":\"y\"}}}" });
+    const third = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+    defer third.deinit();
+    const outcome = try third.check(arena);
+    try std.testing.expectEqual(NoticeAction.ignored, outcome.notices[0].action);
+    try std.testing.expect(!third.mayLoad(.mcp));
+}
+
+test "a check of a normal profile folder with nothing changed stays under a millisecond" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/sandbox");
+    try tmp.dir.createDirPath(io, "home/.claude");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+
+    var settings: std.ArrayList(u8) = .empty;
+    defer settings.deinit(alloc);
+    try settings.appendSlice(alloc, "{\"theme\":\"dark\",\"permission_mode\":\"auto\",\"workspaces\":{");
+    for (0..20) |index| try settings.print(alloc, "{s}\"/w/{d}\":{{\"additional_directories\":[\"/a/{d}\"]}}", .{ if (index == 0) "" else ",", index, index });
+    try settings.appendSlice(alloc, "}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = settings.items });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[\"/w/1\",\"/w/2\"]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks.json", .data = "{\"hooks\":{\"PreToolUse\":[]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"network\":\"off\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.claude/settings.json", .data = "{\"model\":\"x\",\"hooks\":{}}" });
+    var name_buffer: [96]u8 = undefined;
+    for (0..8) |index| {
+        try tmp.dir.createDirPath(io, try std.mem.print(&name_buffer, "home/.fx/agents/a{d}", .{index}));
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name_buffer, "home/.fx/agents/a{d}/profile.json", .{index}), .data = "{\"permission_mode\":\"auto\"}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name_buffer, "home/.fx/agents/a{d}/prompt.md", .{index}), .data = "Review the change." });
+        try tmp.dir.createDirPath(io, try std.mem.print(&name_buffer, "home/.fx/mods/.store/m{d}-abc", .{index}));
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name_buffer, "home/.fx/mods/.store/m{d}-abc/mod.json", .{index}), .data = "{}" });
+        var link_buffer: [32]u8 = undefined;
+        try tmp.dir.symLink(io, try std.mem.print(&link_buffer, ".store/m{d}-abc", .{index}), try std.mem.print(&name_buffer, "home/.fx/mods/m{d}", .{index}), .{ .is_directory = true });
+    }
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    _ = try guard.check(arena_state.allocator());
+
+    // The median of many checks, so one slow scheduling slice does not decide it.
+    var samples: [101]u64 = undefined;
+    for (&samples) |*sample| {
+        _ = arena_state.reset(.retain_capacity);
+        const started = std.Io.Clock.awake.now(io).nanoseconds;
+        const outcome = try guard.check(arena_state.allocator());
+        sample.* = @intCast(std.Io.Clock.awake.now(io).nanoseconds - started);
+        try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+    }
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    const median = samples[samples.len / 2];
+    debug_trace.logf("control_files", "check cost median_ns={d} max_ns={d}", .{ median, samples[samples.len - 1] });
+    try std.testing.expect(median < std.time.ns_per_ms);
+}
+
+test "a mod whose tree changed is held before it loads, and the next check says so" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/mods/.store/m-abc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-abc/mod.json", .data = "{\"name\":\"m\"}" });
+    try tmp.dir.symLink(io, ".store/m-abc", "home/.fx/mods/m", .{ .is_directory = true });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    _ = try guard.check(arena);
+    try std.testing.expect(guard.mayLoadMod("m"));
+
+    // The agent edits a file inside the mod's tree: the link stays, so only the load's comparison sees it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-abc/mod.json", .data = "{\"name\":\"m\",\"run\":\"x\"}" });
+    try std.testing.expect(!guard.mayLoadMod("m"));
+    const outcome = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expectEqual(NoticeAction.held, outcome.notices[0].action);
+    try std.testing.expect(!guard.mayLoadMod("m"));
+    // A clean exit now would accept the tree at the next start, so the exit is not clean.
+    try std.testing.expect(!guard.allAsAccepted());
+}

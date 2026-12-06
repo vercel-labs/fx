@@ -262,6 +262,17 @@ pub const Runtime = struct {
         }
     }
 
+    /// Reads the hook files again even when their stamps did not move: the control-file guard put a file back, took a
+    /// narrowing, or the person kept a change that a load held, so the snapshot may hold a state no longer in force.
+    pub fn reload(self: *Runtime) void {
+        if (!self.enabled) return;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        self.dirty = true;
+        self.mutex.unlock(io);
+        self.refresh();
+    }
+
     /// Points the runtime at another workspace; the next refresh reloads.
     pub fn setWorkspace(self: *Runtime, workspace_root: []const u8) std.mem.Allocator.Error!void {
         const copy = try self.alloc.dupe(u8, workspace_root);
