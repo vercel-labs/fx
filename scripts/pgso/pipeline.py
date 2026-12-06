@@ -308,8 +308,10 @@ class CandidateEvidence:
 
 
 # LLVM IR names, for ordering the outlined helpers after their callers.
+# LLVM's AsmWriter prints quoted identifiers via printEscapedString: `\\` for a
+# literal backslash and `\XX` for `"` (`\22`) and non-printable/non-ASCII bytes.
 _LLVM_FUNCTION_NAME = re.compile(
-    r'@("(?:[^"\\]|\\[0-9a-fA-F]{2})*"|[A-Za-z$._][A-Za-z$._0-9]*)\('
+    r'@("(?:[^"\\]|\\\\|\\[0-9a-fA-F]{2})*"|[-A-Za-z$._][-A-Za-z$._0-9]*)\('
 )
 
 
@@ -326,8 +328,17 @@ def _decode_llvm_identifier(value: str) -> str:
     index = 0
     while index < len(raw):
         if raw[index] == "\\":
-            decoded.append(int(raw[index + 1:index + 3], 16))
-            index += 3
+            if index + 1 < len(raw) and raw[index + 1] == "\\":
+                decoded.append(0x5C)
+                index += 2
+            elif index + 2 < len(raw):
+                try:
+                    decoded.append(int(raw[index + 1 : index + 3], 16))
+                except ValueError as error:
+                    raise PgsoError("invalid escape in LLVM function name") from error
+                index += 3
+            else:
+                raise PgsoError("invalid escape in LLVM function name")
         else:
             decoded.extend(raw[index].encode())
             index += 1
@@ -335,6 +346,13 @@ def _decode_llvm_identifier(value: str) -> str:
         return decoded.decode()
     except UnicodeDecodeError as error:
         raise PgsoError("invalid UTF-8 in LLVM function name") from error
+
+
+def parse_llvm_function_name(line: str) -> str:
+    match = _LLVM_FUNCTION_NAME.search(line)
+    if match is None:
+        raise PgsoError("invalid LLVM function definition")
+    return _decode_llvm_identifier(match.group(1))
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
