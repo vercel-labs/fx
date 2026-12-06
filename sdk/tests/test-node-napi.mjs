@@ -32,6 +32,8 @@ const scripts = [
   "test-native-core-cancel.mjs",
   "test-native-core-cancel-mark.mjs",
   "test-native-host-tool-late-settle.mjs",
+  "test-rpc-error-codes.mjs",
+  "test-node-child.mjs",
   "test-default-import.mjs",
   "test-list-models.mjs",
   "test-libfx-loader.mjs",

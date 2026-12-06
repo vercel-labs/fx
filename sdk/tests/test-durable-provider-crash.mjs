@@ -8,13 +8,13 @@
 //
 //   node test-durable-provider-crash.mjs [native|wasm]
 import { strict as assert } from "node:assert";
-import { spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, supportsJspi } from "../node.js";
 import { local } from "../durable/local.mjs";
+import { startNodeChild } from "./node-child.mjs";
 
 const args = process.argv.slice(2);
 const childAt = args.indexOf("--child");
@@ -229,22 +229,18 @@ async function crashAndResume(provider, phase) {
   const tokens = tokensFor(spec);
   const dir = await mkdtemp(join(tmpdir(), `libfx-${provider}-crash-`));
   try {
-    const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), backend, "--child", dir, phase, provider], {
-      stdio: ["ignore", "pipe", "inherit"],
-      env: { ...process.env },
+    const child = startNodeChild([...process.execArgv, fileURLToPath(import.meta.url), backend, "--child", dir, phase, provider], {
+      label: `the ${phase} child`,
+      waitMs: 30_000,
     });
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
     const started = Date.now();
-    while (!output.includes("\n")) {
-      if (child.exitCode !== null) throw new Error(`the ${phase} child exited early with ${child.exitCode}`);
-      if (Date.now() - started > 30_000) throw new Error(`the ${phase} child never reached its crash point`);
-      await new Promise((wait) => setTimeout(wait, 20));
+    let sessionId;
+    try {
+      ({ sessionId } = await child.jsonLine((message) => message.sessionId, "that it reached its crash point"));
+    } finally {
+      await child.stop();
     }
-    const { sessionId } = JSON.parse(output.trim().split("\n")[0]);
-    child.kill("SIGKILL");
-    const [, signal] = await new Promise((exited) => child.once("exit", (code, sig) => exited([code, sig])));
-    assert.equal(signal, "SIGKILL", "the child died by SIGKILL, mid-turn");
+    assert.equal((await child.exited).signal, "SIGKILL", "the child died by SIGKILL, mid-turn");
 
     const fake = fakeProvider(spec);
     const asked = [];

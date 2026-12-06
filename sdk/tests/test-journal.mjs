@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, createMemoryPersistence, FxFencedError, FxJournalVersionError } from "../node.js";
+import { rpcErrorCodes } from "../engine.js";
 
 const sourceBackend = process.argv[2] || "native";
 const targetBackend = process.argv[3] || "wasm";
@@ -967,6 +968,37 @@ test("a failed append fails the turn and stops the agent", async () => {
   assert.throws(() => agent.prompt("again"), (error) => error.code === "FX_JOURNAL_APPEND_FAILED");
   await agent.close();
 });
+
+// The native core waits for a call's intent to be stored with a
+// libfx/journal_flush request. A store that failed answers it with ACP's
+// Internal error, never with a code ACP gives another meaning, such as
+// -32000, Authentication required.
+if (sourceBackend === "native") {
+  test("a failed store answers the native core's journal flush with Internal error", async () => {
+    const journal = {
+      events: [],
+      async append(batch) {
+        if (batch.some((event) => event.type === "tool_intent")) throw new Error("disk full");
+        this.events.push(...batch);
+      },
+      async load() { return { events: [] }; },
+    };
+    const flushes = new Set();
+    const failures = [];
+    const watch = (event) => {
+      const { message } = event;
+      if (event.type === "acp.receive" && message.method === "libfx/journal_flush") flushes.add(message.id);
+      else if (event.type === "acp.send" && message.method === undefined && flushes.has(message.id) && message.error) failures.push(message.error);
+    };
+    const agent = await createFxEngine(options("native", journal, { onEvent: watch }));
+    const turn = agent.prompt("use the tool");
+    await assert.rejects(turn.result, (error) => error.code === "FX_JOURNAL_APPEND_FAILED");
+    await agent.close();
+    assert.ok(flushes.size > 0, "the core asked for the intent to be stored");
+    assert.deepEqual(failures.map(({ code, message }) => [code, message]), [[-32603, "libfx journal append failed"]], "the failed flush's answer");
+    assert.equal(rpcErrorCodes.internalError, -32603);
+  });
+}
 
 test("persistence options are checked before the core starts", async () => {
   await assert.rejects(

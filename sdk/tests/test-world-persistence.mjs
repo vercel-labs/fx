@@ -9,7 +9,6 @@
 // <world-root> holds node_modules/@workflow/world-local, such as sdk/durable
 // after `npm ci --prefix sdk/durable`: the World libfx bundles.
 import { strict as assert } from "node:assert";
-import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -17,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createFxEngine, FxFencedError } from "../node.js";
+import { startNodeChild } from "./node-child.mjs";
 import { worldPersistence } from "./world-persistence.mjs";
 
 const args = process.argv.slice(2);
@@ -253,24 +253,17 @@ test("a killed process's session resumes in a new process, which answers the cal
   const data = mkdtempSync(join(tmpdir(), "libfx-world-"));
   const effects = join(data, "effects.log");
   const execArgs = backend === "wasm" && !process.versions.bun ? ["--experimental-wasm-jspi"] : [];
-  const worker = spawn(process.execPath, [...execArgs, fileURLToPath(import.meta.url), "--child",
+  const worker = startNodeChild([...execArgs, fileURLToPath(import.meta.url), "--child",
     "--world", worldRoot, "--backend", backend, "--data", data,
-    "--port", String(gateway.port), "--effects", effects], { stdio: ["ignore", "pipe", "pipe"] });
-  let stderr = "";
-  let stdout = "";
-  worker.stderr.on("data", (chunk) => { stderr += chunk; });
-  await new Promise((resolveEffect, rejectEffect) => {
-    worker.stdout.on("data", (chunk) => {
-      stdout += chunk;
-      if (stdout.includes("effect\n")) resolveEffect();
-    });
-    worker.on("exit", (code) => rejectEffect(new Error(`worker exited (${code}) before the effect: ${stderr}`)));
-  });
-  worker.kill("SIGKILL");
-  await new Promise((resolveExit) => worker.once("close", resolveExit));
+    "--port", String(gateway.port), "--effects", effects], { label: "the worker", waitMs: 60_000 });
+  try {
+    await worker.line("effect", "the effect");
+  } finally {
+    await worker.stop();
+  }
   assert.equal(readFileSync(effects, "utf8"), "send_email\n");
-  const runId = /session (\S+)\n/.exec(stdout)?.[1];
-  assert.ok(runId, stdout);
+  const runId = /^session (\S+)$/.exec(worker.lines.find((text) => text.startsWith("session ")) ?? "")?.[1];
+  assert.ok(runId, worker.lines.join("\n"));
 
   let sends = 0;
   const world = createWorld({ dataDir: data, recoverActiveRuns: false });

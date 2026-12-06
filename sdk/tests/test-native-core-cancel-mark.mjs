@@ -28,17 +28,20 @@
 //
 //   node sdk/tests/test-native-core-cancel-mark.mjs [libfx.node]
 import { strict as assert } from "node:assert";
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { startNodeChild } from "./node-child.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const MODEL = "native/test-model";
 const STEP_MS = 10_000;
+// Every child this test starts, which `parent` stops in its `finally`, so a
+// failed step leaves none running (`node-child.mjs`).
+const children = [];
 
 const [mode, ...rest] = process.argv.slice(2);
 if (mode === "--cancel") await cancelChild(...rest);
@@ -198,37 +201,9 @@ async function destroyChild(addonPath, home, workspace) {
 }
 
 function child(args, label) {
-  const proc = spawn(process.execPath, [scriptPath, ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, FX_SOUND: "0" } });
-  const lines = [];
-  const waiters = new Set();
-  let buffered = "";
-  proc.stdout.on("data", (chunk) => {
-    buffered += chunk.toString("utf8");
-    const parts = buffered.split("\n");
-    buffered = parts.pop();
-    for (const part of parts) if (part) lines.push(JSON.parse(part));
-    for (const waiter of waiters) waiter();
-  });
-  const exited = new Promise((resolveExit) => proc.on("exit", (code, signal) => resolveExit({ code, signal })));
-  // Resolves with the first line `ready` takes, looking again on each
-  // chunk the child writes; the timer only bounds the wait.
-  const line = (ready) =>
-    new Promise((resolveLine, rejectLine) => {
-      const look = () => {
-        const found = lines.find(ready);
-        if (!found) return;
-        clearTimeout(timer);
-        waiters.delete(look);
-        resolveLine(found);
-      };
-      const timer = setTimeout(() => {
-        waiters.delete(look);
-        rejectLine(new Error(`timed out waiting for ${label}`));
-      }, STEP_MS);
-      waiters.add(look);
-      look();
-    });
-  return { proc, line, exited };
+  const started = startNodeChild([scriptPath, ...args], { env: { ...process.env, FX_SOUND: "0" }, label, waitMs: STEP_MS });
+  children.push(started);
+  return started;
 }
 
 function kinds(log) {
@@ -258,7 +233,7 @@ function lastTurn(log) {
 
 async function nextStartSendsNothing(addonPath, home, workspace, sessionId) {
   const next = child(["--continue", addonPath, home, workspace, sessionId], "the next start");
-  const answer = await next.line((message) => "requests" in message);
+  const answer = await next.jsonLine((message) => "requests" in message, "its answer to the continue");
   assert.equal((await next.exited).code, 0);
   assert.deepEqual(answer, { error: "No interrupted turn to resume", requests: 0 });
 }
@@ -271,15 +246,14 @@ async function parent(addonPath) {
   mkdirSync(workspace);
   try {
     const first = child(["--cancel", addonPath, home, workspace], "the cancelling core");
-    const { sessionId } = await first.line((message) => message.sessionId);
-    await first.line((message) => message.cancelled);
+    const { sessionId } = await first.jsonLine((message) => message.sessionId, "its session");
+    await first.jsonLine((message) => message.cancelled, "that it cancelled");
     const logPath = logPathOf(home, sessionId);
     const read = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
     // Killed as soon as the mark is in the log.
     const deadline = Date.now() + STEP_MS;
     while (!kinds(read()).includes("turn_cancelling") && Date.now() < deadline) await new Promise((resolveWait) => setTimeout(resolveWait, 1));
-    first.proc.kill("SIGKILL");
-    assert.equal((await first.exited).signal, "SIGKILL");
+    assert.equal((await first.stop()).signal, "SIGKILL");
     assert.ok(kinds(read()).includes("turn_cancelling"), "the core wrote no cancel mark");
 
     await nextStartSendsNothing(addonPath, home, workspace, sessionId);
@@ -290,10 +264,9 @@ async function parent(addonPath) {
     const answeredHome = join(root, "answered-home");
     mkdirSync(join(answeredHome, ".fx"), { recursive: true });
     const answered = child(["--answered", addonPath, answeredHome, workspace], "the answered core");
-    const answeredSession = (await answered.line((message) => message.sessionId)).sessionId;
-    const seen = await answered.line((message) => "stopReason" in message);
-    answered.proc.kill("SIGKILL");
-    assert.equal((await answered.exited).signal, "SIGKILL");
+    const answeredSession = (await answered.jsonLine((message) => message.sessionId, "its session")).sessionId;
+    const seen = await answered.jsonLine((message) => "stopReason" in message, "the prompt's answer");
+    assert.equal((await answered.stop()).signal, "SIGKILL");
     assert.deepEqual({ stopReason: seen.stopReason, error: seen.error }, { stopReason: "cancelled", error: null });
     const heldNote = seen.held ? ", while the host still held the turn's model request" : "";
     assert.deepEqual(lastTurn(seen.log), { open: false, end: "cancel" }, `the core said cancelled before the turn's end was in its log${heldNote}`);
@@ -302,7 +275,7 @@ async function parent(addonPath) {
 
     if (process.platform === "linux") {
       const destroyed = child(["--destroy", addonPath, home, workspace], "the destroyed engine");
-      const pipes = await destroyed.line((message) => "left" in message);
+      const pipes = await destroyed.jsonLine((message) => "left" in message, "its pipes");
       assert.equal((await destroyed.exited).code, 0);
       assert.deepEqual(pipes.left, [], `the destroyed engine left pipe descriptors open, of ${pipes.opened} it opened`);
       console.log("native core destroy passed: the destroyed engine keeps no pipe");
@@ -310,6 +283,7 @@ async function parent(addonPath) {
       console.log("native core destroy skipped: it reads /proc/self/fd");
     }
   } finally {
+    for (const started of children) await started.stop();
     rmSync(root, { recursive: true, force: true });
   }
 }

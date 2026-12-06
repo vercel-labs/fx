@@ -3,7 +3,6 @@
 // turn off at its next safe point, or cuts it off after its bound, then the
 // process exits as Node.js would have; the next process continues the turn.
 import { strict as assert } from "node:assert";
-import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -11,6 +10,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent } from "../node.js";
 import { local } from "../durable/local.mjs";
+import { startNodeChild } from "./node-child.mjs";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const addon = resolve(scriptDir, "../../zig-out/lib/libfx.node");
@@ -80,38 +80,17 @@ function guarded(promise, what) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
-// Starts a child for `mode` on the journal in `dir`. `line(prefix)` resolves
-// with the first line the child prints that starts with `prefix`.
+// Starts a child for `mode` on the journal in `dir` (`node-child.mjs`).
+// `line(prefix)` resolves with the first line the child prints that starts
+// with `prefix`, and fails at once if the child ends first.
 function startChild(mode, dir) {
-  const child = spawn(process.execPath, [resolve(scriptDir, "sigterm-agent.mjs"), mode, dir, String(port), addon], {
-    stdio: ["pipe", "pipe", "inherit"],
+  const started = startNodeChild([resolve(scriptDir, "sigterm-agent.mjs"), mode, dir, String(port), addon], {
+    stdin: "pipe",
+    label: `the ${mode} child`,
+    waitMs: guardMs,
   });
-  const printed = [];
-  const waiters = new Set();
-  let partial = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    partial += chunk;
-    const lines = partial.split("\n");
-    partial = lines.pop();
-    printed.push(...lines);
-    for (const waiter of waiters) waiter();
-  });
-  const exited = new Promise((resolveExit) => {
-    child.once("exit", (code, signal) => resolveExit({ code, signal }));
-  });
-  const line = (prefix) => guarded(new Promise((resolveLine) => {
-    const check = () => {
-      const found = printed.find((text) => text.startsWith(prefix));
-      if (found !== undefined) {
-        waiters.delete(check);
-        resolveLine(found);
-      }
-    };
-    waiters.add(check);
-    check();
-  }), `the child printing a line that starts with "${prefix}"`);
-  return { child, line, exited };
+  const line = (prefix) => started.line(prefix, `a line that starts with "${prefix}"`);
+  return { child: started.proc, line, exited: started.exited, stop: started.stop };
 }
 
 // Waits until the child's turn is inside the wait tool, and returns its
@@ -120,11 +99,6 @@ async function waitInTool(line) {
   const sessionId = (await line(sessionPrefix)).slice(sessionPrefix.length);
   await line("tool-started");
   return sessionId;
-}
-
-// Stops a child the test left running, so a failed test leaks no process.
-function killIfRunning(child) {
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
 // Reads a session's journal through a new agent that does not listen for
@@ -151,7 +125,7 @@ const test = (name, body) => cases.push({ name, body });
 
 test("a SIGTERM during a tool call yields the turn after the call, and the next process continues it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "libfx-sigterm-"));
-  const { child, exited, line } = startChild("short", dir);
+  const { child, exited, line, stop } = startChild("short", dir);
   try {
     const sessionId = await waitInTool(line);
     const requestsBefore = requests.length;
@@ -176,14 +150,14 @@ test("a SIGTERM during a tool call yields the turn after the call, and the next 
       await agent.close();
     }
   } finally {
-    killIfRunning(child);
+    await stop();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("a SIGTERM during a tool call that does not return cuts the turn off after its bound, and the process exits by the signal", async () => {
   const dir = await mkdtemp(join(tmpdir(), "libfx-sigterm-"));
-  const { child, exited, line } = startChild("hang", dir);
+  const { child, exited, line, stop } = startChild("hang", dir);
   try {
     const sessionId = await waitInTool(line);
     child.kill("SIGTERM");
@@ -198,14 +172,14 @@ test("a SIGTERM during a tool call that does not return cuts the turn off after 
       await agent.close();
     }
   } finally {
-    killIfRunning(child);
+    await stop();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("an app that listens for SIGTERM itself keeps its exit, and libfx still hands off", async () => {
   const dir = await mkdtemp(join(tmpdir(), "libfx-sigterm-"));
-  const { child, exited, line } = startChild("app-listener", dir);
+  const { child, exited, line, stop } = startChild("app-listener", dir);
   try {
     const sessionId = await waitInTool(line);
     child.kill("SIGTERM");
@@ -219,14 +193,14 @@ test("an app that listens for SIGTERM itself keeps its exit, and libfx still han
       await agent.close();
     }
   } finally {
-    killIfRunning(child);
+    await stop();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("handOffOnSigterm: false leaves SIGTERM to Node.js", async () => {
   const dir = await mkdtemp(join(tmpdir(), "libfx-sigterm-"));
-  const { child, exited, line } = startChild("off", dir);
+  const { child, exited, line, stop } = startChild("off", dir);
   try {
     const sessionId = await waitInTool(line);
     child.kill("SIGTERM");
@@ -241,7 +215,7 @@ test("handOffOnSigterm: false leaves SIGTERM to Node.js", async () => {
       await agent.close();
     }
   } finally {
-    killIfRunning(child);
+    await stop();
     await rm(dir, { recursive: true, force: true });
   }
 });

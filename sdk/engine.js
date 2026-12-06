@@ -267,6 +267,16 @@ const imageWindowLimits = Symbol.for("libfx.imageWindow");
 // core that stopped answering.
 export const coreAnswered = Symbol.for("libfx.coreAnswered");
 
+// The JSON-RPC error codes the engine answers the core's requests with. A
+// code that ACP's schema defines keeps ACP's meaning, and its name is ACP's
+// title, as for fx's own codes (`ErrorCode` in `src/acp/jsonrpc.zig`);
+// `sdk/tests/test-rpc-error-codes.mjs` checks both, and that no other SDK
+// module writes a code of its own.
+export const rpcErrorCodes = Object.freeze({
+  // The host failed to do what the core asked, such as storing its journal.
+  internalError: -32603,
+});
+
 /**
  * Another writer took over the session after this agent loaded it. A
  * persistence store rejects an append whose `expected` cursor is not its head
@@ -1788,7 +1798,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       try { await journalSettled(); } catch (error) { failure = error; }
       if (closing) return;
       send(failure
-        ? { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: failure.message } }
+        ? { jsonrpc: "2.0", id: message.id, error: { code: rpcErrorCodes.internalError, message: failure.message } }
         : { jsonrpc: "2.0", id: message.id, result: {} });
       return;
     }
