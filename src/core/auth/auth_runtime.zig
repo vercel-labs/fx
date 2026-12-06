@@ -28,6 +28,8 @@ const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -774,7 +776,6 @@ const CancelledCredentialTransport = struct {
 };
 
 test "a cancel during an expired Codex login refresh stays a cancel through prepareCredential" {
-    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
@@ -2631,6 +2632,11 @@ pub const MissingHelpSurface = enum {
     interactive,
 };
 
+/// A custom connection's missing-credential help when the connection's
+/// definition is not known here. `missingHelpFor` names its place when it is.
+const configured_or_mod_help = "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.";
+const configured_help_for_place = "The configured provider credential is unavailable. Check the connection's auth in {s}; no other provider was selected.";
+
 pub const StatusSnapshot = struct {
     active_source: ?credentials.Source = null,
     required_source: ?credentials.Source = null,
@@ -2712,8 +2718,21 @@ pub const StatusSnapshot = struct {
             .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
             .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
-            .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
+            .configured => profile_paths.displayText(configured_or_mod_help),
         };
+    }
+
+    /// `missingHelp`, except that a custom connection's text names where its
+    /// auth is set: its mod when `definition` came from one, else settings.json.
+    /// Null exactly when `missingHelp` is. Caller owns the text.
+    pub fn missingHelpFor(self: StatusSnapshot, alloc: Allocator, surface: MissingHelpSurface, definition: ?*const configured_provider.Definition) Allocator.Error!?[]u8 {
+        const help = self.missingHelp(surface) orelse return null;
+        // `missingHelp` reaches its custom-connection text only after the checks above it, so comparing
+        // with that shared text finds this case without repeating them.
+        if (!std.mem.eql(u8, help, profile_paths.displayText(configured_or_mod_help))) return try alloc.dupe(u8, help);
+        const where = try config_runtime.connectionAuthHome(alloc, definition);
+        defer alloc.free(where);
+        return try alloc.print(configured_help_for_place, .{where});
     }
 
     /// Returns owned doctor status text containing no credential bytes.
@@ -5841,6 +5860,53 @@ test "auth status snapshot labels every credential source without exposing token
         try std.testing.expect(std.mem.find(u8, detail, snapshot.activeSourceLabel()) != null);
         try std.testing.expect(std.mem.find(u8, detail, "credential-secret") == null);
     }
+}
+
+test "a missing custom connection credential names settings.json or its mod, and FX_HOME moves the name" {
+    const configured: StatusSnapshot = .{ .required_source = .configured };
+    try std.testing.expectEqualStrings(
+        "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.",
+        configured.missingHelp(.cli).?,
+    );
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqualStrings(
+        "The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json or its mod; no other provider was selected.",
+        configured.missingHelp(.cli).?,
+    );
+}
+
+test "missingHelpFor names a connection's mod or settings.json, by where the connection came from, and FX_HOME moves the path" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+    const configured: StatusSnapshot = .{ .required_source = .configured };
+
+    const from_mod = (try configured.missingHelpFor(alloc, .cli, mod_registry.get("vault"))).?;
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in mod demo-kit; no other provider was selected.", from_mod);
+    const from_settings = (try configured.missingHelpFor(alloc, .interactive, settings_registry.get("vault"))).?;
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.", from_settings);
+    const unknown = (try configured.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.", unknown);
+    const gateway: StatusSnapshot = .{ .required_source = .ai_gateway_api_key };
+    const gateway_help = (try gateway.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(gateway_help);
+    try std.testing.expectEqualStrings("AI_GATEWAY_API_KEY is selected but unavailable. Set AI_GATEWAY_API_KEY before starting fx; no other credential was selected.", gateway_help);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = (try configured.missingHelpFor(alloc, .cli, settings_registry.get("vault"))).?;
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json; no other provider was selected.", moved);
 }
 
 test "auth status snapshot preserves display team and surface-specific missing help" {

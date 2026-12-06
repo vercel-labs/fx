@@ -73,6 +73,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_MOD_HEADER_UNSET",
+  "FX_TEST_MOD_VAULT_UNSET",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -2570,6 +2571,23 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
     '"2. resize the window to 70x24",',
   ]) {
     expect(found(source), source).toEqual([]);
+  }
+});
+
+test("the tmux call scan catches the cases the tmux-door rule catches", () => {
+  // scripts/tests/test_check_boundaries.py runs the same cases through the
+  // tmux-door rule of scripts/check_boundaries.py.
+  const cases = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/tmux_scan_cases.json"), "utf8")) as {
+    shell: { catch: string[]; pass: string[] };
+    argv: { catch: string[][]; pass: string[][] };
+  };
+  const shell = (text: string) => `run(${JSON.stringify(text)});`;
+  const argv = (words: string[]) => `Bun.spawn(${JSON.stringify(words)});`;
+  for (const source of [...cases.shell.catch.map(shell), ...cases.argv.catch.map(argv)]) {
+    expect(directTmuxCalls(source), source).toEqual([1]);
+  }
+  for (const source of [...cases.shell.pass.map(shell), ...cases.argv.pass.map(argv)]) {
+    expect(directTmuxCalls(source), source).toEqual([]);
   }
 });
 

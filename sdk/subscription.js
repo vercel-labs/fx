@@ -68,14 +68,17 @@ export function normalizeCredentials(value, { label, accountClaim }) {
 }
 
 /**
- * A failed response whose body cannot repeat the credentials its request
+ * A refused response whose body cannot repeat the credentials its request
  * carried. Some servers quote the bearer token back in an error, and the
  * engine shows and saves error details, so this edge, the only code that knows
  * the token, masks it the way fx masks error details from its own providers.
  * JSON is normalized first, so an escaped copy cannot survive.
  */
 async function withoutCredentials(response, credentials) {
-  if (response.status < 400) return response;
+  // The engine takes every status but 200 as a refusal and shows its body,
+  // a redirect too (`opened.status != .ok` in `src/gateway/host_*.zig`). A
+  // response with no body, such as a 204, has nothing to mask.
+  if (response.status === 200 || response.body === null) return response;
   const raw = await boundedText(response, maxErrorBodyBytes);
   let body = raw ?? "Provider error details exceeded the local limit";
   if (raw !== null && /^\s*[[{"]/.test(raw)) {

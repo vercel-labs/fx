@@ -2419,13 +2419,14 @@ test "a process whose state cannot be read counts as running until the stop wait
     defer child.kill(io);
     var tree = try process_tree.Tracker.init(std.heap.c_allocator);
     defer tree.deinit();
-    // This test's own children, the sleep among them.
+    // This test's own children, the sleep among them, and the test's own
+    // process, their root, which the wait counts too.
     try tree.refresh(std.c.getpid());
-    var listed: usize = 0;
+    var listed: usize = 1;
     for (tree.processes.items) |process| {
         if (!process.exited) listed += 1;
     }
-    try std.testing.expect(listed > 0);
+    try std.testing.expect(listed > 1);
     defer test_stop_probe = null;
     test_stop_probe = &stoppedState;
     try std.testing.expectEqual(@as(usize, 0), waitForStops(&tree));
@@ -2495,7 +2496,8 @@ test "a stop round whose stops have not all landed says how many in the trace, a
     const trace = try readTraceForTest(alloc, tmp);
     defer alloc.free(trace);
     var line_buf: [160]u8 = undefined;
-    const line = try std.mem.print(&line_buf, "check {d}: 1 of the processes it started had not stopped after {d} ms; listing them again anyway", .{ root, stop_land_ms });
+    // The shell, the root, and its sleep: neither reads as stopped.
+    const line = try std.mem.print(&line_buf, "check {d}: 2 of the processes it started had not stopped after {d} ms; listing them again anyway", .{ root, stop_land_ms });
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "had not stopped after"));
 }

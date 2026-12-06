@@ -522,8 +522,32 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
-/// The words `config_runtime.parseEnvBool` reads, as fx lists them.
+/// The words `parseEnvBool` reads, as fx lists them.
 pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+
+/// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
+/// or `no`, in any case. The caller trims the text.
+pub fn parseEnvBool(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
+test "parseEnvBool reads every word env_bool_words lists, in any case, and nothing else" {
+    var words = std.mem.splitSequence(u8, env_bool_words, ", ");
+    var count: usize = 0;
+    while (words.next()) |listed| : (count += 1) {
+        const word = if (std.mem.startsWith(u8, listed, "or ")) listed["or ".len..] else listed;
+        // The list names the four true words first, then the four false ones.
+        try std.testing.expectEqual(@as(?bool, count < 4), parseEnvBool(word));
+    }
+    try std.testing.expectEqual(@as(usize, 8), count);
+    try std.testing.expectEqual(true, parseEnvBool("TRUE"));
+    try std.testing.expectEqual(false, parseEnvBool("Off"));
+    for ([_][]const u8{ "", "maybe", " 1", "2" }) |raw| try std.testing.expect(parseEnvBool(raw) == null);
+}
 
 /// The `FX_*` variables whose value startup refuses when fx cannot use it, so
 /// that such a value never falls back to a saved setting or a default without
@@ -2709,6 +2733,8 @@ test "provider replay projection preserves matching origin and excludes other ro
 
 pub const Usage = struct {
     input_tokens: ?u64 = null,
+    /// Every token the reply produced, reasoning included, so
+    /// `reasoning_tokens` is a part of it.
     output_tokens: ?u64 = null,
     cache_read_tokens: ?u64 = null,
     cache_write_tokens: ?u64 = null,

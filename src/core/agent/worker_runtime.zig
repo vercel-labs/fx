@@ -4,6 +4,8 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const durable_model = @import("../shared/durable_model.zig");
@@ -105,8 +107,7 @@ pub const AgentTurnSettings = struct {
 
     /// Frees the lists of a copy from `clone` or `forChild`.
     pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
-        for (self.provider_order) |slug| if (slug.len > 0) alloc.free(slug);
-        if (self.provider_order.len > 0) alloc.free(self.provider_order);
+        provider_order.free(alloc, self.provider_order);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         self.provider_order = &.{};
         self.review_model = "";
@@ -230,10 +231,11 @@ const Misclassified = struct {
 };
 
 /// The first field of `Startup` that is neither a field of `AgentTurnSettings`
-/// nor listed in `outside`, or the first entry of `outside` with no reason,
-/// one that repeats an earlier entry, or one that names no field of `Startup`
-/// or one `AgentTurnSettings` carries; null when every field has exactly one
-/// place.
+/// nor listed in `outside`, or the first entry of `outside` that repeats an
+/// earlier entry, names no field of `Startup`, names one `AgentTurnSettings`
+/// carries, or gives no reason, only spaces; null when every field has
+/// exactly one place. An entry with more than one problem is named for the
+/// first of them in that order: an entry to remove needs no reason.
 fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
@@ -242,12 +244,12 @@ fn misclassifiedSetting(comptime Startup: type, comptime outside: []const Outsid
         } else return .{ .field = name, .problem = .unplaced };
     }
     for (outside, 0..) |entry, index| {
-        if (entry.reason.len == 0) return .{ .field = entry.field, .problem = .no_reason };
         for (outside[0..index]) |earlier| {
             if (std.mem.eql(u8, earlier.field, entry.field)) return .{ .field = entry.field, .problem = .repeated };
         }
         if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
         if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
+        if (std.mem.trim(u8, entry.reason, " \t\r\n").len == 0) return .{ .field = entry.field, .problem = .no_reason };
     }
     return null;
 }
@@ -1108,6 +1110,12 @@ pub const WorkerRuntime = struct {
     typed_turn_id: u64 = 0,
     pending_question_shared: ?OwnedQuestionBatch = null,
     pending_question_response: QuestionResponse = .pending,
+    /// The settings the next turns start with. Only this file reads or
+    /// changes them, under `worker_mutex`, because the worker thread changes
+    /// them while a turn runs (`settleLaunchEffort`); hosts use the locked
+    /// methods, such as `fastMode`, `turnSettingsCopy`, and the
+    /// `syncQueuedPrompt` setters. `scripts/check-turn-settings-boundary.sh`
+    /// refuses a read or write anywhere else.
     agent_turn_settings: AgentTurnSettings = .{},
     active_agent_turn_settings: ?AgentTurnSettings = null,
     active_turn_selection: ?ActiveTurnSelection = null,
@@ -1904,17 +1912,26 @@ pub const WorkerRuntime = struct {
 
     /// As `waitForPostOrNudge`, but returns null once `timeout` passes with
     /// nothing to report, so the caller can recheck a flag that a signal
-    /// handler sets and cannot wake this for.
+    /// handler sets and cannot wake this for. `worker_cond` is broadcast for
+    /// changes that report nothing here, such as permissions and turn state,
+    /// so the limit counts from this call, not from each wake.
     pub fn waitForPostOrNudgeTimeout(self: *WorkerRuntime, timeout: std.Io.Timeout) ?PostWake {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        while (self.queued_prompts.items.len == 0) {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        const PostOrNudge = struct {
+            worker: *const WorkerRuntime,
+            pub fn done(ready: @This()) bool {
+                const worker = ready.worker;
+                return worker.queued_prompts.items.len > 0 or worker.worker_stop_requested or
+                    worker.worker_cancel_requested.load(.seq_cst) or worker.mail_nudged;
+            }
+        };
+        const woke = cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, PostOrNudge{ .worker = self }) catch return .stopped;
+        if (!woke) return null;
+        if (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) return self.takeNudgeLocked();
-            self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout) catch |err| return switch (err) {
-                error.Timeout => null,
-                else => .stopped,
-            };
+            return self.takeNudgeLocked();
         }
         self.mail_nudged = false;
         self.yield_nudged = false;
@@ -3832,6 +3849,36 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.ultrafast_mode = enabled;
         for (self.queued_prompts.items) |*prompt| prompt.agent_settings.ultrafast_mode = enabled;
+    }
+
+    /// Whether the next turns run in fast mode.
+    pub fn fastMode(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.fast_mode;
+    }
+
+    /// Whether the next turns ask for ultrafast mode.
+    pub fn ultrafastMode(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.ultrafast_mode;
+    }
+
+    /// A copy of the next turns' settings that owns its lists; the caller
+    /// frees it with `deinit`.
+    pub fn turnSettingsCopy(self: *WorkerRuntime, alloc: std.mem.Allocator) std.mem.Allocator.Error!AgentTurnSettings {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.clone(alloc);
+    }
+
+    /// A child run's settings made from this worker's next turns' settings
+    /// (`AgentTurnSettings.forChild`); the caller frees them with `deinit`.
+    pub fn childTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, child: AgentTurnSettings.Child) std.mem.Allocator.Error!AgentTurnSettings {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return AgentTurnSettings.forChild(alloc, self.agent_turn_settings, child);
     }
 
     /// Gives the next turns an effort the person chose, which was checked
@@ -9986,6 +10033,36 @@ test "the turn settings guard names an entry listed twice or with no reason" {
     try std.testing.expectEqualStrings("no_reason", @tagName(found_no_reason.?.problem));
 }
 
+test "the turn settings guard refuses a reason of spaces and names an entry to remove before its missing reason" {
+    const Classified = struct { fast_mode: bool, theme: u8, monitor: bool };
+    const Case = struct { outside: []const OutsideSetting, field: []const u8, problem: []const u8 };
+    const cases = [_]Case{
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = " \t\r\n" } },
+            .field = "monitor",
+            .problem = "no_reason",
+        },
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = "a host service" }, .{ .field = "gone_field", .reason = "" } },
+            .field = "gone_field",
+            .problem = "stale",
+        },
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = "a host service" }, .{ .field = "theme", .reason = "" } },
+            .field = "theme",
+            .problem = "repeated",
+        },
+    };
+    inline for (cases) |case| {
+        // Runtime copies, so a guard that finds nothing fails the check, not the build.
+        var found: ?Misclassified = comptime misclassifiedSetting(Classified, case.outside);
+        _ = &found;
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings(case.field, found.?.field);
+        try std.testing.expectEqualStrings(case.problem, @tagName(found.?.problem));
+    }
+}
+
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {
     const alloc = std.testing.allocator;
     var worker = WorkerRuntime{};
@@ -11758,6 +11835,22 @@ test "a cancelled restart takes back the nudge it made" {
     askRestartForTest(&runtime, &phase);
     cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
+}
+
+test "a wait for a post or a nudge counts its limit from the call, not from each wake" {
+    // `worker_cond` is broadcast for changes that report nothing to this
+    // wait, such as permissions, compaction, and turn state. Each such wake
+    // comes once the wait waits again. A limit counted from each wake would
+    // not run out while they come, so the wait would last until the waker
+    // gives up.
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.worker_cond, .mutex = &runtime.worker_mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(200)));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {

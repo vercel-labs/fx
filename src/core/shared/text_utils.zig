@@ -289,8 +289,11 @@ pub fn encodeTerminalSafePathTail(
             break;
         }
     }
-    const start = suffix_start orelse return error.PathBasenameTooLong;
-    if (start > basename_start) return error.PathBasenameTooLong;
+    const boundary = suffix_start orelse return error.PathBasenameTooLong;
+    if (boundary > basename_start) return error.PathBasenameTooLong;
+    // The marks of the last character the cut leaves out would join the
+    // marker, so they stay out too; the basename keeps its own.
+    const start = @min(display_width.zeroWidthMarksEnd(encoded.items, boundary), basename_start);
 
     const output = try alloc.alloc(
         u8,
@@ -319,7 +322,9 @@ pub fn suffixTerminalSafeByWidth(
         width -|= display_width.visibleWidth(token);
         start += token_len;
     }
-    return encoded[start..];
+    // The marks of the last character the cut leaves out would join what the
+    // caller draws before the kept end, so they stay out too.
+    return encoded[display_width.zeroWidthMarksEnd(encoded, start)..];
 }
 
 pub fn prefixTerminalSafeByWidth(
@@ -524,6 +529,30 @@ pub fn appendTerminalSafeLine(
         try out.appendSlice(alloc, token.bytes);
         index += token.source_len;
     }
+}
+
+/// Points `slot`, an optional text its owner frees, at a copy of `value`,
+/// and frees the text it held. It copies first, so when the copy fails the
+/// slot keeps its old text, and its owner frees that text once.
+pub fn replaceOwned(alloc: std.mem.Allocator, slot: anytype, value: []const u8) error{OutOfMemory}!void {
+    const copy = try alloc.dupe(u8, value);
+    if (slot.*) |old| alloc.free(old);
+    slot.* = copy;
+}
+
+fn replaceOwnedForAllocationFailures(alloc: std.mem.Allocator) !void {
+    var slot: ?[]const u8 = try alloc.dupe(u8, "old");
+    defer if (slot) |text| alloc.free(text);
+    try replaceOwned(alloc, &slot, "new");
+    try std.testing.expectEqualStrings("new", slot.?);
+}
+
+test "replaceOwned keeps the old text when its copy fails, so the owner frees it once" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, replaceOwnedForAllocationFailures, .{});
+    var slot: ?[]u8 = null;
+    try replaceOwned(std.testing.allocator, &slot, "first");
+    defer std.testing.allocator.free(slot.?);
+    try std.testing.expectEqualStrings("first", slot.?);
 }
 
 /// A copy of `raw` that is valid UTF-8. Each byte outside a valid sequence
@@ -2713,12 +2742,29 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
     return buf[0 .. digit_end + 1];
 }
 
+/// The tags block (U+E0000 to U+E007F) and the supplementary variation
+/// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
+/// them, such as in an approval's command; they show as escapes too.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
     return (codepoint >= 0x80 and codepoint <= 0x9f) or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
         (codepoint >= 0x2028 and codepoint <= 0x202e) or
         (codepoint >= 0x2060 and codepoint <= 0x206f) or
-        codepoint == 0xfeff;
+        codepoint == 0xfeff or
+        (codepoint >= 0xe0000 and codepoint <= 0xe007f) or
+        (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
+}
+
+test "terminal-safe text shows tag characters and supplementary variation selectors as escapes" {
+    const alloc = std.testing.allocator;
+    var encoded = try encodeTerminalSafeInline(alloc, "\u{e0000}a\u{e0001}b\u{e0020}\u{e007f}c\u{e0100}\u{e01ef}d", std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expectEqualStrings("\\u{e0000}a\\u{e0001}b\\u{e0020}\\u{e007f}c\\u{e0100}\\u{e01ef}d", encoded.bytes);
+    // The marks and selectors that shape visible text stay as they are, and
+    // so do the code points right outside both ranges.
+    var kept = try encodeTerminalSafeInline(alloc, "e\u{0301} \u{2764}\u{fe0f} \u{e0080} \u{e00ff} \u{e01f0}", std.math.maxInt(usize));
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("e\u{0301} \u{2764}\u{fe0f} \u{e0080} \u{e00ff} \u{e01f0}", kept.bytes);
 }
 
 const secret_prefixes = [_][]const u8{
@@ -4527,6 +4573,19 @@ test "suffixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {
             4,
         ),
     );
+}
+
+test "terminal-safe suffix cuts leave out the marks of the character they cut" {
+    // From #4624's deep review: the kept end started with the accent of the
+    // character the cut left out, which joined the "…" before it.
+    try std.testing.expectEqualStrings("x", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}x", 1));
+    // A mark of a kept character stays with it.
+    try std.testing.expectEqualStrings("e\u{0301}x", suffixTerminalSafeByWidth("prefix/e\u{0301}x", 2));
+
+    var encoded = try encodeTerminalSafePathTail(std.testing.allocator, "aa\u{6f22}\u{0301}/b", 7);
+    defer encoded.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…/b", encoded.bytes);
+    try std.testing.expectEqualStrings("b", encoded.bytes[encoded.basename_start..]);
 }
 
 test "prefixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {

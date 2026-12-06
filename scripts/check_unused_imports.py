@@ -248,7 +248,7 @@ def tracked_zig_files(root: Path) -> list[str]:
         # `display` keeps its control bytes and its bytes that are not UTF-8
         # from reaching the terminal.
         reason = display((error.stderr or b"").decode("utf-8", "surrogateescape").strip())
-        raise SystemExit(f"git ls-files failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
+        raise SystemExit(f"git ls-files failed with status {error.returncode:d}" + (f": {reason}" if reason else "")) from None
     # A path that is not UTF-8 keeps its bytes, so the file is still read, and
     # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)

@@ -479,10 +479,10 @@ pub const Tracker = struct {
         return .kept_growing;
     }
 
-    /// Waits, `land_ms` at most, until every tracked process has stopped,
-    /// exited, or is gone, and returns how many still ran when it stopped
-    /// waiting: 0 once every stop has landed. One whose state cannot be read
-    /// counts as running. `stop_probe`, in tests, answers for
+    /// Waits, `land_ms` at most, until every tracked process, the root among
+    /// them, has stopped, exited, or is gone, and returns how many still ran
+    /// when it stopped waiting: 0 once every stop has landed. One whose state
+    /// cannot be read counts as running. `stop_probe`, in tests, answers for
     /// `processIsStopped`.
     pub fn waitForStops(
         self: *const Tracker,
@@ -491,17 +491,27 @@ pub const Tracker = struct {
     ) usize {
         const limit = io_mod.milliTimestamp() + land_ms;
         while (true) {
+            // `stopAll` stops the root too, and a root whose stop has not
+            // landed can still start a process the next listing misses.
             var running: usize = 0;
-            for (self.processes.items) |process| {
-                if (process.exited) continue;
-                const stopped = if (stop_probe) |probe| probe(process.pid) else processIsStopped(self.alloc, process.pid);
-                if (!(stopped catch false)) running += 1;
-            }
+            if (self.root) |root| running += self.stillRuns(root, stop_probe);
+            for (self.processes.items) |process| running += self.stillRuns(process, stop_probe);
             if (running == 0 or io_mod.milliTimestamp() >= limit) return running;
             // Nothing says when a stop lands, so it looks again each
             // millisecond.
             io_mod.sleep(std.time.ns_per_ms);
         }
+    }
+
+    /// 1 when `process` has not exited and does not read as stopped, else 0.
+    fn stillRuns(
+        self: *const Tracker,
+        process: TrackedProcess,
+        stop_probe: ?*const fn (pid: std.posix.pid_t) anyerror!bool,
+    ) usize {
+        if (process.exited) return 0;
+        const stopped = if (stop_probe) |probe| probe(process.pid) else processIsStopped(self.alloc, process.pid);
+        return @intFromBool(!(stopped catch false));
     }
 
     pub fn signalOutsideProcessGroup(
@@ -2576,6 +2586,28 @@ test "a stopped child, an exited child, and a gone pid count as stopped, and a r
     try std.testing.expect(try processIsStopped(alloc, pid));
     _ = try running.wait(io);
     try std.testing.expect(try processIsStopped(alloc, pid));
+}
+
+fn testStillRunning(pid: std.posix.pid_t) anyerror!bool {
+    _ = pid;
+    return false;
+}
+
+test "the stop wait counts a root whose stop has not landed, as it counts the processes it lists" {
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+    // A wait of 0 ms looks once, so a process that still runs is counted
+    // without a wait.
+    try std.testing.expectEqual(@as(usize, 0), tracker.waitForStops(0, &testStillRunning));
+    // A root with nothing under it, such as a program a terminal runs with
+    // exec: only its own stop keeps it from starting more.
+    tracker.root = .{ .pid = 10, .identity = .{ .linux_start_ticks = 10 } };
+    try std.testing.expectEqual(@as(usize, 1), tracker.waitForStops(0, &testStillRunning));
+    try tracker.processes.append(std.testing.allocator, .{ .pid = 11, .identity = .{ .linux_start_ticks = 11 } });
+    try std.testing.expectEqual(@as(usize, 2), tracker.waitForStops(0, &testStillRunning));
+    // An exited root has no stop to wait for.
+    tracker.root.?.exited = true;
+    try std.testing.expectEqual(@as(usize, 1), tracker.waitForStops(0, &testStillRunning));
 }
 
 test "a kill resumes the processes it stopped but did not kill" {

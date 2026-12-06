@@ -194,6 +194,30 @@ test "host Codex stream masks the token a refusal quotes, plain and JSON-escaped
     }
 }
 
+test "host Codex stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token: the token's own header sites are not
+    // what this checks, and only wipes keep an unnamed secret out of freed blocks.
+    const leases = [_]stream_provider.CredentialLease{
+        .host_managed,
+        .{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+    };
+    for (leases) |lease| {
+        for (FakeTransport.quoting_refusals) |refusal| {
+            var fake = FakeTransport{ .responses = &.{refusal} };
+            defer fake.deinit();
+            var context = Context{ .transport = fake.transport() };
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var result = try provider(&context).stream(alloc, fake.request(lease));
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+            // The detail keeps the body's own text; every other block went back wiped.
+            try scan.expectWiped();
+        }
+    }
+}
+
 test "host Codex stream refuses a Gateway credential without sending" {
     var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();

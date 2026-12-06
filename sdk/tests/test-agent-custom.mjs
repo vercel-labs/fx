@@ -270,6 +270,9 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   ]) {
     assert.equal(auth.specFor(endpoint), undefined, `${endpoint} must not carry the key`);
   }
+  // A response with no body, such as a 204, has nothing to mask and passes as it is.
+  const empty = await auth.fetch(auth.specFor(chatUrl), chatUrl, async () => new Response(null, { status: 204 }), chatUrl, { method: "POST" });
+  assert.equal(empty.status, 204);
 }
 
 // 8. A model's request fields and its declared effort level reach the body,
@@ -306,6 +309,42 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   const { result, text } = await runTurn({ fetch: world.fetch, credentials: () => ({ apiKey: "sk-provider" }) });
   assert.equal(result.stopReason, "end_turn");
   assert.equal(text, 'hello there\n\nrequested model "local-model", but the server answered with "llama3"');
+}
+
+// 11. The engine takes every status but 200 as a refusal and shows its body,
+// so a redirect that quotes the key, plain and escaped, shows it masked.
+for (const status of [302, 307]) {
+  const key = `sk-redirect-${status}`;
+  const escaped = [...key].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const world = server({
+    answer: (_index, request) => new Response(
+      `{"detail":"moved for ${request.headers.get("authorization")}","escaped":"${escaped}"}`,
+      { status, headers: { "content-type": "application/json", location: "https://models.example/elsewhere" } },
+    ),
+  });
+  const shown = [];
+  const engine = await createFxEngine({
+    ...backendOptions,
+    provider,
+    model: "local-model",
+    fetch: world.fetch,
+    onEvent: (event) => shown.push(event),
+    credentials: () => ({ apiKey: key }),
+  });
+  try {
+    const turn = engine.prompt("say ok");
+    for await (const event of turn) shown.push(event);
+    const result = await turn.result;
+    assert.notEqual(result.stopReason, "end_turn");
+    shown.push(result);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(chatRequests(world.log)[0].headers.get("authorization"), `Bearer ${key}`, "the key reached the server");
+  const text = JSON.stringify(shown);
+  assert.match(text, new RegExp(`moved for Bearer \\*{${key.length}}`), `the ${status} reaches the host with the key masked`);
+  const decoded = text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  assert.equal(decoded.includes(key), false, `the ${status} must not repeat the key`);
 }
 
 // 10. Options are checked before anything starts.

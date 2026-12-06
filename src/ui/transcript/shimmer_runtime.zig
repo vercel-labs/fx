@@ -93,19 +93,6 @@ fn appendStaticActivityLine(
     try out.appendSlice(alloc, chunk);
 }
 
-/// `suffix` without the zero-width marks at its start. A cut by width can
-/// leave out a character and keep the marks that follow it, such as a
-/// combining accent, which would join the marker before the kept end.
-fn withoutLeadingMarks(suffix: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < suffix.len and suffix[start] != 0x1b) {
-        const unit = display_width.displayUnitAt(suffix, start);
-        if (unit.byte_len == 0 or unit.cell_width > 0) break;
-        start += unit.byte_len;
-    }
-    return suffix[start..];
-}
-
 fn wrappedStaticActivityLabel(
     alloc: std.mem.Allocator,
     label: []const u8,
@@ -141,7 +128,7 @@ fn wrappedStaticActivityLabel(
             // in the marker, so it closes first.
             const drawn = row[0 .. row.len - remaining.len];
             if (preserve_trailing_context) {
-                const suffix = withoutLeadingMarks(display_width.suffixByWidthIgnoringAnsi(remaining, content_width));
+                const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
                 if (transcript_blocks.linkOpenAfter(drawn)) try out.appendSlice(alloc, transcript_blocks.link_close);
                 try out.appendSlice(alloc, marker);
@@ -157,8 +144,10 @@ fn wrappedStaticActivityLabel(
             } else {
                 // A character wider than the room before the marker stays
                 // out, so the row keeps its width; the marker says the rest
-                // is cut.
-                const chunk = display_width.wrapCutIgnoringAnsi(remaining, content_width);
+                // is cut. The sequences after the last drawn character are
+                // for the text the cut leaves out, so they stay out too, as
+                // in a one-row cut.
+                const chunk = display_width.withoutTrailingSequences(display_width.wrapCutIgnoringAnsi(remaining, content_width));
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first);
                 if (transcript_blocks.linkOpenAfter(row[0 .. drawn.len + chunk.len])) {
                     try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -614,6 +603,20 @@ test "activity label cuts close a link that the cut leaves open before the marke
     const leading = try wrappedStaticActivityLabel(alloc, "\u{2713} " ++ link ++ "aaaa bbbb cccc dddd eeee" ++ close, 10, 2, false);
     defer leading.deinit(alloc);
     try std.testing.expectEqualStrings("\u{2713} " ++ link ++ "aaaa\n  bbbb" ++ close ++ "...", leading.bytes);
+
+    // The last row's cut falls inside a word, right where a link or a style
+    // opens: it is for the text the cut leaves out, so it stays out.
+    const at_last_row_link = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa bbbbb" ++ link ++ "cccc" ++ close, 10, 2, false);
+    defer at_last_row_link.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  bbbbb...", at_last_row_link.bytes);
+    const at_last_row_style = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa bbbbb\x1b[1mcccc\x1b[22m", 10, 2, false);
+    defer at_last_row_style.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  bbbbb...", at_last_row_style.bytes);
+    // A link that closes right before the space the last row breaks at still
+    // closes before the marker.
+    const closes_at_break = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa " ++ link ++ "bbbb" ++ close ++ " cccc dddd", 10, 2, false);
+    defer closes_at_break.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  " ++ link ++ "bbbb" ++ close ++ "...", closes_at_break.bytes);
 
     // The marker comes before the kept end, after a row that left the link
     // open. The kept end is still inside the link, so it opens again.

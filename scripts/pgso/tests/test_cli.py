@@ -252,10 +252,19 @@ class PgsoCliTests(unittest.TestCase):
             output.write_bytes(b"profile")
             return 0
 
-        def write_profile_use_ir(_toolchain, paths, _sha, *, opt_size_functions, no_outline_functions):
+        def write_profile_use_ir(
+            _toolchain,
+            paths,
+            _sha,
+            *,
+            opt_size_functions,
+            no_outline_functions,
+            no_merge_functions=None,
+        ):
             # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
             self.assertIsNone(opt_size_functions)
             self.assertIsNone(no_outline_functions)
+            self.assertIsNone(no_merge_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 
         def link_candidate(_toolchain, paths):

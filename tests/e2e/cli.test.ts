@@ -643,7 +643,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         [["--model"], "fx acp: --model needs a value\n"],
         [["--log-file"], "fx acp: --log-file needs a value\n"],
         [["--effort", "high effort"], "fx acp: invalid value for --effort: high effort\n"],
-        [["--permission-mode", "never"], "fx acp: invalid value for --permission-mode: never\n"],
+        [["--permission-mode", "never"], "fx acp: --permission-mode accepts ask, auto, or full-access\n"],
         // ACP sessions don't apply gateway provider routing.
         [["--provider-order", "a"], "fx acp: unknown flag --provider-order\n"],
         [["--add-dir", "/tmp"], "fx acp: unknown flag --add-dir; it goes before the command: fx --add-dir <path> acp\n"],
@@ -656,6 +656,28 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
           problem +
             "usage: fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
         );
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a value an agent-run flag refuses gets the rule its global launch flag says",
+    async () => {
+      const providerOrderRule =
+        "--provider-order accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats";
+      const cases: [string[], string][] = [
+        [["--provider-order", ","], providerOrderRule],
+        [["--provider-order", "a,b,c,d,e,f,g,h,i"], providerOrderRule],
+        [["--permission-mode", "ful-access"], "--permission-mode accepts ask, auto, or full-access"],
+      ];
+      for (const [args, rule] of cases) {
+        const global = await runFx([...args, "ask", "hello"]);
+        expect([global.code, global.stdout, global.stderr.split("\n")[0]]).toEqual([2, "", `fx: ${rule}`]);
+        for (const command of [["ask", ...args, "hello"], ["pr", ...args]]) {
+          const result = await runFx(command);
+          expect([result.code, result.stdout, result.stderr.split("\n")[0]]).toEqual([2, "", `fx ${command[0]}: ${rule}`]);
+        }
       }
     },
     TIMEOUT,
@@ -971,10 +993,13 @@ describe("cli: closed terminal", () => {
     "ctty = 'ctty' in flags",
     "devnull_stdin = 'devnull_stdin' in flags",
     "close_on_stdin = 'close_on_stdin' in flags",
+    "# stdout goes to a file, and stderr is the terminal that closes.",
+    "stdout_file = 'stdout_file' in flags",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
     "cwd = sys.argv[3]",
     "stderr_path = sys.argv[4]",
+    "stdout_path = os.path.join(os.path.dirname(stderr_path), 'stdout.log')",
     "needle = sys.argv[5].encode('latin1')",
     "argv = sys.argv[6:]",
     "master, slave = pty.openpty()",
@@ -991,10 +1016,16 @@ describe("cli: closed terminal", () => {
     "        null_fd = os.open('/dev/null', os.O_RDONLY)",
     "        os.dup2(null_fd, 0)",
     "        if null_fd > 2: os.close(null_fd)",
-    "    os.dup2(slave, 1)",
-    "    if err_slave is not None:",
+    "    if stdout_file:",
+    "        out_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+    "        os.dup2(out_fd, 1)",
+    "        if out_fd > 2: os.close(out_fd)",
+    "        os.dup2(slave, 2)",
+    "    elif err_slave is not None:",
+    "        os.dup2(slave, 1)",
     "        os.dup2(err_slave, 2)",
     "    else:",
+    "        os.dup2(slave, 1)",
     "        err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
     "        os.dup2(err_fd, 2)",
     "        if err_fd > 2: os.close(err_fd)",
@@ -1018,6 +1049,7 @@ describe("cli: closed terminal", () => {
     "            chunks.append(d)",
     "        except OSError: break",
     "    return b''.join(chunks)",
+    "buf = bytearray()",
     "if mode == 'immediate':",
     "    pass",
     "elif mode == 'open':",
@@ -1081,10 +1113,15 @@ describe("cli: closed terminal", () => {
     "if err_master is not None:",
     "    stderr_txt = (bytes(buf) + drain(err_master)).decode('utf-8', 'replace')",
     "    os.close(err_master)",
+    "elif stdout_file:",
+    "    # Only what fx wrote before the terminal closed; nothing after can be read.",
+    "    stderr_txt = bytes(buf).decode('utf-8', 'replace')",
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
     "if ctty and rc < 0: rc = 128 - rc  # killed by a signal: the shell's 128 + signal",
-    "print(json.dumps({'status': rc, 'stderr': stderr_txt}))",
+    "result = {'status': rc, 'stderr': stderr_txt}",
+    "if stdout_file: result['stdout'] = open(stdout_path, encoding='utf-8', errors='replace').read()",
+    "print(json.dumps(result))",
   ].join("\n");
 
   async function runInPty(opts: {
@@ -1099,7 +1136,12 @@ describe("cli: closed terminal", () => {
     stdinDevNull?: boolean;
     /** Closes the terminal when this settles, instead of at a needle or the 8 s deadline. */
     closeWhen?: Promise<unknown>;
-  }): Promise<{ status: number; stderr: string }> {
+    /**
+     * Sends fx's stdout to a file, returned as `stdout`, and makes stderr the
+     * terminal that closes. `stderr` then holds only what fx wrote before the close.
+     */
+    stdoutFile?: boolean;
+  }): Promise<{ status: number; stderr: string; stdout?: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
     const env: Record<string, string> = {};
@@ -1116,6 +1158,7 @@ describe("cli: closed terminal", () => {
           ...(opts.controllingTerminal ? ["ctty"] : []),
           ...(opts.stdinDevNull ? ["devnull_stdin"] : []),
           ...(opts.closeWhen ? ["close_on_stdin"] : []),
+          ...(opts.stdoutFile ? ["stdout_file"] : []),
         ].join("+"),
         FX_BIN,
         opts.cwd,
@@ -2477,7 +2520,9 @@ describe("cli: closed terminal", () => {
    * request to `heldPath`, closes the terminal once that request arrives, and
    * expects a quiet 129. Returns every path the fake was asked for, in order.
    * With `answerOnClose`, the held request gets that answer the moment the
-   * terminal is closed, inside the stdout watch's poll interval.
+   * terminal is closed, inside the stdout watch's poll interval. With
+   * `stdoutFile`, stdout is a file that must stay empty and only stderr is the
+   * terminal; what fx wrote to it before the close, such as a wait line, is not checked.
    */
   async function expectQuietExitWhileHeld(opts: {
     argv: string[];
@@ -2486,6 +2531,7 @@ describe("cli: closed terminal", () => {
     env: (base: string) => Record<string, string | undefined>;
     setup?: (base: string) => void;
     answerOnClose?: () => Response;
+    stdoutFile?: boolean;
   }): Promise<string[]> {
     const held = settleable();
     const asked = settleable();
@@ -2517,10 +2563,13 @@ describe("cli: closed terminal", () => {
         closeWhen: asked.promise,
         onPtyClosed: opts.answerOnClose ? () => held.settle() : undefined,
         env: opts.env(base),
+        stdoutFile: opts.stdoutFile,
       });
       const first = await Promise.race([asked.promise.then(() => "held"), run.then(() => "exit")]);
       expect(first).toBe("held");
-      expect(await run).toEqual({ status: 129, stderr: "" });
+      const result = await run;
+      if (opts.stdoutFile) expect({ status: result.status, stdout: result.stdout }).toEqual({ status: 129, stdout: "" });
+      else expect(result).toEqual({ status: 129, stderr: "" });
       return paths;
     } finally {
       held.settle();
@@ -2906,6 +2955,204 @@ describe("cli: closed terminal", () => {
         const record = JSON.parse(readFileSync(kept, "utf8"));
         expect(record.entries ?? []).toEqual([]);
         expect(record.dropped).toBe(2);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx models with a custom connection whose terminal closes just before its model list fails exits 129 without the fallback notice",
+    async () => {
+      // A failed list of a custom connection falls back to the models in
+      // settings with a notice on stderr; after a hang-up fx must not write it.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-models-pty-fallback-race-")));
+      try {
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["models"],
+          cwd: home,
+          heldPath: "/v1/models",
+          answerOnClose: () => new Response("down", { status: 500 }),
+          setup: (base) => {
+            mkdirSync(join(home, ".fx"), { recursive: true });
+            writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+              provider: "local",
+              auto_upgrade: false,
+              providers: {
+                local: {
+                  protocol: "openai-chat-completions",
+                  base_url: `${base}/v1`,
+                  auth: { type: "none" },
+                  fetch_models: true,
+                  model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+                },
+              },
+              models: { local: "local-model" },
+            }));
+          },
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths).toEqual(["/v1/models"]);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes just before the pick's check answers exits 129 and keeps the old team",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-pick-race-")));
+      const held = settleable();
+      const pickAsked = settleable();
+      let modelRequests = 0;
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v2/teams") {
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          if (url.pathname === "/models") {
+            modelRequests += 1;
+            // The first request is the list's check of the team; the second,
+            // the pick's check, answers the moment the terminal closes.
+            if (modelRequests === 2) {
+              pickAsked.settle();
+              await held.promise;
+            }
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: pickAsked.promise,
+          onPtyClosed: () => held.settle(),
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([pickAsked.promise.then(() => "pick check"), run.then(() => "exit")]);
+        expect(first).toBe("pick check");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        expect(modelRequests).toBe(2);
+        // The pick was not saved after the hang-up.
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout codex whose stderr terminal closes just before a kept sign-out's revocation is confirmed exits 129 and keeps the dropped count",
+    async () => {
+      // stdout is a file, so only the dropped sign-outs' notice on stderr can
+      // see the hang-up.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-codex-stderr-pty-race-")));
+      try {
+        const kept = writeKeptSignOuts(home, "chatgpt-revocations.json", { refresh_token: "kept-codex-refresh" }, 2);
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["logout", "codex"],
+          cwd: home,
+          heldPath: "/revoke",
+          answerOnClose: () => new Response("", { status: 200 }),
+          stdoutFile: true,
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths).toEqual(["/revoke"]);
+        const record = JSON.parse(readFileSync(kept, "utf8"));
+        expect(record.entries ?? []).toEqual([]);
+        // Nobody was told of the dropped sign-outs, so the next retry still tells.
+        expect(record.dropped).toBe(2);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp login whose stderr terminal closes just before a kept sign-out's revocation is confirmed exits 129 and starts no sign-in",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-login-stderr-pty-race-")));
+      try {
+        let kept = "";
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["mcp", "login", "fixture", "--no-browser"],
+          cwd: home,
+          heldPath: "/revoke",
+          answerOnClose: () => new Response("", { status: 200 }),
+          stdoutFile: true,
+          setup: (base) => {
+            kept = writeKeptMcpSignOut(home, base, 2);
+          },
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        // The kept sign-out's revocation, and no sign-in discovery after it.
+        expect(paths.slice(paths.indexOf("/revoke"))).toEqual(["/revoke"]);
+        const record = JSON.parse(readFileSync(kept, "utf8"));
+        expect(record.entries ?? []).toEqual([]);
+        expect(record.dropped).toBe(2);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout whose terminal closes with no dropped kept sign-outs asks for no Keychain on its way out",
+    async () => {
+      // With nothing dropped, the hang-up has no count to put back, so it must
+      // not look for the store first: on macOS that starts
+      // `/usr/bin/security default-keychain`, which delays the exit (R2.5). In
+      // a temporary HOME that command finds no default Keychain, so fx keeps
+      // the file store and traces each look as `availability unavailable`.
+      // Linux has no Keychain, so there the trace has no such line at all.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-pty-kept-no-keychain-")));
+      const tracePath = join(home, "trace.log");
+      try {
+        let kept = "";
+        await expectQuietExitWhileHeld({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          heldPath: "/revoke",
+          answerOnClose: () => new Response("", { status: 200 }),
+          setup: (base) => {
+            kept = writeKeptMcpSignOut(home, base, 0);
+          },
+          env: (base) => ({
+            ...localSubscriptionEnv(home, base),
+            FX_DISABLE_KEYCHAIN: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "mcp,keychain",
+          }),
+        });
+        expect(existsSync(kept) ? JSON.parse(readFileSync(kept, "utf8")).dropped ?? 0 : 0).toBe(0);
+        const lines = readFileSync(tracePath, "utf8").split("\n");
+        const retried = lines.findIndex((line) => line.includes("MCP kept sign-outs retried"));
+        expect(retried).toBeGreaterThanOrEqual(0);
+        const looks = (part: string[]) => part.filter((line) => line.includes("availability"));
+        // macOS looked for the Keychain to find the kept sign-out, so a look is seen when it happens.
+        if (process.platform === "darwin") expect(looks(lines.slice(0, retried)).length).toBeGreaterThan(0);
+        expect(looks(lines.slice(retried + 1))).toEqual([]);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }

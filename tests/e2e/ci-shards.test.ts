@@ -677,7 +677,7 @@ describe("parts of a split E2E file", () => {
   // its FX_E2E_PART is FAIL_ALWAYS, or is FAIL_ONCE on its first run.
   function runFiles(
     args: string[],
-    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string },
+    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string },
   ) {
     const root = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
     try {
@@ -698,6 +698,11 @@ describe("parts of a split E2E file", () => {
           `  const servers = \`\${process.env.TMUX_TMPDIR}/tmux-\${process.getuid?.() ?? 0}\`;`,
           `  mkdirSync(servers, { recursive: true, mode: 0o700 });`,
           `  if (!existsSync(\`\${servers}/link\`)) symlinkSync(process.env.LINK_TO, \`\${servers}/link\`);`,
+          `}`,
+          // With LINK_DIR, a link among the unit's socket folders that leads to it.
+          `if (process.env.LINK_DIR) {`,
+          `  mkdirSync(process.env.TMUX_TMPDIR, { recursive: true, mode: 0o700 });`,
+          `  if (!existsSync(\`\${process.env.TMUX_TMPDIR}/tmux-linked\`)) symlinkSync(process.env.LINK_DIR, \`\${process.env.TMUX_TMPDIR}/tmux-linked\`);`,
           `}`,
           `appendFileSync(${JSON.stringify(seenPath)}, JSON.stringify(part) + "\\n");`,
           `appendFileSync(${JSON.stringify(tmuxSeenPath)}, JSON.stringify(process.env.TMUX ?? null) + "\\n");`,
@@ -721,6 +726,7 @@ describe("parts of a split E2E file", () => {
         TMUX: env.TMUX,
         TMUX_PANE: env.TMUX_PANE,
         LINK_TO: env.LINK_TO,
+        LINK_DIR: env.LINK_DIR,
       };
       for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
       const result = Bun.spawnSync({
@@ -811,6 +817,28 @@ describe("parts of a split E2E file", () => {
       const socket = tmux(["display-message", "-p", "#{socket_path}"], { ...outerServer, encoding: "utf8" }).trim();
       // A failing first run makes the script reset its servers twice.
       const run = runFiles(["probe.test.ts#1/2", "probe.test.ts"], { FAIL_ONCE: "1/2", LINK_TO: socket });
+      expect(run.exitCode).toBe(0);
+      expect(tmuxStatus(["has-session", "-t", "outer"], outerServer)).toBe(0);
+    } finally {
+      tmuxStatus(["kill-server"], outerServer);
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  // A linked tmux-* folder led reset_tmux to the sockets of a server outside
+  // the unit (#4557 deep review): it stops only sockets in real folders.
+  test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server in a folder that a link among its socket folders leads to", () => {
+    const outer = mkdtempSync(join("/tmp", "fx-link-dir-tmux-"));
+    const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined && key !== "TMUX" && key !== "TMUX_PANE" && key !== "TMUX_TMPDIR") tmuxEnv[key] = value;
+    }
+    const outerServer = { server: `fx-link-dir-${process.pid}`, env: tmuxEnv, stdio: "pipe" as const };
+    try {
+      expect(tmuxStatus([...TMUX_NO_CONFIG, "new-session", "-d", "-s", "outer", "sleep 60"], outerServer)).toBe(0);
+      const socket = tmux(["display-message", "-p", "#{socket_path}"], { ...outerServer, encoding: "utf8" }).trim();
+      // A failing first run makes the script reset its servers twice.
+      const run = runFiles(["probe.test.ts#1/2", "probe.test.ts"], { FAIL_ONCE: "1/2", LINK_DIR: dirname(socket) });
       expect(run.exitCode).toBe(0);
       expect(tmuxStatus(["has-session", "-t", "outer"], outerServer)).toBe(0);
     } finally {

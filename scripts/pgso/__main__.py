@@ -19,6 +19,7 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
     link_candidate,
@@ -36,7 +37,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, display_text, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -452,10 +453,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             expected_sha256=bitcode_sha256,
         )
         startup_exemption = None
+        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+        if any(profile is None for profile in benchmark_profiles):
+            raise PgsoError("benchmark training profile is incomplete")
         if startup_scenarios:
-            benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-            if any(profile is None for profile in benchmark_profiles):
-                raise PgsoError("benchmark training profile is incomplete")
             startup_exemption = exempt_cold_startup_functions(
                 toolchain,
                 paths,
@@ -463,12 +464,19 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        no_merge_functions = collect_no_merge_functions(
+            toolchain,
+            paths,
+            benchmark_profiles=benchmark_profiles,
+            startup_scenarios=startup_scenarios,
+        )
         apply_profile(
             toolchain,
             paths,
             bitcode_sha256,
             opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
         )
         link_candidate(toolchain, paths)
         linked_benchmarks = relink_profile_linked_benchmarks(
@@ -622,7 +630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             show_result(f"{manifest_path}\n")
             return 0
     except PgsoError as error:
-        show(sys.stderr, f"PGSO failed: {error}\n")
+        show(sys.stderr, f"PGSO failed: {display_text(str(error))}\n")
         return 1
 
 

@@ -228,6 +228,29 @@ test "host Grok stream masks the token a refusal quotes, plain and JSON-escaped"
     }
 }
 
+test "host Grok stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token, so only wipes keep it out of freed blocks.
+    const leases = [_]stream_provider.CredentialLease{
+        .host_managed,
+        .{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .grok_subscription } },
+    };
+    for (leases) |lease| {
+        for (FakeTransport.quoting_refusals) |refusal| {
+            var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{refusal} };
+            defer fake.deinit();
+            var context = Context{ .transport = fake.transport() };
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var result = try provider(&context).stream(alloc, fake.request(lease));
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+            // The detail keeps the body's own text; every other block went back wiped.
+            try scan.expectWiped();
+        }
+    }
+}
+
 test "host Grok stream refuses a Gateway credential and a header-unsafe model without sending" {
     var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();

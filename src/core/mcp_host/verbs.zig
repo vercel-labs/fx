@@ -21,6 +21,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const slack = @import("slack.zig");
 const login_words = @import("login_words.zig");
+const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
@@ -479,9 +480,10 @@ const KeptSignOutRetry = struct {
         }
         tellDropped(r.hung_up, outcome.dropped, err) catch {
             // Nobody heard of the dropped count the retry took, so it goes
-            // back for the next retry to tell. Only a hang-up ends the verb;
+            // back for the next retry to tell. With none, nothing goes back,
+            // and the store is not looked for. Only a hang-up ends the verb;
             // a line that failed on a live terminal leaves it to go on.
-            kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            if (outcome.dropped != 0) kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
             if (hungUp(r.hung_up)) return error.TerminalHungUp;
         };
     }
@@ -501,12 +503,12 @@ const KeptSignOutRetry = struct {
         if (hungUp(hung_up)) return error.NotTold;
         if (dropped == 0) return;
         const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
-        err.print("fx: {f}\n", .{notice}) catch return notTold(dropped);
-        err.flush() catch return notTold(dropped);
+        err.print("fx: {f}\n", .{notice}) catch |write_err| return notTold(dropped, write_err);
+        err.flush() catch |write_err| return notTold(dropped, write_err);
     }
 
-    fn notTold(dropped: u32) error{NotTold} {
-        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d}", .{dropped});
+    fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={s}", .{ dropped, @errorName(write_err) });
         return error.NotTold;
     }
 };
@@ -998,9 +1000,10 @@ fn safeLong(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, raw, login_words.max_failure_bytes)).bytes;
 }
 
-/// A sign-in address is only useful whole, so it isn't shortened.
+/// A sign-in address is only useful whole, so it is cut only past the limit
+/// that every drawn sign-in address has.
 fn safeUrl(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    return (try text_utils.encodeTerminalSafeInline(arena, raw, 16 * 1024)).bytes;
+    return (try text_utils.encodeTerminalSafeInline(arena, raw, menu.max_sign_in_text_bytes)).bytes;
 }
 
 fn findStatus(statuses: []const Status, name: []const u8) ?Status {

@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -1264,12 +1265,16 @@ test "an owner that exits with LockBusy gives EOF and does not wait for the dead
             thread_slot: *?std.Thread,
         ) void {
             Harness.mutex.lockUncancelable(io);
-            while (!Harness.eof_observed.load(.acquire)) {
-                Harness.cond.waitTimeout(io, &Harness.mutex, .{ .duration = .{
-                    .raw = .fromMilliseconds(10_000),
-                    .clock = .awake,
-                } }) catch break; // Hang guard so a broken client cannot stall the test thread.
-            }
+            const EofObserved = struct {
+                pub fn done(_: @This()) bool {
+                    return Harness.eof_observed.load(.acquire);
+                }
+            };
+            // Hang guard so a broken client cannot stall the test thread.
+            _ = cond_wait.waitUntil(io, &Harness.cond, &Harness.mutex, .{ .duration = .{
+                .raw = .fromMilliseconds(10_000),
+                .clock = .awake,
+            } }, EofObserved{}) catch false;
             Harness.mutex.unlock(io);
             if (!Harness.eof_observed.load(.acquire)) return;
             lock_ptr.release();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_env = @import("build_test_env.zig");
 
 const UpdateChannel = enum { stable, dev };
 
@@ -202,6 +203,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
     test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);
+    test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("build_test_env.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) })).step);
 
     const fuzz_step = b.step(
         "fuzz",
@@ -955,20 +961,17 @@ fn addFuzzStep(
     }
 }
 
-/// Runs the test binary `tests` outside the developer's tmux: with no
-/// `TMUX` or `TMUX_PANE`, and `TMUX_TMPDIR` the build's cache folder,
-/// relative to the test's working folder as std.testing.tmpDir's is, tmux
-/// puts any server a test or a program it starts reaches there, or fails
-/// when that folder is missing, and never finds the server the build was
-/// started in. `src/ui/tmux_command.zig`
-/// also gives every test call a private socket. Every test run goes through
-/// here, and `refuseTestRunsWithTmux` stops the build at a test run that
-/// does not.
+/// Runs the test binary `tests` outside the developer's tmux, with the
+/// environment `build_test_env.zig` names: no `TMUX` or `TMUX_PANE`, and
+/// `TMUX_TMPDIR` the build's cache folder, so tmux puts any server a test or
+/// a program it starts reaches there and never finds the server the build
+/// was started in. `src/ui/tmux_command.zig` also gives every test call a
+/// private socket. Every test run goes through here, and
+/// `refuseTestRunsWithTmux` stops the build at a test run that does not.
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);
-    run.removeEnvironmentVariable("TMUX");
-    run.removeEnvironmentVariable("TMUX_PANE");
-    run.setEnvironmentVariable("TMUX_TMPDIR", ".zig-cache");
+    for (test_env.removed) |name| run.removeEnvironmentVariable(name);
+    run.setEnvironmentVariable("TMUX_TMPDIR", test_env.tmux_tmpdir);
     return run;
 }
 
@@ -987,21 +990,13 @@ fn refuseTestRunsWithTmux(b: *std.Build) void {
         pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
         const run = step.cast(std.Build.Step.Run) orelse continue;
         const producer = run.producer orelse continue;
-        if (!producer.kind.isTest() or !keepsTmux(run)) continue;
+        if (!producer.kind.isTest() or !test_env.keepsTmux(run.environ_map)) continue;
         const root = if (producer.root_module.root_source_file) |path| path.getDisplayName() else producer.name;
         refused.print(b.allocator, "\n  {s} ({s})", .{ step.name, root }) catch @panic("OOM");
     }
     if (refused.items.len != 0) {
         std.process.fatal("build.zig: these steps run a test binary with the developer's tmux environment (TMUX, TMUX_PANE, TMUX_TMPDIR); make each with runTests:{s}", .{refused.items});
     }
-}
-
-/// Whether `run` passes on `TMUX` or `TMUX_PANE`, or leaves `TMUX_TMPDIR` as
-/// the build found it: a run that never set its environment inherits the
-/// build's own.
-fn keepsTmux(run: *std.Build.Step.Run) bool {
-    const environ = run.environ_map orelse return true;
-    return environ.contains("TMUX") or environ.contains("TMUX_PANE") or !environ.contains("TMUX_TMPDIR");
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

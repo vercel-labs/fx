@@ -1489,7 +1489,7 @@ async function runRapidSkillResizeAttempt(
 describe.skipIf(SKIP)("tui: resize", () => {
   for (const mode of ["choose-tree", "copy-mode"] as const) {
     test(
-      `tmux ${mode} survives settled resize without auto closing`,
+      `tmux's ${mode} survives settled resize without auto closing`,
       async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-resize-${mode}-`)));
         tempDirs.push(root);
@@ -1535,7 +1535,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
               if (actual === expected) return;
               await Bun.sleep(10);
             }
-            throw new Error(`tmux ${value}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+            throw new Error(`tmux format ${value}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
           };
           const waitForSettledResize = (afterLine: number) =>
             waitForCommittedTraceAttempt(
