@@ -973,11 +973,11 @@ pub fn Bindings(comptime App: type) type {
 
         /// The worker's next turns run at the settled effort at once; the
         /// screen learns it from the event, on its own thread.
-        fn agentSettleLaunchEffort(ctx: *anyopaque, effort: types.ReasoningEffort) void {
+        fn agentSettleLaunchEffort(ctx: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            agent.worker.settleLaunchEffort(effort);
-            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = effort }) catch |err|
-                debug_trace.logf("effort", "launch effort settle event dropped effort={s} err={s}", .{ effort.label(), @errorName(err) });
+            agent.worker.settleLaunchEffort(settled.effort);
+            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = settled }) catch |err|
+                debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={s}", .{ settled.effort.label(), settled.refused, @errorName(err) });
         }
 
         fn agentResolveModelCapabilities(ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {

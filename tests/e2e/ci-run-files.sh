@@ -60,7 +60,8 @@ run_unit() {
 reset_tmux() {
   local socket
   for socket in "$tmux_dir"/tmux-*/*; do
-    if [ -S "$socket" ]; then
+    # A real socket only: a link could lead to a server outside the unit.
+    if [ -S "$socket" ] && [ ! -L "$socket" ]; then
       tmux -S "$socket" kill-server 2>/dev/null || true
     fi
   done

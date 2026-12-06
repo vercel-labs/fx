@@ -732,7 +732,12 @@ pub fn selectCredentialForProvider(
 /// True when requests on the provider's route carry no credential from this
 /// server because the host authorizes them at its fetch edge.
 fn hostManagesRoute(cfg: Config, provider: model_provider.ProviderId) bool {
-    return provider != .gateway and cfg.provider_auth_mode == .host_managed;
+    return model_provider.hostManagesRoute(provider, hostManagesProviderRoutes(cfg));
+}
+
+/// True for a libfx host that adds provider credentials at its fetch edge.
+pub fn hostManagesProviderRoutes(cfg: Config) bool {
+    return cfg.provider_auth_mode == .host_managed;
 }
 
 /// A tokenless credential that marks a route as authorized by the host.
@@ -1508,7 +1513,6 @@ fn closeOnEndOfInput() noreturn {
     closer.claimClose(null);
     const saved = closer.saveAndStop();
     debug_trace.logf("acp", "event=closing cause=end_of_input records_saved={d} turn=left_open", .{saved});
-    hooks_host.killLiveGroups();
     std.c._exit(0);
 }
 
@@ -1998,8 +2002,9 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
     switch (AcpMethod.parse(msg.method)) {
         .request_cancel => handleRequestCancellation(state, alloc, msg.params_raw),
         .session_cancel => {
+            // A notification gets no answer, taken or not.
             if (notificationTargetsActiveSession(state, alloc, msg.params_raw)) {
-                handleUserCancel(state);
+                _ = handleUserCancel(state);
             }
         },
         .mcp_message => {
@@ -2029,8 +2034,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
 
     if (method == .session_cancel) {
         if (!try requireActiveSessionTarget(state, alloc, msg)) return;
-        handleUserCancel(state);
-        return state.writer.writeResponse(alloc, msg.id, "null");
+        if (handleUserCancel(state)) return state.writer.writeResponse(alloc, msg.id, "null");
+        // fx never answers success for a cancel it did not take, and the
+        // client hears why at once, before the closer ends fx.
+        return state.writer.writeError(alloc, msg.id, cancel_not_taken_closing);
     }
 
     if (method.isLibfx() and !state.cfg.minimalKernel()) {
@@ -2145,7 +2152,8 @@ fn handleRequestCancellation(
     if (state.active_prompt) |active| {
         if (active.msg.id) |active_id| {
             if (requestIdsEqual(active_id, requested)) {
-                handleUserCancel(state);
+                // `$/cancel_request` is a notification: no answer either way.
+                _ = handleUserCancel(state);
                 return;
             }
         }
@@ -4080,12 +4088,14 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     defer request.deinit(alloc);
 
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
-        const model_message = config_runtime.modelNotSelectedMessage(err);
-        const settings_message = if (model_message == null) try config_runtime.configuredProviderMessage(alloc, err) else null;
+        // The same words fx ask and the terminal say for an FX_* value startup refuses.
+        const refusal_message = if (types.RefusedEnvOverride.fromErrorName(@errorName(err))) |override| override.rule() else null;
+        const static_message = refusal_message orelse config_runtime.modelNotSelectedMessage(err);
+        const settings_message = if (static_message == null) try config_runtime.configuredProviderMessage(alloc, err) else null;
         defer if (settings_message) |message| alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{
-            .code = if (model_message != null or settings_message != null) ErrorCode.invalid_request else ErrorCode.internal_error,
-            .message = model_message orelse settings_message orelse "Failed to load startup state",
+            .code = if (static_message != null or settings_message != null) ErrorCode.invalid_request else ErrorCode.internal_error,
+            .message = static_message orelse settings_message orelse "Failed to load startup state",
         });
     };
     defer startup.deinit(alloc);
@@ -4402,8 +4412,8 @@ fn resolveSelectedModelCapabilities(
     provider: model_catalog.Provider,
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
     var watch = inputWatch(state);
-    // Only a catalog that has not loaded waits (`resolveWithin`).
-    if (state.capability_resolver.state == .idle) watch.start();
+    // Only a catalog the server does not hold yet waits (`resolveWithin`).
+    if (!holdsServerCatalog(state, provider)) watch.start();
     defer watch.stop();
     return state.capability_resolver.resolveWithin(
         state.alloc,
@@ -4428,7 +4438,7 @@ fn startupChecksReadCatalog(state: *const ServerState) bool {
     if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
     const raw = state.cfg.effort_override orelse return false;
     const effort = types.ReasoningEffort.parse(raw) orelse return false;
-    return !effort.isDefault();
+    return model_capabilities.effortNeedsCatalog(effort);
 }
 
 /// The catalog request for the server's own credential.
@@ -4467,6 +4477,13 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
+/// Whether the resolver holds the server's own catalog for `provider`: one
+/// loaded for another provider or access, such as a saved chat's, does not
+/// answer for the server's model.
+fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provider) bool {
+    return state.capability_resolver.holdsCatalogFor(provider, serverCatalogInput(state, null).access);
+}
+
 /// Applies a host-supplied reasoning effort override to sessions created after
 /// initialize. A non-default effort must be one of the selected model's
 /// advertised efforts whenever the catalog resolves; a catalog outage leaves
@@ -4474,16 +4491,17 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
 /// false after writing the rejection response.
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
     state.effort = effort;
-    if (effort.isDefault()) return true;
+    if (!model_capabilities.effortNeedsCatalog(effort)) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
     var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.capability_resolver.state == .idle) {
+    const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+    if (!holdsServerCatalog(state, catalog_provider)) {
         // `initialize` does not wait for the catalog's first load, and a
         // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+        // creation-time consumers that need it. A catalog loaded for another
+        // provider or access does not answer for the server's model.
         capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     } else {
         capabilities = state.capability_resolver.available(state.selected_model, fallback);
@@ -4491,7 +4509,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     // A failed catalog lookup cannot name the supported set, so the effort
     // stands (`model_capabilities.effortVerdict`); the turn-time capability
     // check remains the backstop.
-    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.state != .failed, effort, state.selected_model) catch {
+    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.catalogEntries() != null, effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -4527,10 +4545,10 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     const bundle = state.cfg.provider_set.select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
     var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.capability_resolver.state == .idle) {
+    const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+    if (!holdsServerCatalog(state, catalog_provider)) {
         // Shares the effort override's one-shot catalog resolve: creation is
         // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
         capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     } else {
         capabilities = state.capability_resolver.available(state.selected_model, fallback);
@@ -4572,13 +4590,23 @@ fn fastOverrideRejection(
     model: []const u8,
 ) Allocator.Error!?[]u8 {
     if (capabilities.supports_fast_mode or capabilities.intrinsic_fast) return null;
-    return try alloc.print("Fast mode is not available for model \"{s}\"", .{model});
+    return try alloc.print("Fast mode is not available for model \"{f}\"", .{text_utils.terminalSafe(model)});
 }
 
 test "fastOverrideRejection accepts models with a fast path" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(?[]u8, null), try fastOverrideRejection(alloc, .{ .supports_fast_mode = true }, "provider/model"));
     try std.testing.expectEqual(@as(?[]u8, null), try fastOverrideRejection(alloc, .{ .intrinsic_fast = true }, "provider/model-fast"));
+}
+
+test "the fast and ultrafast refusals name a model without its escape bytes" {
+    const alloc = std.testing.allocator;
+    const fast = (try fastOverrideRejection(alloc, .{}, "evil\x1b[2Jmodel")).?;
+    defer alloc.free(fast);
+    try std.testing.expect(std.mem.findScalar(u8, fast, 0x1b) == null);
+    const ultrafast = (try ultrafastOverrideRejection(alloc, .gateway, .{}, "evil\x1b[2Jmodel")).?;
+    defer alloc.free(ultrafast);
+    try std.testing.expect(std.mem.findScalar(u8, ultrafast, 0x1b) == null);
 }
 
 test "fastOverrideRejection names models without a fast path" {
@@ -4636,7 +4664,7 @@ fn ultrafastOverrideRejection(
     model: []const u8,
 ) Allocator.Error!?[]u8 {
     if (model_capabilities.ultrafastSupported(capabilities, provider, model)) return null;
-    return try alloc.print("Ultrafast mode is not available for model \"{s}\"", .{model});
+    return try alloc.print("Ultrafast mode is not available for model \"{f}\"", .{text_utils.terminalSafe(model)});
 }
 
 test "ultrafastOverrideRejection accepts only Gateway models with the catalog capability" {
@@ -4781,17 +4809,25 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     try std.testing.expectEqualStrings("openai/gpt-5.5", state.capability_resolver.catalogEntries().?[0].id);
 }
 
+/// The answer to a `session/cancel` request that came after a close was
+/// taken (`handleUserCancel`). ACP's code for a method aborted by shutdown.
+const cancel_not_taken_closing: jsonrpc.RpcError = .{
+    .code = ErrorCode.request_cancelled,
+    .message = "fx is closing, so it did not cancel the turn; the turn stays open for the next launch",
+};
+
 /// The client cancelled the running turn: the session's cancel marker writes
 /// the turn's durable cancel mark, off this reader thread, so the next
 /// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
-fn handleUserCancel(state: *ServerState) void {
+/// Returns whether fx took the cancel.
+fn handleUserCancel(state: *ServerState) bool {
     // After a close signal or the end of input, the closer saves the turn
     // open and ends fx, as for `fx ask`'s Ctrl+C: a cancel now would mark or
     // end the turn the close leaves open for the next launch
     // (`tests/tla/recovery/HeadlessClose.tla` LateCancelLoses, CloseResumes).
     if (closer.closeTaken()) {
         debug_trace.logf("acp", "event=cancel_dropped reason=close_taken", .{});
-        return;
+        return false;
     }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
@@ -4800,6 +4836,7 @@ fn handleUserCancel(state: *ServerState) void {
         }
     }
     handleCancel(state, true);
+    return true;
 }
 
 fn handleCancel(state: *ServerState, notify_client: bool) void {
@@ -6690,11 +6727,59 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     closer.resetForTest();
     defer closer.resetForTest();
     closer.claimClose(std.posix.SIG.TERM);
-    handleUserCancel(&state);
+    try std.testing.expect(!handleUserCancel(&state));
     const session = &state.active_session.?;
     try std.testing.expect(!session.cancel_intent.load(.seq_cst));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+}
+
+test "a session/cancel request after a close was taken gets an error that fx is closing, never success" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        var bytes: std.ArrayList(u8) = .empty;
+        fn write(_: ?*anyopaque, frame: []const u8) !void {
+            try bytes.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    defer Capture.bytes.deinit(alloc);
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(null, Capture.write),
+    };
+    state.cfg.minimal_kernel = true;
+    state.initialized = true;
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "default",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .max_tool_result_bytes = 0,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.claimClose(std.posix.SIG.TERM);
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session\"}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    try dispatch(&state, alloc, &msg);
+    const reply = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, Capture.bytes.items, "\n"), .{});
+    defer reply.deinit();
+    try std.testing.expectEqual(@as(i64, 99), reply.value.object.get("id").?.integer);
+    try std.testing.expect(reply.value.object.get("result") == null);
+    try std.testing.expectEqual(ErrorCode.request_cancelled, reply.value.object.get("error").?.object.get("code").?.integer);
+    try std.testing.expect(!state.active_session.?.turn_cancel.load(.seq_cst));
 }
 
 test "ACP outbound waiters resolve to deny on cancellation" {

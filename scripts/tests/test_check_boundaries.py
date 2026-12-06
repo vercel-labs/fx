@@ -11,8 +11,10 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import check_boundaries
+from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
@@ -75,6 +77,20 @@ ODD_NAMES = (
 )
 
 
+# Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the review and the gate of #4560).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
+
+
 def git(cwd: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -90,7 +106,7 @@ class Repo:
         self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
-        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py"):
+        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
             shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
         for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
             shutil.copy(check, self.path / "scripts" / check.name)
@@ -1060,6 +1076,11 @@ class TmuxDoorTests(unittest.TestCase):
             'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
             'const narrow = "the tmux display is narrower than fx needs";',
             'const files = "tmux ls-files is not a tmux command";',
+            # A comment after a string runs nothing (#4482 deep review F4),
+            # nor does one on its own line.
+            'const x = "ok"; // never runs tmux kill-server',
+            '_ = .{ "a", "b" }; // "tmux", "ls"',
+            '// _ = .{ "sh", "-c", "tmux kill-server" };',
         )
         lines = ['const std = @import("std");', "fn found() !void {"]
         lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]

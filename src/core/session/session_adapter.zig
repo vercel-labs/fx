@@ -264,6 +264,7 @@ pub const Store = struct {
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
             .root = root,
             .message_types = &message_item_types,
+            .continuation_types = &continuation_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
         const pid = processId();
@@ -5356,7 +5357,7 @@ pub const Session = struct {
     pub const Info = struct {
         /// The stored title, decoded; owned by the caller.
         title: ?[]u8,
-        /// The time of the newest line; 0 before the first turn.
+        /// The time of the newest message (D110); 0 before the publish.
         updated_ms: i64,
     };
 
@@ -8447,6 +8448,10 @@ const yielded_type = "turn_yielded";
 /// The first item of the turn that continues a yielded one; replay then
 /// drops the yielded turn, whose pieces this turn repeats.
 const continued_type = "turn_continued";
+/// The item types that mark a turn as continuing an earlier one. The list
+/// counts the earlier turn and not this one, so a turn a crash cut off and
+/// fx sent again counts once (D111).
+pub const continuation_item_types = [_][]const u8{continued_type};
 const continued_extends_data = "{\"extends\":true}";
 /// The mark the closer writes into an open turn when fx is closed (`closeOpenTurns`).
 /// A launch reads it as a close, not a death (`interruptedRequest`).
@@ -11388,6 +11393,22 @@ test "a cancel that came before its turn registered gets its mark when the turn 
         std.Thread.yield() catch {};
     }
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+}
+
+test "the end of the session that watches a cancel stops the cancel marker it started (RULES R3.9)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    var cancelled = std.atomic.Value(bool).init(false);
+    s.watchCancel(&cancelled);
+    try testing.expect(cancel_marker.runningForTest());
+    // libfx's `destroyCore` ends its engine's sessions this way.
+    s.close();
+    try testing.expect(!cancel_marker.runningForTest());
 }
 
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {

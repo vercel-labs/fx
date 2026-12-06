@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import socket
 import tempfile
 import unittest
@@ -1069,7 +1070,12 @@ class PgsoCorpusTests(unittest.TestCase):
             raise KeyboardInterrupt()
 
         with (
-            mock.patch("scripts.pgso.corpus._cleanup_tmux") as cleanup,
+            # It removes the folder as the real cleanup does, so the test
+            # leaves no /tmp/fxp-tmux-* behind.
+            mock.patch(
+                "scripts.pgso.corpus._cleanup_tmux",
+                side_effect=lambda _environment, tmux_dir: shutil.rmtree(tmux_dir, ignore_errors=True),
+            ) as cleanup,
             self.assertRaises(KeyboardInterrupt),
         ):
             run_behavior_corpus(
@@ -1206,6 +1212,22 @@ class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
                 job = text.split("\n  behavior:\n", 1)[1].split("\n  startup:\n", 1)[0]
                 minutes = int(job.split("timeout-minutes: ", 1)[1].split("\n", 1)[0])
                 self.assertGreaterEqual(minutes, needed_minutes)
+
+
+class PgsoTmuxCleanupTests(unittest.TestCase):
+    def test_a_tmux_that_cannot_start_still_has_its_folder_removed(self) -> None:
+        # The deep review of #4536: a tmux that failed with an OSError other
+        # than FileNotFoundError, such as EACCES, escaped before the folder
+        # was removed, and /tmp/fxp-tmux-* was left behind.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(lambda: tmux_dir.exists() and tmux_dir.rmdir())
+        with mock.patch.object(corpus.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(PgsoError) as raised:
+                corpus._cleanup_tmux({}, tmux_dir)
+        self.assertEqual("cannot run tmux: Permission denied", str(raised.exception))
+        self.assertFalse(tmux_dir.exists())
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ const hooks_host = @import("../hooks_host/hooks_host.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const wildcard = @import("../shared/wildcard.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
@@ -1888,18 +1889,15 @@ const web_fetch_url_whitespace = " \t\r\n";
 
 pub fn webFetchDomainTargetForUrl(alloc: std.mem.Allocator, raw_url: []const u8) ![]u8 {
     const url = std.mem.trim(u8, raw_url, web_fetch_url_whitespace);
-    const scheme_end = std.mem.find(u8, url, "://") orelse return error.InvalidToolArguments;
-    const scheme = url[0..scheme_end];
-    // Matches `url_policy.normalize`, which fetches only these two schemes, in any case.
-    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return error.InvalidToolArguments;
-    const authority_start = scheme_end + "://".len;
-    const authority_end = authorityEnd(url, authority_start);
-    if (authority_end == authority_start) return error.InvalidToolArguments;
-
-    const authority = url[authority_start..authority_end];
-    if (std.mem.findScalar(u8, authority, '@') != null) return error.InvalidToolArguments;
-    const host = hostFromAuthority(authority) orelse return error.InvalidToolArguments;
-    return canonicalWebFetchDomainPattern(alloc, host);
+    // The host comes from the reader `url_policy.normalize` fetches with, so
+    // a rule judges the host that is fetched. The fetch refuses a URL the
+    // reader cannot read, and one with user info.
+    const parts = switch (url_reader.read(url)) {
+        .url => |parts| parts,
+        .unreadable => return error.InvalidToolArguments,
+    };
+    if (parts.has_user_info) return error.InvalidToolArguments;
+    return canonicalWebFetchDomainPattern(alloc, parts.host);
 }
 
 pub fn canonicalWebFetchDomainPattern(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -1967,31 +1965,6 @@ fn isCanonicalizableWebFetchIpv6Literal(host: []const u8) bool {
     }
     _ = std.Io.net.Ip6Address.parse(inner, 0) catch return false;
     return true;
-}
-
-fn authorityEnd(url: []const u8, start: usize) usize {
-    var index = start;
-    while (index < url.len) : (index += 1) {
-        switch (url[index]) {
-            '/', '?', '#' => return index,
-            else => {},
-        }
-    }
-    return url.len;
-}
-
-fn hostFromAuthority(authority: []const u8) ?[]const u8 {
-    if (authority.len == 0) return null;
-    if (authority[0] == '[') {
-        const end = std.mem.findScalar(u8, authority, ']') orelse return null;
-        if (end == 1) return null;
-        if (end + 1 < authority.len and authority[end + 1] != ':') return null;
-        return authority[0 .. end + 1];
-    }
-
-    const colon = std.mem.findScalarLast(u8, authority, ':') orelse authority.len;
-    if (colon == 0) return null;
-    return authority[0..colon];
 }
 
 fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {

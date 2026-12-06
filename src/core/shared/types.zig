@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
+const provider_order = @import("provider_order.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -521,6 +522,95 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
+/// The words `config_runtime.parseEnvBool` reads, as fx lists them.
+pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+
+/// The `FX_*` variables whose value startup refuses when fx cannot use it, so
+/// that such a value never falls back to a saved setting or a default without
+/// the person knowing: a routing list must not turn into no restriction, and
+/// a mistyped permission mode must not turn into a saved full access. The
+/// settings loader records each refusal as a configuration diagnostic
+/// (`config_runtime.ConfigDiagnostic.refusedEnvOverride`), and fx shows its
+/// rule for the startup error, in `fx doctor`, and in `fx status`.
+pub const RefusedEnvOverride = enum {
+    provider_order,
+    provider_strict,
+    review_model,
+    ultrafast_mode,
+    permission_mode,
+
+    pub const Error = error{
+        InvalidProviderOrderOverride,
+        InvalidProviderStrictOverride,
+        InvalidReviewModelOverride,
+        InvalidUltrafastOverride,
+        InvalidPermissionModeOverride,
+    };
+
+    pub fn variable(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => "FX_PROVIDER_ORDER",
+            .provider_strict => "FX_PROVIDER_STRICT",
+            .review_model => "FX_REVIEW_MODEL",
+            .ultrafast_mode => "FX_ULTRAFAST",
+            .permission_mode => "FX_PERMISSION_MODE",
+        };
+    }
+
+    /// What the variable accepts, such as "FX_PERMISSION_MODE accepts ask,
+    /// auto, or full-access".
+    pub fn rule(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
+        };
+    }
+
+    fn accepts(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => provider_order.text_rule,
+            .provider_strict, .ultrafast_mode => env_bool_words,
+            .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
+            .permission_mode => PermissionMode.names,
+        };
+    }
+
+    /// The error startup refuses the value with.
+    pub fn startupError(self: RefusedEnvOverride) Error {
+        return switch (self) {
+            .provider_order => error.InvalidProviderOrderOverride,
+            .provider_strict => error.InvalidProviderStrictOverride,
+            .review_model => error.InvalidReviewModelOverride,
+            .ultrafast_mode => error.InvalidUltrafastOverride,
+            .permission_mode => error.InvalidPermissionModeOverride,
+        };
+    }
+
+    /// The override a startup error name refuses, or null for another name.
+    pub fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
+        inline for (comptime std.enums.values(RefusedEnvOverride)) |override| {
+            if (std.mem.eql(u8, name, @errorName(override.startupError()))) return override;
+        }
+        return null;
+    }
+};
+
+test "each refused FX_ override's startup error reads as its rule, which names its variable" {
+    var buf: [64]u8 = undefined;
+    for (std.enums.values(RefusedEnvOverride)) |override| {
+        const name = @errorName(override.startupError());
+        try std.testing.expectEqualStrings(override.rule(), plainErrorText(name, &buf));
+        try std.testing.expectEqual(override, RefusedEnvOverride.fromErrorName(name).?);
+        try std.testing.expect(std.mem.startsWith(u8, override.rule(), override.variable()));
+    }
+    try std.testing.expectEqualStrings(
+        "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats",
+        RefusedEnvOverride.provider_order.rule(),
+    );
+    try std.testing.expectEqualStrings("FX_PERMISSION_MODE accepts ask, auto, or full-access", RefusedEnvOverride.permission_mode.rule());
+    try std.testing.expectEqualStrings("FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no", RefusedEnvOverride.ultrafast_mode.rule());
+    try std.testing.expect(RefusedEnvOverride.fromErrorName("InvalidProfileConfiguration") == null);
+}
+
 /// Plain words for an error name fx shows people: the phrase for a name it
 /// knows, else the name split into lowercase words, so `InvalidModelReply`
 /// reads "invalid model reply". Text that is not an error name, such as a
@@ -583,6 +673,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
     }
+    // Startup refuses an `FX_*` value fx cannot use.
+    if (RefusedEnvOverride.fromErrorName(raw)) |override| return override.rule();
     if (!isErrorName(raw)) return raw;
     var len: usize = 0;
     for (raw, 0..) |c, i| {
@@ -3563,6 +3655,10 @@ pub const PermissionMode = enum {
     ask,
     auto,
     yolo,
+
+    /// The modes `parse` reads, as fx lists them. It also reads "full access"
+    /// and the older "yolo".
+    pub const names = "ask, auto, or full-access";
 
     pub fn parse(raw: []const u8) ?PermissionMode {
         if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;

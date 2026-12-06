@@ -6,6 +6,7 @@ const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 const url_authority = @import("url_authority.zig");
+const url_reader = @import("url_reader.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -69,14 +70,13 @@ fn isLoopbackHost(host: []const u8) bool {
         std.mem.eql(u8, host, "[::1]");
 }
 
-/// The one-line warning for a refused value. The value is shown with its credentials, query, and fragment
-/// redacted, its control and invalid bytes escaped, and at most `max_shown_bytes` bytes. Caller owns the result.
+/// The one-line warning for a refused value. The value is shown as `url_reader.writeDisplay` shows it, with its
+/// control and invalid bytes escaped, and at most `max_shown_bytes` bytes. Caller owns the result.
 pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{OutOfMemory}![]u8 {
-    var redacted: std.ArrayList(u8) = .empty;
-    defer redacted.deinit(alloc);
-    try appendRedacted(alloc, &redacted, value);
+    const displayed = try url_reader.displayAlloc(alloc, value);
+    defer alloc.free(displayed);
 
-    const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(redacted.items)});
+    const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(displayed)});
     defer alloc.free(shown);
 
     // `shown` is valid UTF-8, because `terminalSafeTextLine` escapes every invalid byte.
@@ -87,41 +87,6 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
         "{s}={s}{s} is ignored: {s}. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         .{ env_name, shown[0..cut], ellipsis, refusal.reason() },
     );
-}
-
-/// Everything after the scheme separator, up to and including the last `@`, is replaced by `[redacted]@`. That hides a
-/// user name and password even when they hold `/`, `?`, or `#`. The query and fragment of what is left are then
-/// redacted as well. Over-redaction is on purpose: `http://127.0.0.1:8080/a?t=x@y` shows as `http://[redacted]@y`,
-/// which is safe. A value with no `@` shows as it is, with its query and fragment redacted. When the value does not
-/// start with a scheme and `://`, the cut starts at the first byte, so a `://` later in a password or a query
-/// (`user:pw@host?next=https://x`) cannot move the cut past a secret.
-fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
-    const scheme_end = if (std.mem.find(u8, value, "://")) |at|
-        (if (text_utils.isUriScheme(value[0..at])) at + "://".len else 0)
-    else
-        0;
-    try out.appendSlice(alloc, value[0..scheme_end]);
-    var rest_start = scheme_end;
-    if (std.mem.findScalarLast(u8, value[scheme_end..], '@')) |at| {
-        try out.appendSlice(alloc, "[redacted]@");
-        rest_start = scheme_end + at + 1;
-    }
-    try appendQueryRedacted(alloc, out, value[rest_start..]);
-}
-
-/// `rest` with its query, from the first `?` or `#`, redacted: `?[redacted]`, then `#[redacted]` when a fragment follows.
-fn appendQueryRedacted(alloc: Allocator, out: *std.ArrayList(u8), rest: []const u8) error{OutOfMemory}!void {
-    const separator = std.mem.findAny(u8, rest, "?#") orelse {
-        try out.appendSlice(alloc, rest);
-        return;
-    };
-    try out.appendSlice(alloc, rest[0..separator]);
-    if (rest[separator] == '?') {
-        try out.appendSlice(alloc, "?[redacted]");
-        if (std.mem.findScalar(u8, rest[separator..], '#') != null) try out.appendSlice(alloc, "#[redacted]");
-    } else {
-        try out.appendSlice(alloc, "#[redacted]");
-    }
 }
 
 fn tagOf(decision: Decision) std.meta.Tag(Decision) {
@@ -200,19 +165,22 @@ test "decide names the credentials, not a bad URL, for a user and password befor
     }
 }
 
-test "warningText redacts credentials, the query, and the fragment" {
+// The warning shows the value as `url_reader.writeDisplay` shows every URL (FXC-3024): user info and credential
+// values are hidden, the rest of the query and the fragment show, and a value no URL reader reads the same way shows
+// as `[redacted URL]`.
+test "warningText hides credentials and credential values, and keeps the rest of the URL" {
     const alloc = std.testing.allocator;
-    const text = try warningText(alloc, "http://user:pa@ss@127.0.0.1:8080/v1?token=abc#frag", .has_credentials);
+    const text = try warningText(alloc, "http://user:pa@ss@127.0.0.1:8080/v1?token=abc&page=2#frag", .has_credentials);
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
-        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080/v1?[redacted]#[redacted] is ignored: it has a user name or password. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080/v1?token=[redacted]&page=2#frag is ignored: it has a user name or password. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         text,
     );
 
     const plain = try warningText(alloc, "user:secret@host?x", .invalid_url);
     defer alloc.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "secret") == null);
-    try std.testing.expect(std.mem.find(u8, plain, "[redacted]@host?[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "=[redacted URL] is ignored") != null);
 }
 
 const warning_tail = " fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.";
@@ -229,17 +197,19 @@ test "warningText redacts a user name or password that holds a slash" {
     try expectWarning(
         "http://user:pa/ss@127.0.0.1:8080",
         .has_credentials,
-        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080 is ignored: it has a user name or password." ++ warning_tail,
+        // The '/' ends the authority, so "pa" reads as a port that is not a number.
+        "FX_GATEWAY_BASE_URL=[redacted URL] is ignored: it has a user name or password." ++ warning_tail,
         &.{ "user:pa", "pa/ss", "/ss", "ss@" },
     );
 }
 
-test "warningText redacts a user name that holds a question mark" {
+test "warningText reads the text before a question mark as the host, as every URL reader does" {
+    // The '?' ends the authority, so "user" is the host and the rest is a query segment with no '='.
     try expectWarning(
         "http://user?x@127.0.0.1:8080",
-        .has_credentials,
-        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080 is ignored: it has a user name or password." ++ warning_tail,
-        &.{ "user?x", "?x", "x@" },
+        .host_not_loopback,
+        "FX_GATEWAY_BASE_URL=http://user?x@127.0.0.1:8080 is ignored: its host is not a loopback address." ++ warning_tail,
+        &.{},
     );
 }
 
@@ -256,26 +226,27 @@ test "warningText redacts a password that holds a fragment mark, and the query a
     try expectWarning(
         "https://user:p#w@example.com/v1?key=1",
         .not_http,
-        "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?[redacted] is ignored: it is not an http:// address." ++ warning_tail,
+        // The '#' ends the authority, so "p" reads as a port that is not a number.
+        "FX_GATEWAY_BASE_URL=[redacted URL] is ignored: it is not an http:// address." ++ warning_tail,
         &.{ "user:p", "p#w", "#w", "key=1" },
     );
 }
 
-test "warningText shows a value with no at sign as it is, with its query and fragment redacted" {
+test "warningText shows a value with no at sign as it is, with its credential values redacted" {
     try expectWarning(
-        "https://example.com/v1?token=abc#frag",
+        "https://example.com/v1?token=abc&q=zig#frag",
         .not_http,
-        "FX_GATEWAY_BASE_URL=https://example.com/v1?[redacted]#[redacted] is ignored: it is not an http:// address." ++ warning_tail,
-        &.{ "token=abc", "frag" },
+        "FX_GATEWAY_BASE_URL=https://example.com/v1?token=[redacted]&q=zig#frag is ignored: it is not an http:// address." ++ warning_tail,
+        &.{"abc"},
     );
 }
 
 test "warningText hides credentials and a query before a later ://, when no scheme starts the value" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { value: []const u8, shown: []const u8 }{
-        .{ .value = "user:SECRET_ALPHA@example.com/v1?cb=https://other.com", .shown = "[redacted]@example.com/v1?[redacted]" },
-        .{ .value = "https:/example.com/v1?token=SECRET_BETA&next=https://other.com", .shown = "https:/example.com/v1?[redacted]" },
-        .{ .value = "user:SECRET_GAMMA://ss@127.0.0.1:8080", .shown = "[redacted]@127.0.0.1:8080" },
+        .{ .value = "user:SECRET_ALPHA@example.com/v1?cb=https://other.com", .shown = "[redacted URL]" },
+        .{ .value = "https:/example.com/v1?token=SECRET_BETA&next=https://other.com", .shown = "[redacted URL]" },
+        .{ .value = "user:SECRET_GAMMA://ss@127.0.0.1:8080", .shown = "[redacted URL]" },
     };
     for (cases) |case| {
         const refusal = switch (decide(case.value)) {
@@ -294,11 +265,11 @@ test "warningText hides credentials and a query before a later ://, when no sche
     }
 }
 
-test "warningText keeps a real scheme, whatever its letters, digits, plus, minus, or dots" {
+test "warningText shows none of a value with another scheme" {
     try expectWarning(
         "Svn+SSH.v-2://user:pw@example.com/x?k=1",
         .not_http,
-        "FX_GATEWAY_BASE_URL=Svn+SSH.v-2://[redacted]@example.com/x?[redacted] is ignored: it is not an http:// address." ++ warning_tail,
+        "FX_GATEWAY_BASE_URL=[redacted URL] is ignored: it is not an http:// address." ++ warning_tail,
         &.{ "user:pw", "k=1" },
     );
 }
@@ -310,14 +281,15 @@ test "warningText escapes control and invalid bytes, and stays on one line" {
     try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, text, '\n') == null);
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
-    try std.testing.expect(std.mem.find(u8, text, "example.com/") != null);
+    // A control byte makes the value unreadable, so none of it shows.
+    try std.testing.expect(std.mem.find(u8, text, "=[redacted URL] is ignored") != null);
 }
 
 test "warningText caps a long value at 200 bytes on a character boundary" {
     const alloc = std.testing.allocator;
     var value: std.ArrayList(u8) = .empty;
     defer value.deinit(alloc);
-    try value.appendSlice(alloc, "http://");
+    try value.appendSlice(alloc, "http://127.0.0.1:8080/a");
     for (0..500) |_| try value.appendSlice(alloc, "é");
 
     const text = try warningText(alloc, value.items, .host_not_loopback);
@@ -326,17 +298,15 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
     const start = "FX_GATEWAY_BASE_URL=".len;
     const end = std.mem.find(u8, text, " is ignored:") orelse return error.TestExpectedReason;
     const shown = text[start..end];
-    // "http://" is 7 bytes; the 2-byte characters after it fill 192 bytes of the cap, and the 200th byte is
-    // a continuation byte, so the cut falls back to 199 bytes before the ellipsis.
+    // "http://127.0.0.1:8080/a" is 23 bytes; the 2-byte characters in the path after it fill 176 bytes of the
+    // cap, and the 200th byte is a continuation byte, so the cut falls back to 199 bytes before the ellipsis.
     try std.testing.expectEqual(@as(usize, 199 + "…".len), shown.len);
     try std.testing.expect(std.mem.endsWith(u8, shown, "…"));
 }
 
 test "decide and warningText keep their rules on fuzzed bytes" {
-    // Each value with the secret put at its start, after `http://`, and after `http://user:pw@`, between
-    // a value's first `@` and its last.
-    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 15 }} };
-    const seeds = @import("fuzz_seed").slicesThen(.{
+    // The target reads one value and nothing after it.
+    const seeds = @import("fuzz_seed").slices(.{
         "",
         "http://127.0.0.1:8080",
         "http://user:pw@127.0.0.1",
@@ -345,7 +315,7 @@ test "decide and warningText keep their rules on fuzzed bytes" {
         "https:/example.com/v1?token=abc&next=https://other.com",
         "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
         "Svn+SSH.v-2://u@h/x?k#f",
-    }, tails);
+    });
     try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzGatewayBaseUrl, &seeds);
     try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_base_url.*) });
 }
@@ -353,8 +323,6 @@ test "decide and warningText keep their rules on fuzzed bytes" {
 test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_base_url);
 }
-
-const fuzz_secret = "Q7SECRETQ7";
 
 fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
@@ -384,16 +352,19 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
         .unset => {},
     }
 
-    // A secret before the value's last `@` never shows, whatever comes before it: a scheme, no scheme, or a `://` in
-    // a password or a query. The secret holds no `:`, `/`, or `@`, so it cannot form or move either cut.
-    if (std.mem.find(u8, raw, fuzz_secret) != null) return;
-    const split = smith.index(raw.len + 1);
-    const with_secret = try std.mem.concat(alloc, u8, &.{ raw[0..split], fuzz_secret, "@", raw[split..] });
-    defer alloc.free(with_secret);
-    const text = try warningText(alloc, with_secret, .invalid_url);
+    // The warning names the value as `url_reader.writeDisplay` shows it, so the one URL rule hides its secrets; the
+    // `url_reader` fuzz target checks that rule.
+    const text = try warningText(alloc, raw, .invalid_url);
     defer alloc.free(text);
     try expectOneSafeLine(text);
-    try std.testing.expect(std.mem.find(u8, text, fuzz_secret) == null);
+    const displayed = try url_reader.displayAlloc(alloc, raw);
+    defer alloc.free(displayed);
+    const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(displayed)});
+    defer alloc.free(shown);
+    const prefix = env_name ++ "=";
+    try std.testing.expect(std.mem.startsWith(u8, text, prefix));
+    const cut = text_utils.utf8BackwardBoundary(shown, max_shown_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, text[prefix.len..], shown[0..cut]));
 }
 
 fn expectOneSafeLine(text: []const u8) !void {

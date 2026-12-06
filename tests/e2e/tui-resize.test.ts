@@ -32,8 +32,9 @@ import {
   tmuxArgv,
   tmuxAvailable,
   tmuxRawPasteFlags,
-  tmuxShell,
+  tmuxShellCommand,
   shellQuote,
+  shellWord,
 } from "./tmux-helpers";
 import {
   findActiveFileApprovalBlock,
@@ -1131,8 +1132,8 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
       "tmux_remain_on_exit=on",
       `minimum_history_lines=${MINIMUM_RESIZE_HISTORY_LINES}`,
       "1. /skills list",
-      `2. tmux resize-window 70x${shrinkRows}`,
-      "3. tmux resize-window 120x34",
+      `2. resize the window to 70x${shrinkRows}`,
+      "3. resize the window to 120x34",
       "4. wait for retained footer-only commit",
       "5. /skills list",
       "",
@@ -1332,9 +1333,9 @@ async function runRapidSkillResizeAttempt(
       `inter_resize_delay_ms=${delayMs}`,
       "tmux_size=120x34",
       "1. /skills list",
-      "2. tmux resize-window 70x24",
+      "2. resize the window to 70x24",
       `3. wait ${delayMs} ms`,
-      "4. tmux resize-window 120x34",
+      "4. resize the window to 120x34",
       "5. /skills list",
       "",
     ].join("\n"),
@@ -2421,7 +2422,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "1. submit seed prompt",
           "2. submit effectful command prompt",
           "3. capture full scrollback",
-          "4. tmux resize-window 88x24",
+          "4. resize the window to 88x24",
           "5. capture full scrollback",
           "6. press Escape",
           "7. capture full scrollback",
@@ -4577,7 +4578,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "  [ \"$attempt\" -ge 2000 ] && exit 124",
           "  sleep 0.005",
           "done",
-          `exec ${tmuxShell(session.server)} send-keys -t "$target" -H "$@"`,
+          `exec ${tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], session.server)}`,
         ].join("\n"),
         "inject-paste-start",
         "cursor_measure_requested protocol=private",
@@ -4991,6 +4992,47 @@ describe.skipIf(SKIP)("tui: resize", () => {
         "  │      │  cccc │",
         "  │      │  dddd │",
       ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a reply row that wraps where a code span or a link ends in a run of spaces starts at its next word",
+    async () => {
+      // At 40 columns a reply row holds 38: the span ends with "zetaxxx",
+      // and its last space, inside it, does not fit. The span's end sits
+      // between that space and the next.
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "`alpha beta gamma delta epsilon zetaxxx ` omega\n\n" +
+            "[alpha beta gamma delta epsilon zetaxxx ](https://example.com) linknext\n\n" +
+            "SPAN_SPACE_TAIL\n",
+        ),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          AI_GATEWAY_API_KEY: "fake-span-space-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 40,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the spans.");
+      await session.waitForText("SPAN_SPACE_TAIL", TIMEOUT);
+      const rows = (await session.capturePaneGrid()).map((row) => row.trimEnd());
+      const span = rows.indexOf("  alpha beta gamma delta epsilon zetaxxx");
+      expect(span).toBeGreaterThanOrEqual(0);
+      expect(rows[span + 1]).toBe("  omega");
+      const link = rows.indexOf("  alpha beta gamma delta epsilon zetaxxx", span + 1);
+      expect(link).toBeGreaterThan(span);
+      expect(rows[link + 1]).toBe("  linknext");
     },
     TIMEOUT,
   );

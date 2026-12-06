@@ -1080,6 +1080,23 @@ test("configured provider ACP names a refused setting and what to do", async () 
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
+// fx acp gives the same reason as fx ask and the terminal for an FX_*
+// value startup refuses, as a request error the client can act on.
+for (const [name, value, rule] of [
+  ["FX_PROVIDER_ORDER", ",", "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats"],
+  ["FX_PERMISSION_MODE", "sometimes", "FX_PERMISSION_MODE accepts ask, auto, or full-access"],
+] as const) {
+  test(`ACP initialize names a refused ${name} and sends no request`, async () => {
+    const fixture = createConfiguredProviderFixture();
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, [name]: value } });
+    try {
+      const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      expect(initialized.error).toEqual({ code: -32600, message: rule });
+      expect(fixture.requests).toHaveLength(0);
+    } finally { await client.close(); fixture.close(); }
+  }, 30000);
+}
+
 test("ACP session/new refuses an MCP server URL with a bracketed host that is no IPv6 literal and a port", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
@@ -8035,16 +8052,18 @@ describe("acp: model-independent", () => {
     try {
       const lines = await acpGatewayWarningLines(root, {
         ...fakeGatewayEnv(root, gateway),
-        FX_GATEWAY_BASE_URL: "https://example.com/v1",
+        // The warning hides user info and credential values, and shows the rest of the URL.
+        FX_GATEWAY_BASE_URL: "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1",
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
         FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
       });
       expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain("tok_test_");
       const update = JSON.parse(lines[0]!).params.update;
       expect(update.sessionUpdate).toBe("notice");
       expect(update.severity).toBe("warning");
       expect(update.title).toBe(
-        "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
       );
     } finally {
       gateway.stop();
@@ -25241,20 +25260,52 @@ test(
 );
 
 test(
-  "FXC-2938: ACP live tool_call and session/load replay hide the secrets of a web_fetch URL with a later :// and keep a valid @ path",
+  "FXC-2938: ACP live tool_call and session/load replay show each web_fetch URL as the one URL reader shows it, with no secret in any update",
   async () => {
     const root = createIsolatedRoot("fx-acp-fxc2938-");
     // A denied domain never reaches the network, and the tool call still shows its URL.
     writeFileSync(
       join(root.home, ".fx", "settings.json"),
-      JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny", "domain:other.com": "deny" } } }),
+      JSON.stringify({
+        permission: { web_fetch: { "domain:example.com": "deny", "domain:other.com": "deny", "domain:medium.com": "deny" } },
+      }),
     );
+    // Each URL shows as url_reader.writeDisplay shows it: a URL no reader reads the same way shows none of its
+    // parts, user info and credential values are hidden, and the rest shows as written.
+    const unreadable = "[redacted URL]";
     const calls = [
-      { id: "call_cb", url: "user:SECRET@example.com/v1?cb=https://other.com", shown: "[redacted]@example.com/v1?cb=https://other.com" },
-      { id: "call_next", url: "https:/example.com/v1?token=SECRET&next=https://other.com", shown: "https:/example.com/v1?token=[redacted]" },
-      { id: "call_user", url: "user:SECRET://ss@example.com/v1", shown: "[redacted]@example.com/v1" },
+      { id: "call_cb", url: "user:SECRET@example.com/v1?cb=https://other.com", shown: unreadable },
+      { id: "call_next", url: "https:/example.com/v1?token=SECRET&next=https://other.com", shown: unreadable },
+      { id: "call_user", url: "user:SECRET://ss@example.com/v1", shown: unreadable },
       { id: "call_path", url: "https://example.com/@user/post", shown: "https://example.com/@user/post" },
-      { id: "call_pass", url: "https://user:pass?token=x@host/", shown: "https://user:[redacted]?token=[redacted]" },
+      { id: "call_pass", url: "https://user:pass?token=x@host/", shown: unreadable },
+      // The #4187 review forms: an '@' before a port that is not a number.
+      { id: "call_b1", url: "https://alice@corp.invalid:tok_test_B1?token=x@host/", shown: unreadable },
+      { id: "call_b2", url: "alice@corp.invalid:tok_test_B2?x=@host", shown: unreadable },
+      { id: "call_b3", url: "https://user:p@ss:tok_test_B3?x=@host/", shown: unreadable },
+      { id: "call_b4", url: "https://user:pw@host:tok_test_B4/x", shown: unreadable },
+      { id: "call_b5", url: "user@host:tok_test_B5/x", shown: unreadable },
+      // User info runs to the last '@', so a password that holds an '@' never shows.
+      { id: "call_at2", url: "https://user:p@ss@example.com/x?token=tok_test_B6", shown: "https://[redacted]@example.com/x?token=[redacted]" },
+      // A bracket that holds a password, not an IPv6 address.
+      { id: "call_br", url: "https://[user:tok_test_BR]foo?x=@host/", shown: unreadable },
+      // Tokens in the fragment.
+      { id: "call_f1", url: "https://example.com/p#access_token=tok_test_F1", shown: "https://example.com/p#access_token=[redacted]" },
+      { id: "call_f2", url: "https://example.com/p?a=1#token=tok_test_F2", shown: "https://example.com/p?a=1#token=[redacted]" },
+      { id: "call_f3", url: "https://example.com/p#/cb?sig=tok_test_F3&state=x", shown: "https://example.com/p#/cb?sig=[redacted]&state=x" },
+      // A path segment of a known token shape, such as a webhook's key.
+      { id: "call_path_token", url: `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}/x`, shown: "https://example.com/v1/[redacted]/x" },
+      { id: "call_path_key", url: `https://example.com/hooks/sk-tok_test_${"b".repeat(24)}?q=zig`, shown: "https://example.com/hooks/[redacted]?q=zig" },
+      // The whole tail after a credential value still shows (FXC-2944).
+      { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+      // Normal URLs show as written.
+      { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
+      { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },
+      { id: "call_g3", url: "https://[::1]:8080/x", shown: "https://[::1]:8080/x" },
+      { id: "call_g4", url: "https://medium.com/@writer/post", shown: "https://medium.com/@writer/post" },
+      { id: "call_g5", url: "https://host:/x", shown: "https://host:/x" },
+      { id: "call_g6", url: "http://localhost:3000/", shown: "http://localhost:3000/" },
+      { id: "call_g7", url: "https://Example.COM./a", shown: "https://Example.COM./a" },
     ];
     let step = 0;
     const gateway = startDynamicFakeGateway(() => {
@@ -25269,12 +25320,18 @@ test(
     });
     const toolCalls = (messages: any[]) =>
       messages.filter((n: any) => n.params?.update?.sessionUpdate === "tool_call").map((n: any) => n.params.update);
+    const toolUpdates = (messages: any[]) =>
+      messages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call" || n.params?.update?.sessionUpdate === "tool_call_update")
+        .map((n: any) => n.params.update);
     const expectShown = (messages: any[]) => {
+      // No part of a secret shows anywhere in a call's start or its updates: its title, rawInput, or content.
+      const whole = JSON.stringify(toolUpdates(messages));
+      for (const secret of ["SECRET", "tok_test_", "pass?", "alice", "p@ss"]) expect(whole).not.toContain(secret);
       const updates = toolCalls(messages);
-      expect(JSON.stringify(updates)).not.toContain("SECRET");
       for (const call of calls) {
         const shown = updates.filter((update: any) => update.toolCallId === call.id).map((update: any) => update.rawInput?.url);
-        expect(shown).toContain(call.shown);
+        expect(shown, call.id).toContain(call.shown);
       }
     };
 

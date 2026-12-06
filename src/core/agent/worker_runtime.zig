@@ -136,15 +136,15 @@ pub const AgentTurnSettings = struct {
 };
 
 /// A `StartupState` field that is not a turn setting, and why.
-pub const OutsideSetting = struct {
+const OutsideSetting = struct {
     field: []const u8,
     reason: []const u8,
 };
 
 /// Every `StartupState` field that `AgentTurnSettings` does not carry. A new
 /// startup field is a turn setting (a field of `AgentTurnSettings`) or is
-/// listed here with its reason; the build fails until it is one of them.
-pub const outside_turn_settings = [_]OutsideSetting{
+/// listed here once with its reason; the build fails until it is one of them.
+const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "workspace_root", .reason = "where the session works; the host's tool context and Config carry it" },
     .{ .field = "workspace_access", .reason = "the folders the session may reach; the host's tool context carries them" },
     .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
@@ -164,6 +164,9 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
     .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
     .{ .field = "seed_model", .reason = "the model a new session starts with" },
+    .{ .field = "seed_effort", .reason = "the effort a new session saves, before the run's own values" },
+    .{ .field = "seed_fast_mode", .reason = "the Fast a new session saves, before the run's own values" },
+    .{ .field = "seed_ultrafast_mode", .reason = "the Ultrafast a new session saves, before the run's own values" },
     .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
@@ -208,10 +211,6 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "theme_notice", .reason = "a terminal notice" },
 };
 
-/// The first field of `Startup` that is neither a field of `AgentTurnSettings`
-/// nor listed in `outside`, or the first entry of `outside` that names no
-/// field of `Startup` or one `AgentTurnSettings` carries; null when every
-/// field has exactly one place.
 /// A startup field the guard cannot place, and why.
 const Misclassified = struct {
     field: []const u8,
@@ -222,9 +221,18 @@ const Misclassified = struct {
         stale,
         /// Listed, but the turn settings carry it too.
         doubled,
+        /// Listed more than once.
+        repeated,
+        /// Listed with an empty reason.
+        no_reason,
     },
 };
 
+/// The first field of `Startup` that is neither a field of `AgentTurnSettings`
+/// nor listed in `outside`, or the first entry of `outside` with no reason,
+/// one that repeats an earlier entry, or one that names no field of `Startup`
+/// or one `AgentTurnSettings` carries; null when every field has exactly one
+/// place.
 fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
@@ -232,7 +240,11 @@ fn misclassifiedSetting(comptime Startup: type, comptime outside: []const Outsid
             if (std.mem.eql(u8, entry.field, name)) break;
         } else return .{ .field = name, .problem = .unplaced };
     }
-    for (outside) |entry| {
+    for (outside, 0..) |entry, index| {
+        if (entry.reason.len == 0) return .{ .field = entry.field, .problem = .no_reason };
+        for (outside[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier.field, entry.field)) return .{ .field = entry.field, .problem = .repeated };
+        }
         if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
         if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
     }
@@ -245,6 +257,8 @@ comptime {
         .unplaced => "StartupState." ++ found.field ++ " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason",
         .stale => "outside_turn_settings lists " ++ found.field ++ ", which StartupState no longer has; remove the entry",
         .doubled => "outside_turn_settings lists " ++ found.field ++ ", which AgentTurnSettings also carries; keep one",
+        .repeated => "outside_turn_settings lists " ++ found.field ++ " more than once; keep one entry",
+        .no_reason => "outside_turn_settings lists " ++ found.field ++ " with no reason; say why it is not a turn setting",
     } ++ " (src/core/agent/worker_runtime.zig)");
 }
 
@@ -799,9 +813,10 @@ pub const WorkerEvent = union(enum) {
     open_model_picker,
     open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
-    /// A turn checked the launch `--effort` against the model's levels and
-    /// runs at this effort, so the screen shows it as the session's.
-    launch_effort_settled: types.ReasoningEffort,
+    /// A turn checked the launch `--effort` against the model's levels: the
+    /// screen shows the effort it runs at as the session's, and the launch
+    /// drops a refused one.
+    launch_effort_settled: model_capabilities.SettledLaunchEffort,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
@@ -1218,8 +1233,11 @@ pub const WorkerRuntime = struct {
     /// frees in `deinit` with `alloc` (hosts use the C allocator for
     /// worker-owned memory). Queued prompts borrow its lists in place of the
     /// old ones, which it frees. Call it while the worker runs no turn: an
-    /// active turn's settings borrow the old lists.
+    /// active turn's settings borrow the old lists. It holds `worker_mutex`,
+    /// as every other change to the settings and the queue does.
     pub fn adoptTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, settings: AgentTurnSettings) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.deinit(alloc);
         self.agent_turn_settings = settings;
         for (self.queued_prompts.items) |*prompt| {
@@ -3789,10 +3807,11 @@ pub const WorkerRuntime = struct {
 
     /// Gives the next turns a launch `--effort` that no turn checked yet:
     /// the turn that starts with it checks it against the model, and runs at
-    /// `if_unlisted` when the model does not list it, even when the two are
-    /// the same effort.
-    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: types.ReasoningEffort) void {
-        self.setQueuedPromptEffort(effort, if_unlisted);
+    /// `own`, the session's effort without the flag, when the model does not
+    /// list it, even when the two are the same effort. A launch effort that
+    /// needs no check is no mark (`model_capabilities.launchEffortMark`).
+    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, own: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, model_capabilities.launchEffortMark(effort, own));
     }
 
     /// A turn checked the launch effort and runs at `effort`, so the turns
@@ -6197,7 +6216,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
-        .launch_effort_settled => |effort| .{ .launch_effort_settled = effort },
+        .launch_effort_settled => |settled| .{ .launch_effort_settled = settled },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
         .clear_route_recovery_status => .clear_route_recovery_status,
@@ -9701,6 +9720,12 @@ test "a launch effort rides with its mark until a turn settles it or the person 
     // not list it.
     runtime.syncQueuedPromptLaunchEffort(xhigh, xhigh);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), runtime.agent_turn_settings.effort_if_unlisted);
+
+    // Every model takes the default effort, so it needs no check.
+    runtime.syncQueuedPromptLaunchEffort(.auto, low);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, runtime.agent_turn_settings.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.agent_turn_settings.effort_if_unlisted);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.queued_prompts.items[0].agent_settings.effort_if_unlisted);
 }
 
 const EnqueueThreadState = struct {
@@ -9871,6 +9896,31 @@ test "the turn settings guard names a startup field with no place, and a stale o
     // An entry for a field the turn settings carry.
     const doubled = [_]OutsideSetting{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "fast_mode", .reason = "doubled" } };
     try std.testing.expectEqualDeep(Misclassified{ .field = "fast_mode", .problem = .doubled }, comptime misclassifiedSetting(Classified, &doubled).?);
+}
+
+test "the turn settings guard names an entry listed twice or with no reason" {
+    const Classified = struct { fast_mode: bool, theme: u8, monitor: bool };
+    const repeated = [_]OutsideSetting{
+        .{ .field = "theme", .reason = "a terminal preference" },
+        .{ .field = "monitor", .reason = "a host service" },
+        .{ .field = "theme", .reason = "listed again" },
+    };
+    // Runtime copies, so a guard that finds nothing fails the check, not the build.
+    var found_repeated: ?Misclassified = comptime misclassifiedSetting(Classified, &repeated);
+    _ = &found_repeated;
+    try std.testing.expect(found_repeated != null);
+    try std.testing.expectEqualStrings("theme", found_repeated.?.field);
+    try std.testing.expectEqualStrings("repeated", @tagName(found_repeated.?.problem));
+
+    const no_reason = [_]OutsideSetting{
+        .{ .field = "theme", .reason = "a terminal preference" },
+        .{ .field = "monitor", .reason = "" },
+    };
+    var found_no_reason: ?Misclassified = comptime misclassifiedSetting(Classified, &no_reason);
+    _ = &found_no_reason;
+    try std.testing.expect(found_no_reason != null);
+    try std.testing.expectEqualStrings("monitor", found_no_reason.?.field);
+    try std.testing.expectEqualStrings("no_reason", @tagName(found_no_reason.?.problem));
 }
 
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {

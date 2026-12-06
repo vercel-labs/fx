@@ -532,6 +532,7 @@ test {
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
+    _ = @import("core/shared/provider_order.zig");
     _ = @import("core/shared/recovery_prompt.zig");
     _ = @import("core/shared/repo_path.zig");
     _ = @import("core/shared/select_watch.zig");
@@ -553,6 +554,7 @@ test {
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
+    _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");

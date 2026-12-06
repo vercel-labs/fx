@@ -7246,7 +7246,10 @@ test "a turn that starts with a launch effort the model does not list runs at th
         "Reasoning effort \"xhigh\" is not available for model \"provider/three-levels\" (available: low, medium, high). fx uses low instead.",
         hooks.interactive_notices.items[0].body,
     );
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("low")}, hooks.settled_launch_efforts.items);
+    try std.testing.expectEqualSlices(model_capabilities.SettledLaunchEffort, &.{.{ .effort = .literal("low"), .refused = true }}, hooks.settled_launch_efforts.items);
+    // The check's read, after its one wait for the catalog, is the one the
+    // request uses: the turn reads the capabilities once.
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
 }
 
 test "a launch effort equal to an unlisted session effort says so and names the level its requests fit to" {
@@ -7266,7 +7269,9 @@ test "a launch effort equal to an unlisted session effort says so and names the 
         hooks.interactive_notices.items[0].body,
     );
     // The session keeps its own effort; each request fits it to the model.
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
+    // The model refused the launch effort, though it equals the one the turn
+    // runs at, so the launch drops it.
+    try std.testing.expectEqualSlices(model_capabilities.SettledLaunchEffort, &.{.{ .effort = .literal("xhigh"), .refused = true }}, hooks.settled_launch_efforts.items);
 }
 
 test "a turn that starts with a launch effort the model lists runs at it and settles it, without a notice" {
@@ -7281,7 +7286,7 @@ test "a turn that starts with a launch effort the model lists runs at it and set
 
     try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
     try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("high")}, hooks.settled_launch_efforts.items);
+    try std.testing.expectEqualSlices(model_capabilities.SettledLaunchEffort, &.{.{ .effort = .literal("high"), .refused = false }}, hooks.settled_launch_efforts.items);
 }
 
 test "a turn that starts with a launch effort keeps it when the catalog could not be read" {
@@ -7295,7 +7300,9 @@ test "a turn that starts with a launch effort keeps it when the catalog could no
     try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), .literal("low"), false);
 
     try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
+    try std.testing.expectEqualSlices(model_capabilities.SettledLaunchEffort, &.{.{ .effort = .literal("xhigh"), .refused = false }}, hooks.settled_launch_efforts.items);
+    // A catalog that could not be read ends the one wait too.
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
 }
 
 test "a turn with no launch effort to check settles nothing" {

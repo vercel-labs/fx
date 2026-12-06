@@ -2519,8 +2519,17 @@ const Session = struct {
         if (!self.matchesSignalTarget(target, "tree_recheck")) return false;
         // Killing the process group ends the launcher, which hangs up the
         // terminal's foreground job, and a shell outside the group that sees
-        // its job end runs its next command. Stopped first, nothing can.
-        if (signal == .kill) descendants.stopAll();
+        // its job end runs its next command. Stopped first, nothing can. A
+        // process outside the group that started another before its stop
+        // landed is found by listing again once every stop has landed.
+        if (signal == .kill) {
+            var subject_buf: [96]u8 = undefined;
+            _ = descendants.stopUntilNoneNew(target.pid, .{
+                .trace_scope = "terminal_host",
+                .subject = std.mem.print(&subject_buf, "terminal {s}", .{self.id}) catch "terminal",
+                .after_stop = if (builtin.is_test) test_after_stop else null,
+            });
+        }
 
         const shell_group_delivery = if (failSignalStageForTest("shell_group"))
             ProcessGroupDelivery.failed
@@ -4248,6 +4257,13 @@ pub var test_launcher_event: if (builtin.is_test) ?*const fn (
     session_id: []const u8,
     launcher_pid: std.posix.pid_t,
 ) void else void = if (builtin.is_test) null else {};
+
+/// Test builds only. The test "killing a terminal ends what a process outside
+/// its group started before its stop landed" (`client.zig`) sets it to run,
+/// with the pid of the terminal's shell, right after a kill has sent a stop to
+/// each process it found: the moment a stop that has not landed yet lets a
+/// process start more.
+pub var test_after_stop: if (builtin.is_test) ?*const fn (root: std.posix.pid_t) void else void = if (builtin.is_test) null else {};
 
 /// Test builds only: when set, the control thread handles a terminal's end
 /// without waiting for its PTY to drain. macOS ends a PTY's output once the

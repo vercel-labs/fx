@@ -673,6 +673,9 @@ pub const Handoffs = struct {
     /// every slot thread waiting for a hand-off is released.
     closed: bool = false,
     posts: std.ArrayList(*Post) = .empty,
+    /// Signaled under `mutex` when a slot thread queues a post or withdraws
+    /// one, for a test that waits for the list to change.
+    changed: std.Io.Condition = .init,
     /// Children's reports for the agents that own their hosts, in the order
     /// they were posted.
     reports: std.ArrayList(*ReportPost) = .empty,
@@ -867,6 +870,7 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         // A cancel that is already set never queues the post, so the main loop cannot take it.
         if (handoffs.closed or cancel.load(.seq_cst)) return error.Cancelled;
         try handoffs.posts.append(handoff_alloc, post);
+        handoffs.changed.broadcast(io_mod.getIo());
     }
     while (true) {
         switch (post.state.load(.acquire)) {
@@ -904,6 +908,7 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
     defer handoffs.mutex.unlock(io_mod.getIo());
     for (handoffs.posts.items, 0..) |item, index| if (item == post) {
         _ = handoffs.posts.orderedRemove(index);
+        handoffs.changed.broadcast(io_mod.getIo());
         return true;
     };
     return false;

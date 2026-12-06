@@ -902,6 +902,15 @@ fn handleRestoreSession(
         state.selected_model
     else
         durable.preferences.model;
+    // A session saved with no model (`session_codec.no_model`) loads only
+    // with one for this run, as a new session with the same settings does.
+    if (effective_model.len == 0) {
+        const missing = config_runtime.modelNotSelectedError(effective_provider) orelse error.ConfiguredModelNotSelected;
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = config_runtime.modelNotSelectedMessage(missing).?,
+        });
+    }
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
