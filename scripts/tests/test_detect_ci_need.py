@@ -352,7 +352,7 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((
-            "src/core/execution/quiet_notice.zig",
+            "src/core/shared/quiet_notice.zig",
             "src/core/execution/managed_execution.zig",
             "src/tools/shell/shell.zig",
             "src/tools/shell/format.zig",

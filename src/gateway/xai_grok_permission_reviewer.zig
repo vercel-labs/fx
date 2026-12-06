@@ -1,7 +1,7 @@
 const std = @import("std");
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const xai_grok = @import("xai_grok.zig");
 const grok_session = @import("../core/auth/grok_session.zig");
 const responses_reviewer = @import("responses_permission_reviewer.zig");
@@ -66,7 +66,7 @@ test "Grok reviewer builds a direct Responses request with grok-4.5" {
         &instructions,
         &messages,
         "call_review",
-        std.Io.Clock.Timestamp.fromNow(@import("../core/shared/io.zig").getIo(), .{
+        std.Io.Clock.Timestamp.fromNow(@import("shared").io.getIo(), .{
             .clock = .awake,
             .raw = .fromSeconds(5),
         }),

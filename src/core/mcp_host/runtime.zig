@@ -13,14 +13,14 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
 const mcp = @import("../../mcp/mcp.zig");
-const tls_roots = @import("../shared/tls_roots.zig");
+const tls_roots = @import("shared").tls_roots;
 const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
-const io_mod = @import("../shared/io.zig");
-const host_target = @import("../hosts/target.zig");
+const io_mod = @import("shared").io;
+const host_target = @import("shared").target;
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const net_proxy = @import("../shared/net_proxy.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const net_proxy = @import("shared").net_proxy;
+const text_utils = @import("shared").text_utils;
 const url_opener = @import("../hosts/url_opener.zig");
 const secret = @import("../auth/secret.zig");
 const config = @import("config.zig");
@@ -32,9 +32,9 @@ const loopback = @import("login.zig");
 const elicitation = @import("../../libfx/mcp/mcp.zig").elicitation;
 const core_mrtr = @import("../../libfx/mcp/mcp.zig").mrtr;
 const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
-const json_decode = @import("../shared/json_decode.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const json_depth = @import("../shared/json_depth.zig");
+const json_decode = @import("shared").json_decode;
+const testing_allocator = @import("shared").testing_allocator;
+const json_depth = @import("shared").json_depth;
 const shared_servers = @import("shared_servers.zig");
 const dropped_tools = @import("dropped_tools.zig");
 const owner_core = @import("owner_core.zig");
@@ -7064,4 +7064,26 @@ test "reload releases old pin and runs store cleanup detached without waiting on
         try testing.io.sleep(.fromMilliseconds(50), .awake);
     }
     try testing.expect(cleaned);
+}
+
+test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots error" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const mcp_http = @import("../../mcp/io/http.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tls_roots.makeFifo(&tmp, "ca.pem");
+    defer std.testing.allocator.free(path);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put(tls_roots.cert_file_env, path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var c: mcp_http.Client = undefined;
+    try c.init(std.testing.io, std.testing.allocator, .{ .url = "https://127.0.0.1:1/mcp", .prepare_tls = &tls_roots.prepareAnyClient });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    // The request waits in its roots load on the FIFO until this cancel ends it.
+    c.cancel(1);
+    try std.testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }

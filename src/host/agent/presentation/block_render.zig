@@ -1,7 +1,7 @@
 //! Screen code that the engine still reaches through `src/host/agent/assistant_presentation.zig`; it moves with that file when L18g splits it (R-L18).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const display_width = @import("../../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
 const bp = @import("block_parse.zig");

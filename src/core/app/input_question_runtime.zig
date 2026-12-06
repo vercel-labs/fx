@@ -1,6 +1,6 @@
 const std = @import("std");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const edit_contract = @import("../input/editor_state.zig");
 const gesture_state = @import("../input/gesture_state.zig");

@@ -1,14 +1,14 @@
 //! Screen code that the engine still reaches through `src/host/agent/assistant_presentation.zig`; it moves with that file when L18g splits it (R-L18).
 const std = @import("std");
-const display_width = @import("../../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const Allocator = std.mem.Allocator;
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
-const unicode_classes = @import("../../../core/shared/unicode_classes.zig");
+const unicode_classes = @import("shared").unicode_classes;
 const payload = @import("payload.zig");
-const shared_theme = @import("../../../core/shared/theme.zig");
+const shared_theme = @import("shared").theme;
 const build_options = @import("build_options");
-const host_target = @import("../../../core/hosts/target.zig");
+const host_target = @import("shared").target;
 
 /// Renders heading content: emphasis is resolved normally, but bold tags are
 /// suppressed because the heading style already owns bold.

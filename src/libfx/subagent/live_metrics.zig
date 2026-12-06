@@ -1,6 +1,6 @@
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 /// The most bytes of a call's label that status keeps.
 pub const max_label_bytes = 160;

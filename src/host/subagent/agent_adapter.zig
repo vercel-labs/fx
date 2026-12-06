@@ -25,11 +25,12 @@ const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
 const context_contract = @import("../../core/workspace/context_contract.zig");
 const hooks = @import("../../libfx/hooks/hooks.zig");
 const execution_memory = @import("../../libfx/agent/agent.zig").execution_memory;
-const gateway_error_format = @import("../../core/shared/gateway_error_format.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
-const types = @import("../../core/shared/types.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const gateway_error_format = @import("shared").gateway_error_format;
+const debug_trace = @import("shared").debug_trace;
+const mem_utils = @import("shared").mem_utils;
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
+const io_mod = @import("shared").io;
 const domain = @import("../../libfx/subagent/subagent.zig").domain;
 const execution = @import("../../libfx/subagent/subagent.zig").execution;
 const managed_execution = @import("../../core/execution/managed_execution.zig");
@@ -1349,7 +1350,7 @@ fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
 
 /// Saves a recovery status in the child's own log, as the root saves its
 /// own (`model_recovery`).
-fn saveRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     // A hosted run has no session here; its own agent saves its statuses.
     const child = context.turn.child orelse return;

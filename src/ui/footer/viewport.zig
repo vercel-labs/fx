@@ -1,7 +1,7 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const render_engine = @import("../render_engine.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 

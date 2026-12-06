@@ -5,7 +5,7 @@
 //! `begin` and `end`, outside the mutex, so no slot call waits on them.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const setup = @import("setup.zig");
 
 /// How often a waiter checks its cancel flag while another setup runs (R2.4).

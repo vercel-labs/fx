@@ -4,7 +4,7 @@
 const std = @import("std");
 const debug_trace = @import("../../libfx/lib.zig").debug_trace;
 const io_mod = @import("../../libfx/lib.zig").io_mod;
-const runtime_profile = @import("../../libfx/lib.zig").runtime_profile;
+const build_options = @import("../../libfx/lib.zig").build_options;
 const jsonrpc = @import("../jsonrpc.zig");
 const connection = @import("connection.zig");
 const text_utils = @import("../../libfx/lib.zig").text_utils;
@@ -589,11 +589,11 @@ pub const Runtime = struct {
         errdefer result_alloc.free(input_ids);
         const senders = try result_alloc.alloc(connection.ConnectionId, count);
         errdefer result_alloc.free(senders);
-        const v2_input_ids: []?u64 = if (comptime runtime_profile.host.durable_sessions)
+        const v2_input_ids: []?u64 = if (comptime build_options.durable_sessions)
             try result_alloc.alloc(?u64, count)
         else
             &.{};
-        errdefer if (comptime runtime_profile.host.durable_sessions) result_alloc.free(v2_input_ids);
+        errdefer if (comptime build_options.durable_sessions) result_alloc.free(v2_input_ids);
         var copied: usize = 0;
         errdefer for (0..copied) |index| {
             result_alloc.free(texts[index]);
@@ -607,7 +607,7 @@ pub const Runtime = struct {
             errdefer if (input_ids[index]) |id| result_alloc.free(id);
             request_ids[index] = if (entry.request_id) |id| try dupeRequestId(result_alloc, id) else null;
             senders[index] = entry.from;
-            if (comptime runtime_profile.host.durable_sessions) {
+            if (comptime build_options.durable_sessions) {
                 v2_input_ids[index] = entry.v2_input_id;
             }
             copied += 1;
@@ -839,7 +839,7 @@ pub fn freeDrained(alloc: Allocator, drained: Drained) void {
     for (drained.input_ids) |maybe_id| if (maybe_id) |id| alloc.free(id);
     if (drained.input_ids.len > 0) alloc.free(drained.input_ids);
     if (drained.senders.len > 0) alloc.free(drained.senders);
-    if (comptime runtime_profile.host.durable_sessions) {
+    if (comptime build_options.durable_sessions) {
         if (drained.v2_input_ids.len > 0) alloc.free(drained.v2_input_ids);
     }
 }

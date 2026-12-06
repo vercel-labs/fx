@@ -1,6 +1,6 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
 const builtin_skills = @import("../../builtins/skills.zig");
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
@@ -9,7 +9,7 @@ const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const context_limits = @import("../../core/config/context_limits.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

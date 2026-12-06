@@ -4,7 +4,8 @@ const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../../../core/terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../../host/permissions/auto_classifier.zig");
-const types = @import("../../../../core/shared/types.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../route_recovery_status.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
@@ -24,7 +25,7 @@ const provider_set = @import("../../../../core/gateway/provider_set.zig");
 const file_mutation = @import("../../../../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
 const context_contract = @import("../../../../core/workspace/context_contract.zig");
-const io_mod = @import("../../../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const pathing = @import("../../../../core/workspace/pathing.zig");
 const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
 const tool_runtime = @import("../../../../host/tools/tool_runtime.zig");
@@ -521,8 +522,8 @@ pub const FakeAgentRuntimeDeps = struct {
     session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
-    route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
-    saved_route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
+    route_recovery_statuses: std.ArrayList(route_recovery_status.RouteRecoveryStatus) = .empty,
+    saved_route_recovery_statuses: std.ArrayList(route_recovery_status.RouteRecoveryStatus) = .empty,
     permission_names: std.ArrayList([]u8) = .empty,
     permission_call_ids: std.ArrayList([]u8) = .empty,
     permission_user_intent_contexts: std.ArrayList([]u8) = .empty,
@@ -2134,12 +2135,12 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("context_notice:{s}", .{text});
     }
 
-    fn savedRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+    fn savedRouteRecoveryStatus(raw: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.saved_route_recovery_statuses.append(self.alloc, status);
     }
 
-    fn routeRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+    fn routeRecoveryStatus(raw: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         // Fails publishing the retrying status of one resend.
         if (status.kind == .retrying and
@@ -2168,7 +2169,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 }
             }
         }
-        var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+        var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         try self.record("route_recovery_status:{s}:{s}", .{ @tagName(status.kind), status.label(&label_buf) });
     }
 

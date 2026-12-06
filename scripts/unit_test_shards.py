@@ -15,7 +15,8 @@ the copy in git; the full `zig build test` reaches every file without it.
 `check` fails when the copy names a file that is gone, which breaks every
 test build, or a file without named tests, or imports anything outside its
 list, since the module boundary checks skip this file. Files whose tests run
-in another build are listed in OUTSIDE_FX_TESTS.
+in another build are listed in OUTSIDE_FX_TESTS, and the files of a named
+module folder with its own test build in OUTSIDE_FX_TEST_FOLDERS.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -89,6 +90,15 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);",
         ),
     ),
+    "zig build test-shared": (
+        "core/shared/shared.zig",
+        (
+            'root_source_file = b.path("src/core/shared/shared.zig")',
+            "const shared_tests_all = b.addTest(.{ .root_module = shared_test_module });",
+            "const run_shared_tests_all = b.addRunArtifact(shared_tests_all);",
+            "test_step.dependOn(&run_shared_tests_all.step);",
+        ),
+    ),
     "zig build test-flight-recorder-lab": (
         "core/flight_recorder/lab.zig",
         (
@@ -119,6 +129,24 @@ OUTSIDE_FX_TESTS = {
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
+# Named module folders whose files' tests run in the module's own test build,
+# each with that build. Every file with named tests under the folder belongs
+# to it, so a new file there needs no list entry.
+OUTSIDE_FX_TEST_FOLDERS = {
+    "core/shared/": "zig build test-shared",
+}
+
+
+def outside_build(namespace: str) -> str | None:
+    """The build that runs the tests of `namespace`, a path from src/ without
+    `.zig`, when fx's own test binary does not."""
+    if namespace in OUTSIDE_FX_TESTS:
+        return OUTSIDE_FX_TESTS[namespace]
+    for folder, build_name in OUTSIDE_FX_TEST_FOLDERS.items():
+        if namespace.startswith(folder):
+            return build_name
+    return None
+
 # A named test: `test "description"` or `test identifier`.
 _NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
@@ -134,7 +162,7 @@ def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
     names = {}
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
-        if namespace in OUTSIDE_FX_TESTS:
+        if outside_build(namespace) is not None:
             continue
         found = _named_tests(path)
         if found:
@@ -336,11 +364,13 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
 def outside_problems(
     outside: dict[str, str] = OUTSIDE_FX_TESTS,
     *,
+    folders: dict[str, str] = OUTSIDE_FX_TEST_FOLDERS,
     src: pathlib.Path = SRC,
     build_zig_text: str | None = None,
     ci_yml_text: str | None = None,
 ) -> list[str]:
-    """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
+    """Proves every OUTSIDE_FX_TESTS entry, and every file with named tests in
+    an OUTSIDE_FX_TEST_FOLDERS folder, names a real build that CI shard 0's
     `zig build test` runs and that reaches that file."""
     build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
@@ -365,7 +395,13 @@ def outside_problems(
         else:
             build_reachable[build_name] = _reachable_zig_files(src, root_rel)
 
-    for namespace, build_name in outside.items():
+    entries = dict(outside)
+    for folder, build_name in folders.items():
+        for path in sorted((src / folder).glob("*.zig")):
+            namespace = path.relative_to(src).with_suffix("").as_posix()
+            if namespace not in entries and _named_tests(path):
+                entries[namespace] = build_name
+    for namespace, build_name in entries.items():
         path = src / f"{namespace}.zig"
         if not path.is_file():
             found.append(f"OUTSIDE_FX_TESTS names src/{namespace}.zig, which is missing")

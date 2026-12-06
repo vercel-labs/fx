@@ -1,15 +1,15 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
+const model_context_encoding = @import("shared").model_context_encoding;
 const skill_contract = @import("skill_contract.zig");
 const skill_runtime = @import("skill_runtime.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
 const context_limits = @import("../../core/config/context_limits.zig");
 const test_debug_trace = if (@import("builtin").is_test)
-    @import("../../core/shared/debug_trace.zig")
+    @import("shared").debug_trace
 else
     struct {};
 

@@ -5,16 +5,16 @@ const mcp_access = @import("../mcp/mcp.zig").access_policy;
 const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const session_store = @import("../session/session.zig").session_store;
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const profiles = @import("../../core/profiles/profiles.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const started_with_mod = @import("../../core/profiles/started_with.zig");
 const tool_placement = @import("../../core/config/tool_placement.zig");
 const tool_admission = @import("../../host/tools/tool_admission.zig");
 const toolbox = @import("../tools/tools.zig").toolbox;
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 

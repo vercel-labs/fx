@@ -3,10 +3,10 @@
 //! `anthropic_messages_protocol.zig`).
 const std = @import("std");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;
-const json_depth = @import("../core/shared/json_depth.zig");
+const json_depth = @import("shared").json_depth;
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{

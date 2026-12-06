@@ -28,6 +28,11 @@ pub const Event = turn_event.TurnEvent;
 /// answers and tool calls.
 pub const Socket = agent_deps.AgentRuntimeDeps;
 
+/// The status a turn shows while its request waits, retries, asks or stops.
+pub const route_recovery_status = @import("agent/agent.zig").route_recovery_status;
+pub const RouteRecoveryStatus = route_recovery_status.RouteRecoveryStatus;
+pub const RouteRecoveryStatusTone = route_recovery_status.RouteRecoveryStatusTone;
+
 /// `expectSameSocket`, which tests two sockets alike.
 pub const socket = @import("socket.zig");
 
@@ -41,11 +46,11 @@ pub const provider_set = @import("../core/gateway/provider_set.zig");
 pub const stream_provider = @import("agent/agent.zig").stream_provider;
 pub const agent_steps = @import("../core/config/agent_steps.zig");
 pub const context_contract = @import("../core/workspace/context_contract.zig");
-pub const host = @import("../core/hosts/host.zig");
+pub const host = @import("host/host.zig");
 pub const secret = @import("../core/auth/secret.zig");
-pub const host_attachments = @import("../core/hosts/host_attachments.zig");
+pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
-pub const io_mod = @import("../core/shared/io.zig");
+pub const io_mod = @import("shared").io;
 pub const http_config = @import("mcp/mcp.zig").http_config;
 pub const openai_codex = @import("../gateway/openai_codex.zig");
 pub const google_gemini = @import("../gateway/google_gemini.zig");
@@ -56,20 +61,17 @@ pub const oauth_transport = @import("../core/auth/oauth_transport.zig");
 pub const model_catalog = @import("../core/gateway/model_catalog.zig");
 pub const output_contracts = @import("../core/output/output_contracts.zig");
 pub const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
-// The wasm root's panic handler: it installs this as its own `panic`.
-pub const wasm_panic = @import("../core/hosts/wasm_panic.zig");
 // The engine files and build options src/protocol/libfx/ reaches; later slices replace them with API names.
 pub const build_options = @import("build_options");
-pub const debug_trace = @import("../core/shared/debug_trace.zig");
-pub const text_utils = @import("../core/shared/text_utils.zig");
-pub const steering_limits = @import("../core/shared/steering_limits.zig");
-pub const types = @import("../core/shared/types.zig");
-pub const json_decode = @import("../core/shared/json_decode.zig");
-pub const json_depth = @import("../core/shared/json_depth.zig");
-pub const local_time = @import("../core/shared/local_time.zig");
-pub const hold_marker = @import("../core/shared/hold_marker.zig");
-pub const host_target = @import("../core/hosts/target.zig");
-pub const runtime_profile = @import("../core/hosts/runtime_profile.zig");
+pub const debug_trace = @import("shared").debug_trace;
+pub const text_utils = @import("shared").text_utils;
+pub const steering_limits = @import("shared").steering_limits;
+pub const types = @import("shared").types;
+pub const json_decode = @import("shared").json_decode;
+pub const json_depth = @import("shared").json_depth;
+pub const local_time = @import("shared").local_time;
+pub const hold_marker = @import("shared").hold_marker;
+pub const host_target = @import("shared").target;
 pub const command_contract = @import("../core/execution/command_contract.zig");
 pub const catalog_state = @import("mcp/mcp.zig").catalog_state;
 pub const tool_dispatch = @import("tools/tools.zig").tool_dispatch;
@@ -87,14 +89,14 @@ pub const session_adapter = @import("session/session.zig").session_adapter;
 pub const context_limits = @import("../core/config/context_limits.zig");
 pub const model_tool_schema = @import("tools/tools.zig").model_tool_schema;
 pub const agent_runtime = @import("agent/agent.zig").agent_runtime;
-pub const display_width = @import("../core/shared/display_width.zig");
+pub const display_width = @import("shared").display_width;
 pub const compaction_activity = @import("../core/output/compaction_activity.zig");
 pub const command_output_content = @import("tools/tools.zig").command_output_content;
 pub const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
 pub const activity_status = @import("../core/output/activity_status.zig");
 pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
-pub const agent_frame = @import("../core/shared/agent_frame.zig");
-pub const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+pub const agent_frame = @import("shared").agent_frame;
+pub const recovery_prompt = @import("shared").recovery_prompt;
 pub const model_capabilities = @import("../core/config/model_capabilities.zig");
 pub const mode_registry = @import("modes/modes.zig").mode_registry;
 

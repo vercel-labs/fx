@@ -9,11 +9,11 @@
 //! never meet in the runtime's `calls` map.
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const owner_client = @import("owner_client.zig");
 const owner_wire = @import("owner_wire.zig");
 const share_key = @import("share_key.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;

@@ -6,13 +6,13 @@
 const std = @import("std");
 const responses_protocol = @import("responses_protocol.zig");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const configured_provider = @import("../core/config/configured_provider.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const image_attachments = @import("../core/images/image_attachments.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const sse = @import("sse.zig");
 const Allocator = std.mem.Allocator;
 

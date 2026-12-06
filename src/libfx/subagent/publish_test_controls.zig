@@ -17,9 +17,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const end_test_controls = @import("end_test_controls.zig");
-const hold_marker = @import("../../core/shared/hold_marker.zig");
+const hold_marker = @import("shared").hold_marker;
 
 var holds = std.atomic.Value(u32).init(0);
 

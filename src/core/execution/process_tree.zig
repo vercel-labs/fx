@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const darwin_process_spawn = @import("shared").darwin_process_spawn;
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const process_identity = @import("process_identity.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 

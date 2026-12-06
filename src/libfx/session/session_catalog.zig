@@ -2,8 +2,8 @@ const std = @import("std");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session_store = @import("session_store.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const fuzzy_match = @import("../../core/shared/fuzzy_match.zig");
+const text_utils = @import("shared").text_utils;
+const fuzzy_match = @import("shared").fuzzy_match;
 
 const Allocator = std.mem.Allocator;
 

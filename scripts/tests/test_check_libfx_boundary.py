@@ -216,6 +216,24 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([], found)
 
+    def test_a_root_may_import_the_wasm_panic_handler_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/wasm_core_main.zig": 'pub const panic = @import("core/hosts/wasm_panic.zig").panic;\n',
+                "src/core/hosts/wasm_panic.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_a_root_may_not_import_the_rest_of_the_hosts_folder_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/wasm_core_main.zig": 'const native = @import("core/hosts/native.zig");\n',
+                "src/core/hosts/native.zig": "",
+            }
+        )
+        self.assertEqual(1, len(found), found)
+
     def test_a_root_may_not_import_the_rest_of_the_protocol_directly(self) -> None:
         found = self.direct(
             {

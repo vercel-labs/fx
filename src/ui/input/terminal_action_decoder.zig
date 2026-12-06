@@ -1,5 +1,5 @@
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const input_action = @import("../../core/input/input_action.zig");
 const shortcut_rules = @import("../../core/shortcuts/shortcuts.zig");
 const escape_parser = @import("escape_parser.zig");

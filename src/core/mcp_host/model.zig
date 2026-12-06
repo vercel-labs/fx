@@ -7,8 +7,8 @@
 const std = @import("std");
 const runtime_mod = @import("runtime.zig");
 const config = @import("config.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const context_limits = @import("../config/context_limits.zig");
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
@@ -1114,11 +1114,11 @@ fn Operations(comptime Source: type) type {
 }
 
 const testing = std.testing;
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const Fixture = @import("fake_server.zig").Fixture;
 const login_words = @import("login_words.zig");
 const tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
-const lexical_relevance = @import("../shared/lexical_relevance.zig");
+const lexical_relevance = @import("shared").lexical_relevance;
 const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
 
 test "a subagent made before its parent's server starts may use the server's tools" {

@@ -37,7 +37,8 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const build_options = @import("build_options");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const sm = @import("session_manager");
 const session_storage = @import("session_storage");
@@ -46,14 +47,15 @@ pub const LogCursor = sm.Cursor;
 /// The session manager's rule for a session id, for code that may not
 /// import the session manager itself.
 pub const validSessionId = sm.validId;
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const write_test_controls = @import("write_test_controls.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
-const agent_frame = @import("../../core/shared/agent_frame.zig");
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
+const route_recovery_status = @import("../agent/agent.zig").route_recovery_status;
+const agent_frame = @import("shared").agent_frame;
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const image_data = @import("../../core/images/image_data.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const session_event = @import("session_event.zig");
 const result_store = @import("result_store.zig");
 const session_log = @import("session_log.zig");
@@ -70,13 +72,12 @@ const subagent_domain = @import("../subagent/subagent.zig").domain;
 const artifact_digest = @import("artifact_digest.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const model_provider = @import("../../core/config/model_provider.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const history_range = @import("../../core/shared/history_range.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
+const text_utils = @import("shared").text_utils;
+const history_range = @import("shared").history_range;
+const json_decode = @import("shared").json_decode;
 const continuation_rule = @import("../continuation/continuation.zig");
-const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
 
-const durable_sessions_enabled = runtime_profile.host.durable_sessions;
+const durable_sessions_enabled = build_options.durable_sessions;
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;
@@ -3244,14 +3245,14 @@ pub const Session = struct {
     /// Saves `status` in the open turn as a `model_recovery` item. With no
     /// turn open, nothing is written and the caller logs the status as
     /// dropped.
-    pub fn saveModelRecovery(self: *Session, status: types.RouteRecoveryStatus) !void {
+    pub fn saveModelRecovery(self: *Session, status: route_recovery_status.RouteRecoveryStatus) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (!self.turn_open) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+        var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         var out: std.Io.Writer.Allocating = .init(a);
         try status.report(&label_buf).writeJson(&out.writer);
         _ = try self.write(&.{.{ .item = .{ .type = model_recovery_type, .data = out.written() } }});
@@ -7767,7 +7768,7 @@ const running_assistant_type = "assistant_running";
 /// unknown item.
 const recovery_type = "recovery";
 /// A model request's recovery status, as `fx ask --json` reports it
-/// (`types.RouteRecoveryStatus.Report`), saved when the status's kind or
+/// (`route_recovery_status.RouteRecoveryStatus.Report`), saved when the status's kind or
 /// attempt changes and for its outcome, so the log shows when a request
 /// failed, why, how long fx waited, and how it ended. No reader of the
 /// conversation reads it. Older builds drop the piece as an unknown item.
@@ -14415,7 +14416,7 @@ test "a model recovery status is saved in the open turn as the report's JSON" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("page through the list") };
     try s.appendProgress(user, .{}, .{});
-    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited, next try in 1s") });
+    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = route_recovery_status.testRecoveryText("Rate limited, next try in 1s") });
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), model_recovery_type));
     const id = try testing.allocator.dupe(u8, s.id());
@@ -14456,7 +14457,7 @@ test "a loaded session leaves model recovery items out of the conversation" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("asked") };
     try s.appendProgress(user, .{}, .{});
-    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited, next try in 1s") });
+    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = route_recovery_status.testRecoveryText("Rate limited, next try in 1s") });
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), model_recovery_type));

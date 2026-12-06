@@ -8,7 +8,8 @@
 
 const std = @import("std");
 const recovery = @import("../../libfx/recovery/recovery.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 
 pub const Kind = enum {
     sign_in,
@@ -120,7 +121,7 @@ pub const WaitCardPrompt = struct {
     /// Copies the wait `status` describes, stamped `asked`, under `name`.
     /// Returns whether what the person reads changed, so a caller repaints
     /// the countdown as it ticks and nothing else.
-    pub fn sync(self: *WaitCardPrompt, asked: u64, status: types.RouteRecoveryStatus, name: []const u8) bool {
+    pub fn sync(self: *WaitCardPrompt, asked: u64, status: route_recovery_status.RouteRecoveryStatus, name: []const u8) bool {
         const text = status.text.slice();
         const cut = std.mem.find(u8, text, reason_separator) orelse text.len;
         const kind = Kind.of(status.need);
@@ -187,7 +188,7 @@ fn statusText(comptime value: []const u8) recovery.Text {
     return text;
 }
 
-fn waitStatus(need: recovery.Status.Need, comptime text: []const u8) types.RouteRecoveryStatus {
+fn waitStatus(need: recovery.Status.Need, comptime text: []const u8) route_recovery_status.RouteRecoveryStatus {
     return .{ .kind = .need_user, .need = need, .text = statusText(text) };
 }
 
@@ -308,7 +309,7 @@ test "wait card: a cut name and reason stay valid text" {
     var reason_buf: [recovery.Text.capacity]u8 = undefined;
     @memset(reason_buf[0 .. reason_buf.len - 3], 'r');
     @memcpy(reason_buf[reason_buf.len - 3 ..], "\u{20ac}");
-    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .rejected };
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .need_user, .need = .rejected };
     @memcpy(status.text.bytes[0..reason_buf.len], &reason_buf);
     status.text.len = reason_buf.len;
 

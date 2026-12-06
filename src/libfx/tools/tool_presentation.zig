@@ -3,17 +3,17 @@ const builtin = @import("builtin");
 const command_policy = @import("command_policy.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
+const mem_utils = @import("shared").mem_utils;
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
+const shared_theme = @import("shared").theme;
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const toolbox = @import("toolbox.zig");
 const terminal_contracts = @import("../../core/terminal/contracts.zig");
 const terminal_client_runtime = @import("../../core/terminal/client.zig");
 const terminal_ui_projection = @import("../../core/terminal/ui_projection.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else

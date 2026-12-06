@@ -1,8 +1,8 @@
 const std = @import("std");
 const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
 const Allocator = std.mem.Allocator;
-const collections = @import("../../core/shared/collections.zig");
-const core_types = @import("../../core/shared/types.zig");
+const collections = @import("shared").collections;
+const core_types = @import("shared").types;
 const max_mcp_tool_tags: usize = 16;
 
 /// One alias authority for a session. Retired names remain reserved so a later
@@ -30,7 +30,7 @@ pub const Registry = struct {
 
     /// Borrows the server identity until the registry is destroyed.
     pub fn serverName(self: *Registry, alias: []const u8) ?[]const u8 {
-        const io = @import("../../core/shared/io.zig").getIo();
+        const io = @import("shared").io.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return self.aliases.get(alias);
@@ -39,7 +39,7 @@ pub const Registry = struct {
     /// Returns an owned alias. Concurrent startup, refresh, and recovery share
     /// this assignment; published catalogs never own the reservation storage.
     pub fn name(self: *Registry, alloc: Allocator, builtins: tool_dispatch.Registry, server: []const u8, tool: []const u8) (Allocator.Error || error{McpToolNameLimitExceeded})![]u8 {
-        const io = @import("../../core/shared/io.zig").getIo();
+        const io = @import("shared").io.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const identity = try self.alloc.print("{d}:{s}{s}", .{ server.len, server, tool });

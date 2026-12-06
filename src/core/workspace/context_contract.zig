@@ -1,7 +1,7 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const io_mod = @import("../shared/io.zig");
-const types = @import("../shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("workspace_access.zig");
 

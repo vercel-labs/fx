@@ -228,6 +228,39 @@ class MoveEngineFolderTests(unittest.TestCase):
         self.assertNotIn("core/recovery", listed)
         self.assertNotIn("newer.zig", listed)
 
+    def test_a_string_that_names_a_moved_folder_from_src_stops_the_move(self) -> None:
+        # A test that walks src/ compares paths relative to it, as the session
+        # adapter's boundary test did; the tool cannot know which name a
+        # string means, so it stops and changes nothing.
+        files = {
+            **RECOVERY,
+            "src/core/agent/walk.zig": (
+                '// "core/recovery/recovery.zig" in a comment is not a string.\n'
+                'const skip = "core/recovery/recovery.zig";\n'
+                'const folder = "core/recovery/";\n'
+                'const other = "core/recovery_notes.zig";\n'
+            ),
+        }
+        repo = make_repo(self.root, files)
+        before = tree(repo)
+        code, out, err = run_tool(repo, *MOVE)
+        self.assertEqual(1, code, out + err)
+        self.assertIn("src/core/agent/walk.zig:2", err)
+        self.assertIn("src/core/agent/walk.zig:3", err)
+        self.assertNotIn("walk.zig:1", err)
+        self.assertNotIn("walk.zig:4", err)
+        self.assertIn("--allow-src-relative-strings", err)
+        self.assertEqual(before, tree(repo))
+
+    def test_a_string_that_names_a_moved_folder_from_src_is_listed_when_allowed(self) -> None:
+        files = {**RECOVERY, "src/core/agent/walk.zig": 'const skip = "core/recovery/recovery.zig";\n'}
+        repo = make_repo(self.root, files)
+        code, out, err = run_tool(repo, "--allow-src-relative-strings", *MOVE)
+        self.assertEqual(0, code, err)
+        self.assertFalse((repo / "src/core/recovery").exists())
+        self.assertIn("src/core/agent/walk.zig:1", out)
+        self.assertEqual('const skip = "core/recovery/recovery.zig";\n', (repo / "src/core/agent/walk.zig").read_text(encoding="utf-8"))
+
     def test_the_fuzz_root_names_the_moved_files(self) -> None:
         # The import graph does not read src/fuzz_targets.zig (X147), but the
         # fuzz binary builds from it, so a move still rewrites its imports.

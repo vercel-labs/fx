@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const approval_registry = @import("approval_registry.zig");
 const reports = @import("reports.zig");
 const authority = @import("authority.zig");
@@ -8,8 +8,8 @@ const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const execution = @import("execution.zig");
 const live_metrics = @import("live_metrics.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const end_test_controls = @import("end_test_controls.zig");
 const start_test_controls = @import("start_test_controls.zig");
 const publish_test_controls = @import("publish_test_controls.zig");
@@ -18,8 +18,8 @@ const session_adapter = @import("../session/session.zig").session_adapter;
 const session_codec = @import("../session/session.zig").session_codec;
 const session_store = @import("../session/session.zig").session_store;
 const worker_runtime = @import("../agent/agent.zig").worker_runtime;
-const types = @import("../../core/shared/types.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 
@@ -1628,7 +1628,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         .work_id = work_id,
         .outcome = .cancelled,
     } else admissionFailure(owner, work_id, slot.child_id, err);
-    @import("../../core/shared/debug_trace.zig").logf(
+    @import("shared").debug_trace.logf(
         "subagent",
         "child turn admitted child_id={s} work_id={s} provider={s} model={s} effort={s}",
         .{
@@ -2131,7 +2131,7 @@ test "an admission that failed for the child's profile names the profile, and an
 }
 
 fn debugFailure(child_id: []const u8, stage: []const u8, err: anyerror) void {
-    @import("../../core/shared/debug_trace.zig").logf(
+    @import("shared").debug_trace.logf(
         "subagent",
         "managed child state update failed child_id={s} stage={s} err={s}",
         .{ child_id, stage, @errorName(err) },

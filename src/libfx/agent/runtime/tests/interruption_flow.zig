@@ -1,12 +1,12 @@
 const std = @import("std");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const model_tool_schema = @import("../../../tools/tools.zig").model_tool_schema;
-const types = @import("../../../../core/shared/types.zig");
+const types = @import("shared").types;
 const session_runtime = @import("../../../session/session.zig");
 const session_child_store = @import("../../../session/session.zig").session_child_store;
 const command_replay_store = @import("../../../session/session.zig").command_replay_store;
-const debug_trace = @import("../../../../core/shared/debug_trace.zig");
-const io_mod = @import("../../../../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 
 const test_support = @import("support.zig");
 

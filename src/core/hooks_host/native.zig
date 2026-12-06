@@ -5,8 +5,8 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 
 /// Fills `hooks.Host` with fx's process runner, clock, and trace lines.
 pub const NativeHost = struct {

@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
-const host_target = @import("../../core/hosts/target.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const host_target = @import("shared").target;
+const debug_trace = @import("shared").debug_trace;
 const vision_contracts = @import("../../libfx/agent/agent.zig").runtime_vision_contracts;
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
@@ -14,10 +14,10 @@ const command_lex = @import("../../core/shell_command/command_lex.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const io_mod = @import("shared").io;
+const model_context_encoding = @import("shared").model_context_encoding;
+const text_utils = @import("shared").text_utils;
+const diff_mod = @import("shared").diff;
 const pathing = @import("../../core/workspace/pathing.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
@@ -36,7 +36,7 @@ const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const context_limits = @import("../../core/config/context_limits.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");

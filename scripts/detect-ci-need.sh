@@ -77,7 +77,7 @@
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
 # and a built fx along the model. A pull request runs it only when it touches
-# src/core/execution/quiet_notice.zig,
+# src/core/shared/quiet_notice.zig,
 # src/core/execution/managed_execution.zig, src/tools/shell/, that model, its
 # drivers in tests/tla/drivers/managed_execution/, the shared code in
 # tests/tla/lib/, tests/tla/drivers/lib/, and tests/tla/drivers/graph.mjs, or
@@ -274,7 +274,7 @@ while IFS= read -r -d '' path; do
       require_transcript_window "$path: transcript window code changed" ;;
     tests/tla/transcript_window/*)
       require_transcript_window "$path: transcript window model changed" ;;
-    src/core/execution/quiet_notice.zig | src/core/execution/managed_execution.zig | src/tools/shell/*)
+    src/core/shared/quiet_notice.zig | src/core/execution/managed_execution.zig | src/tools/shell/*)
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;

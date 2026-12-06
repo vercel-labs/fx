@@ -1,13 +1,13 @@
 const std = @import("std");
 const activity_status = @import("../../core/output/activity_status.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const diff_mod = @import("../../core/output/diff.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const diff_mod = @import("shared").diff;
+const io_mod = @import("shared").io;
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
@@ -35,7 +35,7 @@ const visual_layout = @import("../input/visual_layout.zig");
 const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const activity_overlay = render_engine.activity_overlay;

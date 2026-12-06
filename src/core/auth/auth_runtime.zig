@@ -7,8 +7,8 @@ const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const gemini_api_key = @import("gemini_api_key.zig");
 const google_oauth = @import("google_oauth.zig");
 const grok_oauth = @import("grok_oauth.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const login_flow = @import("login_flow.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const mcp_kept_sign_outs = @import("../mcp_host/kept_sign_outs.zig");
@@ -23,12 +23,12 @@ const provider_picker_catalog = @import("provider_picker_catalog.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const config_runtime = @import("../config/config_runtime.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const fuzzy_match = @import("shared").fuzzy_match;
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 
@@ -484,7 +484,7 @@ pub const CredentialPreparationError = Allocator.Error || error{
     GoogleSignInRequired,
     GoogleSessionDamaged,
     /// A saved session's custom connection no longer has the protocol,
-    /// base_url, or auth it was saved with (`model_provider.ProviderId.bind`).
+    /// base_url, or auth it was saved with (`model_provider.bind`).
     /// Its history may go only to that connection, so nothing is sent
     /// (`tests/tla/configured_provider/ConfiguredResume.tla` ChangedBindingSaysSo).
     ConfiguredProviderChanged,

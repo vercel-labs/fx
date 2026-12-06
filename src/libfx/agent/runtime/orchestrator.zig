@@ -1,7 +1,7 @@
 const std = @import("std");
-const sort_utils = @import("../../../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 const toolbox = @import("../../tools/tools.zig").toolbox;
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const skill_runtime = @import("../../skills/skills.zig").skill_runtime;
 const skill_contract = @import("../../skills/skills.zig").skill_contract;
 const skill_invocation = @import("../../skills/skills.zig").skill_invocation;
@@ -16,24 +16,24 @@ const model_capabilities = @import("../../../core/config/model_capabilities.zig"
 const model_provider = @import("../../../core/config/model_provider.zig");
 const served_model = @import("../../../core/config/served_model.zig");
 const model_catalog = @import("../../../core/gateway/model_catalog.zig");
-const types = @import("../../../core/shared/types.zig");
-const history_range = @import("../../../core/shared/history_range.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../route_recovery_status.zig");
+const history_range = @import("shared").history_range;
 const worker_runtime = @import("../worker_runtime.zig");
-const diff_mod = @import("../../../core/output/diff.zig");
+const diff_mod = @import("shared").diff;
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session.zig").session_codec;
 const result_store = @import("../../session/session.zig").result_store;
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
-const gateway_error_format = @import("../../../core/shared/gateway_error_format.zig");
+const debug_trace = @import("shared").debug_trace;
+const gateway_error_format = @import("shared").gateway_error_format;
 const diagnostics = @import("../../../core/workspace/diagnostics.zig");
-const mem_utils = @import("../../../core/shared/mem_utils.zig");
-const text_utils = @import("../../../core/shared/text_utils.zig");
+const mem_utils = @import("shared").mem_utils;
+const text_utils = @import("shared").text_utils;
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
-const io_mod = @import("../../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const quiesce = @import("../../quiesce/quiesce.zig");
-const host_target = @import("../../../core/hosts/target.zig");
-const runtime_profile = @import("../../../core/hosts/runtime_profile.zig");
+const host_target = @import("shared").target;
 const secret = @import("../../../core/auth/secret.zig");
 const auth_transition = @import("../../../core/auth/auth_transition.zig");
 const credentials = @import("../../../core/auth/credentials.zig");
@@ -6971,7 +6971,7 @@ fn restorePromptAfterTerminalFailure(
         debug_trace.logf("agent", "failed to restore terminal-failure prompt err={s}", .{@errorName(err)});
         return;
     };
-    if (comptime runtime_profile.host.durable_sessions) {
+    if (comptime build_options.durable_sessions) {
         if (job.input_id) |input_id| {
             if (deps.withdraw_accepted_input) |withdraw| {
                 withdraw(deps.ctx, input_id) catch |err| {
@@ -15979,13 +15979,13 @@ test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_outp
     _ = try request.start(false, null);
     try pushUnsafeNoRetryStatus(&request, .assistant_output, types.ModelFailureDiagnostic.init("provider_error"));
     const first = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_assistant_output, first.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.unsafe_assistant_output, first.kind);
     try std.testing.expectEqual(@as(usize, 1), first.attempt);
 
     _ = try request.failed(.{ .kind = .content_filter });
     try pushUnsafeNoRetryStatus(&request, .tool_start, types.ModelFailureDiagnostic.init("provider_error"));
     const second = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
     try std.testing.expectEqual(@as(usize, 2), second.attempt);
 }
 

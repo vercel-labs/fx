@@ -1,9 +1,9 @@
 const std = @import("std");
-const ascii_case = @import("../../../core/shared/ascii_case.zig");
-const display_width = @import("../../../core/shared/display_width.zig");
-const language_script = @import("../../../core/shared/language_script.zig");
-const text_utils = @import("../../../core/shared/text_utils.zig");
-const unicode_classes = @import("../../../core/shared/unicode_classes.zig");
+const ascii_case = @import("shared").ascii_case;
+const display_width = @import("shared").display_width;
+const language_script = @import("shared").language_script;
+const text_utils = @import("shared").text_utils;
+const unicode_classes = @import("shared").unicode_classes;
 
 const minimum_letters: usize = 5;
 const minimum_unexpected_prose_letters: usize = 8;

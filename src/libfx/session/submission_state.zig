@@ -4,7 +4,7 @@
 //! `src/core/app/input_submit_runtime.zig` runs it.
 
 const std = @import("std");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const worker_runtime = @import("../agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
 

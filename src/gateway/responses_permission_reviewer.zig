@@ -1,9 +1,9 @@
 const std = @import("std");
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const types = @import("../core/shared/types.zig");
-const io_mod = @import("../core/shared/io.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const types = @import("shared").types;
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const vercel_protocol = @import("vercel_protocol.zig");
 const gateway_client = @import("client.zig");
 

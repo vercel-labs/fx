@@ -2,12 +2,12 @@ const std = @import("std");
 const result_store = @import("../session/session.zig").result_store;
 const command_replay_store = @import("../session/session.zig").command_replay_store;
 const compactor = @import("../compactor/compactor.zig");
-const json_depth = @import("../../core/shared/json_depth.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const json_depth = @import("shared").json_depth;
+const text_utils = @import("shared").text_utils;
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_presentation = @import("tool_presentation.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

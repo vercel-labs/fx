@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
 const session_codec = @import("session_codec.zig");
 const session_event = @import("session_event.zig");
 const session_projection = @import("session_projection.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const Identifier = session_event.Identifier;

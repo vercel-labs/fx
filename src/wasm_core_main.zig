@@ -37,7 +37,7 @@ comptime {
     }
 }
 
-pub const panic = libfx.wasm_panic.panic;
+pub const panic = @import("core/hosts/wasm_panic.zig").panic;
 
 pub fn main(init: std.process.Init) !void {
     io_mod.setIo(init.io);
@@ -137,7 +137,7 @@ fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_com
     if (configured) |context| {
         const provider = model_provider.parse(raw) orelse return error.InvalidProvider;
         if (provider != .configured) return error.InvalidProvider;
-        return provider.bind(context.registry) catch error.InvalidProvider;
+        return model_provider.bind(provider, context.registry) catch error.InvalidProvider;
     }
     if (std.mem.eql(u8, raw, "gateway")) return .gateway;
     if (std.mem.eql(u8, raw, "codex")) return .codex;

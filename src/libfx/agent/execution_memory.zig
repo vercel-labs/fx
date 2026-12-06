@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const message = @import("../../core/shared/message.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const message = @import("shared").message;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -578,7 +578,7 @@ pub fn dupeUnchangedProviderReplay(
     var unchanged = std.mem.eql(u8, source_text orelse "", stored_text orelse "") and source_calls.len == stored_calls.len;
     if (unchanged) for (source_calls, stored_calls) |source, stored| {
         if (!std.mem.eql(u8, source.id, stored.id) or !std.mem.eql(u8, source.name, stored.name) or
-            !try @import("../../core/shared/json_comparison.zig").serializedEqual(alloc, source.arguments_json, stored.arguments_json))
+            !try @import("shared").json_comparison.serializedEqual(alloc, source.arguments_json, stored.arguments_json))
         {
             unchanged = false;
             break;

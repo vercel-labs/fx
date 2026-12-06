@@ -8,8 +8,8 @@
 //! the client system prompt; an unreadable record is dropped.
 
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const catalog_state = @import("catalog_state.zig");
 const session_child_store = @import("../session/session.zig").session_child_store;
 const session_adapter = @import("../session/session.zig").session_adapter;

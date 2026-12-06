@@ -8,7 +8,7 @@ const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const elicitation = @import("../../libfx/mcp/mcp.zig").elicitation;
 const runtime_mod = @import("runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const model = @import("model.zig");
 
 const Allocator = std.mem.Allocator;

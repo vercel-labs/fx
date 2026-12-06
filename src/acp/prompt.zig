@@ -1,6 +1,6 @@
 const std = @import("std");
 const observation = @import("../libfx/agent/agent.zig").runtime_observation;
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const skill_contract = @import("../libfx/skills/skills.zig").skill_contract;
@@ -11,10 +11,10 @@ const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const host_module = @import("../core/hosts/host.zig");
-const host_target = @import("../core/hosts/target.zig");
+const host_module = @import("../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
-const token_pass = @import("../core/gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -32,9 +32,9 @@ const js_host_steering = if (host_target.is_wasm)
     @import("../core/hosts/js_host_steering.zig")
 else
     struct {};
-const io_mod = @import("../core/shared/io.zig");
-const select_watch = @import("../core/shared/select_watch.zig");
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const io_mod = @import("shared").io;
+const select_watch = @import("shared").select_watch;
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const image_data = @import("../core/images/image_data.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
@@ -56,7 +56,7 @@ const agent_runtime = @import("../libfx/agent/agent.zig").agent_runtime;
 const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
 const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
-const diff_mod = @import("../core/output/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
 const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
@@ -92,9 +92,9 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const display_width = @import("../core/shared/display_width.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const text_utils = @import("shared").text_utils;
 const tool_projection_mod = @import("../libfx/tools/tools.zig").tool_projection;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
@@ -114,8 +114,9 @@ const test_builtin_gateway = if (std_builtin.is_test)
     @import("../builtins/gateway.zig")
 else
     struct {};
-const types = @import("../core/shared/types.zig");
-const history_range = @import("../core/shared/history_range.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
+const history_range = @import("shared").history_range;
 const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
@@ -4071,7 +4072,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
 /// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -4890,7 +4891,7 @@ fn compactionSettle(raw_ctx: *anyopaque, operation: compaction_activity.Operatio
 
 fn pushRouteRecoveryStatus(
     raw_ctx: *anyopaque,
-    status: types.RouteRecoveryStatus,
+    status: route_recovery_status.RouteRecoveryStatus,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (status.kind == .content_filter) ctx.content_filter_blocked = true;
@@ -7348,7 +7349,7 @@ const ProviderProfileFixture = struct {
 
     /// Opens a session of `state` on its custom provider `local`.
     fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
-        const provider = try model_provider.parse("local").?.bind(state.configuredProviders());
+        const provider = try model_provider.bind(model_provider.parse("local").?, state.configuredProviders());
         const session_id = try alloc.dupe(u8, "session_local");
         errdefer alloc.free(session_id);
         const model = try alloc.dupe(u8, "test-model");
@@ -9893,7 +9894,7 @@ test "two clients of a session get the same bytes for progress, a compaction and
     compactionRunning(raw, failed, .summary);
     compactionSettle(raw, failed, .{ .outcome = .failed, .stage = .summary });
 
-    var status: types.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
     const status_text = "Retrying the request.";
     @memcpy(status.text.bytes[0..status_text.len], status_text);
     status.text.len = status_text.len;

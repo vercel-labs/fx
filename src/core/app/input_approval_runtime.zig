@@ -1,13 +1,13 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const edit_contract = @import("../input/editor_state.zig");
 const input_action = @import("../input/input_action.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const approval_decision = @import("../../libfx/lib.zig").approval_decision;
 const approval_screen = @import("../../ui/approval_screen.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
@@ -16,7 +16,7 @@ const permission_request = @import("../../libfx/lib.zig").permission_request;
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const render_request = @import("../../ui/render_request.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const app_worker_runtime = @import("app_worker_runtime.zig");
 
 const ToolPermissionDecision = types.ToolPermissionDecision;

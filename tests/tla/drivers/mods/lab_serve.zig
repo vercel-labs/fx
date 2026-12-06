@@ -11,7 +11,7 @@
 //! copy of `src/` so `runtime.zig` mutants compile in one module graph.
 
 const std = @import("std");
-const io_mod = @import("core/shared/io.zig");
+const io_mod = @import("shared").io;
 const mods = @import("core/mods/mods.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_runtime = @import("core/mcp_host/runtime.zig");

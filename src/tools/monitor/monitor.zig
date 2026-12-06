@@ -7,8 +7,8 @@
 
 const std = @import("std");
 const monitor = @import("../../core/monitor/monitor.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const text_utils = @import("shared").text_utils;
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
