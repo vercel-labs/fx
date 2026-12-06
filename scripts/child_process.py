@@ -289,8 +289,11 @@ class Child:
             if not isinstance(pipe, io.TextIOBase):
                 raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
             data = data.encode(pipe.encoding, pipe.errors)
+        # Refuses what is not bytes, such as a number or a list, before the
+        # pipe is taken.
+        view = memoryview(data)
         self._take_pipe("stdin")
-        self._input = memoryview(data)
+        self._input = view
         if not self._input:
             self._close_pipe("stdin")
             return

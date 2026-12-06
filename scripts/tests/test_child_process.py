@@ -229,10 +229,13 @@ class ChildProcessTests(Scratch):
     def test_a_refused_feed_leaves_the_stdin_pipe_to_a_later_feed(self) -> None:
         # The #4586 gate (M1): the refused str took the pipe, so the bytes
         # that followed were refused too and cat never saw its input end.
+        # Then (run 2): a number or a list took the pipe before memoryview
+        # refused it.
         seen = []
         with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-            with self.assertRaises(TypeError):
-                child.feed("in")
+            for refused in ("in", 123, ["x"]):
+                with self.subTest(refused=refused), self.assertRaises(TypeError):
+                    child.feed(refused)
             child.feed(b"in")
             child.read("stdout", seen.append)
             self.assertTrue(child.wait(10))

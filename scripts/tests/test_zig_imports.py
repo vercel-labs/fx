@@ -677,16 +677,33 @@ class ZigTextTests(unittest.TestCase):
 
 
 # The functions under scripts/ that write text to stderr that is not all
-# made with display(), each with how many such writes it has and why that
-# text is safe to show (R4.6). Every other write to stderr shows outside text
-# through zig_imports.show_error or display(). A count, not only the
-# function, so a new raw write in an allowed function still fails.
+# made with display(), each with those writes as written (`ast.unparse`) and
+# why their text is safe to show (R4.6). Every other write to stderr shows
+# outside text through zig_imports.show_error or display(). The writes
+# themselves, not only the function, so a new raw write in an allowed
+# function fails, and so does one put in place of another.
 RAW_STDERR = {
-    ("scripts/check_libfx_boundary.py", "main"): (3, "adds the script's own constant lists and line numbers to parts made with display()"),
-    ("scripts/check_test_sleeps.py", "main"): (1, "prints the problems that check() made with display()"),
-    ("scripts/check_unused_imports.py", "main"): (1, "adds only line numbers to parts made with display()"),
-    ("scripts/pgso/ir_size.py", "main"): (1, "runs only as a child of pgso's run_checked, which shows a command's output as the command wrote it"),
-    ("scripts/pgso/runner.py", "run_checked"): (1, "shows a command's own output as it comes, as a terminal shows it"),
+    ("scripts/check_libfx_boundary.py", "main"): (
+        (
+            "print(f\"libfx ({', '.join(ROOTS)}) may not import {' or '.join(BANNED)}, even through other files:\", file=sys.stderr)",
+            "print(f'  {display(crossing.source)}:{crossing.line} imports {display(crossing.target)}{link}', file=sys.stderr)",
+            "print(f\"    reached by {' -> '.join((display(step) for step in crossing.chain))}\", file=sys.stderr)",
+        ),
+        "adds the script's own constant lists and line numbers to parts made with display()",
+    ),
+    ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
+    ("scripts/check_unused_imports.py", "main"): (
+        ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
+        "adds only line numbers to parts made with display()",
+    ),
+    ("scripts/pgso/ir_size.py", "main"): (
+        ("sys.stderr.write(f'ir_size: {error}\\n')",),
+        "runs only as a child of pgso's run_checked, which shows a command's output as the command wrote it",
+    ),
+    ("scripts/pgso/runner.py", "run_checked"): (
+        ("_Shown(sys.stderr, stderr_capture, signalled)",),
+        "shows a command's own output as it comes, as a terminal shows it",
+    ),
 }
 
 
@@ -798,8 +815,15 @@ def safe_names_in(nodes: list[ast.AST], scope: ast.AST | None, known: set[str]) 
 
 def raw_stderr_writes(source: bytes, shown: str) -> list[str]:
     """Each place in `source` that writes to stderr text that display() may
-    not have shown, as `shown:line: function`. `zig_imports.show_error` is
-    the helper that shows an error, so its own write counts as shown."""
+    not have shown, as `shown:line: function`."""
+    return [f"{shown}:{line}: {function}" for line, function, _ in raw_stderr_calls(source, shown)]
+
+
+def raw_stderr_calls(source: bytes, shown: str) -> list[tuple[int, str, str]]:
+    """Each place in `source` that writes to stderr text that display() may
+    not have shown, as its line, its function, and the call as written.
+    `zig_imports.show_error` is the helper that shows an error, so its own
+    write counts as shown."""
     tree = ast.parse(source, filename=shown)
     top = [node for node in tree.body if not isinstance(node, SCOPES)]
     module_safe = safe_names_in(scope_nodes(top), None, set())
@@ -812,27 +836,27 @@ def raw_stderr_writes(source: bytes, shown: str) -> list[str]:
         safe = safe_names_in(nodes, scope, module_safe)
         for node in nodes:
             if isinstance(node, ast.Call) and (texts := stderr_texts(node)) is not None and not all(shown_safely(text, safe) for text in texts):
-                found.append((node.lineno, f"{shown}:{node.lineno}: {name}"))
-    return [line for _, line in sorted(found)]
+                found.append((node.lineno, name, ast.unparse(node)))
+    return sorted(found)
 
 
-def stderr_problems(findings: list[str], allowed: dict[tuple[str, str], tuple[int, str]]) -> list[str]:
-    """What is wrong with `findings`, from raw_stderr_writes: each one in a
-    function that `allowed` does not list, and each listed function that has
-    another count of raw writes than its own."""
-    by_function: dict[tuple[str, str], list[str]] = {}
-    for finding in findings:
-        place, function = finding.rsplit(": ", 1)
-        by_function.setdefault((place.rsplit(":", 1)[0], function), []).append(finding)
+def stderr_problems(found: list[tuple[str, int, str, str]], allowed: dict[tuple[str, str], tuple[tuple[str, ...], str]]) -> list[str]:
+    """What is wrong with `found`, each raw write as its path, line,
+    function, and call as written: each one in a function that `allowed`
+    does not list, and each listed function whose raw writes are not the
+    ones listed."""
+    by_function: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for path, line, function, written in found:
+        by_function.setdefault((path, function), []).append((line, written))
     problems = []
-    for key, lines in sorted(by_function.items()):
-        if key not in allowed:
-            problems += lines
-        elif len(lines) != allowed[key][0]:
-            problems.append(f"{key[0]}: {key[1]} writes raw text to stderr {len(lines)} times; RAW_STDERR allows {allowed[key][0]}")
-    for key, (count, _) in sorted(allowed.items()):
-        if key not in by_function:
-            problems.append(f"{key[0]}: {key[1]} no longer writes raw text to stderr; RAW_STDERR allows {count}")
+    for (path, function), writes in sorted(by_function.items()):
+        if (path, function) not in allowed:
+            problems += [f"{path}:{line}: {function}" for line, _ in writes]
+        elif sorted(written for _, written in writes) != sorted(allowed[path, function][0]):
+            problems.append(f"{path}: {function} writes raw text to stderr that RAW_STDERR does not list as written: {[written for _, written in writes]}")
+    for (path, function), (writes, _) in sorted(allowed.items()):
+        if (path, function) not in by_function:
+            problems.append(f"{path}: {function} no longer writes raw text to stderr; RAW_STDERR lists {len(writes)}")
     return problems
 
 
@@ -843,22 +867,26 @@ class StderrTests(unittest.TestCase):
     def test_every_script_shows_outside_text_on_stderr_through_display(self) -> None:
         # The deep review of #4525 (follow-up 2) found raw errors and names
         # on stderr in fuzz_nightly and pgso's entry points.
-        findings = []
+        found = []
         for path in sorted((ROOT / "scripts").rglob("*.py")):
             relative = path.relative_to(ROOT)
             if "tests" in relative.parts or path.name.startswith("test_"):
                 continue
-            findings += raw_stderr_writes(path.read_bytes(), relative.as_posix())
-        self.assertEqual([], stderr_problems(findings, RAW_STDERR), "show outside text on stderr through zig_imports.show_error or display()")
+            found += [(relative.as_posix(), *call) for call in raw_stderr_calls(path.read_bytes(), relative.as_posix())]
+        self.assertEqual([], stderr_problems(found, RAW_STDERR), "show outside text on stderr through zig_imports.show_error or display()")
 
-    def test_an_allowed_function_keeps_its_count_of_raw_writes(self) -> None:
-        # The #4586 gate (M3): the list allowed a function, so one more raw
-        # write in it passed.
-        allowed = {("a.py", "main"): (1, "why")}
-        self.assertEqual([], stderr_problems(["a.py:3: main"], allowed))
-        self.assertEqual(["a.py: main writes raw text to stderr 2 times; RAW_STDERR allows 1"], stderr_problems(["a.py:3: main", "a.py:9: main"], allowed))
-        self.assertEqual(["a.py: main no longer writes raw text to stderr; RAW_STDERR allows 1"], stderr_problems([], allowed))
-        self.assertEqual(["b.py:4: f"], stderr_problems(["a.py:3: main", "b.py:4: f"], allowed))
+    def test_an_allowed_function_keeps_its_raw_writes_as_listed(self) -> None:
+        # The #4586 gate: the list allowed a function, so one more raw write
+        # in it passed (M3, run 1), and then a count, so one raw write put in
+        # place of another passed (M3, run 2).
+        allowed = {("a.py", "main"): (("print(problem, file=sys.stderr)",), "why")}
+        listed = ("a.py", 3, "main", "print(problem, file=sys.stderr)")
+        other = ("a.py", 9, "main", "print(secret, file=sys.stderr)")
+        self.assertEqual([], stderr_problems([listed], allowed))
+        self.assertEqual(1, len(stderr_problems([listed, other], allowed)), "one more raw write")
+        self.assertEqual(1, len(stderr_problems([other], allowed)), "one raw write in place of another")
+        self.assertEqual(["a.py: main no longer writes raw text to stderr; RAW_STDERR lists 1"], stderr_problems([], allowed))
+        self.assertEqual(["b.py:4: f"], stderr_problems([listed, ("b.py", 4, "f", "print(x, file=sys.stderr)")], allowed))
 
     def test_the_check_finds_a_raw_write_to_stderr(self) -> None:
         source = textwrap.dedent(
