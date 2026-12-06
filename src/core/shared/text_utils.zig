@@ -825,6 +825,17 @@ fn writeMaskedSecrets(
     return true;
 }
 
+/// Whether `maskSecrets` masks the byte at `index` of `text` as part of a
+/// secret value that starts at or before it, such as the value of an
+/// `API_KEY=` that ends at `index`.
+pub fn secretValueCovers(text: []const u8, index: usize) bool {
+    var spans: SecretSpans = .{ .text = text };
+    while (spans.nextBefore(index + 1)) |span| {
+        if (span.prefix_end <= index and index < span.prefix_end + span.value_len) return true;
+    }
+    return false;
+}
+
 /// The text that replaces each secret span in masked output.
 const redaction_marker = "[redacted]";
 
@@ -2721,36 +2732,10 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         codepoint == 0xfeff;
 }
 
-const secret_prefixes = [_][]const u8{
-    "OPENAI_API_KEY=",
-    "ANTHROPIC_API_KEY=",
-    "AI_GATEWAY_API_KEY=",
-    "VERCEL_OIDC_TOKEN=",
-    "GITHUB_TOKEN=",
-    "AWS_SECRET_ACCESS_KEY=",
-    "DATABASE_URL=",
-    "SECRET_KEY=",
-    "API_KEY=",
-    "TOKEN=",
-    "PASSWORD=",
-    "PRIVATE_KEY=",
-};
-
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     if (matchesBasicAuthUrl(text, start)) |span| return span;
     if (matchesAwsAccessKey(text, start)) |span| return span;
     if (matchesSensitiveAssignment(text, start)) |span| return span;
-    for (secret_prefixes) |prefix| {
-        if ((start == 0 or !isAssignmentKeyChar(text[start - 1])) and
-            start + prefix.len < text.len and
-            eqlIgnoreCase(text[start .. start + prefix.len], prefix))
-        {
-            const value_start = start + prefix.len;
-            if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-                return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
-            }
-        }
-    }
     if (start + 3 < text.len) {
         if (matchesInlineKey(text, start)) |span| return span;
     }
@@ -2848,7 +2833,7 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
     while (eq < text.len and isAssignmentKeyChar(text[eq])) : (eq += 1) {}
     if (eq == start or eq >= text.len or text[eq] != '=') return null;
     const key = text[start..eq];
-    if (!sensitiveAssignmentKey(key)) return null;
+    if (!isSecretKey(key)) return null;
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
@@ -2971,28 +2956,22 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
     return if ((end - at) % 2 == 1) end - 1 else end;
 }
 
-fn sensitiveAssignmentKey(key: []const u8) bool {
-    const exact = [_][]const u8{
-        "password",
-        "passwd",
-        "api_key",
-        "apikey",
-        "secret",
-        "token",
-        "private_key",
-        "access_key",
-    };
-    for (exact) |needle| {
-        if (eqlIgnoreCase(key, needle)) return true;
+/// Whether `key`, the name before an `=`, names a secret value: the one key
+/// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
+/// case: the key is one of `secret_key_names`, or holds one of
+/// `secret_key_parts`.
+pub fn isSecretKey(key: []const u8) bool {
+    for (secret_key_names) |name| {
+        if (eqlIgnoreCase(key, name)) return true;
     }
-    return containsIgnoreCase(key, "password") or
-        containsIgnoreCase(key, "api_key") or
-        containsIgnoreCase(key, "apikey") or
-        containsIgnoreCase(key, "secret") or
-        containsIgnoreCase(key, "token") or
-        containsIgnoreCase(key, "private_key") or
-        containsIgnoreCase(key, "access_key");
+    for (secret_key_parts) |part| {
+        if (containsIgnoreCase(key, part)) return true;
+    }
+    return false;
 }
+
+const secret_key_names = [_][]const u8{ "passwd", "database_url" };
+const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
     var index = start;
@@ -3436,7 +3415,7 @@ test "secretSafeSuffixStart skips the rest of a split token or a URL credential"
         try std.testing.expect(std.mem.find(u8, masked, "hidden") == null);
     }
 
-    // A key only the assignment prefix list names, not `sensitiveAssignmentKey`.
+    // A key `isSecretKey` names whole, not by a part.
     var database: std.Io.Writer.Allocating = .init(arena);
     try database.writer.writeAll("export DATABASE_URL=\"postgres://u:p@h/db?options=dbsecret ");
     try database.writer.writeAll(repeat("part of the value ", 70));
