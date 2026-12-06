@@ -4789,6 +4789,9 @@ test "deinit while a folder waits behind a held scan stops the scan and frees bo
 
     _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
     _ = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    // The launch folder's scan is held in its discovery before `deinit`
+    // begins; a scan that has not started yet would end at once instead.
+    while (slow.holds.load(.acquire) == 0) std.atomic.spinLoopHint();
     // The directory answers only once `deinit` has asked the scan to stop,
     // so the other folder still waits behind it when `deinit` begins.
     const Releaser = struct {
