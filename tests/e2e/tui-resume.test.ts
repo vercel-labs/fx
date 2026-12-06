@@ -15324,6 +15324,73 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "/close on the first instance before the first frame drops its interrupted-turn hint and says so once",
+  async () => {
+    const fixture = resumeFixture("fx-auto-resume-hint-closed-");
+    const { gateway, heldAtLeast } = holdingGateway("Sound the harbor.");
+    const hint = "Interrupted turn · /resume to continue";
+    const dropped = "event=interrupted_turn_hint_dropped reason=first_instance_closed";
+    const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+    const sessions: TmuxSession[] = [];
+    try {
+      const first = (await launchFx(fixture, gateway, "", "first")).session;
+      sessions.push(first);
+      await first.sendText("Sound the harbor.");
+      await heldAtLeast(1);
+      await endFx(first, "SIGKILL");
+
+      // The same gate as the `/launch` test above: fx reads `/close` on its
+      // first tick, before the first frame, so the first instance closes
+      // while its hint still waits for that frame (`closeFirstInstance`).
+      const ready = join(fixture.root, "closed-ready");
+      const gate = join(fixture.root, "closed-gate");
+      execFileSync("mkfifo", [gate]);
+      const tracePath = join(fixture.root, "closed-trace.log");
+      const stderrPath = join(fixture.root, "closed-stderr.log");
+      writeFileSync(stderrPath, "");
+      const launch = `stty raw -echo; : > ${shellQuote(ready)}; read go < ${shellQuote(gate)}; exec ${shellQuote(FX_BIN)} --instances 2`;
+      const closed = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: fixture.workspace,
+        env: { ...gatewayEnv(fixture.home, gateway), FX_THEME: "dark", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+        stderrPath,
+        width: 100,
+        height: 32,
+        startupWaitMs: 0,
+        remainOnExit: true,
+      });
+      sessions.push(closed);
+      await waitForCondition(() => existsSync(ready), "the raw pane ahead of fx");
+      closed.sendKeysImmediate(["-H", "1b", "5b", "31", "3b", "31", "52"]);
+      closed.sendLiteralImmediate("/close");
+      closed.sendKeysImmediate(["Enter"]);
+      writeFileSync(gate, "go\n");
+
+      // The other instance stays on screen and keeps running.
+      await closed.waitForComposer(TIMEOUT);
+      expect(closed.isPaneAlive()).toBe(true);
+      expect(countOf(await closed.captureFullScrollback(), hint)).toBe(0);
+
+      // `/exit` comes after `/close` and after the first frame, so once fx
+      // ends, every tick that could show the hint or trace its drop has run.
+      await closed.sendText("/exit");
+      await waitForCondition(() => closed.paneStatus().dead, "fx to exit");
+      expect(closed.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(countOf(await closed.captureFullScrollback(), hint)).toBe(0);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(countOf(trace, dropped)).toBe(1);
+      expect(trace).not.toMatch(/event=interrupted_turn_hint(\s|$)/m);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const session of sessions) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 /// The notice fx shows when a turn has crashed fx three times
 /// (`src/core/recovery/recovery.zig` crash_loop_notice).
 const LOOP_NOTICE = "This turn crashed fx three times, so fx stopped it. Send a message to go on.";
