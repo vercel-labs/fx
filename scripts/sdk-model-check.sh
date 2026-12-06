@@ -14,7 +14,7 @@ set -euo pipefail
 parts=(
   # Part 1: DurableSteer and UiStreamOrder.
   "1|bun tests/tla/drivers/drive-steer.mjs ideal --walks 20 --seed 2"
-  "1|bun tests/tla/drivers/drive-steer.mjs faults --walks 20 --seed 4"
+  "1|bun tests/tla/drivers/drive-steer.mjs faults --walks 20 --seed 7"
   "1|bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 4 --hooks"
   "1|bun tests/tla/drivers/drive-steer.mjs faults --walks 10 --seed 6 --backend wasm"
   "1|bun tests/tla/drivers/drive-steer.mjs faults --walks 8 --seed 8 --stream-lag 400"
