@@ -9,6 +9,7 @@ const debug_trace = @import("shared").debug_trace;
 const diff_mod = @import("shared").diff;
 const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contract;
 const image_attachments = @import("../../core/images/image_attachments.zig");
+const attachment_rules = @import("../images/images.zig").attachment_rules;
 const context_contract = @import("../workspace/workspace.zig").context_contract;
 const auto_classifier_context = @import("runtime/auto_classifier_context.zig");
 const permission_request = @import("../permissions/permissions.zig").permission_request;
@@ -367,7 +368,7 @@ fn sameImageSnapshots(
 ) bool {
     if (left.len == 0 or left.len != right.len) return false;
     for (left) |image| {
-        const other = image_attachments.findById(right, image.id) orelse return false;
+        const other = attachment_rules.findById(right, image.id) orelse return false;
         if (!optionalBytesEqual(image.snapshot_path, other.snapshot_path) or
             !optionalBytesEqual(image.snapshot_sha256, other.snapshot_sha256))
         {

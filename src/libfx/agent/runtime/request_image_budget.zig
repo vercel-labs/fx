@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("shared").types;
 const image_attachments = @import("../../../core/images/image_attachments.zig");
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
 const image_data = @import("../../images/images.zig").image_data;
 const utf8PrefixLength = @import("../../model/model.zig").context_limits.utf8PrefixLength;
 
@@ -167,7 +168,7 @@ pub fn withhold(arena: Allocator, messages: []const ChatMessage, withheld: usize
 
 fn writeAttachmentNotice(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
     try writer.print("[Image #{d} not sent to keep the request under the provider's size limit.", .{image.id});
-    if (image_attachments.savedImagePath(image)) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
+    if (attachment_rules.savedImagePath(image)) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
     try writer.writeAll("]\n");
 }
 
@@ -418,7 +419,7 @@ test "a prompt image left out for size names its session's blob (D89)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var image = try image_attachments.captureInlineImageBytesInMemory(arena, 1, "image/png", &image_data.testPngHeader(10, 10));
+    var image = try attachment_rules.captureInlineImageBytesInMemory(arena, 1, "image/png", &image_data.testPngHeader(10, 10));
     image.snapshot_path = try arena.dupe(u8, "/tmp/fx-image-snapshots-0123456789abcdef/image-1.bin");
     image.blob_path = try arena.dupe(u8, "/Users/example/.fx/sessions/v2/s/blobs/0123abcd");
     const in_blob = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &.{image} }};

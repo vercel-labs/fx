@@ -4,3 +4,4 @@
 //! this door.
 
 pub const image_data = @import("image_data.zig");
+pub const attachment_rules = @import("attachment_rules.zig");

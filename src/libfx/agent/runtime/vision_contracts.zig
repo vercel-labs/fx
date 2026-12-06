@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const stream_provider = @import("../stream_provider.zig");
 const model_provider = @import("../../model/model.zig").model_provider;
-const image_attachments = @import("../../../core/images/image_attachments.zig");
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
 const types = @import("shared").types;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
 const text_utils = @import("shared").text_utils;
@@ -244,7 +244,7 @@ pub fn parse_vision_request(
         for (value.array.items, 0..) |item, index| {
             image_ids[index] = try parse_image_id(item);
         }
-        try image_attachments.validate_image_ids(image_ids);
+        try attachment_rules.validate_image_ids(image_ids);
         break :blk .{ .image_ids = image_ids };
     } else blk: {
         const value = paths_value.?;
@@ -364,7 +364,7 @@ pub fn merge_vision_results(
     requested_ids: []const usize,
     provider_records: []const VisionImageResult,
 ) (Allocator.Error || VisionResultError || error{EmptyImageIds})!VisionResult {
-    try image_attachments.validate_image_ids(requested_ids);
+    try attachment_rules.validate_image_ids(requested_ids);
     for (provider_records, 0..) |record, index| {
         try validate_result_record(record);
         for (provider_records[0..index]) |previous| {
@@ -478,7 +478,7 @@ pub fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
 ) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog })![]u8 {
-    if (!image_attachments.imageAttachmentsSortedById(catalog)) {
+    if (!attachment_rules.imageAttachmentsSortedById(catalog)) {
         return error.InvalidImageCatalog;
     }
     for (catalog) |attachment| {
@@ -500,7 +500,7 @@ fn write_image_references(
     try writer.writeAll("<available_images>");
     for (catalog) |attachment| {
         try writer.writeByte('\n');
-        try image_attachments.writeImagePlaceholder(writer, attachment.id);
+        try attachment_rules.writeImagePlaceholder(writer, attachment.id);
     }
     if (catalog.len > 0) try writer.writeByte('\n');
     try writer.writeAll("</available_images>");
@@ -526,7 +526,7 @@ fn appendCatalogEntries(
     images: []const types.ImageAttachment,
 ) !void {
     for (images) |image| {
-        const index = image_attachments.findImageIndexByIdSorted(catalog, image.id) orelse continue;
+        const index = attachment_rules.findImageIndexByIdSorted(catalog, image.id) orelse continue;
         try out.append(alloc, catalog[index]);
     }
 }
@@ -579,7 +579,7 @@ pub noinline fn project_text_only_messages(
     {
         return error.MissingUserMessage;
     }
-    if (!image_attachments.imageAttachmentsSortedById(catalog)) return error.InvalidImageCatalog;
+    if (!attachment_rules.imageAttachmentsSortedById(catalog)) return error.InvalidImageCatalog;
 
     var entries: std.ArrayList(types.ImageAttachment) = .empty;
     defer entries.deinit(alloc);
@@ -843,7 +843,7 @@ pub fn transition_pending_images(
     pending_ids: []const usize,
     attempt: VisionAttempt,
 ) (Allocator.Error || error{ EmptyImageIds, InvalidImageId, DuplicateImageId })!PendingImageTransition {
-    if (pending_ids.len > 0) try image_attachments.validate_image_ids(pending_ids);
+    if (pending_ids.len > 0) try attachment_rules.validate_image_ids(pending_ids);
     if (route == .native_images) {
         return .{
             .pending_ids = try dupe_ids(alloc, pending_ids),
@@ -858,7 +858,7 @@ pub fn transition_pending_images(
         .unauthorized => unchanged_pending_transition(alloc, pending_ids, .rejected_unauthorized),
         .cancelled => unchanged_pending_transition(alloc, pending_ids, .cancelled),
         .valid => |settled_ids| blk: {
-            try image_attachments.validate_image_ids(settled_ids);
+            try attachment_rules.validate_image_ids(settled_ids);
             var remaining_count: usize = 0;
             for (pending_ids) |pending_id| {
                 if (!contains_image_id(settled_ids, pending_id)) remaining_count += 1;

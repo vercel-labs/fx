@@ -5,6 +5,7 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const context_limits = @import("../../model/model.zig").context_limits;
 const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("../../../core/images/image_attachments.zig");
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
 const types = @import("shared").types;
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
@@ -65,7 +66,7 @@ pub fn executeRequest(
 ) !tool_contracts.ToolExecutionResult {
     const image_ids = request.image_ids() orelse
         return failedArguments(alloc, error.InvalidVisionRequest);
-    const authorized = image_attachments.resolve_authorized_images(
+    const authorized = attachment_rules.resolve_authorized_images(
         alloc,
         authorized_catalog,
         image_ids,
@@ -94,7 +95,7 @@ pub fn executeRequest(
         defer healthy_ids.deinit(alloc);
         var images: std.ArrayList(types.ImageAttachment) = .empty;
         defer images.deinit(alloc);
-        var verified_images: std.ArrayList(image_attachments.VerifiedSnapshot) = .empty;
+        var verified_images: std.ArrayList(attachment_rules.VerifiedSnapshot) = .empty;
         defer {
             for (verified_images.items) |*verified| verified.deinit(alloc);
             verified_images.deinit(alloc);
@@ -268,7 +269,7 @@ fn runBatchAttempt(
     alloc: Allocator,
     user_prompt: []const u8,
     response_schema: []const u8,
-    verified_images: []const image_attachments.VerifiedSnapshot,
+    verified_images: []const attachment_rules.VerifiedSnapshot,
     healthy_ids: []const usize,
     cancel_flag: *std.atomic.Value(bool),
     total_usage: *types.ToolUsage,

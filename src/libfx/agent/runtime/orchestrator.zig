@@ -74,6 +74,7 @@ const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 const runtime_vision_contracts = @import("vision_contracts.zig");
 const image_attachments = @import("../../../core/images/image_attachments.zig");
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
 const image_route = @import("../../model/model.zig").image_route;
 const image_data = @import("../../images/images.zig").image_data;
 const runtime_assistant_stream = @import("assistant_stream.zig");
@@ -8054,7 +8055,7 @@ fn processQueuedPromptInner(
             job.images = images;
             // The tools' catalog names the same saved files, so a message to
             // a subagent can name the image the note names.
-            job.authorized_image_catalog = try image_attachments.withSavedFiles(arena, job.authorized_image_catalog, images);
+            job.authorized_image_catalog = try attachment_rules.withSavedFiles(arena, job.authorized_image_catalog, images);
         }
     }
     // Every save of the turn carries the effort it asked for and the update
@@ -8262,7 +8263,7 @@ fn appendAuthorizedVisionAttemptIds(
     };
     defer request.deinit(alloc);
     const image_ids = request.image_ids() orelse return false;
-    const authorized = image_attachments.resolve_authorized_images(
+    const authorized = attachment_rules.resolve_authorized_images(
         alloc,
         catalog,
         image_ids,
@@ -8407,7 +8408,7 @@ fn visionToolMode(mode: image_route.VisionMode) runtime_gateway_step.VisionToolM
 
 /// The user images a request carries that the session still keeps, split at
 /// the turn's own user message: those before it came from earlier turns, and
-/// the rest arrived this turn. `image_attachments.withholdDroppedImages` turns
+/// the rest arrived this turn. `attachment_rules.withholdDroppedImages` turns
 /// the others into notes.
 const RequestUserImages = struct { this_turn: bool, earlier: bool };
 
@@ -8612,7 +8613,7 @@ test "catalogDownNotice names a failed connection in one line and keeps the othe
 }
 
 /// Whether a tool image in `messages` still reaches the request: one the
-/// session keeps, or a handle to materialize. `image_attachments.withholdDroppedImages`
+/// session keeps, or a handle to materialize. `attachment_rules.withholdDroppedImages`
 /// turns the others into notes.
 fn requestHasToolImages(messages: []const ChatMessage) bool {
     for (messages) |message| {
@@ -9549,7 +9550,7 @@ fn processQueuedPromptLoop(
     const initial_pending_image_ids = try arena.alloc(usize, job.images.len);
     for (job.images, 0..) |attachment, index| initial_pending_image_ids[index] = attachment.id;
     if (initial_pending_image_ids.len > 0) {
-        try image_attachments.validate_image_ids(initial_pending_image_ids);
+        try attachment_rules.validate_image_ids(initial_pending_image_ids);
     }
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
@@ -9586,7 +9587,7 @@ fn processQueuedPromptLoop(
     var ignored_effort_notified = false;
     // Attachment pixel sizes probed during this turn, so each step does not
     // reread every attachment snapshot. Entries live in the turn arena.
-    var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
+    var attachment_dimensions: attachment_rules.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
         job.recovery_checkpoint == null)
@@ -10077,7 +10078,7 @@ fn processQueuedPromptLoop(
                 // from earlier turns. They stay in the history and leave this
                 // request as notes (ImageRoute.tla NoSilentWithhold).
                 if (image_choice.route == .unavailable) {
-                    break :blk try image_attachments.withholdEarlierImages(overlay_arena, recovery_source_messages, image_choice.earlier_images);
+                    break :blk try attachment_rules.withholdEarlierImages(overlay_arena, recovery_source_messages, image_choice.earlier_images);
                 }
                 if (job.authorized_image_catalog.len == 0 and job.images.len == 0) {
                     break :blk recovery_source_messages;
@@ -10136,7 +10137,7 @@ fn processQueuedPromptLoop(
                 });
             }
             // Images the session dropped leave every request as notes.
-            const result_request_messages = try image_attachments.withholdDroppedImages(overlay_arena, try project_read_tool_result_request_messages(
+            const result_request_messages = try attachment_rules.withholdDroppedImages(overlay_arena, try project_read_tool_result_request_messages(
                 overlay_arena,
                 request_unwrap,
                 subagent_request_messages,
@@ -10160,7 +10161,7 @@ fn processQueuedPromptLoop(
             const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
             // After the steering rewrap, which recognizes a parent's steering
             // by how its text starts.
-            const located_messages = try image_attachments.noteAttachmentLocations(overlay_arena, steering_messages);
+            const located_messages = try attachment_rules.noteAttachmentLocations(overlay_arena, steering_messages);
             // The one place context notes join their tool results, before
             // anything measures, observes, or sends the request (D93).
             const noted_messages = try agent_stream_provider.carryContextNotes(overlay_arena, located_messages);

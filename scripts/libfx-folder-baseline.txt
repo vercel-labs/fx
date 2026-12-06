@@ -11,7 +11,6 @@ src/libfx/agent/runtime/deps.zig -> src/core/auth/auth_runtime.zig
 src/libfx/agent/runtime/deps.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/deps.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/execution_memory.zig -> src/host/tools/file_mutation.zig
-src/libfx/agent/runtime/image_provider.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/lifecycle.zig -> src/core/hooks_host/hooks_host.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/auth/auth_transition.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/auth/credential_authority.zig
@@ -47,10 +46,8 @@ src/libfx/agent/runtime/tool_contracts.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/core/execution/managed_execution.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/core/hooks_host/hooks_host.zig
-src/libfx/agent/runtime/vision_contracts.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/vision_executor.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/stream_provider.zig -> src/core/auth/credential_authority.zig
-src/libfx/agent/stream_provider.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/stream_provider.zig -> src/gateway/request_deadlines.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/credentials.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/secret.zig
@@ -88,12 +85,9 @@ src/libfx/permissions/permissions.zig -> src/core/execution/command_environment.
 src/libfx/permissions/permissions.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/session/session.zig -> src/core/execution/command_contract.zig
 src/libfx/session/session.zig -> src/core/execution/managed_execution.zig
-src/libfx/session/session.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_adapter.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_child_store.zig -> src/core/config/config_runtime.zig
 src/libfx/session/session_codec.zig -> src/core/auth/credential_authority.zig
-src/libfx/session/session_codec.zig -> src/core/images/image_attachments.zig
-src/libfx/session/session_display_metadata.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_migration.zig -> src/core/config/config_runtime.zig
 src/libfx/session/session_persistence.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_persistence.zig -> src/host/subagent/tool_host.zig
