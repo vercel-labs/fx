@@ -77,7 +77,7 @@ const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
-const libfx_journal = @import("libfx_journal.zig");
+const libfx_journal = @import("../core/session/libfx_journal.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 
@@ -317,8 +317,6 @@ pub const ActiveSessionState = struct {
     yield_requested: std.atomic.Value(bool) = .init(false),
     pending_prompt_id: ?jsonrpc.RequestId,
     steering: libfx_steering.Runtime = .{},
-    /// Set when the host passed a journal; every state change is sent to it.
-    journal: ?libfx_journal.Journal = null,
     /// Images the host staged from its store for the journal it opens next.
     /// Owned by the server allocator; cleared once the journal opens.
     staged_images: session_codec.StagedImages = .{},
@@ -1098,7 +1096,6 @@ fn destroyActiveSession(state: *ServerState) void {
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
     active.tool_identities.deinit(state.alloc);
     active.steering.deinit(state.alloc);
-    if (active.journal) |*journal| journal.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
@@ -1108,7 +1105,7 @@ fn destroyActiveSession(state: *ServerState) void {
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();
-    if (comptime has_v2_session_store) active.sink.close();
+    active.sink.close();
     if (active.wasm_state) |*wasm_state| wasm_state.deinit(state.alloc);
     if (active.wasm_revision) |revision| state.alloc.free(revision);
     state.active_session = null;
@@ -2153,7 +2150,7 @@ fn handleRequestCancellation(
         };
         if (comptime has_v2_session_store) {
             if (queued.v2_input_id) |input_id| {
-                session.sink.inputWithdrawn(input_id) catch |err| {
+                session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
                     debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
                     break :withdrawn false;
                 };
@@ -2204,7 +2201,6 @@ fn activeLibfxSession(
 /// takes, so its acceptance always reaches the host first.
 fn queueLibfxSteering(
     state: *ServerState,
-    alloc: Allocator,
     active: *ActiveSessionState,
     text: []const u8,
     input_id: ?[]const u8,
@@ -2213,8 +2209,8 @@ fn queueLibfxSteering(
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
     try active.steering.enqueueInput(state.alloc, text, id);
-    const journal = if (active.journal) |*value| value else return;
-    journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
+    if (!active.sink.keeps(.inputs)) return;
+    _ = active.sink.inputAccepted(text, id, .steer) catch |err| {
         _ = active.steering.withdraw(state.alloc, id);
         return err;
     };
@@ -2250,7 +2246,7 @@ fn handleKernelWithdraw(
         active.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer active.session_write_mutex.unlock(io_mod.getIo());
         if (!active.steering.hasInput(id.string)) break :withdrawn false;
-        if (active.journal) |*journal| try journal.append(alloc, active.session_id, .{ .input_withdrawn = id.string });
+        try active.sink.inputWithdrawn(.{ .named = id.string });
         break :withdrawn active.steering.withdraw(state.alloc, id.string);
     };
     try state.writer.writeResponse(alloc, msg.id, if (withdrawn) "{\"result\":\"withdrawn\"}" else "{\"result\":\"already_placed\"}");
@@ -2301,7 +2297,7 @@ fn handleKernelYield(
     const journaled = journaled: {
         active.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer active.session_write_mutex.unlock(io_mod.getIo());
-        break :journaled active.journal != null;
+        break :journaled active.sink.libfxJournal() != null;
     };
     if (!journaled) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
@@ -2354,11 +2350,6 @@ fn writeSteeringEnqueueError(
     };
 }
 
-fn sessionInputsDurable(session: *const ActiveSessionState) bool {
-    const journal = session.journal orelse return false;
-    return journal.inputs_durable;
-}
-
 /// Joins a `session/prompt` that sets `_meta.fx.steer` to the running turn at
 /// its next safe boundary. The response is deferred until that turn ends. A
 /// prompt without the opt-in keeps the in-progress rejection. Steering closes
@@ -2408,8 +2399,10 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const accepted_id: ?u64 = if (comptime !has_v2_session_store) null else accept_blk: {
-            if (!sessionInputsDurable(session) and session.sink.keeps(.inputs)) {
-                break :accept_blk session.sink.inputAccepted(text) catch |err| err_blk: {
+            // The session log numbers the steer; a journal keeps only the
+            // inputs its host names (`libfx/steer`).
+            if (session.sink.keeps(.inputs)) {
+                break :accept_blk session.sink.inputAccepted(text, null, .steer) catch |err| err_blk: {
                     debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=steer bytes={d} err={s}", .{ text.len, @errorName(err) });
                     break :err_blk null;
                 };
@@ -2420,7 +2413,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             if (comptime has_v2_session_store) {
                 if (err != error.SteeringNotActive) {
                     if (accepted_id) |id| {
-                        session.sink.inputWithdrawn(id) catch |w_err| {
+                        session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
                             debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
                         };
                     }
@@ -2552,7 +2545,7 @@ fn handleKernelRestore(
     };
     defer alloc.free(bytes);
     // A journaled session's history changes only through its journal.
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.libfxJournal() != null) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "A journaled libfx session cannot restore a checkpoint",
     });
@@ -2577,6 +2570,17 @@ fn handleKernelRestore(
     try state.writer.writeResponse(alloc, msg.id, response.written());
 }
 
+/// Makes the journal `opened` the store of `active`, which owns it from now
+/// on: its sink, so every fact the session keeps reaches the journal through
+/// the sink. A session with a store takes no journal: a libfx session has
+/// none until its journal opens, and opens one journal.
+fn installJournal(state: *ServerState, active: *ActiveSessionState, opened: libfx_journal.Journal) !void {
+    if (active.sink != .none) return error.SessionHasStore;
+    const log = try state.alloc.create(libfx_journal.Journal);
+    log.* = opened;
+    active.sink = .{ .journal = .{ .log = log, .alloc = state.alloc, .session_id = active.session_id } };
+}
+
 /// Opens a new libfx session's journal from the events its host stored,
 /// passed as one JSON array attachment. No attachment is an empty journal.
 fn handleKernelJournalOpen(
@@ -2594,6 +2598,11 @@ fn handleKernelJournalOpen(
             .code = ErrorCode.invalid_params,
             .message = "Unknown libfx session",
         });
+    // A session opens one journal, and only when no other store keeps it.
+    if (active.sink != .none) return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_request,
+        .message = "A libfx journal opens only on a session that no store keeps yet",
+    });
     const invalid: jsonrpc.RpcError = .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx journal",
@@ -2630,7 +2639,7 @@ fn handleKernelJournalOpen(
 
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.libfxJournal() != null) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "libfx journal is already open",
     });
@@ -2661,7 +2670,7 @@ fn handleKernelJournalOpen(
     const journal, const opened = libfx_journal.open(
         alloc,
         state.alloc,
-        &state.writer,
+        prompt_handler.journalWire(state),
         &active.session_rt,
         events orelse "[]",
         snapshot,
@@ -2701,12 +2710,16 @@ fn handleKernelJournalOpen(
         error.InvalidJournal => return state.writer.writeError(alloc, msg.id, invalid),
     };
     defer opened.checkpoint_meta.free(alloc);
-    active.journal = journal;
+    installJournal(state, active, journal) catch |err| {
+        var unused = journal;
+        unused.deinit(state.alloc);
+        return err;
+    };
     // The history holds its own copies of every staged image it named.
     active.staged_images.clear(state.alloc);
     active.staging_needed = .{};
     // The host runs the follow-ups the journal held, after any resume.
-    const follow_ups = active.journal.?.takeFollowUps();
+    const follow_ups = active.sink.libfxJournal().?.takeFollowUps();
     defer journal_events.freePendingInputs(state.alloc, follow_ups);
     var response: std.Io.Writer.Allocating = .init(alloc);
     defer response.deinit();
@@ -2735,7 +2748,7 @@ fn handleKernelJournalOpen(
     // The calls the open turn left running, which the host may have the
     // resume run again instead of leaving them to the model. A cancelled
     // turn's resume runs none.
-    const running: []const types.ToolCall = if (opened.cancelled) &.{} else active.journal.?.ambiguousCalls();
+    const running: []const types.ToolCall = if (opened.cancelled) &.{} else active.sink.libfxJournal().?.ambiguousCalls();
     if (running.len > 0) {
         try response.writer.writeAll(",\"runningCalls\":[");
         for (running, 0..) |call, index| {
@@ -2844,7 +2857,7 @@ fn handleKernelJournalImages(
 
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.libfxJournal() != null) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "libfx journal is already open",
     });
@@ -2909,7 +2922,7 @@ fn handleKernelSnapshot(
     const none = "{\"snapshotAttachment\":null}";
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (active.journal) |*value| value else return state.writer.writeResponse(alloc, msg.id, none);
+    const journal = if (active.sink.libfxJournal()) |value| value else return state.writer.writeResponse(alloc, msg.id, none);
     const yielded = journal.yieldedQuiet();
     if (!journal.quiet() and !yielded) return state.writer.writeResponse(alloc, msg.id, none);
     // A session past a snapshot's bounds gets none until compaction brings it
@@ -3000,11 +3013,7 @@ fn handleKernelFollowUp(
     {
         active.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer active.session_write_mutex.unlock(io_mod.getIo());
-        if (active.journal) |*journal| try journal.append(alloc, active.session_id, .{ .input_accepted = .{
-            .id = id.?.string,
-            .text = text.?.string,
-            .kind = .follow_up,
-        } });
+        if (active.sink.keeps(.inputs)) _ = try active.sink.inputAccepted(text.?.string, id.?.string, .follow_up);
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
@@ -3041,7 +3050,7 @@ fn handleKernelSteer(
             .message = "Invalid input id",
         }),
     } else null;
-    queueLibfxSteering(state, alloc, active, text.string, input_id) catch |err| {
+    queueLibfxSteering(state, active, text.string, input_id) catch |err| {
         return state.writer.writeError(alloc, msg.id, .{
             .code = switch (err) {
                 error.SteeringQueueFull, error.SteeringNotActive => ErrorCode.invalid_request,
@@ -3084,7 +3093,7 @@ fn startPromptWithInputId(
                 if (active_session.sink.keeps(.inputs)) {
                     active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
                     defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                    active_session.sink.inputWithdrawn(id) catch |err| {
+                    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
                         debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
                     };
                 }
@@ -4813,29 +4822,27 @@ fn handleUserCancel(state: *ServerState) bool {
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
             session.cancel_intent.store(true, .seq_cst);
-            session.sink.turnCancelling();
-            markJournalCancel(state, session);
+            markCancelling(session);
         }
     }
     handleCancel(state, true);
     return true;
 }
 
-/// A libfx session with a host journal records the cancel there before the
-/// turn stops, so a load that finds the turn still open ends it as cancelled
-/// (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). It goes
-/// before the cancel flag is set, so the turn's end comes after it. The
-/// write is one notification on the host's pipe, never a disk write. The
-/// web core reads no ACP message while a prompt runs, so there the turn
-/// writes it as soon as it sees the cancel: its host closed steering
-/// (`prompt.zig` `cancelOnHostSteeringClosed`, `takeSteeringBoundary`), or
-/// a host tool call came back cancelled (`callHostToolWithSchemaTypes`).
-pub fn markJournalCancel(state: *ServerState, session: *ActiveSessionState) void {
-    if (session.journal == null) return;
+/// The session's store marks the running turn cancelling before the turn
+/// stops, so a load that finds the turn still open ends it as cancelled
+/// (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`): the
+/// session log through its cancel marker, and a host journal with one
+/// notification on the host's pipe, never a disk write, before the cancel
+/// flag is set, so the turn's end comes after it. The web core reads no ACP
+/// message while a prompt runs, so there the turn marks it as soon as it
+/// sees the cancel: its host closed steering (`prompt.zig`
+/// `cancelOnHostSteeringClosed`, `takeSteeringBoundary`), or a host tool
+/// call came back cancelled (`callHostToolWithSchemaTypes`).
+pub fn markCancelling(session: *ActiveSessionState) void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return;
-    journal.noteCancelling(state.alloc, session.session_id) catch |err| {
+    session.sink.turnCancelling() catch |err| {
         // The turn still stops; its end, when it comes, is on record.
         debug_trace.logf("session", "event=libfx_journal_cancel_mark_dropped session={s} err={s}", .{ session.session_id, @errorName(err) });
     };
@@ -7403,7 +7410,7 @@ test "a late bash approval from an older shell epoch leaves a retained row at it
     try std.testing.expectEqual(@as(u64, 1), active.session_grants[0].shell_epoch);
 }
 
-test "eb03: ACP steering records input_accepted unless session journal declares inputs_durable" {
+test "eb03: ACP steering records input_accepted in the session log" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7461,40 +7468,58 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     defer alloc.free(msg_plain.params_raw.?);
     try handleSteeringPrompt(&state, alloc, &msg_plain);
 
-    // Case 2: journal with inputs_durable == false -> writes input_accepted.
-    state.active_session.?.journal = .{ .writer = &state.writer, .inputs_durable = false };
-    var msg_non_durable = jsonrpc.Message{
-        .id = .{ .integer = 2 },
-        .method = "session/prompt",
-        .params_raw = try alloc.print(
-            "{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"non-durable journal steer\"}}],\"_meta\":{{\"fx\":{{\"steer\":true}}}}}}",
-            .{state.active_session.?.session_id},
-        ),
-    };
-    defer alloc.free(msg_non_durable.params_raw.?);
-    try handleSteeringPrompt(&state, alloc, &msg_non_durable);
-
-    // Case 3: journal with inputs_durable == true -> writes nothing to v2, still queues steer.
-    state.active_session.?.journal.?.inputs_durable = true;
-    var msg_durable = jsonrpc.Message{
-        .id = .{ .integer = 3 },
-        .method = "session/prompt",
-        .params_raw = try alloc.print(
-            "{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"durable journal steer\"}}],\"_meta\":{{\"fx\":{{\"steer\":true}}}}}}",
-            .{state.active_session.?.session_id},
-        ),
-    };
-    defer alloc.free(msg_durable.params_raw.?);
-    try handleSteeringPrompt(&state, alloc, &msg_durable);
-
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), pending.texts.len);
+    try std.testing.expectEqual(@as(usize, 1), pending.texts.len);
     try std.testing.expectEqualStrings("no journal steer", pending.texts[0]);
-    try std.testing.expectEqualStrings("non-durable journal steer", pending.texts[1]);
+    try std.testing.expect(state.active_session.?.steering.findQueuedRequest(.{ .integer = 1 }).?.v2_input_id != null);
+}
 
-    try std.testing.expect(state.active_session.?.steering.findQueuedRequest(.{ .integer = 3 }) != null);
-    try std.testing.expectEqual(@as(?u64, null), state.active_session.?.steering.findQueuedRequest(.{ .integer = 3 }).?.v2_input_id);
+test "an ACP steer on a journaled session queues with no id, and its journal keeps nothing of it" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        frames: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, line: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.frames.appendSlice(std.testing.allocator, line);
+        }
+    };
+    var capture: Capture = .{};
+    defer capture.frames.deinit(alloc);
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    state.cfg.minimal_kernel = false;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-steer"),
+        .model = try alloc.dupe(u8, "m"),
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+    try installJournal(&state, &state.active_session.?, .{ .wire = prompt_handler.journalWire(&state), .inputs_durable = false });
+    state.active_session.?.steering.open(alloc);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/prompt",
+        .params_raw = "{\"sessionId\":\"s-steer\",\"prompt\":[{\"type\":\"text\",\"text\":\"journal steer\"}],\"_meta\":{\"fx\":{\"steer\":true}}}",
+    };
+    try handleSteeringPrompt(&state, alloc, &msg);
+    try std.testing.expectEqual(@as(?u64, null), state.active_session.?.steering.findQueuedRequest(.{ .integer = 1 }).?.v2_input_id);
+    try std.testing.expect(std.mem.find(u8, capture.frames.items, "libfx/journal_append") == null);
 }
 
 test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory" {
@@ -7536,9 +7561,9 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
         .session_rt = session_runtime.SessionRuntime.init(10),
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
-        .journal = .{ .writer = &state.writer },
     };
     defer destroyActiveSession(&state);
+    try installJournal(&state, &state.active_session.?, .{ .wire = prompt_handler.journalWire(&state) });
     state.active_session.?.steering.open(alloc);
     try state.active_session.?.steering.enqueueInput(alloc, "keep until written", "in_1");
 

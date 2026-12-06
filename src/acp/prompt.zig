@@ -65,7 +65,7 @@ const session_callbacks = @import("../core/agent/runtime/session_callbacks.zig")
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
-const libfx_journal = @import("libfx_journal.zig");
+const libfx_journal = @import("../core/session/libfx_journal.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
@@ -1365,7 +1365,7 @@ fn callHostToolWithSchemaTypes(
         // cancel's journal mark goes now, before the turn's end.
         if (result) |_| {} else |err| {
             if (err == error.Cancelled and js_host_steering.state() == .closed) {
-                if (state.active_session) |*session| server.markJournalCancel(state, session);
+                if (state.active_session) |*session| server.markCancelling(session);
             }
         }
         return result;
@@ -1884,7 +1884,7 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     if (!session.sink.keeps(.inputs)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.inputWithdrawn(id) catch |err| {
+    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
         debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
     };
 }
@@ -1903,7 +1903,7 @@ pub fn isManualCompactParams(
     params_raw: ?[]const u8,
 ) Allocator.Error!bool {
     if (comptime host_target.is_wasm) return false;
-    if (state.cfg.minimalKernel() or session.journal != null) return false;
+    if (state.cfg.minimalKernel() or session.sink.libfxJournal() != null) return false;
     const raw = params_raw orelse return false;
     if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
@@ -2278,7 +2278,7 @@ pub fn handlePromptWithInputId(
     var prior_image_catalog_opt: ?[]types.ImageAttachment = try session.session_rt.snapshotImageCatalog(alloc, &.{});
     scope.prior_image_catalog = &prior_image_catalog_opt;
     // A journaled session's open turn carries the images it was given.
-    if (session.journal) |journal| {
+    if (session.sink.libfxJournal()) |journal| {
         if (journal.pending_resume) |pending| {
             const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog_opt.?, pending.interruptedTurn());
             types.freeImageAttachmentSlice(alloc, prior_image_catalog_opt.?);
@@ -2306,7 +2306,7 @@ pub fn handlePromptWithInputId(
             prompt_input.captureImagesInline(alloc) catch |err| {
                 return promptInputFailure(err);
             };
-            if (session.journal) |*journal| try prompt_input.noteStoredImages(state.alloc, journal);
+            if (session.sink.libfxJournal()) |journal| try prompt_input.noteStoredImages(state.alloc, journal);
         } else {
             if (comptime host_target.is_wasm) {
                 return promptInputFailure(error.UnsupportedPromptImage);
@@ -2378,7 +2378,7 @@ pub fn handlePromptWithInputId(
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
-        const turn_id = prompt_input.turn_id orelse if (session.journal) |*journal| journal.open_turn_id.slice() else null;
+        const turn_id = prompt_input.turn_id orelse if (session.sink.libfxJournal()) |journal| journal.open_turn_id.slice() else null;
         hook_bridge.init(alloc, &state.writer, session.session_id, turn_id, hook_config);
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
@@ -2402,14 +2402,14 @@ pub fn handlePromptWithInputId(
     // reload all still read the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
     scope.native_taken = &native_taken;
-    if (session.journal) |*journal| {
+    if (session.sink.libfxJournal()) |journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         try journal.endUnplaced(alloc, state.alloc, session.session_id);
     }
-    if (prompt_input.continue_recovery and session.journal != null) {
+    if (prompt_input.continue_recovery and session.sink.libfxJournal() != null) {
         // A journaled libfx session resumes the turn its journal left open.
-        const journal = &session.journal.?;
+        const journal = session.sink.libfxJournal().?;
         const pending = journal.pending_resume orelse return noInterruptedTurn();
         // A turn its host cancelled ends as cancelled, with no rerun and no
         // model request, whether the journal holds the cancel or the host
@@ -2435,15 +2435,15 @@ pub fn handlePromptWithInputId(
             defer alloc.free(ids);
             for (inputs, ids) |input, *id| id.* = input.id;
             try journal.notePlaced(state.alloc, ids);
-            break :resumed try journal.noteResumed(state.alloc, session.session_id, crashes);
+            break :resumed try session.sink.continueTurn(null, crashes);
         };
         // Stored before a rerun or a send, so a death after it still counts.
         // A cancel refuses the store. The turn then reruns nothing and ends
         // at its first cancel check, saved as interrupted; one that steering
         // takes on stores the count with the progress before its request.
-        const resumed_stored = if (storeJournal(state, alloc, session.session_id, resumed_mark)) true else |err| stored: {
+        const resumed_stored = if (session.sink.store(resumed_mark)) true else |err| stored: {
             if (err != error.Cancelled) return err;
-            debug_trace.logf("session", "event=libfx_journal_resume_store_cancelled session={s} seq={d} next=progress_barrier", .{ session.session_id, resumed_mark.seq });
+            debug_trace.logf("session", "event=libfx_journal_resume_store_cancelled session={s} next=progress_barrier", .{session.session_id});
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
             journal.storeResumedWithNextProgress();
@@ -2466,7 +2466,7 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
-    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.turns)) {
+    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.turn_pieces)) {
         // A native session continues the turn its log left open, as the same turn.
         const found = (try session.sink.interruptedRequest()) orelse return noInterruptedTurn();
         if (prompt_input.rerun_call_ids.len > 0) {
@@ -2486,7 +2486,7 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the notice.
-        try session.sink.store(session.sink.continueTurn(&entry.execution, found.crashes));
+        try session.sink.store(try session.sink.continueTurn(&entry.execution, found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
@@ -2496,7 +2496,7 @@ pub fn handlePromptWithInputId(
                 .message = "This session does not support durable recovery",
             },
         };
-    } else if (session.journal) |*journal| {
+    } else if (session.sink.libfxJournal()) |journal| {
         // A new prompt instead of a resume ends the open turn as interrupted,
         // and a turn its host cancelled as cancelled.
         if (journal.pending_resume) |pending| {
@@ -2507,10 +2507,9 @@ pub fn handlePromptWithInputId(
         }
     }
 
-    if (session.journal) |*journal| {
+    if (session.sink.libfxJournal()) |journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        journal.startTurn();
         journal.startYieldClock(prompt_input.yield_at_ms);
         // A new turn's first progress records the host's id for it; a
         // resumed turn keeps the id it started with.
@@ -2518,17 +2517,14 @@ pub fn handlePromptWithInputId(
         // A follow-up's turn places it in its first progress, a barrier. The
         // web core records its acceptance only now.
         if (prompt_input.input_id) |input_id| {
-            if (!prompt_input.input_accepted) try journal.append(alloc, session.session_id, .{ .input_accepted = .{
-                .id = input_id,
-                .text = prompt_input.text,
-                .kind = .follow_up,
-            } });
+            if (!prompt_input.input_accepted) _ = try session.sink.inputAccepted(prompt_input.text, input_id, .follow_up);
             try journal.placeFollowUp(state.alloc, input_id);
         }
     }
 
-    // A saved prompt opens its turn on disk before the model is asked, so a
-    // full or read-only disk fails the prompt without a model call.
+    // A saved prompt opens its turn before the model is asked, so a full or
+    // read-only disk fails the prompt without a model call, and a journal
+    // stores the prompt before the model sees it.
     if (session.sink.keeps(.turns)) {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -3556,9 +3552,9 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.sink.keeps(.turns))
+        .append_turn_piece = if (session.sink.keeps(.turn_pieces))
             SessionCallbacks.turnProgress
-        else if (session.journal != null)
+        else if (session.sink.libfxJournal() != null)
             appendJournalToolIntent
         else
             null,
@@ -3574,7 +3570,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .cancel_intent = &session.cancel_intent,
-        .recovery_checkpoint = if (session.journal != null)
+        .recovery_checkpoint = if (session.sink.libfxJournal() != null)
             .{
                 .set = setJournalProgress,
                 .clear = clearJournalProgress,
@@ -3587,7 +3583,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_reasoning_delta = pushReasoningDelta,
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
-        .save_recovery_record = if (session.sink.keeps(.turns)) SessionCallbacks.requestRecord else null,
+        .save_recovery_record = if (session.sink.keeps(.turn_pieces)) SessionCallbacks.requestRecord else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -3641,7 +3637,7 @@ fn takeSteeringBoundary(
         // learns here or at a pulse: the cancel's journal mark goes before
         // the turn's end, as the native reader writes it.
         if (kind == .cancelled and host_steering == .closed and !ctx.closed_host_steering) {
-            if (ctx.state.active_session) |*session| server.markJournalCancel(ctx.state, session);
+            if (ctx.state.active_session) |*session| server.markCancelling(session);
         }
         const steered = kind == .cancelled and host_steering != .closed and
             server.takeSteeringInterrupt(ctx.state) != null;
@@ -3711,8 +3707,8 @@ fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = if (ctx.state.active_session) |*active| active else return;
     // The cancel's journal mark goes first, so the turn's end comes after it,
-    // as the native reader writes it (`server.markJournalCancel`).
-    server.markJournalCancel(ctx.state, session);
+    // as the native reader writes it (`server.markCancelling`).
+    server.markCancelling(session);
     session.turn_cancel.store(true, .seq_cst);
     if (session.cancel_flag.swap(true, .seq_cst)) return;
     debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
@@ -3740,7 +3736,7 @@ fn noteJournalPlacement(ctx: *AcpContext, input_ids: []const ?[]u8) !void {
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return;
+    const journal = if (session.sink.libfxJournal()) |value| value else return;
     for (input_ids) |maybe_id| {
         const id = maybe_id orelse continue;
         try journal.notePlaced(ctx.state.alloc, &.{id});
@@ -3754,10 +3750,10 @@ fn acceptHostSteering(ctx: *AcpContext, taken: []const js_host_steering.Taken) !
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return;
+    const journal = if (session.sink.libfxJournal()) |value| value else return;
     for (taken) |entry| {
         const id = entry.id orelse continue;
-        try journal.append(ctx.alloc, session.session_id, .{ .input_accepted = .{ .id = id, .text = entry.text } });
+        _ = try session.sink.inputAccepted(entry.text, id, .steer);
         try journal.notePlaced(ctx.state.alloc, &.{id});
     }
 }
@@ -4539,7 +4535,7 @@ fn recordJournalToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecuti
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return;
+    const journal = if (session.sink.libfxJournal()) |value| value else return;
     journal.recordToolResult(ctx.alloc, session.session_id, .{
         .id = call.id,
         .name = call.name,
@@ -4821,22 +4817,31 @@ fn appendJournalToolIntent(raw_ctx: *anyopaque, progress: agent_runtime.TurnProg
     const intent_mark = intent: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
+        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
         if (!waits) {
             try journal.append(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
             break :intent null;
         }
         break :intent try journal.appendBarrier(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
     };
-    if (intent_mark) |mark| return storeJournal(ctx.state, ctx.alloc, session.session_id, mark);
+    if (intent_mark) |mark| return session.sink.store(mark);
 }
 
-/// Waits until the host stores the barrier event `mark` and every journal
-/// event before it. The caller has released the session's write lock
-/// (`libfx_journal.Unstored`).
-fn storeJournal(state: *server.ServerState, alloc: Allocator, session_id: []const u8, mark: libfx_journal.Unstored) !void {
-    try flushJournal(state, alloc, session_id);
-    debug_trace.logf("session", "event=libfx_journal_barrier_stored session={s} seq={d}", .{ session_id, mark.seq });
+/// The wire a libfx journal on this connection reaches its host by: each
+/// event as a `libfx/journal_append` notification, and a wait for the host's
+/// store as a `libfx/journal_flush` request, which the web core asks its
+/// host's import for instead.
+pub fn journalWire(state: *server.ServerState) libfx_journal.Wire {
+    return .{ .context = state, .append_fn = appendJournalEvents, .flush_fn = flushJournalWire };
+}
+
+fn appendJournalEvents(context: *anyopaque, alloc: Allocator, params_json: []const u8) !void {
+    const state: *server.ServerState = @ptrCast(@alignCast(context));
+    try state.writer.writeNotification(alloc, "libfx/journal_append", params_json);
+}
+
+fn flushJournalWire(context: *anyopaque, alloc: Allocator, session_id: []const u8) !void {
+    try flushJournal(@ptrCast(@alignCast(context)), alloc, session_id);
 }
 
 /// Waits until the host holds every journal event sent so far.
@@ -4876,13 +4881,13 @@ fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []cons
 /// host may run them next. They are withdrawn before the turn's end, while
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
-fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState, journal: *libfx_journal.Journal) !void {
+fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState) !void {
     const ids = try session.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| alloc.free(id);
         if (ids.len > 0) alloc.free(ids);
     }
-    for (ids) |id| try journal.append(alloc, session.session_id, .{ .input_withdrawn = id });
+    for (ids) |id| try session.sink.inputWithdrawn(.{ .named = id });
     if (ids.len > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d}", .{ids.len});
 }
 
@@ -4985,12 +4990,6 @@ fn runReportTurns(
                 },
             } });
         };
-        if (session.journal) |*journal| {
-            session.session_write_mutex.lockUncancelable(io_mod.getIo());
-            defer session.session_write_mutex.unlock(io_mod.getIo());
-            journal.startTurn();
-            journal.nameNextTurn(null);
-        }
         if (session.sink.keeps(.turns)) {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5108,11 +5107,11 @@ test "a failed ACP prompt drops its open turn only on native fx acp, never over 
 fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return;
-    try handBackUnplacedSteersLocked(alloc, session_alloc, session, journal);
+    const journal = if (session.sink.libfxJournal()) |value| value else return;
+    try handBackUnplacedSteersLocked(alloc, session_alloc, session);
     if (journal.progress_open) {
         debug_trace.logf("session", "event=libfx_journal_turn_closed reason=ended_without_commit", .{});
-        try journal.clearProgress(alloc, session.session_id);
+        try session.sink.dropOpenTurn("ended_without_commit");
     }
     try journal.endUnplaced(alloc, session_alloc, session.session_id);
     if (journal.takeCancelledProgress()) |checkpoint| {
@@ -5126,13 +5125,13 @@ fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.A
 /// the host as withdrawn, and it commits as interrupted. Nothing reruns and
 /// no model request goes out. `session_alloc` owns the journal's state.
 fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
-    const journal = &session.journal.?;
+    const journal = session.sink.libfxJournal().?;
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const inputs = journal.takePendingInputs();
         defer journal_events.freePendingInputs(session_alloc, inputs);
-        for (inputs) |input| try journal.append(alloc, session.session_id, .{ .input_withdrawn = input.id });
+        for (inputs) |input| try session.sink.inputWithdrawn(.{ .named = input.id });
         if (inputs.len > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d} reason=cancelled_resume", .{inputs.len});
     }
     var turn = journal.pending_resume.?.interruptedTurn();
@@ -5149,7 +5148,7 @@ fn commitCancelledJournalTurn(alloc: Allocator, session_alloc: Allocator, sessio
     var cancelled = cancelled: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.journal) |*value| value else return;
+        const journal = if (session.sink.libfxJournal()) |value| value else return;
         var checkpoint = journal.takeCancelledProgress() orelse return;
         if (!journal.progress_open) {
             checkpoint.deinit(session_alloc);
@@ -5229,11 +5228,25 @@ fn persistAcpHistoryTurn(
     var prepared = try session.session_rt.prepareHistoryEntry(alloc, turn);
     var prepared_owned = true;
     defer if (prepared_owned) types.freeHistoryTurn(alloc, prepared);
-    if (session.journal) |*journal| {
-        // The running turn's own end hands back its unplaced steers; ending
-        // an earlier turn for a new prompt does not.
-        if (hand_back_alloc) |backing| try handBackUnplacedSteersLocked(alloc, backing, session, journal);
-        try journal.append(alloc, session.session_id, .{ .turn_committed = prepared });
+    // The running turn's own end hands back its unplaced libfx steers;
+    // ending an earlier turn for a new prompt does not.
+    if (session.sink.libfxJournal() != null) {
+        if (hand_back_alloc) |backing| try handBackUnplacedSteersLocked(alloc, backing, session);
+    }
+    var capture_token: ?session_adapter.Session.CaptureTurn = null;
+    if (session.sink.keeps(.turns)) {
+        if (testCommitFails()) return error.NoSpaceLeft;
+        try session.sink.prepareTurn(&prepared);
+        if (comptime !host_target.is_wasm) capture_token = session.turn_capture.token();
+        const committed = if (capture_token) |token|
+            session.sink.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
+        else
+            session.sink.commitTurn(prepared, session.session_rt.languageSnapshot());
+        committed catch |err| {
+            // A failed write may still have reached the store: keep its images.
+            if (session.sink.writeMayHaveLanded(err)) if (current_prompt_input) |input| input.retainImageSnapshots();
+            return err;
+        };
     }
     if (comptime host_target.is_wasm) {
         session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
@@ -5243,29 +5256,11 @@ fn persistAcpHistoryTurn(
         if (session.wasm_state != null) try sessions.commitWasmSessionLocked(alloc, session);
         return;
     }
-    if (session.sink.keeps(.turns)) {
-        if (testCommitFails()) return error.NoSpaceLeft;
-        try session.sink.prepareTurn(&prepared);
-        const capture_token = session.turn_capture.token();
-        const committed = if (capture_token) |token|
-            session.sink.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
-        else
-            session.sink.commitTurn(prepared, session.session_rt.languageSnapshot());
-        committed catch |err| {
-            // A failed write may still have reached the log: keep its images.
-            if (session_adapter.writeMayHaveLanded(err)) if (current_prompt_input) |input| input.retainImageSnapshots();
-            return err;
-        };
-        session.turn_capture.committed(capture_token);
-        session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
-        prepared_owned = false;
-        if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
-        return;
-    }
-    // No saved store: the turn lives in memory, within its image window.
+    session.turn_capture.committed(capture_token);
     session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
     prepared_owned = false;
     if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
+    // A turn that only memory or a journal keeps stays within its image window.
     try keepImageWindow(alloc, session);
 }
 
@@ -5274,7 +5269,7 @@ fn persistAcpHistoryTurn(
 /// the window give up their bytes. A turn that fails before it is recorded
 /// drops nothing, so a reopen keeps the same images.
 fn keepImageWindow(alloc: Allocator, session: *server.ActiveSessionState) Allocator.Error!void {
-    const journal = if (session.journal) |*value| value else return;
+    const journal = if (session.sink.libfxJournal()) |value| value else return;
     try journal.dropOutsideWindow(alloc, alloc, session.session_rt.agent.history.items);
 }
 
@@ -5291,9 +5286,11 @@ fn commitContextCompaction(
     const prepared = try session_runtime.prepareCompactedHistory(ctx.alloc, session.session_rt.agent.history.items, summary, retained_from orelse .{ .turns = history_range.rawHistoryTurnCount(session.session_rt.agent.history.items) });
     var prepared_owned = true;
     defer if (prepared_owned) types.freeHistoryTurnSlice(ctx.alloc, prepared);
+    // The session log keeps the summary and the cut, and a journal the
+    // history the compaction leaves.
     if (session.sink.keeps(.turns)) {
-        session.sink.commitCompaction(summary, active_prefix != null, retained_from) catch |err| {
-            if (session_adapter.writeMayHaveLanded(err) and active_prefix != null) {
+        session.sink.commitCompaction(summary, active_prefix != null, retained_from, prepared) catch |err| {
+            if (session.sink.writeMayHaveLanded(err) and active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
             }
             return err;
@@ -5334,7 +5331,6 @@ fn commitContextCompaction(
             }
         }
     }
-    if (session.journal) |*journal| try journal.append(ctx.alloc, session.session_id, .{ .history_replaced = prepared });
     session.session_rt.commitCompactedHistory(ctx.alloc, prepared);
     prepared_owned = false;
 }
@@ -5355,7 +5351,7 @@ fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryChe
     const mark = mark: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
+        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
         const progress_mark = try journal.appendProgress(ctx.alloc, ctx.state.alloc, session.session_id, checkpoint, session.model);
         // Only the progress right before a request can yield; a compaction
         // or a paused retry finishes where it is.
@@ -5367,9 +5363,9 @@ fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryChe
             .request;
         if (!journal.yieldsAt(io_mod.milliTimestamp(), kind, stop_requested)) break :mark progress_mark;
         yields = true;
-        break :mark libfx_journal.Unstored.later(progress_mark, try journal.appendBarrier(ctx.alloc, session.session_id, .turn_yielded));
+        break :mark session_sink.Unstored.later(progress_mark, try journal.appendBarrier(ctx.alloc, session.session_id, .turn_yielded));
     };
-    if (mark) |unstored| storeJournal(ctx.state, ctx.alloc, session.session_id, unstored) catch |err| {
+    if (mark) |unstored| session.sink.store(unstored) catch |err| {
         // The turn commits from this progress as interrupted.
         if (err == error.Cancelled) try keepCancelledProgress(ctx.state.alloc, session, checkpoint);
         return err;
@@ -5378,7 +5374,7 @@ fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryChe
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
+        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
         try journal.keepYielded(ctx.state.alloc, checkpoint);
     }
     debug_trace.logf("session", "event=libfx_journal_turn_yielded session={s} requested={s}", .{ session.session_id, if (stop_requested) "host" else "deadline" });
@@ -5398,7 +5394,7 @@ fn keepCancelledProgress(session_alloc: Allocator, session: *server.ActiveSessio
     errdefer owned.deinit(session_alloc);
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
+    const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
     if (journal.cancelled_progress) |*old| old.deinit(session_alloc);
     journal.cancelled_progress = owned;
 }
@@ -5408,11 +5404,11 @@ fn clearJournalProgress(raw_ctx: *anyopaque) !void {
     const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
+    if (session.sink.libfxJournal() == null) return error.SessionPersistenceUnavailable;
     // The turn ends here, cancelled or stopped: the steers it never placed
     // are withdrawn while they still belong to it, before the clear ends it.
-    try handBackUnplacedSteersLocked(ctx.alloc, ctx.state.alloc, session, journal);
-    try journal.clearProgress(ctx.alloc, session.session_id);
+    try handBackUnplacedSteersLocked(ctx.alloc, ctx.state.alloc, session);
+    try session.sink.dropOpenTurn("cleared");
 }
 
 /// Stores grants on the active ACP session without persisting them.
@@ -9623,7 +9619,10 @@ test "ACP returns a tool-call write the session refuses to the runtime" {
     }));
 }
 
-test "a report turn that yields stops as yielded and leaves its journal turn open" {
+test "a report turn that yields stops as yielded and leaves its turn open" {
+    // A report turn needs a subagent host, which keeps its children in the
+    // session log (D22), so no journaled session runs one; the stand-in below
+    // yields as a journal's progress does.
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9649,7 +9648,6 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
         .language = types.ConversationLanguage.default(),
         .permission_state = .{},
     }) };
-    state.active_session.?.journal = .{ .writer = &state.writer };
 
     server.enableSubagentHost(&state);
     try std.testing.expect(state.subagent_host != null);
@@ -9660,14 +9658,15 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     // Stands in for setJournalProgress yielding at the report turn's first request save.
     const StandIn = struct {
         var saw_report_text = false;
+        var cleared = false;
 
-        fn set(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) anyerror!void {
+        fn set(_: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) anyerror!void {
             if (std.mem.find(u8, checkpoint.user.text, "done") != null) saw_report_text = true;
-            const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-            ctx.state.active_session.?.journal.?.progress_open = true;
             return error.TurnYielded;
         }
-        fn clear(_: *anyopaque) anyerror!void {}
+        fn clear(_: *anyopaque) anyerror!void {
+            cleared = true;
+        }
         fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
             return .{ .context_window = 1_000_000, .image_input_support = .non_native };
         }
@@ -9676,6 +9675,7 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
         }
     };
     StandIn.saw_report_text = false;
+    StandIn.cleared = false;
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     var deps = agentRuntimeDeps(&ctx);
     deps.recovery_checkpoint = .{ .set = StandIn.set, .clear = StandIn.clear };
@@ -9699,8 +9699,8 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
     // A yielded turn carries the report, so a resume continues it with nothing lost.
     try std.testing.expect(StandIn.saw_report_text);
-    // The journal keeps the yielded turn open for the host to resume.
-    try std.testing.expect(state.active_session.?.journal.?.progress_open);
+    // The yielded turn stays open for the host to resume.
+    try std.testing.expect(!StandIn.cleared);
 }
 
 test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {
