@@ -496,6 +496,23 @@ pub fn failCall(tool_name: []const u8, id: ?[]const u8, failure: anyerror) void 
     updates.sendToolCallError(id orelse return, err_text) catch |err| traced("fail_call", err);
 }
 
+/// A call that the loop refused before it ran, such as one that failed its validation: its card's
+/// failed update with the refusal's text, at once, as fx acp's `record_tool_call_rejected` hook
+/// sends it (X188).
+pub fn rejectCall(reads: Reads, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) void {
+    const self = active() orelse return;
+    const updates = turnOf(self, reads) orelse return;
+    rejectCallTo(updates, hostOf(self), call, model_output, display_output, command_result_json) catch |err| traced("reject_call", err);
+}
+
+fn rejectCallTo(updates: *turn_updates.TurnUpdates, host: turn_messages.Host, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) !void {
+    if (turn_messages.refusalAlreadyFinal(updates, call)) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const id = try turn_messages.announcedCallId(updates, host, arena_state.allocator(), call);
+    try turn_messages.sendRefusal(updates, id, model_output, display_output, command_result_json);
+}
+
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
 pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) void {
     const self = active() orelse return;
@@ -792,4 +809,22 @@ test "a joiner of the turn after a failed save gets nothing of the earlier turn"
     const entries = turn.copyEntries();
     try std.testing.expect(entries.len == 1);
     try std.testing.expectEqualStrings("Second turn.", entries[0].chunk.?.content.text);
+}
+
+test "a call that the loop refused gets its failed update with the refusal's text at once" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    const call: ToolCall = .{ .id = "call_bad_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" };
+    try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "{\"error\":{\"code\":\"invalid_shell_request\"}}", null, null);
+    if (!connection.follow_supported) return;
+    const bytes = turn.joiner_bytes.items;
+    const card = std.mem.find(u8, bytes, "\"tool_call\"") orelse return error.TestNoCard;
+    const failed = std.mem.find(u8, bytes, "\"status\":\"failed\"") orelse return error.TestNoFailedUpdate;
+    try std.testing.expect(card < failed);
+    try std.testing.expect(std.mem.find(u8, bytes, "invalid_shell_request") != null);
+    // One final update: a second refusal of the same call sends nothing.
+    const before = bytes.len;
+    try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "again", null, null);
+    try std.testing.expectEqual(before, turn.joiner_bytes.items.len);
 }

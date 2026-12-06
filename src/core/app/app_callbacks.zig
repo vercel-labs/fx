@@ -1272,10 +1272,10 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
-            _: ?[]const u8,
-            _: ?[]const u8,
+            display_output: ?[]const u8,
+            command_result_json: ?[]const u8,
         ) !void {
-            _ = ctx;
+            if (messageReads(@ptrCast(@alignCast(ctx)))) |reads| tui_messages.rejectCall(reads, call, model_output, display_output, command_result_json);
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
