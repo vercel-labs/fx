@@ -84,8 +84,8 @@
 # the helpers those drivers load: tests/e2e/tmux-helpers.ts and
 # tests/evals/eval-helpers.ts.
 #
-# acp: the TLA+ ACP models and drivers job model-checks tests/tla/acp/ and
-# drives the built fx acp along those models. A pull request runs it only when
+# acp: the two TLA+ ACP models and drivers jobs model-check tests/tla/acp/ and
+# drive the built fx acp along those models. A pull request runs them only when
 # it touches src/acp/, src/protocol/, those models, their drivers in
 # tests/tla/drivers/acp/, the code they share: tests/tla/drivers/lib/ and
 # tests/tla/lib/, or the helpers the drivers load: the fake Gateway in
