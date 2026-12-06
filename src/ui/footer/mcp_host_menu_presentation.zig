@@ -11,6 +11,7 @@ const verbs = @import("../../core/mcp_host/verbs.zig");
 const menu_frame = @import("menu_frame.zig");
 const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const ui_render = @import("../render.zig");
 
 const Allocator = std.mem.Allocator;
@@ -256,7 +257,7 @@ fn lineOfRow(v: menu.View, i: usize) usize {
     return if (i >= start) i + headingLines(v) else i;
 }
 
-pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
+fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
     if (width == 0 or index >= row_count or !p.active()) return .empty;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
@@ -277,7 +278,7 @@ pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_c
 /// `composeRow` draws each. The caller owns the slice and each row. A separate
 /// confirmation encodes and wraps its question and target once for the frame,
 /// where `composeRow` does it again for each row, so a long target costs one
-/// pass a frame.
+/// pass a frame, and a frame with no rows costs none.
 pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) ![]Row {
     const rows = try alloc.alloc(Row, row_count);
     var made: u16 = 0;
@@ -285,7 +286,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
         for (rows[0..made]) |*row| row.deinit(alloc);
         alloc.free(rows);
     }
-    if (width > 0 and p.active() and !hasTitleGap(p)) {
+    if (row_count > 0 and width > 0 and p.active() and !hasTitleGap(p)) {
         var arena_state: std.heap.ArenaAllocator = .init(alloc);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1463,14 +1464,35 @@ test "composeRows draws each row as composeRow does, and prepares a confirmation
     var server: Projection = .{ .rows = &servers };
     menu.open(&server.state);
     _ = menu.press(&server.state, .{ .rows = &servers }, .enter);
-    const Case = struct { p: Projection, width: u16, rows: u16 };
+    // Remove and Reject ask on their row, on the server's screen, so they
+    // prepare no confirmation. (Log in and Log out never ask.)
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    const gh_servers = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    const remove = testConfirm(&gh_servers, 1);
+    try testing.expectEqual(menu.Choice.remove, remove.state.confirm.?);
+    const reject = testConfirm(&servers, 1);
+    try testing.expectEqual(menu.Choice.reject, reject.state.confirm.?);
+    var closed = approval;
+    closed.state.active = false;
+    // The confirmation's server is gone from the list.
+    var gone = approval;
+    gone.rows = &.{};
+    const Case = struct { p: Projection, width: u16, rows: u16, builds: usize };
     const cases = [_]Case{
-        .{ .p = approval, .width = 40, .rows = try menuRowCount(testing.allocator, approval, 40, 200) },
+        .{ .p = approval, .width = 40, .rows = try menuRowCount(testing.allocator, approval, 40, 200), .builds = 1 },
         // Too short for every line: the last row says how many it hides.
-        .{ .p = approval, .width = 40, .rows = 9 },
-        .{ .p = approval, .width = 18, .rows = 12 },
-        .{ .p = list, .width = 60, .rows = try menuRowCount(testing.allocator, list, 60, max_inline_rows) },
-        .{ .p = server, .width = 60, .rows = try menuRowCount(testing.allocator, server, 60, max_inline_rows) },
+        .{ .p = approval, .width = 40, .rows = 9, .builds = 1 },
+        .{ .p = approval, .width = 18, .rows = 12, .builds = 1 },
+        // A frame with no rows, or no columns, draws nothing to prepare.
+        .{ .p = approval, .width = 40, .rows = 0, .builds = 0 },
+        .{ .p = approval, .width = 0, .rows = 9, .builds = 0 },
+        .{ .p = closed, .width = 40, .rows = 9, .builds = 0 },
+        .{ .p = gone, .width = 40, .rows = 9, .builds = 0 },
+        .{ .p = remove, .width = 88, .rows = try menuRowCount(testing.allocator, remove, 88, max_inline_rows), .builds = 0 },
+        .{ .p = reject, .width = 88, .rows = try menuRowCount(testing.allocator, reject, 88, max_inline_rows), .builds = 0 },
+        .{ .p = list, .width = 60, .rows = try menuRowCount(testing.allocator, list, 60, max_inline_rows), .builds = 0 },
+        .{ .p = server, .width = 60, .rows = try menuRowCount(testing.allocator, server, 60, max_inline_rows), .builds = 0 },
     };
     for (cases) |case| {
         test_confirm_builds = 0;
@@ -1486,8 +1508,40 @@ test "composeRows draws each row as composeRow does, and prepares a confirmation
             defer one.deinit(testing.allocator);
             try testing.expectEqualStrings(one.items, row.items);
         }
-        try testing.expectEqual(@as(usize, if (case.p.state.screen == .confirm) 1 else 0), builds);
+        try testing.expectEqual(case.builds, builds);
     }
+}
+
+/// A server's screen in `rows` with its `cursor`th choice pressed.
+fn testConfirm(rows: *const [1]menu.Row, cursor: usize) Projection {
+    var p: Projection = .{ .rows = rows, .tools = .{ .ready = &.{} } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = rows }, .enter);
+    p.state.cursor = cursor;
+    _ = menu.press(&p.state, .{ .rows = rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    return p;
+}
+
+test "composeRows frees every row it drew when an allocation fails" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const servers = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(60) }};
+    const approval = testApproval(&servers);
+    var list: Projection = .{ .rows = &servers };
+    menu.open(&list.state);
+    const Sweep = struct {
+        fn run(alloc: Allocator, p: Projection, width: u16, row_count: u16) !void {
+            const drawn = try composeRows(alloc, p, width, row_count);
+            for (drawn) |*row| row.deinit(alloc);
+            alloc.free(drawn);
+        }
+    };
+    // A separate confirmation, cut short and whole, and the list, which
+    // draws row by row.
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{ approval, @as(u16, 40), @as(u16, 6) });
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{ approval, @as(u16, 40), try menuRowCount(testing.allocator, approval, 40, 200) });
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{ list, @as(u16, 60), try menuRowCount(testing.allocator, list, 60, max_inline_rows) });
 }
 
 test "an approval target longer than any fixed list shows every line where the panel has room" {
