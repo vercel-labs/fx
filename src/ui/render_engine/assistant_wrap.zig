@@ -985,18 +985,12 @@ fn isContinuationMarkerSeparator(
     return col_before_space == base_gutter + continuationWidth(prefix);
 }
 
-/// Whether `suffix`, then `gap` columns, then the word at `word_start` fit
-/// on one continuation row.
 /// How the orphan rule wrapped at a space that did not fit.
 const OrphanWrap = struct {
-    /// Where the next row goes on.
+    /// The column where the new row goes on.
     col: u16,
-    /// The reflow moved a word down, so the new row has a word before the
-    /// kept space.
     moves_word: bool,
-    /// The new row starts with the space that did not fit. A word that moves
-    /// keeps it before the last word, and literal text keeps every space it
-    /// draws; prose that moved no word drops it.
+    /// The new row starts with the space that did not fit.
     keeps_space: bool,
     /// The source byte the new row starts at when it keeps the space.
     source_end: usize,
@@ -1035,6 +1029,8 @@ fn orphanWrapAtSpace(
     return .{ .col = col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end };
 }
 
+/// Whether `suffix`, then `gap` columns, then the word at `word_start` fit
+/// on one continuation row.
 fn wordBreakFits(
     suffix: []const u8,
     gap: usize,
