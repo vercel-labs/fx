@@ -1342,6 +1342,71 @@ fn reportingProvider(fake: *FakeCatalog) model_catalog.Provider {
     return provider;
 }
 
+/// A catalog read through a host's fetch, which reports no connection: its
+/// request ends cancelled once the host aborts it, as the SDK does when the
+/// request's turn is cancelled, and answers a catalog once released.
+const HostAbortedCatalog = struct {
+    aborted: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn fetch(
+        raw: ?*anyopaque,
+        alloc: Allocator,
+        input: model_catalog.FetchInput,
+    ) Allocator.Error!model_catalog.ProviderResult {
+        const self: *HostAbortedCatalog = @ptrCast(@alignCast(raw.?));
+        _ = self.calls.fetchAdd(1, .seq_cst);
+        const zio = io_mod.getIo();
+        const started = std.Io.Clock.Timestamp.now(zio, .awake);
+        while (!self.released.load(.seq_cst)) {
+            if (self.aborted.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+            if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= gated_catalog_hold_limit_ms) {
+                return .{ .failure = .{ .category = .runtime } };
+            }
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        var ready = FakeCatalog{ .outcome = .ready };
+        return FakeCatalog.fetch(&ready, alloc, input);
+    }
+
+    fn provider(self: *HostAbortedCatalog) model_catalog.Provider {
+        return .{ .context = self, .fetch_fn = fetch };
+    }
+};
+
+test "a load that a cancelled request leaves on a host's fetch does not answer the next request" {
+    const alloc = std.testing.allocator;
+    var host: HostAbortedCatalog = .{};
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    // The first request's turn is cancelled while it waits for the first load.
+    var first_cancel = std.atomic.Value(bool).init(false);
+    const Cancel = struct {
+        fn run(catalog: *HostAbortedCatalog, flag: *std.atomic.Value(bool)) void {
+            while (catalog.calls.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
+            flag.store(true, .seq_cst);
+        }
+    };
+    const canceller = try std.Thread.spawn(.{}, Cancel.run, .{ &host, &first_cancel });
+    try std.testing.expectError(error.Cancelled, resolver.refreshWithin(alloc, host.provider(), .{ .endpoint = "/v1/models", .cancel_flag = &first_cancel }, 60_000));
+    canceller.join();
+
+    // The host then aborts that turn's request, so the load it left ends cancelled,
+    // whether it is still pending or already left.
+    host.aborted.store(true, .seq_cst);
+    try std.testing.expect(loadEndedForTest(resolver.pending_load orelse resolver.abandoned_loads.?));
+
+    // The next request, which nobody cancels, loads the catalog itself.
+    host.aborted.store(false, .seq_cst);
+    host.released.store(true, .seq_cst);
+    var second_cancel = std.atomic.Value(bool).init(false);
+    try resolver.refreshWithin(alloc, host.provider(), .{ .endpoint = "/v1/models", .cancel_flag = &second_cancel }, 60_000);
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    try std.testing.expectEqual(@as(usize, 2), host.calls.load(.seq_cst));
+}
+
 test "a first catalog load that never connects answers from the fallback after its wait and is never adopted" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
