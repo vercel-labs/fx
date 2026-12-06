@@ -346,13 +346,13 @@ pub fn Runtime(comptime App: type) type {
 }
 
 const TestStd = @import("std");
-const TestApprovalPrompt = @import("../../host/permissions/approval_prompt.zig");
+const TestApprovalPrompt = @import("../../ui/permissions/approval_prompt.zig");
 const TestSessionAdapter = @import("../../libfx/lib.zig").session_adapter;
 const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
-const TestQuestionPrompt = @import("../../host/agent/question_prompt.zig");
-const TestWaitCard = @import("../../host/agent/wait_card.zig");
+const TestQuestionPrompt = @import("../../ui/agent/question_prompt.zig");
+const TestWaitCard = @import("../../ui/agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("shared").types;
@@ -370,10 +370,12 @@ const ClipboardTestFakeApp = struct {
     auth: TestAuthRuntime.Runtime = .{},
     main_agent: struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
-        question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
-        approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
-        wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
+    } = .{},
+    main_prompts: struct {
+        wait_card: TestWaitCard.WaitCardPrompt = .{},
+        question: TestQuestionPrompt.QuestionPrompt = .{},
+        approval: TestApprovalPrompt.ApprovalPrompt = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -396,8 +398,8 @@ const ClipboardTestFakeApp = struct {
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.auth.deinit(self.alloc);
-        self.main_agent.question_prompt.deinit(self.alloc);
-        self.main_agent.approval_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
         self.main_agent.session_persistence.deinit(self.alloc);
         for (self.main_agent.pending_images.items) |image| TestTypes.freeImageAttachment(self.alloc, image);
         self.main_agent.pending_images.deinit(self.alloc);
@@ -544,7 +546,7 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
     const entries = [_]TestTypes.QuestionBatchEntry{
         .{ .question = "Choose", .options = &opts },
     };
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     try openTestForkMenu(&app);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
@@ -607,7 +609,7 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     defer app.deinit();
     app.attachWriteSink();
     try enterTestSignIn(&app, true);
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -616,7 +618,7 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     // goes out and the code entry behind it stays closed.
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_prompts.wait_card.isActive());
 }
 
 const TestPromptOverPicker = enum { freeform_question, amending_approval };
@@ -630,14 +632,14 @@ fn showTestPromptThatTakesText(app: *ClipboardTestFakeApp, prompt: TestPromptOve
             const entries = [_]TestTypes.QuestionBatchEntry{
                 .{ .question = "Choose", .options = &opts },
             };
-            try app.main_agent.question_prompt.syncFrom(app.alloc, &entries);
-            app.main_agent.question_prompt.moveChoice(-1);
-            try TestStd.testing.expect(app.main_agent.question_prompt.isFreeformSelected());
+            try app.main_prompts.question.syncFrom(app.alloc, &entries);
+            app.main_prompts.question.moveChoice(-1);
+            try TestStd.testing.expect(app.main_prompts.question.isFreeformSelected());
         },
         .amending_approval => {
-            try TestStd.testing.expect(try app.main_agent.approval_prompt.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
-            _ = try app.main_agent.approval_prompt.decision.apply(app.alloc, .tab, true, null);
-            try TestStd.testing.expect(app.main_agent.approval_prompt.isAmending());
+            try TestStd.testing.expect(try app.main_prompts.approval.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
+            _ = try app.main_prompts.approval.decision.apply(app.alloc, .tab, true, null);
+            try TestStd.testing.expect(app.main_prompts.approval.isAmending());
         },
     }
 }
@@ -767,8 +769,8 @@ test "terminal clipboard listing with image/png while question is open requests 
     const entries = [_]TestTypes.QuestionBatchEntry{
         .{ .question = "Answer?", .options = &opts },
     };
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
-    app.main_agent.question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "image/png text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -785,7 +787,7 @@ test "terminal clipboard listing with image/png while question is open requests 
 
     try TestStd.testing.expectEqualStrings(
         "custom answer",
-        app.main_agent.question_prompt.entries.items[0].freeform_buffer.items,
+        app.main_prompts.question.entries.items[0].freeform_buffer.items,
     );
 }
 
@@ -801,7 +803,7 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     const entries = [_]TestTypes.QuestionBatchEntry{
         .{ .question = "Choose", .options = &opts },
     };
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -829,7 +831,7 @@ test "terminal clipboard paste event into the key field answers no card that sho
     );
 
     // A card shows after fx asked for the text and before the text came.
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     deliverTestClipboardPacket(&app, "type=read:status=OK");
     try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
     deliverTestClipboardPacket(&app, "type=read:status=DONE");
@@ -837,7 +839,7 @@ test "terminal clipboard paste event into the key field answers no card that sho
 
     // The paste was the key field's from its start, so its text goes there
     // and its Enter submits nothing; the card is still waiting.
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_prompts.wait_card.isActive());
     try TestStd.testing.expect(app.auth.apiKeyEntryActive());
     try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
     try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);

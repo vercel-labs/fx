@@ -1,8 +1,8 @@
 const std = @import("std");
 const approval_amendment = @import("approval_amendment.zig");
 const edit_contract = @import("../../core/input/editor_state.zig");
-const permission_request = @import("permission_request.zig");
-const permissions = @import("permissions.zig");
+const permissions = @import("../../libfx/permissions/permissions.zig");
+const permission_request = permissions.permission_request;
 const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;

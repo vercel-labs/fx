@@ -1,6 +1,7 @@
 const std = @import("std");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -4413,6 +4414,7 @@ test "session_commands startsWithWord matches word boundary" {
 /// view opened the picker for.
 const ModelTargetFakeApp = struct {
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     model_choice_target: ?*agents.Agent = null,
 };
 
@@ -4434,6 +4436,7 @@ test "wait card: the picker's target holds while it is open, and the choice clea
 const ModelNoticeFakeApp = struct {
     alloc: std.mem.Allocator,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     child_agent: agents.Agent = .{},
     fast_mode: bool = false,
     child_fast: bool = true,

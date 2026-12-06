@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -891,6 +892,7 @@ const TestApp = struct {
     rex_resume_rule_enabled: bool = true,
     upgrader: auto_upgrade.AutoUpgrade = .{},
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     instances: struct {
         seed: app_instances_runtime.Seed = .{},
     } = .{},

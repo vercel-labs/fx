@@ -1,7 +1,8 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const question_prompt = @import("../../host/agent/question_prompt.zig");
-const wait_card = @import("../../host/agent/wait_card.zig");
+const agent_prompts = @import("agent_prompts.zig");
+const question_prompt = @import("../../ui/agent/question_prompt.zig");
+const wait_card = @import("../../ui/agent/wait_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -34,7 +35,7 @@ const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
-const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
+const approval_prompt = @import("../../ui/permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
@@ -2036,7 +2037,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn renderApprovalScreen(app: *App, agent: *AppAgent) !FrameAttemptResult {
-            const approval = agent.approval_prompt.projection() orelse return error.MissingApprovalRequest;
+            const approval = agent_prompts.of(app, agent).approval.projection() orelse return error.MissingApprovalRequest;
             const request = approval.request;
             if (approvalScreenFailureForced(io_mod.getenv(approval_screen_fail_env))) {
                 return failApprovalScreen(app, agent, request.id, error.ForcedApprovalScreenFailure);
@@ -2182,7 +2183,7 @@ pub fn Runtime(comptime App: type) type {
             );
             switch (result) {
                 .accepted => {
-                    agent.approval_prompt.clearWithReason(app.alloc, "screen_failure");
+                    agent_prompts.of(app, agent).approval.clearWithReason(app.alloc, "screen_failure");
                     app.approval_screen.clear();
                     // The answered request's registry binding goes with it, as
                     // the key path's does (R1.8), so main's later answer reads
@@ -2261,12 +2262,12 @@ pub fn Runtime(comptime App: type) type {
         // when the list closes.
         fn shownApproval(app: *const App, agent: *AppAgent) ?approval_prompt.Projection {
             if (agentsMenuActive(app)) return null;
-            return agent.approval_prompt.projection();
+            return agent_prompts.of(app, agent).approval.projection();
         }
 
         fn shownQuestion(app: *const App, agent: *AppAgent) ?question_prompt.Projection {
             if (agentsMenuActive(app)) return null;
-            return agent.question_prompt.projection();
+            return agent_prompts.of(app, agent).question.projection();
         }
 
         /// The wait card the agent on screen holds. The open agent list takes
@@ -4703,12 +4704,14 @@ const CoordinatorTestApp = struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         effort: types.ReasoningEffort = .auto,
         total_input_tokens: u64 = 0,
-        approval_prompt: approval_prompt.ApprovalPrompt = .{},
-        question_prompt: question_prompt.QuestionPrompt = .{},
         submission: @import("input_submit_runtime.zig").State = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: CoordinatorTestWorker = .{},
         stream: types.StreamState = .{},
+    } = .{},
+    main_prompts: struct {
+        question: question_prompt.QuestionPrompt = .{},
+        approval: approval_prompt.ApprovalPrompt = .{},
     } = .{},
     skills: skill_runtime.Runtime = .{},
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
@@ -4739,8 +4742,8 @@ const CoordinatorTestApp = struct {
         self.shell.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.workspace_identity.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
@@ -4860,7 +4863,7 @@ const ApprovalScreenFailureWorker = struct {
 };
 
 const ApprovalScreenFailureAgent = struct {
-    approval_prompt: approval_prompt.ApprovalPrompt = .{},
+    prompts: struct { approval: approval_prompt.ApprovalPrompt = .{} } = .{},
     worker: ApprovalScreenFailureWorker = .{},
 };
 
@@ -4882,6 +4885,10 @@ const ApprovalScreenFailureTestApp = struct {
     notice_buf: [128]u8 = undefined,
     notice_len: usize = 0,
     withdrawn: usize = 0,
+
+    pub fn promptsOf(_: *const ApprovalScreenFailureTestApp, agent: anytype) *@FieldType(ApprovalScreenFailureAgent, "prompts") {
+        return &@constCast(agent).prompts;
+    }
 
     pub fn approvalWorker(
         self: *ApprovalScreenFailureTestApp,
@@ -4930,14 +4937,14 @@ test "only an on value fails the next approval screen" {
 test "a failed approval screen denies the request on the worker that owns it" {
     const alloc = std.testing.allocator;
     var app: ApprovalScreenFailureTestApp = .{ .alloc = alloc };
-    defer app.main_agent.approval_prompt.deinit(alloc);
+    defer app.main_agent.prompts.approval.deinit(alloc);
     var child: ApprovalScreenFailureAgent = .{};
-    defer child.approval_prompt.deinit(alloc);
+    defer child.prompts.approval.deinit(alloc);
     child.worker.waiting_id = 7;
     app.lender = &child;
     // Main's screen holds the copy of the subagent's request, as
     // `lendApproval` leaves it.
-    _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{
+    _ = try app.main_agent.prompts.approval.syncRequest(alloc, .{
         .id = 7,
         .label = "write_file note.txt",
         .origin = .{ .subagent = "writer" },
@@ -4958,7 +4965,7 @@ test "a failed approval screen denies the request on the worker that owns it" {
         child.worker.feedbackText(),
     );
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.accepted);
-    try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+    try std.testing.expect(!app.main_agent.prompts.approval.isActive());
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqualStrings(approval_screen_failure_notice, app.noticeBody());
     // The screen agent is main, which is not a hosted child, so production
@@ -4970,16 +4977,16 @@ test "a failed approval screen denies the request on the worker that owns it" {
 test "a failed approval screen never answers the screen's own request with the same id" {
     const alloc = std.testing.allocator;
     var app: ApprovalScreenFailureTestApp = .{ .alloc = alloc };
-    defer app.main_agent.approval_prompt.deinit(alloc);
+    defer app.main_agent.prompts.approval.deinit(alloc);
     var child: ApprovalScreenFailureAgent = .{};
-    defer child.approval_prompt.deinit(alloc);
+    defer child.prompts.approval.deinit(alloc);
     // Every worker numbers its requests from 1, so main's own request can have
     // the lent request's id (`allocatePermissionRequestIdLocked` in
     // `src/libfx/agent/worker_runtime.zig`).
     app.main_agent.worker.waiting_id = 7;
     child.worker.waiting_id = 7;
     app.lender = &child;
-    _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{
+    _ = try app.main_agent.prompts.approval.syncRequest(alloc, .{
         .id = 7,
         .label = "shell ls",
         .origin = .{ .subagent = "writer" },
@@ -5003,13 +5010,13 @@ test "a failed screen on the subagent's own screen withdraws its answered reques
     const alloc = std.testing.allocator;
     var app: ApprovalScreenFailureTestApp = .{ .alloc = alloc };
     var child: ApprovalScreenFailureAgent = .{};
-    defer child.approval_prompt.deinit(alloc);
+    defer child.prompts.approval.deinit(alloc);
     child.worker.waiting_id = 7;
     app.hosted_child = &child;
     // The subagent's own screen shows its request, so the answer goes to its
     // worker, and its binding goes with the answer
     // (`withdrawAnsweredApproval` for a hosted child).
-    _ = try child.approval_prompt.syncRequest(alloc, .{
+    _ = try child.prompts.approval.syncRequest(alloc, .{
         .id = 7,
         .label = "write_file note.txt",
         .origin = .{ .subagent = "writer" },
@@ -5023,7 +5030,7 @@ test "a failed screen on the subagent's own screen withdraws its answered reques
     );
 
     try std.testing.expectEqual(@as(usize, 1), child.worker.accepted);
-    try std.testing.expect(!child.approval_prompt.isActive());
+    try std.testing.expect(!child.prompts.approval.isActive());
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(@as(usize, 1), app.withdrawn);
 }
@@ -5032,12 +5039,12 @@ test "a failed approval screen that no worker takes withdraws nothing" {
     const alloc = std.testing.allocator;
     var app: ApprovalScreenFailureTestApp = .{ .alloc = alloc };
     var child: ApprovalScreenFailureAgent = .{};
-    defer child.approval_prompt.deinit(alloc);
+    defer child.prompts.approval.deinit(alloc);
     // The request ended before the deny arrived: its own worker waits on
     // nothing.
     child.worker.waiting_id = null;
     app.hosted_child = &child;
-    _ = try child.approval_prompt.syncRequest(alloc, .{
+    _ = try child.prompts.approval.syncRequest(alloc, .{
         .id = 7,
         .label = "write_file note.txt",
         .origin = .{ .subagent = "writer" },
@@ -6901,7 +6908,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "pure-core"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript stays visible"));
 
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, .{
         .id = 42,
         .label = "web_search latest Zig release",
     }));
@@ -6913,7 +6920,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
         "Would you like to allow this action?",
     ));
 
-    app.agent().approval_prompt.clear(alloc);
+    app.main_prompts.approval.clear(alloc);
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -6926,13 +6933,13 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "What should fx do next?", .options = &options },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Inspect repo state"));
 
-    app.agent().question_prompt.discard(alloc, "test_cleanup");
+    app.main_prompts.question.discard(alloc, "test_cleanup");
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -7420,7 +7427,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Loading models"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "model catalog transcript stays behind"));
 
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, .{
         .id = 84,
         .label = "web_search latest model metadata",
     }));
@@ -7429,7 +7436,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Would you like to allow this action?"));
 
-    app.agent().approval_prompt.clear(alloc);
+    app.main_prompts.approval.clear(alloc);
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -7513,8 +7520,8 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
 
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
-    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, request));
+    try std.testing.expect(app.main_prompts.approval.adoptReview(alloc, app.main_prompts.approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -7523,7 +7530,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("pure", app.skills.menu.query());
 
-    app.agent().approval_prompt.clear(alloc);
+    app.main_prompts.approval.clear(alloc);
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -7603,11 +7610,11 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(
         alloc,
         request_a,
     ));
-    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(app.main_prompts.approval.adoptReview(alloc, app.main_prompts.approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     app.shell.render_requests.request(.first_frame);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -7618,7 +7625,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(app.terminal.alternate_mouse_tracking_active);
     try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
         &app.shell,
-        app.agent().approval_prompt.projection().?,
+        app.main_prompts.approval.projection().?,
         &app.approval_screen,
     ));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "after"));
@@ -7633,21 +7640,21 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expectEqual(@as(u16, 20), app.shell.shadow_vt.?.rows);
     try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
         &app.shell,
-        app.agent().approval_prompt.projection().?,
+        app.main_prompts.approval.projection().?,
         &app.approval_screen,
     ));
 
     var request_b = request_a;
     request_b.id = 42;
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(
         alloc,
         request_b,
     ));
-    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(app.main_prompts.approval.adoptReview(alloc, app.main_prompts.approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     app.shell.render_requests.request(.modal);
     try std.testing.expect(!approval_screen.fileApprovalAffirmativeReady(
         &app.shell,
-        app.agent().approval_prompt.projection().?,
+        app.main_prompts.approval.projection().?,
         &app.approval_screen,
     ));
 
@@ -7657,7 +7664,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(!app.shell.render_requests.hasPending());
     try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
         &app.shell,
-        app.agent().approval_prompt.projection().?,
+        app.main_prompts.approval.projection().?,
         &app.approval_screen,
     ));
     try std.testing.expectEqual(@as(u64, 42), app.approval_screen.screen_commit.?.request_id);
@@ -7734,15 +7741,15 @@ test "core.app_render_runtime restores file review before rendering a generic ap
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, file_request));
-    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, file_request));
+    try std.testing.expect(app.main_prompts.approval.adoptReview(alloc, app.main_prompts.approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     app.shell.render_requests.request(.first_frame);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(app.terminal.alternate_mouse_tracking_active);
 
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, generic_request));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, generic_request));
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
@@ -7802,7 +7809,7 @@ test "core.app_render_runtime generic approval exits the full transcript screen 
     try app.shell.writeTranscript(alloc, &app.metrics, "prior transcript\n", true);
     try app_lifecycle.openFullTranscript(app.alloc, &app.terminal, &app.shell, &app.metrics);
 
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, .{
         .id = 42,
         .label = "shell.run sh -c 'printf approval'",
     }));
@@ -7871,7 +7878,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "What should fx do next?", .options = &options },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -7952,8 +7959,8 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "prior transcript\n", true);
     try app_lifecycle.openFullTranscript(app.alloc, &app.terminal, &app.shell, &app.metrics);
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
-    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, request));
+    try std.testing.expect(app.main_prompts.approval.adoptReview(alloc, app.main_prompts.approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
@@ -7964,7 +7971,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     try std.testing.expect(!app.shell.fullTranscriptActive());
     try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
         &app.shell,
-        app.agent().approval_prompt.projection().?,
+        app.main_prompts.approval.projection().?,
         &app.approval_screen,
     ));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "after"));
@@ -8076,8 +8083,8 @@ test "core.app_render_runtime lifecycle rewrite recovers normal buffer after fil
     };
     var review = try diff_mod.FileReview.init(alloc, "", "pending\n");
     defer review.deinit(alloc);
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
-    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, request));
+    try std.testing.expect(app.main_prompts.approval.adoptReview(alloc, app.main_prompts.approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
@@ -8373,13 +8380,13 @@ test "core.app_render_runtime approval screen failure denies after leaving alter
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, request));
 
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     try std.testing.expect(!app.terminal.fileApprovalScreenActive());
-    try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.approval.isActive());
     try std.testing.expect(!app.shell.render_requests.hasReason(.external_damage));
     try std.testing.expectEqual(
         types.ToolPermissionDecision.deny,

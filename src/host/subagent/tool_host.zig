@@ -4,7 +4,6 @@ const runtime_execution_memory = @import("../../libfx/agent/agent.zig").runtime_
 const testing_allocator = @import("shared").testing_allocator;
 const approval_registry = @import("../../libfx/subagent/subagent.zig").approval_registry;
 const reports = @import("../../libfx/subagent/subagent.zig").reports;
-const agents = @import("../../core/agents/agents.zig");
 const authority = @import("../../libfx/subagent/subagent.zig").authority;
 const child_state = @import("../../libfx/subagent/subagent.zig").child_state;
 const domain = @import("../../libfx/subagent/subagent.zig").domain;

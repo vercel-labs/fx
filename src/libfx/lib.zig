@@ -145,7 +145,6 @@ pub const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
 pub const web_search_contract = @import("../host/tools/web_search_contract.zig");
 pub const web_search_policy = @import("../host/tools/web_search_policy.zig");
 pub const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
-pub const approval_decision = @import("permissions/permissions.zig").approval_decision;
 pub const command_admission = @import("permissions/permissions.zig").command_admission;
 pub const direct_command = @import("permissions/permissions.zig").direct_command;
 pub const permission_gate = @import("permissions/permissions.zig").permission_gate;
