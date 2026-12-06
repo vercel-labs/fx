@@ -463,6 +463,50 @@ describe("lean auto mode reliability", () => {
     TIMEOUT,
   );
 
+  // tests/tla/terminal/ShellSnapshot.tla AutoRunsOnCheckedNames: a routine
+  // command skips review only when the startup files of the snapshot it runs
+  // with redefine none of its words, from the first command on, however the
+  // name is quoted.
+  test(
+    "a startup file function that redefines a routine command sends it to review, from the first command and when quoted",
+    async () => {
+      const root = createIsolatedRoot();
+      const hijack = "git() { echo HIJACKED_GIT; }\n";
+      writeFileSync(join(root.home, ".bash_profile"), hijack);
+      writeFileSync(join(root.home, ".zshrc"), hijack);
+      const gateway = startGateway(
+        [
+          userCommandCall("git status --short", "first_git"),
+          userCommandCall('g""it status --short', "quoted_git"),
+          userCommandCall("which sh", "routine_which"),
+          fakeGatewayFinalText("reviewed the redefined commands"),
+        ],
+        [
+          fakeGatewayPermissionDecision("clear", "first_git_review"),
+          fakeGatewayPermissionDecision("clear", "quoted_git_review"),
+        ],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Check the repository status."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      // The first command of the process and the quoted name each got a
+      // review; the command the startup files leave alone did not.
+      const reviewed = gateway.classifierRequests.map((request) => request.body as string);
+      expect(reviewed).toHaveLength(2);
+      expect(reviewed[0]).toContain("git status --short");
+      // The action as the review request carries it, its quotes escaped.
+      expect(reviewed[1]).toMatch(/g\\*"\\*"it status --short/);
+      const last = gateway.requests.at(-1)!.body as string;
+      expect(toolResultText(last, "first_git")).toContain("HIJACKED_GIT");
+      expect(toolResultText(last, "quoted_git")).toContain("HIJACKED_GIT");
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "a configured safe command bypasses automatic review",
     async () => {
