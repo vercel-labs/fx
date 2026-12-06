@@ -3982,6 +3982,55 @@ test "a child left out as unreadable does not count toward the registry's limit"
     // One more child that fx can read is past the limit.
     folded[0].spawn_data = try arena.dupe(u8, spawn);
     try std.testing.expectError(error.StateTooLarge, testRegistry(alloc, "1786460757753-parent", folded));
+
+    // A child fx can't read after the limit's children is left out too, and
+    // they stay listed.
+    const unreadable = try arena.dupe(u8, "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"permission_mode\":5}");
+    folded[max_children].spawn_data = unreadable;
+    {
+        var trailing: std.ArrayList(Unread) = .empty;
+        defer {
+            for (trailing.items) |child| child.deinit(alloc);
+            trailing.deinit(alloc);
+        }
+        var listed = try registryFromChildren(alloc, "1786460757753-parent", folded, &trailing);
+        defer listed.deinit(alloc);
+        try std.testing.expectEqual(max_children, listed.children.len);
+        try std.testing.expectEqual(@as(usize, 1), trailing.items.len);
+        try std.testing.expectEqualStrings("1786460757753-0256", trailing.items[0].id);
+    }
+    // More children than the limit, none of which fx can read, leave none
+    // listed.
+    for (folded) |*entry| entry.spawn_data = unreadable;
+    {
+        var all: std.ArrayList(Unread) = .empty;
+        defer {
+            for (all.items) |child| child.deinit(alloc);
+            all.deinit(alloc);
+        }
+        var none = try registryFromChildren(alloc, "1786460757753-parent", folded, &all);
+        defer none.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), none.children.len);
+        try std.testing.expectEqual(max_children + 1, all.items.len);
+    }
+    // One child past the limit that fx can read is refused, also beside one
+    // it can't.
+    const more = try arena.alloc(session_adapter.Child, max_children + 2);
+    for (more, 0..) |*entry, i| entry.* = .{
+        .id = try arena.print("1786460757753-{d:0>4}", .{i}),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = if (i == 0) unreadable else try arena.dupe(u8, spawn),
+        .finish_data = null,
+        .seq = i + 1,
+    };
+    var refused: std.ArrayList(Unread) = .empty;
+    defer {
+        for (refused.items) |child| child.deinit(alloc);
+        refused.deinit(alloc);
+    }
+    try std.testing.expectError(error.StateTooLarge, registryFromChildren(alloc, "1786460757753-parent", more, &refused));
 }
 
 test "a spawn line saves what the profile set only when there is something to save, and reads it back only as fx wrote it" {

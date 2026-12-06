@@ -2259,8 +2259,9 @@ pub const Runtime = struct {
         }
     }
 
-    /// Tells the user of each child the registry's first load left out
-    /// because this fx can't read its saved lines (`child_state.Unread`),
+    /// Tells the user of the children the registry's first load left out
+    /// because this fx can't read their saved lines (`child_state.Unread`),
+    /// each by name in at most `max_unread_notices` lines (`namedUnreadCount`),
     /// through the session store's notice, as an open tells what a v1
     /// conversion left out (D61): the terminal shows it as a session notice
     /// and `fx ask` writes it to stderr. A host with no notice only traces
@@ -2283,7 +2284,8 @@ pub const Runtime = struct {
             debug_trace.logf("subagent", "unread notice not shown children={d}: the host shows no session notices", .{unread.len});
             return;
         };
-        for (unread) |child| {
+        const named = namedUnreadCount(unread.len);
+        for (unread[0..named]) |child| {
             const text = unreadNotice(a, child) catch {
                 debug_trace.logf("subagent", "unread notice not shown child={s} reason=out_of_memory", .{child.id});
                 continue;
@@ -2291,6 +2293,15 @@ pub const Runtime = struct {
             notice.emit(notice.context, text);
             debug_trace.logf("subagent", "unread notice shown child={s}", .{child.id});
         }
+        const rest = unread.len - named;
+        if (rest == 0) return;
+        const text = unreadRestNotice(a, rest) catch {
+            debug_trace.logf("subagent", "unread notice not shown children={d} reason=out_of_memory", .{rest});
+            return;
+        };
+        notice.emit(notice.context, text);
+        // The registry's load traced each of them by id.
+        debug_trace.logf("subagent", "unread notice counted children={d}", .{rest});
     }
 
     /// No work ends here, so no child's busy flag clears and no `wait` waits
@@ -6545,6 +6556,87 @@ test "an open tells the user once of a child whose saved lines fx can't read, wa
     defer registry.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), registry.children.len);
     try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+}
+
+test "an open that leaves out more children than its notice lines names the first ones and counts the rest in one line" {
+    const alloc = std.testing.allocator;
+    const digest = "abababababababababababababababababababababababababababababababab";
+    // How many children fx can't read, beside a writer it can: as many as
+    // the lines hold, and two more.
+    for ([_]usize{ max_unread_notices, max_unread_notices + 2 }) |count| {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var lines: std.ArrayList(session_adapter.ChildLine) = .empty;
+        try lines.append(arena, .{ .spawned = .{ .child = "1786460757753-writer", .work_id = "w0", .data = "{\"agent\":\"writer\",\"fingerprint\":\"" ++ digest ++ "\"}" } });
+        try lines.append(arena, .{ .finished = .{ .child = "1786460757753-writer", .work_id = "w0", .outcome = .ok } });
+        for (0..count) |i| {
+            const child = try arena.print("1786460757753-reviewer{d}", .{i});
+            const work_id = try arena.print("w{d}", .{i + 1});
+            const data = try arena.print("{{\"agent\":\"reviewer{d}\",\"fingerprint\":\"{s}\",\"permission_mode\":5}}", .{ i, digest });
+            try lines.append(arena, .{ .spawned = .{ .child = child, .work_id = work_id, .data = data } });
+            try lines.append(arena, .{ .finished = .{ .child = child, .work_id = work_id, .outcome = .ok } });
+        }
+        try parent.parent.appendChildLines(lines.items);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-unread.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+        var children = child_state.V2Children.init(alloc, parent.parent, parent.home);
+        defer children.deinit();
+        var fixture = MailboxFixture{};
+        defer fixture.deinit();
+        const runtime = try Runtime.create(alloc, &children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+        defer runtime.deinit();
+        runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
+        const Told = struct {
+            texts: std.ArrayList([]u8) = .empty,
+            fn emit(context: ?*anyopaque, text: []const u8) void {
+                const told: *@This() = @ptrCast(@alignCast(context.?));
+                const copy = std.testing.allocator.dupe(u8, text) catch return;
+                told.texts.append(std.testing.allocator, copy) catch std.testing.allocator.free(copy);
+            }
+        };
+        var told: Told = .{};
+        defer {
+            for (told.texts.items) |text| alloc.free(text);
+            told.texts.deinit(alloc);
+        }
+        parent.store.notice = .{ .context = &told, .emit = Told.emit };
+        runtime.resumeReports(parent.parent);
+
+        // The user hears of every child left out in at most this many lines:
+        // the first ones by name, then one that counts the rest.
+        try std.testing.expectEqual(@as(usize, max_unread_notices), told.texts.items.len);
+        const named = if (count == max_unread_notices) count else max_unread_notices - 1;
+        for (told.texts.items[0..named], 0..) |text, i| {
+            const expected = try arena.print("fx can't read what this session's log saved for its subagent reviewer{d} (1786460757753-reviewer{d}), so it left that subagent out. That subagent's own log is still saved.", .{ i, i });
+            try std.testing.expectEqualStrings(expected, text);
+        }
+        const trace = try readTraceFile(alloc, trace_path);
+        defer alloc.free(trace);
+        if (named < count) {
+            try std.testing.expectEqualStrings("fx can't read what this session's log saved for 3 more of its subagents, so it left them out too. Their own logs are still saved.", told.texts.items[named]);
+            try std.testing.expect(std.mem.find(u8, trace, "unread notice counted children=3") != null);
+        } else try std.testing.expect(std.mem.find(u8, trace, "unread notice counted") == null);
+        // The trace still names each child the load left out.
+        for (0..count) |i| {
+            const left_out = try arena.print("child left out child=1786460757753-reviewer{d} ", .{i});
+            try std.testing.expect(std.mem.find(u8, trace, left_out) != null);
+        }
+        try std.testing.expectEqual(@as(usize, 0), fixture.reportCount());
+        // The writer is still the parent's.
+        var lock = runtime.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try runtime.managed.state_store.load(alloc);
+        defer registry.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), registry.children.len);
+        try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+    }
 }
 
 test "the notice of a child left out names it, or gives its id when it has no name" {
@@ -11659,6 +11751,24 @@ fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: boo
 /// A failed start's report when fx cannot build `startFailedReport`'s text: it
 /// names no cause and no count, and is true for any of them.
 const start_failed_report_fallback = "The subagent could not start the work you sent it. It never ran. Call status before you send it again.";
+
+/// The most lines an open tells the user of the children it left out
+/// (`Runtime.tellUnread`), so that a log with many of them does not fill the
+/// screen on each open.
+const max_unread_notices = 5;
+
+/// Pure: how many of `count` left-out children an open names, one line each.
+/// When they do not all fit in `max_unread_notices` lines, the last line
+/// counts the others (`unreadRestNotice`).
+fn namedUnreadCount(count: usize) usize {
+    return if (count <= max_unread_notices) count else max_unread_notices - 1;
+}
+
+/// Pure: what the user is told of the `count` children an open left out past
+/// the ones it names (`namedUnreadCount`). `alloc` owns the result.
+fn unreadRestNotice(alloc: Allocator, count: usize) Allocator.Error![]u8 {
+    return alloc.print("fx can't read what this session's log saved for {d} more of its subagents, so it left them out too. Their own logs are still saved.", .{count});
+}
 
 /// Pure: what the user is told of `child`, which the registry left out
 /// (`Runtime.tellUnread`). It names the child, so a later child of the same
