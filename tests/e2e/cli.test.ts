@@ -2753,7 +2753,7 @@ describe("cli: closed terminal", () => {
     }
     const stderrFd = openSync("/dev/full", "w");
     try {
-      const proc = Bun.spawn([FX_BIN, ...argv], { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
+      const proc = bunSpawnFx(argv, { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
       const stdout = await new Response(proc.stdout).text();
       return { status: await proc.exited, stdout };
     } finally {
