@@ -98,7 +98,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -230,6 +230,16 @@ class ReaderTests(unittest.TestCase):
             self.assertFalse(zig_accepts(data), f"Zig accepts a file the reader rejects: {facts.error}")
             return facts.error
         return list(facts.imports)
+
+    def test_the_strings_view_keeps_only_strings_and_each_in_its_place(self) -> None:
+        source = 'const a = "x // y"; // "not a string"\nconst b =\n    \\\\tmux ls\n;\nconst c = \'"\';\n'
+        self.assertTrue(zig_accepts(source.encode()))
+        facts = zig_facts.read_text(source, code=True, strings=True)
+        self.assertEqual(len(source), len(facts.strings))
+        self.assertTrue(all(shown in (byte, " ") if byte != "\n" else shown == "\n" for byte, shown in zip(source, facts.strings)))
+        self.assertEqual(['"x // y"', "", "\\\\tmux ls", "", "", ""], [line.strip() for line in facts.strings.split("\n")])
+        # The code view is its other side: no string, char, or comment.
+        self.assertEqual(["const a =         ;", "const b =", "", ";", "const c =    ;", ""], [line.rstrip() for line in facts.code.split("\n")])
 
     def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
         self.assertEqual([(1, "\u00e9.zig")], self.read('const e = @import("\\xc3\\xa9.zig");\n'))

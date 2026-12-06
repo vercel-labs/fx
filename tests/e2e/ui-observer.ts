@@ -28,6 +28,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   shellQuote,
+  tmuxShellCommand,
 } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 
@@ -722,7 +723,11 @@ async function run() {
     console.log(`observer artifacts: ${artifactDir}`);
     console.log(`tmux session: ${context.session.name}`);
     if (args.hold) {
-      console.log(`attach: tmux attach -t ${context.session.name}`);
+      // The session runs on the test's own server, under the runner's
+      // TMUX_TMPDIR when it set one.
+      const attach = tmuxShellCommand(["attach", "-t", context.session.name], context.session.server);
+      const folder = process.env.TMUX_TMPDIR ? `TMUX_TMPDIR=${shellQuote(process.env.TMUX_TMPDIR)} ` : "";
+      console.log(`attach: ${folder}${attach}`);
       console.log(`release: touch ${join(artifactDir, "release")}`);
       await new Promise<never>(() => {});
     }
