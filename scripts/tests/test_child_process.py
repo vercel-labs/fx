@@ -98,6 +98,14 @@ def starts(source: bytes, shown: str) -> list[str]:
     return found
 
 
+def to_main(signum: int) -> None:
+    """Sends `signum` to this process's main thread, as the system gives a
+    signal to a script that has no other thread. A test process can hold
+    threads that other tests left, and one of them could take a signal sent
+    to the whole process while the main thread holds the signals."""
+    signal.pthread_kill(threading.main_thread().ident, signum)
+
+
 def alive(pid: int) -> bool:
     """Whether `pid` runs. A zombie counts as gone, since some sandboxes have
     no first process that reaps orphans."""
@@ -293,23 +301,19 @@ class ChildProcessTests(Scratch):
             slowest = max(slowest, time.monotonic() - began)
         self.assertLess(slowest, 1, f"the slowest of 300 children took {slowest:.2f} s")
 
-    def test_a_watcher_that_cannot_start_ends_the_child_at_once(self) -> None:
+    def test_a_child_whose_end_cannot_be_watched_is_killed_at_once(self) -> None:
         # In a script of its own, so a block that waits for the child forever
         # fails at the limit instead of hanging the tests.
         script = self.script(
             """
-            import threading
             from unittest import mock
             from scripts import child_process
 
-            start = threading.Thread.start
             start_child = child_process.Child._start
             processes = []
 
-            def refuse_the_watcher(thread):
-                if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
-                    raise RuntimeError("can't start new thread")
-                start(thread)
+            def refuse_the_watch(child):
+                raise OSError("no watch")
 
             def kept(child, argv, options):
                 try:
@@ -317,11 +321,11 @@ class ChildProcessTests(Scratch):
                 finally:
                     processes.append(child.process)
 
-            with mock.patch.object(threading.Thread, "start", refuse_the_watcher), mock.patch.object(child_process.Child, "_start", kept):
+            with mock.patch.object(child_process.Child, "_watch_exit", refuse_the_watch), mock.patch.object(child_process.Child, "_start", kept):
                 try:
                     with child_process.started(["sleep", "20"]):
-                        print("the block ran with no watcher")
-                except RuntimeError as error:
+                        print("the block ran with no watch")
+                except OSError as error:
                     print("raised:", error)
             print("returncode:", processes[0].returncode)
             """
@@ -332,10 +336,76 @@ class ChildProcessTests(Scratch):
         except subprocess.TimeoutExpired:
             self.fail(f"the block still waited for the child after {child_process.STOP_GRACE_SECONDS} s")
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
-        lines = output.splitlines()
-        self.assertIn("raised: can't start new thread", lines)
-        # Stopped and reaped: SIGTERM, then SIGKILL at once.
-        self.assertTrue({f"returncode: {-signal.SIGTERM}", f"returncode: {-signal.SIGKILL}"} & set(lines), output)
+        self.assertEqual(["raised: no watch", f"returncode: {-signal.SIGKILL}"], output.splitlines())
+
+
+class OneOwnerTests(Scratch):
+    """The Child starts no thread, so nothing it holds is shared or left: the
+    deep review of #4503 found a pipe leaked when a reader thread could not
+    start (B3), and a capture read and written by two threads (B4)."""
+
+    def test_a_block_starts_no_thread_and_its_takes_run_on_its_own_thread(self) -> None:
+        takers: set[int] = set()
+        threads = threading.active_count()
+        seen = []
+        with child_process.started(["sh", "-c", "cat; echo err >&2"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            child.read("stdout", lambda chunk: takers.add(threading.get_ident()) or seen.append(chunk))
+            child.read("stderr", lambda chunk: takers.add(threading.get_ident()))
+            child.feed(b"x" * 300_000)
+            seen_threads = threading.active_count()
+            self.assertTrue(child.wait(10))
+            child.finish()
+        self.assertEqual(threads, seen_threads, "the block started a thread")
+        self.assertEqual({threading.get_ident()}, takers)
+        self.assertEqual(300_000, len(b"".join(seen)))
+
+    def test_a_thread_that_cannot_start_leaks_no_pipe(self) -> None:
+        # Every thread but the old watcher fails to start, as when the system
+        # has no more threads to give.
+        start = threading.Thread.start
+
+        def refuse(thread: threading.Thread) -> None:
+            if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
+                return start(thread)
+            raise RuntimeError("can't start new thread")
+
+        fds = set(os.listdir("/dev/fd"))
+        with mock.patch.object(threading.Thread, "start", refuse):
+            done = child_process.run(["sh", "-c", "cat; echo out"], timeout_s=10, input="in\n", text=True)
+        self.assertEqual("in\nout\n", done.stdout)
+        gc.collect()
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_every_way_out_of_a_block_leaves_no_file_and_no_child(self) -> None:
+        class Failed(Exception):
+            pass
+
+        def raises(_chunk: object) -> None:
+            raise Failed
+
+        def fails(_child: child_process.Child) -> None:
+            raise Failed
+
+        ways = {
+            "the end": lambda child: child.wait(10),
+            "an error in the block": fails,
+            "a take that raises": lambda child: child.read("stderr", raises) or child.wait(10),
+            "a stream read to its end": lambda child: child.stream("stderr", 10).read(),
+        }
+        # The child ends at once and leaves a grandchild in its group.
+        left = "echo err >&2; sleep 20 </dev/null >/dev/null 2>&1 & echo $! > \"$1\""
+        for name, way in ways.items():
+            with self.subTest(way=name):
+                pid_file = self.folder / name.replace(" ", "-")
+                fds = set(os.listdir("/dev/fd"))
+                with contextlib.suppress(Failed):
+                    with child_process.started(["sh", "-c", left, "sh", str(pid_file)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                        child.collect("stdout")
+                        child.feed(b"in")
+                        way(child)
+                if pid_file.exists() and pid_file.read_text().strip():
+                    self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+                self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
 
     def test_the_group_is_never_signalled_once_the_child_is_reaped(self) -> None:
         # A reaped child's group id can name another group, so a signal to it
@@ -366,13 +436,26 @@ class SignalTests(Scratch):
     child's group, its pipes, its threads, and the handlers are all as they
     were before, in a bounded time."""
 
-    STEPS = ("installing", "starting", "started", "waiting", "stopping", "joining", "restoring")
+    STEPS = (
+        "swapping SIGINT",
+        "swapping SIGTERM",
+        "swapping SIGHUP",
+        "starting",
+        "started",
+        "waiting",
+        "stopping",
+        "draining",
+        "closing",
+        "restoring SIGINT",
+        "restoring SIGTERM",
+        "restoring SIGHUP",
+    )
     # How long a block waits for a child that only a signal ends.
     WAIT_SECONDS = 0.5
 
     def setUp(self) -> None:
         super().setUp()
-        for name, seconds in (("STOP_GRACE_SECONDS", 1), ("THREAD_GRACE_SECONDS", 1)):
+        for name, seconds in (("STOP_GRACE_SECONDS", 1), ("DRAIN_GRACE_SECONDS", 1)):
             patch = mock.patch.object(child_process, name, seconds)
             patch.start()
             self.addCleanup(patch.stop)
@@ -387,7 +470,7 @@ class SignalTests(Scratch):
 
         def hook(step: str) -> None:
             while pending and pending[0][0] == step:
-                os.kill(os.getpid(), pending.pop(0)[1])
+                to_main(pending.pop(0)[1])
 
         with mock.patch.object(child_process, "_step_hook", hook):
             yield
@@ -395,9 +478,9 @@ class SignalTests(Scratch):
 
     def block(self, pid_file: pathlib.Path) -> None:
         """A child that only a signal ends, with every pipe, as a script
-        uses one: its output read on a thread, and its input on this one.
-        A pipe the `Child` leaves open fails it, though the garbage
-        collector would close it."""
+        uses one: its output read while the block waits, and its input
+        left to close. A pipe the Child leaves open fails it, though the
+        garbage collector would close it."""
         child = None
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
@@ -493,62 +576,215 @@ class SignalTests(Scratch):
         self.assert_nothing_left(pid_file, fds)
 
     def test_a_second_signal_while_the_group_stops_kills_it_at_once(self) -> None:
-        stubborn = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"
+        fifo = self.fifo()
+        stubborn = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
         signal.signal(signal.SIGINT, signal.default_int_handler)
         self.originals = {number: signal.getsignal(number) for number in self.originals}
-        ready = threading.Event()
         with mock.patch.object(child_process, "STOP_GRACE_SECONDS", 10):
             with self.assertRaises(KeyboardInterrupt):
-                with child_process.started([sys.executable, "-c", stubborn], stdout=subprocess.PIPE, text=True) as child:
-                    child.read("stdout", lambda text: "ready" in text and ready.set())
+                with child_process.started([sys.executable, "-c", stubborn, str(fifo)], stdout=subprocess.PIPE, text=True) as child:
                     # The child ignores SIGTERM before the first signal comes.
-                    self.assertTrue(ready.wait(PID_SECONDS))
+                    self.watch(read_pid(fifo))
                     began = time.monotonic()
                     with self.signals_at(("waiting", signal.SIGINT), ("stopping", signal.SIGINT)):
                         child.wait(30)
         self.assertLess(time.monotonic() - began, 2, "the stop waited for its grace")
         self.assertTrue(gone(child.process.pid))
 
+    def test_signals_are_raised_again_in_the_order_they_came(self) -> None:
+        # One that comes while the Child puts the handlers back waits until
+        # they are back, and still comes after the ones before it.
+        calls: list[int] = []
+        signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+        signal.signal(signal.SIGINT, lambda number, _frame: calls.append(number))
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        with self.signals_at(("waiting", signal.SIGHUP), ("restoring SIGTERM", signal.SIGINT)):
+            self.block(pid_file)
+        self.assertEqual([signal.SIGHUP, signal.SIGINT], calls)
+        self.assert_nothing_left(pid_file, fds)
+
+    def test_two_signals_before_the_stop_kill_the_group_at_once(self) -> None:
+        # The deep review of #4503 (follow-up 3): two signals that came before
+        # the stop began still waited STOP_GRACE_SECONDS.
+        fifo = self.fifo()
+        stubborn = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+
+        def twice(step: str) -> None:
+            if step == "waiting" and not sent:
+                sent.append(step)
+                to_main(signal.SIGINT)
+                to_main(signal.SIGINT)
+
+        sent: list[str] = []
+        with mock.patch.object(child_process, "STOP_GRACE_SECONDS", 10):
+            with self.assertRaises(KeyboardInterrupt):
+                with child_process.started([sys.executable, "-c", stubborn, str(fifo)], stdout=subprocess.PIPE, text=True) as child:
+                    self.watch(read_pid(fifo))
+                    began = time.monotonic()
+                    with mock.patch.object(child_process, "_step_hook", twice):
+                        child.wait(30)
+        self.assertLess(time.monotonic() - began, 2, "the stop waited for its grace")
+        self.assertTrue(gone(child.process.pid))
+
+    def test_a_signal_in_the_middle_of_the_swap_back_leaves_nothing_swapped(self) -> None:
+        # The deep review of #4503 (B1): Ctrl-C right after the script's
+        # SIGINT handler was put back raised in the middle of the swap back,
+        # and left SIGTERM and SIGHUP with the Child, the wake pipe set, and
+        # its two ends open.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        real = signal.signal
+        armed: list[bool] = []
+
+        def then_ctrl_c(signum: int, handler: object) -> object:
+            previous = real(signum, handler)
+            if armed and signum == signal.SIGINT and handler is signal.default_int_handler:
+                armed.clear()
+                to_main(signal.SIGINT)
+            return previous
+
+        fds = set(os.listdir("/dev/fd"))
+        raised = 0
+        with mock.patch.object(signal, "signal", then_ctrl_c):
+            try:
+                with child_process.started(["true"]) as child:
+                    self.assertTrue(child.wait(10))
+                    armed.append(True)
+            except KeyboardInterrupt:
+                raised += 1
+        self.assertEqual([], armed, "the swap back never put SIGINT's handler back")
+        self.assertEqual(1, raised)
+        self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+        self.assertEqual(-1, signal.set_wakeup_fd(-1), "the wake pipe is still set")
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
     def test_a_pipe_that_a_process_outside_the_group_holds_waits_a_bounded_time_and_a_signal_ends_the_wait(self) -> None:
         # The deep review of #4410: a second Ctrl-C while the script waited
         # for a reader that such a pipe held was swallowed.
-        outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); print('ready', flush=True); time.sleep(20)"
+        outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)"
         # The child's own stdout is the pipe under test, and the outside
         # process holds it; the child ends at once, or waits for a signal.
         holder = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sys.argv[2] == 'wait' and time.sleep(20)"
         signal.signal(signal.SIGINT, signal.default_int_handler)
         self.originals = {number: signal.getsignal(number) for number in self.originals}
-        for mode, plan in (("end", ()), ("wait", (("waiting", signal.SIGINT), ("joining", signal.SIGINT)))):
-            # A long bound, so that a wait that a signal does not end shows.
-            grace = 1 if mode == "end" else 10
-            with self.subTest(mode=mode), mock.patch.object(child_process, "THREAD_GRACE_SECONDS", grace):
-                pid_file = self.folder / f"outside-{mode}"
-                ready = threading.Event()
-                began = time.monotonic()
+        # With no signal, the read of what is left ends at its bound; with a
+        # signal before it, it does not begin; with one in it, it ends at
+        # once. A long bound shows a read that a signal does not end.
+        cases = (
+            ("end", "end", (), 1),
+            ("a signal in the read", "end", (("draining", signal.SIGINT),), 10),
+            ("a signal before the read", "wait", (("waiting", signal.SIGINT),), 10),
+        )
+        for name, mode, plan, grace in cases:
+            with self.subTest(case=name), mock.patch.object(child_process, "DRAIN_GRACE_SECONDS", grace):
+                fifo = self.fifo(name.replace(" ", "-"))
                 with contextlib.ExitStack() as raised:
                     if plan:
                         raised.enter_context(self.assertRaises(KeyboardInterrupt))
-                    with child_process.started([sys.executable, "-c", holder, str(pid_file), mode], stdout=subprocess.PIPE, text=True) as child:
-                        child.read("stdout", lambda text: "ready" in text and ready.set())
+                    with child_process.started([sys.executable, "-c", holder, str(fifo), mode], stdout=subprocess.PIPE, text=True) as child:
+                        output = child.collect("stdout")
                         # The outside process left the group before any
                         # signal comes.
-                        self.assertTrue(ready.wait(PID_SECONDS))
+                        outside_pid = self.watch(read_pid(fifo))
                         began = time.monotonic()
                         with self.signals_at(*plan):
                             child.wait(END_SECONDS)
                             child.finish()
                 waited = time.monotonic() - began
-                outside_pid = self.watch(int(pid_file.read_text()))
-                # With no signal, the wait for the reader ends at its bound;
-                # with one, at once.
-                self.assertLess(waited, grace + 2 if mode == "end" else 2)
+                self.assertEqual("", output())
+                self.assertLess(waited, grace + 2 if not plan else 2)
                 self.assertTrue(alive(outside_pid))
                 os.kill(outside_pid, signal.SIGKILL)
                 self.assertTrue(gone(outside_pid))
                 self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
 
 
+def line_within(process: subprocess.Popen, seconds: float) -> str:
+    """The next line `process` writes, or "" when none comes within
+    `seconds`."""
+    ready, _, _ = select.select([process.stdout], [], [], seconds)
+    return process.stdout.readline() if ready else ""
+
+
+class SnapshotTests(Scratch):
+    """pgso's `repository_copy._extract` reads git's output itself. The deep
+    review of #4503 (B2) found that Ctrl-C, even twice, never ended it when
+    git, or a grandchild that holds its stdout, ignored SIGTERM."""
+
+    CODE = """
+        import pathlib, sys
+        from scripts import child_process
+        from scripts.pgso import repository_copy
+        from scripts.pgso.model import PgsoError
+        from scripts.pgso.runner import cancellation_guard
+        child_process.STOP_GRACE_SECONDS = float(sys.argv[2])
+        child_process._step_hook = lambda step: step == "stopping" and print("stopping", flush=True)
+        folder = pathlib.Path(sys.argv[1])
+        try:
+            with cancellation_guard():
+                repository_copy._extract(folder, "HEAD", folder / "tree")
+        except PgsoError as error:
+            print(error)
+        """
+    GITS = {
+        "git ignores SIGTERM": "trap '' TERM; echo $$ > \"$FX_TEST_FIFO\"; exec sleep 30",
+        "a grandchild that holds stdout ignores SIGTERM": "(trap '' TERM; exec sleep 30) & echo $! > \"$FX_TEST_FIFO\"; wait",
+    }
+
+    def test_ctrl_c_ends_the_snapshot_once_the_stop_has_its_grace_and_twice_at_once(self) -> None:
+        for name, body in self.GITS.items():
+            self.fake("git", body)
+            for count, grace in ((1, 1), (2, 30)):
+                with self.subTest(git=name, ctrl_c=count):
+                    fifo = self.fifo(f"{len(self.pids)}")
+                    with mock.patch.dict(os.environ, {"FX_TEST_FIFO": str(fifo)}):
+                        script = self.script(self.CODE, str(self.folder), str(grace))
+                    pid = self.watch(read_pid(fifo))
+                    began = time.monotonic()
+                    script.send_signal(signal.SIGINT)
+                    if count == 2:
+                        self.assertEqual("stopping\n", line_within(script, END_SECONDS), "the first Ctrl-C did not stop git")
+                        script.send_signal(signal.SIGINT)
+                    try:
+                        output, _ = script.communicate(timeout=END_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"the snapshot still read after {END_SECONDS} s")
+                    self.assertIn("pipeline cancelled by SIGINT", output)
+                    self.assertLess(time.monotonic() - began, (grace if count == 1 else 0) + 3)
+                    self.assertTrue(gone(pid), "git's group still runs")
+
+    def test_a_snapshot_whose_git_never_ends_fails_at_its_limit(self) -> None:
+        self.fake("git", "exec sleep 30")
+        began = time.monotonic()
+        script = self.script(self.CODE.replace("try:", "repository_copy.GIT_TIMEOUT_S = 0.5\n        try:"), str(self.folder), "1")
+        try:
+            output, _ = script.communicate(timeout=END_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the snapshot still read after {END_SECONDS} s")
+        self.assertIn("did not end within its time limit", output)
+        self.assertLess(time.monotonic() - began, 0.5 + 1 + 3)
+
+
 class TimeLimitTests(Scratch):
+    def test_a_wait_and_a_stream_refuse_a_time_that_is_not_some_seconds(self) -> None:
+        # The deep review of #4503 (follow-up 2).
+        with child_process.started(["true"], stdout=subprocess.PIPE) as child:
+            for seconds in (None, True, -1, float("nan"), float("inf")):
+                with self.subTest(wait=seconds), self.assertRaises(ValueError):
+                    child.wait(seconds)
+            for seconds in (None, 0, -1, float("nan"), float("inf")):
+                with self.subTest(stream=seconds), self.assertRaises(ValueError):
+                    child.stream("stdout", seconds)
+            # Zero looks without a wait.
+            self.assertTrue(child.wait(10))
+            self.assertTrue(child.wait(0))
+
     def test_check_boundaries_fails_when_git_does_not_end(self) -> None:
         self.fake("git", "exec sleep 20")
         with mock.patch.object(check_boundaries, "GIT_SECONDS", 0.5):
