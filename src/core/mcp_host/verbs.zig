@@ -21,6 +21,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const slack = @import("slack.zig");
 const login_words = @import("login_words.zig");
+const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
@@ -996,9 +997,10 @@ fn safeLong(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, raw, login_words.max_failure_bytes)).bytes;
 }
 
-/// A sign-in address is only useful whole, so it isn't shortened.
+/// A sign-in address is only useful whole, so it is cut only past the limit
+/// that every drawn sign-in address has.
 fn safeUrl(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    return (try text_utils.encodeTerminalSafeInline(arena, raw, 16 * 1024)).bytes;
+    return (try text_utils.encodeTerminalSafeInline(arena, raw, menu.max_sign_in_text_bytes)).bytes;
 }
 
 fn findStatus(statuses: []const Status, name: []const u8) ?Status {
