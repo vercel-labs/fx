@@ -305,6 +305,19 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual("a\\x85b", zig_imports.display("a\u0085b"))
         self.assertEqual("caf\u00e9.zig", zig_imports.display("caf\u00e9.zig"))
 
+    def test_a_character_that_changes_the_layout_is_shown_as_an_escape(self) -> None:
+        # The gate of #4620: a right-to-left override can make a name read as
+        # another, and a line separator breaks a line in some terminals.
+        self.assertEqual("a\\u202egiz.b", zig_imports.display("a\u202egiz.b"))
+        for o in (0x061C, 0x200E, 0x200F, 0x202A, 0x202E, 0x2066, 0x2069, 0x2028, 0x2029):
+            with self.subTest(hex(o)):
+                self.assertEqual(f"a\\u{o:04x}b", zig_imports.display(f"a{chr(o)}b"))
+        # Text that only looks alike stays: right-to-left letters, a joiner in
+        # an emoji sequence, CJK.
+        for text in ("\u05e9\u05dc\u05d5\u05dd", "\U0001f469\u200d\U0001f4bb", "\u6f22\u5b57"):
+            with self.subTest(text):
+                self.assertEqual(text, zig_imports.display(text))
+
     def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
         text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
         self.assertEqual([(1, "a.zig"), (6, "b.zig")], self.read(text))
