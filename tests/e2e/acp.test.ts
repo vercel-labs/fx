@@ -5202,6 +5202,40 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  // G-008 design fact 3: a tool runs only after its intent is saved. ACP used
+  // to trace a failed tool-call write and run the tool anyway.
+  test(
+    "ACP: a refused tool-call write runs no tool and ends the turn with the error",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-tool-calls-refused-");
+      const target = join(root.workspace, "never-written.txt");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Refused write");
+        if (body.includes("refused_write_1")) return finalText("AFTER_TOOLS");
+        return fileToolCall("refused_write_1", target, "written\n");
+      });
+      let client: AcpClient | null = null;
+      try {
+        // Every write of the turn's running tool calls fails as a full disk fails it.
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TEST_SESSION_TOOL_CALLS_FAIL: "1" },
+        });
+        await startAutoSession(client);
+        sendPrompt(client, 5, "Write the file.");
+        const answered = await readResponse(client, 5, TIMEOUT) as any;
+        expect(existsSync(target)).toBe(false);
+        expect(gateway.requests.filter((request) => request.body.includes("refused_write_1"))).toHaveLength(0);
+        expect(answered.error?.message).toContain("Session could not be saved");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
