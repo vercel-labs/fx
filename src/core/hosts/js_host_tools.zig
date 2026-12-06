@@ -1,7 +1,7 @@
 const std = @import("std");
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_content = @import("../../libfx/tools/tools.zig").tool_content;
-const image_data = @import("../image_data/images.zig").image_data;
+const image_data = @import("../../libfx/images/images.zig").image_data;
 
 const Allocator = std.mem.Allocator;
 const bridge_max_result_bytes: usize = 64 * 1024;

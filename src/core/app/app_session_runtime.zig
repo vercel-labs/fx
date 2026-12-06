@@ -7541,7 +7541,7 @@ test "session transition retires queued and running compaction only after worker
         app.agent().worker.waitUntilIdle();
         const terminal = app.agent().worker.compactionActivitySnapshot();
         try std.testing.expect(!terminal.operation.?.active());
-        try std.testing.expectEqual(@import("../activity/activity.zig").compaction_activity.Outcome.cancelled, terminal.operation.?.phase.terminal.outcome);
+        try std.testing.expectEqual(@import("../../libfx/activity/activity.zig").compaction_activity.Outcome.cancelled, terminal.operation.?.phase.terminal.outcome);
         Runtime(App).retireLiveSessionCompaction((&app).agent());
         const retired = app.agent().worker.compactionActivitySnapshot();
         try std.testing.expectEqual(old.operation.?.id, retired.operation.?.id);
@@ -7572,7 +7572,7 @@ test "session transition retires queued and running compaction only after worker
 }
 
 test "session transition retirement preserves a newer compaction snapshot race" {
-    const compaction_activity = @import("../activity/activity.zig").compaction_activity;
+    const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
     const App = struct {
         main_agent: struct {
             worker: struct {

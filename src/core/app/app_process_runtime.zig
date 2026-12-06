@@ -7,7 +7,7 @@ const types = @import("shared").types;
 const debug_trace = @import("shared").debug_trace;
 const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
-const compaction_activity = @import("../activity/activity.zig").compaction_activity;
+const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
 const compactor = @import("../../libfx/lib.zig").compactor;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 

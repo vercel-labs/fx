@@ -1,6 +1,6 @@
 ----------------------------- MODULE TurnClock -----------------------------
 (***************************************************************************)
-(* The thinking row's clocks (src/core/activity/turn_clock.zig).           *)
+(* The thinking row's clocks (src/libfx/activity/turn_clock.zig).          *)
 (*                                                                         *)
 (* The turn clock counts the turn's own work. It stops while the turn      *)
 (* waits, on an approval or a question or on a compaction, and when the    *)

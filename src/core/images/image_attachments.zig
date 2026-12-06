@@ -7,7 +7,7 @@ const debug_trace = @import("shared").debug_trace;
 const display_width = @import("shared").display_width;
 const entity_spans = @import("shared").entity_spans;
 const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
-const image_data = @import("../image_data/images.zig").image_data;
+const image_data = @import("../../libfx/images/images.zig").image_data;
 const image_route = @import("../../libfx/model/model.zig").image_route;
 const io_mod = @import("shared").io;
 const testing_fifo = @import("shared").testing_fifo;
@@ -2420,7 +2420,7 @@ fn normalizePathInput(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-const detectMediaTypeFromBytes = @import("../image_data/images.zig").image_data.detectMediaTypeFromBytes;
+const detectMediaTypeFromBytes = @import("../../libfx/images/images.zig").image_data.detectMediaTypeFromBytes;
 
 pub const ImagePathToken = struct {
     path: []const u8,

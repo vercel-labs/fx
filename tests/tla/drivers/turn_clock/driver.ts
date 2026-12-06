@@ -1,4 +1,4 @@
-// Walks fx's thinking-row clocks (src/core/activity/turn_clock.zig, with the
+// Walks fx's thinking-row clocks (src/libfx/activity/turn_clock.zig, with the
 // compaction_activity.State it reads) along their model,
 // tests/tla/turn_clock/TurnClock.tla.
 //
@@ -382,7 +382,7 @@ function stress(bin: string, out: string, count: number): boolean {
 
 const out = outDir("turn-clock-driver");
 const started = performance.now();
-const module = join(REPO_ROOT, "src", "core", "activity", "turn_clock.zig");
+const module = join(REPO_ROOT, "src", "libfx", "activity", "turn_clock.zig");
 const lab = buildLab(module, out, "turn_clock_lab");
 const graph = await loadGraph(out);
 const edgeSet = edgeWalks(graph);
@@ -428,8 +428,8 @@ if (options.selfCheck) {
     if (!source.includes(mutant.target)) fail(2, `self-check: the target line for "${mutant.name}" is gone from turn_clock.zig`);
     const dir = join(out, `mutant-${index}`);
     mkdirSync(dir, { recursive: true });
-    cpSync(join(REPO_ROOT, "src", "core", "activity", "compaction_activity.zig"), join(dir, "compaction_activity.zig"));
-    cpSync(join(REPO_ROOT, "src", "core", "activity", "compaction_progress.zig"), join(dir, "compaction_progress.zig"));
+    cpSync(join(REPO_ROOT, "src", "libfx", "activity", "compaction_activity.zig"), join(dir, "compaction_activity.zig"));
+    cpSync(join(REPO_ROOT, "src", "libfx", "activity", "compaction_progress.zig"), join(dir, "compaction_progress.zig"));
     writeFileSync(join(dir, "turn_clock.zig"), source.replace(mutant.target, mutant.planted));
     const name = `turn_clock_lab_mutant_${index}`;
     const bin = buildLab(join(dir, "turn_clock.zig"), out, name);

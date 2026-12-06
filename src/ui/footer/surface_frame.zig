@@ -1,5 +1,5 @@
 const std = @import("std");
-const activity_status = @import("../../core/activity/activity.zig").activity_status;
+const activity_status = @import("../../libfx/activity/activity.zig").activity_status;
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const debug_trace = @import("shared").debug_trace;
 const diff_mod = @import("shared").diff;
@@ -8,7 +8,7 @@ const permission_request = @import("../../libfx/permissions/permissions.zig").pe
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const types = @import("shared").types;
-const activity_runtime = @import("../../core/activity/activity.zig").activity_runtime;
+const activity_runtime = @import("../../libfx/activity/activity.zig").activity_runtime;
 const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
 const compact_command_menu_presentation = @import("compact_command_menu_presentation.zig");

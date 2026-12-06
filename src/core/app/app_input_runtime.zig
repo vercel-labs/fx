@@ -4377,7 +4377,7 @@ const RoutingUpgradeStatus = struct {
 };
 
 const RoutingWorker = struct {
-    compaction: @import("../activity/activity.zig").compaction_activity.State = .{},
+    compaction: @import("../../libfx/activity/activity.zig").compaction_activity.State = .{},
 
     submitted_permission: ?ToolPermissionDecision = null,
     submitted_permission_feedback: [64]u8 = undefined,
@@ -4402,11 +4402,11 @@ const RoutingWorker = struct {
     permission_mode_sync_count: usize = 0,
     agent_turn_settings: worker_runtime.AgentTurnSettings = .{},
 
-    pub fn compactionActivitySnapshot(self: *RoutingWorker) @import("../activity/activity.zig").compaction_activity.Snapshot {
+    pub fn compactionActivitySnapshot(self: *RoutingWorker) @import("../../libfx/activity/activity.zig").compaction_activity.Snapshot {
         return self.compaction.snapshot;
     }
 
-    pub fn dismissCompactionActivity(self: *RoutingWorker, id: @import("../activity/activity.zig").compaction_activity.OperationId, revision: u64) bool {
+    pub fn dismissCompactionActivity(self: *RoutingWorker, id: @import("../../libfx/activity/activity.zig").compaction_activity.OperationId, revision: u64) bool {
         return self.compaction.dismiss(id, revision);
     }
 

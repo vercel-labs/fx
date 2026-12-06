@@ -1,5 +1,5 @@
 const std = @import("std");
-const activity_runtime = @import("../core/activity/activity.zig").activity_runtime;
+const activity_runtime = @import("../libfx/activity/activity.zig").activity_runtime;
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("shared").debug_trace;

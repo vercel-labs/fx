@@ -57,7 +57,10 @@ pub const profiles = @import("profiles/profiles.zig");
 pub const model = @import("model/model.zig");
 /// What a running turn shows while it works: activity, clocks and the
 /// compaction row.
-pub const activity = @import("../core/activity/activity.zig");
+pub const activity = @import("activity/activity.zig");
+/// The engine's image data: limits, media types, dimensions and the images
+/// a tool result carries.
+pub const images = @import("images/images.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;

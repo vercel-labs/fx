@@ -52,7 +52,7 @@ test {
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
-    _ = @import("core/image_data/image_data.zig");
+    _ = @import("libfx/images/image_data.zig");
     _ = @import("libfx/model/image_route.zig");
     _ = @import("libfx/mcp/elicitation.zig");
     _ = @import("libfx/mcp/features/tools.zig");
@@ -62,7 +62,7 @@ test {
     _ = @import("libfx/mcp/tool_search.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/mcp_host/config_file.zig");
-    _ = @import("core/activity/turn_clock.zig");
+    _ = @import("libfx/activity/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
     _ = @import("core/mcp_host/owner_wire.zig");

@@ -193,7 +193,7 @@ test {
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
-    _ = @import("core/image_data/image_data.zig");
+    _ = @import("libfx/images/image_data.zig");
     _ = @import("libfx/model/image_route.zig");
     _ = @import("core/indexer/bounded_read.zig");
     _ = @import("core/indexer/git_config.zig");
@@ -276,10 +276,10 @@ test {
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/notifications/sound.zig");
-    _ = @import("core/activity/activity_runtime.zig");
-    _ = @import("core/activity/activity_status.zig");
-    _ = @import("core/activity/compaction_activity.zig");
-    _ = @import("core/activity/compaction_progress.zig");
+    _ = @import("libfx/activity/activity_runtime.zig");
+    _ = @import("libfx/activity/activity_status.zig");
+    _ = @import("libfx/activity/compaction_activity.zig");
+    _ = @import("libfx/activity/compaction_progress.zig");
     _ = @import("core/output/doctor_check.zig");
     _ = @import("core/output/full_transcript_metadata.zig");
     _ = @import("core/output/full_transcript_page.zig");
@@ -287,7 +287,7 @@ test {
     _ = @import("core/output/session_list_text.zig");
     _ = @import("core/output/transcript_presentation.zig");
     _ = @import("core/output/transcript_release.zig");
-    _ = @import("core/activity/turn_clock.zig");
+    _ = @import("libfx/activity/turn_clock.zig");
     _ = @import("core/output/worker_status.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/rex_rename/gate.zig");

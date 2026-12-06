@@ -3,9 +3,9 @@ const session_notices = @import("../../libfx/lib.zig").session;
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const credentials = @import("../auth/credentials.zig");
-const activity_status = @import("../activity/activity.zig").activity_status;
-const compaction_activity = @import("../activity/activity.zig").compaction_activity;
-const turn_clock = @import("../activity/activity.zig").turn_clock;
+const activity_status = @import("../../libfx/activity/activity.zig").activity_status;
+const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
+const turn_clock = @import("../../libfx/activity/activity.zig").turn_clock;
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -26,7 +26,7 @@ const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const ui_render = @import("../../ui/render.zig");
-const activity_runtime = @import("../activity/activity.zig").activity_runtime;
+const activity_runtime = @import("../../libfx/activity/activity.zig").activity_runtime;
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const pasted_blocks = @import("../input/pasted_blocks.zig");
@@ -1069,7 +1069,7 @@ pub fn Runtime(comptime App: type) type {
             // The compaction row's number moves with the time handed in here,
             // before this frame reads it.
             if (comptime @hasDecl(@TypeOf(agent.worker), "observeCompactionActivity")) agent.worker.observeCompactionActivity(now_ms);
-            const compaction: @import("../activity/activity.zig").compaction_activity.Snapshot = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{};
+            const compaction: @import("../../libfx/activity/activity.zig").compaction_activity.Snapshot = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{};
             app.shell.render_requests.observeCompactionRevision(compaction.revision);
             if (comptime @hasDecl(@TypeOf(agent.worker), "expireCompactionActivity")) {
                 if (compaction.operation) |op| {
@@ -1120,7 +1120,7 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             presenter: activity_runtime.LifecyclePresenter,
-            compaction: @import("../activity/activity.zig").compaction_activity.Snapshot,
+            compaction: @import("../../libfx/activity/activity.zig").compaction_activity.Snapshot,
             now_ms: i64,
             buf: []u8,
         ) ?[]const u8 {
@@ -1979,7 +1979,7 @@ const FakeQuestionSnapshot = struct {
 };
 
 const FakeWorker = struct {
-    compaction: @import("../activity/activity.zig").compaction_activity.State = .{},
+    compaction: @import("../../libfx/activity/activity.zig").compaction_activity.State = .{},
     compaction_reads: usize = 0,
 
     worker_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -2010,12 +2010,12 @@ const FakeWorker = struct {
         self.committed_finishes += 1;
     }
 
-    pub fn compactionActivitySnapshot(self: *FakeWorker) @import("../activity/activity.zig").compaction_activity.Snapshot {
+    pub fn compactionActivitySnapshot(self: *FakeWorker) @import("../../libfx/activity/activity.zig").compaction_activity.Snapshot {
         self.compaction_reads += 1;
         return self.compaction.snapshot;
     }
 
-    pub fn expireCompactionActivity(self: *FakeWorker, id: @import("../activity/activity.zig").compaction_activity.OperationId, revision: u64, now_ms: i64) bool {
+    pub fn expireCompactionActivity(self: *FakeWorker, id: @import("../../libfx/activity/activity.zig").compaction_activity.OperationId, revision: u64, now_ms: i64) bool {
         return self.compaction.expire(id, revision, now_ms);
     }
 
@@ -2686,7 +2686,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     app.agent().worker.processing = true;
     const compaction = app.agent().worker.compaction.begin(.manual, null, 0);
     try tickNoop(&app);
-    app.agent().worker.compaction.settle(compaction, @import("../activity/activity.zig").compaction_activity.failure(error.ConnectionRefused, .summary, false), 1);
+    app.agent().worker.compaction.settle(compaction, @import("../../libfx/activity/activity.zig").compaction_activity.failure(error.ConnectionRefused, .summary, false), 1);
     app.agent().worker.processing = false;
     try tickNoop(&app);
     try expectProgramStatusReports(

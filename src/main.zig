@@ -2165,7 +2165,7 @@ const App = struct {
         try InputSubmitRuntime.submitUserPrompt(self, text);
     }
 
-    pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/activity/activity.zig").compaction_activity.OperationId) !bool {
+    pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("libfx/activity/activity.zig").compaction_activity.OperationId) !bool {
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
         const model = try std.heap.c_allocator.dupe(u8, provider_runtime.modelOf(self, agent));
         errdefer std.heap.c_allocator.free(model);
@@ -2956,7 +2956,7 @@ const App = struct {
         }
     }
 
-    pub fn processQueuedWork(self: *App, agent: *agents.Agent, work: WorkItem, failure_provenance: *?@import("core/activity/activity.zig").compaction_activity.ErrorProvenance) !void {
+    pub fn processQueuedWork(self: *App, agent: *agents.Agent, work: WorkItem, failure_provenance: *?@import("libfx/activity/activity.zig").compaction_activity.ErrorProvenance) !void {
         const result = switch (work) {
             .prompt => |job| AgentAppRuntime.processQueuedPrompt(
                 self,
@@ -6101,7 +6101,7 @@ test {
     _ = @import("protocol/acp/types.zig");
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");
-    _ = @import("core/activity/activity.zig").activity_status;
+    _ = @import("libfx/activity/activity.zig").activity_status;
     _ = @import("libfx/lib.zig").agent_runtime;
     _ = @import("libfx/lib.zig").execution_memory;
     _ = @import("libfx/lib.zig").assistant_stream;
