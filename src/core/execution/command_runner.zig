@@ -988,7 +988,9 @@ pub fn executeRunnerLaunch(
     return executeRawInvocation(arena, scratch, effective_cfg, launch_text, cwd, &invocation);
 }
 
-fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
+/// Whether a `user` profile command runs in a shell restored from the
+/// snapshot. Any other runs the startup files in full.
+pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
     if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return false;
     // A NUL cannot travel through the stdin script; keep today's argv path,
     // which rejects it at spawn.
