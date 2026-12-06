@@ -21,6 +21,14 @@ const title_rows: u16 = 2;
 /// The title rows and the server window.
 pub const max_inline_rows: u16 = menu.server_window + title_rows;
 
+/// The most rows the menu takes, before the terminal's own limit. A separate
+/// confirmation, such as an approval, takes what the terminal has, so a long
+/// target shows whole wherever it fits.
+pub fn maxInlineRows(p: Projection) u16 {
+    if (p.active() and p.state.screen == .confirm and !asksInPlace(p)) return std.math.maxInt(u16);
+    return max_inline_rows;
+}
+
 /// The lines a server's screen shows below its title in a panel of at most
 /// `row_budget` rows, the menu's `State.window`.
 pub fn serverWindow(row_budget: u16) usize {
@@ -120,7 +128,6 @@ pub const Projection = struct {
 /// The rows the panel needs, at most `budget`.
 pub fn menuRowCount(p: Projection, width: u16, budget: u16) u16 {
     if (!p.active() or budget == 0) return 0;
-    var confirm: Confirm = undefined;
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
             // Every server's lines, filtered or not, so typing never shrinks the list.
@@ -132,7 +139,7 @@ pub fn menuRowCount(p: Projection, width: u16, budget: u16) u16 {
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
             serverRows(p, r, width)
         else
-            1 + confirmLines(p, r, width, &confirm).len) else 1,
+            1 + confirmLineCount(p, r, width)) else 1,
     };
     return @intCast(@min(wanted + @intFromBool(hasTitleGap(p)), budget));
 }
@@ -225,7 +232,7 @@ pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_c
             .server, .confirm => serverRow(alloc, arena, p, shifted, width, rows),
         };
     }
-    return confirmRow(alloc, arena, p, index, width);
+    return confirmRow(alloc, arena, p, index, width, row_count);
 }
 
 fn title(alloc: Allocator, text: []const u8, width: u16) !Row {
@@ -541,68 +548,105 @@ fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
 
 const ConfirmLine = struct { text: []const u8, style: enum { question, detail, target } };
 
+/// The confirmation's lines below the title: a blank, the question, and what
+/// it means. The question and an approval's target wrap at spaces to the
+/// panel's width, so neither is cut; only below 20 columns does a line end in
+/// `…`. A panel too short for every line ends in a row that says how many it
+/// hides (`confirmRow`). Walk it in place: the question is in its buffer.
 const Confirm = struct {
-    lines: [24]ConfirmLine,
-    question: [512]u8,
+    question_buf: [512]u8 = undefined,
+    question: []const u8 = "",
+    detail: []const u8 = "",
+    target: []const u8 = "",
+    question_limit: usize = 16,
+    target_limit: usize = 16,
+    blank: bool = false,
+
+    fn init(out: *Confirm, p: Projection, r: menu.Row, width: u16) void {
+        out.* = .{};
+        const c = p.state.confirm orelse return;
+        out.blank = true;
+        out.question_limit = @max(@as(usize, width) -| 2, 16);
+        out.target_limit = @max(@as(usize, width) -| 4, 16);
+        const name = r.status.name;
+        var file_buf: [128]u8 = undefined;
+        out.question = switch (c) {
+            .remove => std.mem.print(&out.question_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
+            .approve => std.mem.print(&out.question_buf, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
+            .reject => std.mem.print(&out.question_buf, "Reject {s}? fx won't start it in this project.", .{name}),
+            .login, .logout => std.mem.print(&out.question_buf, "{s} {s}?", .{ c.label(), name }),
+        } catch "Are you sure?";
+        switch (c) {
+            .remove => if (r.status.signed_in) {
+                out.detail = "Its saved login is deleted too.";
+            },
+            .approve => out.target = r.target orelse "",
+            else => {},
+        }
+    }
+
+    fn next(c: *Confirm) ?ConfirmLine {
+        if (c.blank) {
+            c.blank = false;
+            return .{ .text = "", .style = .detail };
+        }
+        if (c.question.len > 0) return .{ .text = nextWrapped(&c.question, c.question_limit), .style = .question };
+        if (c.detail.len > 0) {
+            defer c.detail = "";
+            return .{ .text = c.detail, .style = .detail };
+        }
+        if (c.target.len > 0) return .{ .text = nextWrapped(&c.target, c.target_limit), .style = .target };
+        return null;
+    }
 };
 
-/// The confirmation's lines below the title: a blank, the question, and
-/// what it means. An approval's target wraps, and is never cut.
-fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const ConfirmLine {
-    var n: usize = 0;
-    const c = p.state.confirm orelse return out.lines[0..0];
-    out.lines[n] = .{ .text = "", .style = .detail };
-    n += 1;
-    const name = r.status.name;
-    var file_buf: [128]u8 = undefined;
-    const q = switch (c) {
-        .remove => std.mem.print(&out.question, "Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
-        .approve => std.mem.print(&out.question, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
-        .reject => std.mem.print(&out.question, "Reject {s}? fx won't start it in this project.", .{name}),
-        .login, .logout => std.mem.print(&out.question, "{s} {s}?", .{ c.label(), name }),
-    } catch "Are you sure?";
-    out.lines[n] = .{ .text = q, .style = .question };
-    n += 1;
-    switch (c) {
-        .remove => if (r.status.signed_in) {
-            out.lines[n] = .{ .text = "Its saved login is deleted too.", .style = .detail };
-            n += 1;
-        },
-        .approve => {
-            var rest = r.target orelse "";
-            const limit = @max(@as(usize, width) -| 4, 16);
-            while (rest.len > 0 and n < out.lines.len) {
-                var end = @min(rest.len, limit);
-                if (end < rest.len) {
-                    // A wrap right before a space keeps the whole word before it.
-                    if (rest[end] != ' ') {
-                        if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
-                            if (space > 0) end = space;
-                        }
-                    }
-                    // Never inside a character.
-                    while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
-                }
-                // A line never ends in the spaces of its wrap point.
-                const line = std.mem.trimEnd(u8, rest[0..end], " ");
-                out.lines[n] = .{ .text = if (line.len > 0) line else rest[0..end], .style = .target };
-                n += 1;
-                rest = std.mem.trimStart(u8, rest[end..], " ");
+/// Takes the next line of at most `limit` bytes off `rest`: up to its last
+/// space that fits, never inside a character. A wrap right before a space
+/// keeps the whole word before it, and a line never ends in the spaces of its
+/// wrap point; a line of only spaces keeps them, so it still takes its row.
+fn nextWrapped(rest: *[]const u8, limit: usize) []const u8 {
+    const text = rest.*;
+    var end = @min(text.len, limit);
+    if (end < text.len) {
+        if (text[end] != ' ') {
+            if (std.mem.findScalarLast(u8, text[0..end], ' ')) |space| {
+                if (space > 0) end = space;
             }
-        },
-        else => {},
+        }
+        while (end > 1 and end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
     }
-    return out.lines[0..n];
+    const line = std.mem.trimEnd(u8, text[0..end], " ");
+    rest.* = std.mem.trimStart(u8, text[end..], " ");
+    return if (line.len > 0) line else text[0..end];
 }
 
-fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16) !Row {
+/// How many lines the confirmation has below the title.
+fn confirmLineCount(p: Projection, r: menu.Row, width: u16) usize {
+    var confirm: Confirm = undefined;
+    confirm.init(p, r, width);
+    var n: usize = 0;
+    while (confirm.next()) |_| n += 1;
+    return n;
+}
+
+fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
     const r = p.openRow() orelse return .empty;
+    const total = confirmLineCount(p, r, width);
+    // A panel too short for every line gives its last row, the title's when
+    // that is the only one, to how many lines it hides, never the blank.
+    if (1 + total > row_count and index + 1 == row_count) {
+        const shown = row_count -| 2;
+        const hidden = total - 1 - (shown -| 1);
+        return menu_frame.composeMessageRow(alloc, try arena.print("⋯ {d} {s} hidden · resize to review", .{ hidden, if (hidden == 1) "line" else "lines" }), width);
+    }
     // The confirmation hides the server's facts, so its title keeps the status.
     if (index == 0) return title(alloc, try arena.print("{s} · {s}", .{ r.status.name, try statusFact(arena, r) }), width);
     var confirm: Confirm = undefined;
-    const lines = confirmLines(p, r, width, &confirm);
-    if (index - 1 >= lines.len) return .empty;
-    const line = lines[index - 1];
+    confirm.init(p, r, width);
+    var at: u16 = 1;
+    const line = while (confirm.next()) |line| : (at += 1) {
+        if (at == index) break line;
+    } else return .empty;
     return switch (line.style) {
         .question => row_text.composeTextRow(alloc, line.text, width, ui_render.subtitle_style, 2),
         .detail => row_text.composeTextRow(alloc, line.text, width, ui_render.dim_style, 2),
@@ -611,8 +655,8 @@ fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, wid
 }
 
 /// Remove and Reject ask on the server's own screen, on the choice's row, so
-/// the panel keeps its size. An approval keeps its screen: it shows
-/// everything it trusts, uncut.
+/// the panel keeps its size. An approval keeps its screen, which may take the
+/// terminal's height to show everything it trusts (`maxInlineRows`).
 fn asksInPlace(p: Projection) bool {
     const c = p.state.confirm orelse return false;
     return c.asksOnRow();
@@ -1175,11 +1219,127 @@ test "an approval target line never ends in the spaces of its wrap point" {
         _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
         try testing.expectEqual(menu.Screen.confirm, p.state.screen);
         var confirm: Confirm = undefined;
-        const lines = confirmLines(p, rows[0], 48, &confirm);
+        var buf: [8]ConfirmLine = undefined;
+        const lines = testConfirmLines(&confirm, p, rows[0], 48, &buf);
         try testing.expectEqual(@as(usize, 4), lines.len);
         try testing.expectEqualStrings(case.first, lines[2].text);
         try testing.expectEqualStrings(case.second, lines[3].text);
     }
+}
+
+fn testConfirmLines(confirm: *Confirm, p: Projection, r: menu.Row, width: u16, out: []ConfirmLine) []const ConfirmLine {
+    confirm.init(p, r, width);
+    var n: usize = 0;
+    while (confirm.next()) |line| : (n += 1) out[n] = line;
+    return out[0..n];
+}
+
+/// The approval screen of the one server in `rows`.
+fn testApproval(rows: *const [1]menu.Row) Projection {
+    var p: Projection = .{ .rows = rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    return p;
+}
+
+/// "a01 a02 ... a{count}", one word for each 4 bytes.
+fn testWords(comptime count: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var text: []const u8 = "";
+        for (1..count + 1) |i| text = text ++ (if (i > 1) " " else "") ++ std.fmt.comptimePrint("a{d:0>2}", .{i});
+        return text;
+    }
+}
+
+test "an approval target too long for the panel ends in a row that says how many lines it hides" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    // 60 words, 36 bytes a line at width 40: 7 lines of 9 words.
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(60) }};
+    const p = testApproval(&rows);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    // The blank, the question on 2 lines, and 7 target lines.
+    try testing.expectEqual(@as(u16, 11), menuRowCount(p, 40, maxInlineRows(p)));
+    const whole = try renderIn(p, 40, maxInlineRows(p));
+    defer testing.allocator.free(whole);
+    try testing.expectEqualStrings(
+        \\proj · waiting for approval
+        \\
+        \\  Approve proj for this project? It
+        \\  runs:
+        \\    node proj.js a01 a02 a03 a04 a05 a06
+        \\    a07 a08 a09 a10 a11 a12 a13 a14 a15
+        \\    a16 a17 a18 a19 a20 a21 a22 a23 a24
+        \\    a25 a26 a27 a28 a29 a30 a31 a32 a33
+        \\    a34 a35 a36 a37 a38 a39 a40 a41 a42
+        \\    a43 a44 a45 a46 a47 a48 a49 a50 a51
+        \\    a52 a53 a54 a55 a56 a57 a58 a59 a60
+        \\
+    , whole);
+    // 8 rows: the title, the blank, the question, 3 target lines, and the
+    // row that names the 4 lines left out.
+    const cut = try renderIn(p, 40, 8);
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings(
+        \\proj · waiting for approval
+        \\
+        \\  Approve proj for this project? It
+        \\  runs:
+        \\    node proj.js a01 a02 a03 a04 a05 a06
+        \\    a07 a08 a09 a10 a11 a12 a13 a14 a15
+        \\    a16 a17 a18 a19 a20 a21 a22 a23 a24
+        \\  ⋯ 4 lines hidden · resize to review
+        \\
+    , cut);
+    // A short terminal: the title and the row, then that row alone.
+    const two = try renderIn(p, 40, 2);
+    defer testing.allocator.free(two);
+    try testing.expectEqualStrings("proj · waiting for approval\n  ⋯ 9 lines hidden · resize to review\n", two);
+    const one = try renderIn(p, 40, 1);
+    defer testing.allocator.free(one);
+    try testing.expectEqualStrings("  ⋯ 9 lines hidden · resize to review\n", one);
+    // A panel one row short hides 2 lines: the row takes the place of one.
+    const short = try renderIn(p, 40, 10);
+    defer testing.allocator.free(short);
+    try testing.expect(std.mem.endsWith(u8, short, "a34 a35 a36 a37 a38 a39 a40 a41 a42\n  ⋯ 2 lines hidden · resize to review\n"));
+}
+
+test "an approval target longer than any fixed list shows every line where the panel has room" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    // 300 words: 34 target lines of 9 words at width 40 (the first holds
+    // "node proj.js" and 6).
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(99) ++ " " ++ testWords(99) ++ " " ++ testWords(99) ++ " " ++ testWords(3) }};
+    const p = testApproval(&rows);
+    const count = menuRowCount(p, 40, 200);
+    try testing.expectEqual(@as(u16, 1 + 3 + 34), count);
+    const text = try renderIn(p, 40, 200);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.endsWith(u8, text, "    a97 a98 a99 a01 a02 a03\n"));
+    try testing.expect(std.mem.find(u8, text, "hidden") == null);
+}
+
+test "only a separate confirmation takes more than the menu's own rows" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js" }};
+    var p: Projection = .{ .rows = &rows };
+    try testing.expectEqual(max_inline_rows, maxInlineRows(p));
+    menu.open(&p.state);
+    try testing.expectEqual(max_inline_rows, maxInlineRows(p));
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    try testing.expectEqual(menu.Screen.server, p.state.screen);
+    try testing.expectEqual(max_inline_rows, maxInlineRows(p));
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    try testing.expectEqual(std.math.maxInt(u16), maxInlineRows(p));
+    // A short approval takes only its lines.
+    try testing.expectEqual(@as(u16, 4), menuRowCount(p, 80, maxInlineRows(p)));
 }
 
 test "Remove asks on its own row, at the same size" {
@@ -1335,16 +1495,13 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     }
 }
 
-/// A saved input as `fuzzWaitingAddress` reads it: the address as a slice
-/// (`fuzz_seed.slices`), then the width as 8 little-endian bytes.
+/// A saved input as `fuzzWaitingAddress` reads it: the address as a `bytes`
+/// read, then the width as an `int` read (`fuzz_seed.encode`).
 fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
     return comptime encoded: {
         if (url.len > waiting_address_buffer_bytes) @compileError("a seed address is longer than waiting_address_buffer_bytes");
         if (width < waiting_address_min_width or width > waiting_address_max_width) @compileError("a seed width is outside the widths fuzzWaitingAddress draws");
-        var width_bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &width_bytes, width, .little);
-        const input = @import("fuzz_seed").slices(.{url})[0][0 .. 4 + url.len].* ++ width_bytes;
-        break :encoded &input;
+        break :encoded @import("fuzz_seed").encode(&.{ .{ .bytes = url }, .{ .int = width } });
     };
 }
 

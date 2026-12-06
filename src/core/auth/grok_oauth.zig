@@ -61,7 +61,6 @@ const BrowserLoginContext = struct {
     redirect_uri: []u8,
     code_verifier: []u8,
     state: []u8,
-    transport: oauth_transport.Provider,
     manual_code_mutex: std.Io.Mutex = .init,
     manual_code: ?[]u8 = null,
     pending_callback: ?browser_callback.Accepted(BrowserCallback) = null,
@@ -123,7 +122,7 @@ pub fn startSignIn(
     transport: oauth_transport.Provider,
 ) !bool {
     try credentials.requireSignInStorage(.grok_subscription);
-    const browser = try prepareBrowserSignIn(alloc, transport);
+    const browser = try prepareBrowserSignIn(alloc);
     return runtime.startPrepared(
         alloc,
         browser.prepared,
@@ -148,7 +147,7 @@ fn submitBrowserManualCode(raw: ?*anyopaque, alloc: Allocator, code: []const u8)
     try context.submitManualCode(alloc, code);
 }
 
-fn prepareBrowserSignIn(alloc: Allocator, transport: oauth_transport.Provider) !PreparedBrowserLogin {
+fn prepareBrowserSignIn(alloc: Allocator) !PreparedBrowserLogin {
     const configured_issuer = try configuredEndpoint(alloc, e2e_issuer_url_env, issuer_url);
     defer alloc.free(configured_issuer);
     const configured_token_endpoint = try configuredEndpoint(alloc, e2e_token_url_env, token_url);
@@ -199,7 +198,6 @@ fn prepareBrowserSignIn(alloc: Allocator, transport: oauth_transport.Provider) !
         .redirect_uri = redirect_uri,
         .code_verifier = code_verifier,
         .state = state,
-        .transport = transport,
     };
     listener_owned = false;
 
@@ -1218,9 +1216,14 @@ fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a Grok access token gives its Team, none, or a refusal on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzTeamPrincipal, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").grok_access_token.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each id as the whole token, as the payload of a three-part token, and as the principal_id of a
+    // Team in claims spelled either way, of a lowercase team, and of a User. The id with a space is
+    // refused for a Team.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .int = 1 }}, &.{ .{ .int = 2 }, .{ .int = 0 }, .{ .int = 0 } }, &.{ .{ .int = 2 }, .{ .int = 0 }, .{ .int = 1 } }, &.{ .{ .int = 2 }, .{ .int = 2 }, .{ .int = 0 } }, &.{ .{ .int = 2 }, .{ .int = 1 }, .{ .int = 0 } } };
+    const seeds = fuzz_seed.slicesThen(.{ "", "team_42", "team 42" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzTeamPrincipal, &seeds);
+    try std.testing.fuzz({}, fuzzTeamPrincipal, .{ .corpus = &(seeds ++ @import("fuzz_corpus").grok_access_token.*) });
 }
 
 test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds" {
@@ -1388,7 +1391,11 @@ test "a Grok refresh frees each token once on fuzzed replies" {
         fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes }),
         // No rotation, and a lifetime below zero.
         fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 1 }, fuzz_seed.value(i64, -1), yes }),
-        // A rotated token whose lifetime added to now nearly overflows, for another account.
+        // A rotated token for the saved account whose lifetime overflows in milliseconds, then one
+        // whose lifetime in milliseconds overflows when added to now: each is refused.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), yes }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), yes }),
+        // The second for another account, which is refused before its lifetime is used.
         fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), no }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);

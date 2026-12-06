@@ -2,6 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
@@ -62,6 +63,9 @@ pub const TurnHooks = struct {
     trust_required: bool,
     surface: hooks_engine.Surface,
     session_id: ?[]const u8,
+    /// A subagent's chat and names, for its hooks (`LifecycleContext.program_identity`).
+    chat_session_id: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
     subagent_id: ?u64,
     workspace_root: []const u8,
     turn_id: ?u64,
@@ -87,6 +91,8 @@ pub const TurnHooks = struct {
             .trust_required = lifecycle.trust_required,
             .surface = surfaceOf(lifecycle),
             .session_id = lifecycle.scope.session_id,
+            .chat_session_id = chatOf(lifecycle),
+            .agent = if (lifecycle.program_identity) |identity| identity.agent else null,
             .subagent_id = lifecycle.scope.subagent_id,
             .workspace_root = lifecycle.scope.workspace_root,
             .turn_id = turn_id,
@@ -104,6 +110,8 @@ pub const TurnHooks = struct {
         return .{
             .surface = self.surface,
             .session_id = self.session_id,
+            .chat_session_id = self.chat_session_id,
+            .agent = self.agent,
             .turn_id = self.turn_id,
             .subagent_id = self.subagent_id,
             .cwd = self.workspace_root,
@@ -734,7 +742,7 @@ pub const TurnHooks = struct {
         }
 
         if (outcome.stop_reason) |stop_reason| {
-            const reason = try arena.print("A hook ended the turn: {s}", .{stop_reason});
+            const reason = try fmt_rt.allocPrint(arena, "A hook ended the turn: {s}", .{stop_reason});
             prepared.* = try runtime_lifecycle.makePreparedBlocked(arena, prepared.call(), .lifecycle_block, reason);
             subject.* = null;
             return .{ .stop_reason = stop_reason };
@@ -927,9 +935,9 @@ fn isJsonObject(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 /// Frames hook context so the model can tell it came from a hook.
 fn frameContext(arena: std.mem.Allocator, event: []const u8, tool: ?[]const u8, text: []const u8) std.mem.Allocator.Error![]u8 {
     if (tool) |name| {
-        return arena.print("<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
+        return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
     }
-    return arena.print("<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
+    return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
 }
 
 /// The step's calls as one JSON array, in order, for the PostToolBatch hook input.
@@ -1017,12 +1025,23 @@ pub fn notification(lifecycle: runtime_lifecycle.LifecycleContext, notification_
     runtime.dispatchDetached(event, lifecycle.trust_required);
 }
 
+/// The chat a subagent's hooks name: its program identity's chat. A subagent
+/// whose chat has none, as in `fx ask --no-save`, names the empty id, which
+/// fx gives as no `FX_SESSION_ID`, not its own session. Null for an agent
+/// whose own session is the chat.
+fn chatOf(lifecycle: runtime_lifecycle.LifecycleContext) ?[]const u8 {
+    const identity = lifecycle.program_identity orelse return null;
+    return identity.session_id orelse "";
+}
+
 /// The scope of an event that fx raises outside a turn. Such an event has no permission mode,
 /// so the scope reports an empty one.
 fn noModeScope(lifecycle: runtime_lifecycle.LifecycleContext) hooks_engine.Scope {
     return .{
         .surface = surfaceOf(lifecycle),
         .session_id = lifecycle.scope.session_id,
+        .chat_session_id = chatOf(lifecycle),
+        .agent = if (lifecycle.program_identity) |identity| identity.agent else null,
         .subagent_id = lifecycle.scope.subagent_id,
         .cwd = lifecycle.scope.workspace_root,
         .project_dir = lifecycle.scope.workspace_root,
@@ -1266,6 +1285,8 @@ fn copyEvent(arena: std.mem.Allocator, event: hooks_engine.Event) std.mem.Alloca
     }
     var scope = event.scope;
     scope.session_id = try dupeOptional(arena, event.scope.session_id);
+    scope.chat_session_id = try dupeOptional(arena, event.scope.chat_session_id);
+    scope.agent = try dupeOptional(arena, event.scope.agent);
     scope.cwd = try arena.dupe(u8, event.scope.cwd);
     scope.project_dir = try arena.dupe(u8, event.scope.project_dir);
     scope.permission_mode = try arena.dupe(u8, event.scope.permission_mode);
@@ -1622,7 +1643,7 @@ fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint,
         if (held.waiting_hooks == 1) {
             w.writeAll("This folder has 1 hook (") catch return error.OutOfMemory;
         } else {
-            w.print("This folder has {d} hooks (", .{held.waiting_hooks}) catch return error.OutOfMemory;
+            fmt_rt.print(w, "This folder has {d} hooks (", .{held.waiting_hooks}) catch return error.OutOfMemory;
         }
         writeFileList(w, held.waiting_files) catch return error.OutOfMemory;
         w.writeAll(if (held.waiting_hooks == 1) "). It doesn't run until you trust this folder" else "). They don't run until you trust this folder") catch return error.OutOfMemory;

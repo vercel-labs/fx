@@ -42,7 +42,6 @@ const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
-const compactor = @import("../compactor/compactor.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const cli_config = @import("cli_config.zig");
@@ -71,6 +70,8 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_sink = @import("../session/session_sink.zig");
+const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
@@ -100,6 +101,7 @@ const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -157,9 +159,14 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9). A
+        // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
+        // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
+        // The session's cancel marker writes the turn's durable cancel
+        // mark; this handler only wakes it, one write(2) (D108).
+        session_adapter.wakeCancelMarker();
     }
 
     const Scope = struct {
@@ -568,9 +575,9 @@ fn postAskReport(
     const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
-        .report => |report| try subagent_reports.message(alloc, report, ctx.max_tool_result_bytes),
+        .report => |report| try subagent_reports.message(alloc, report, ctx.turn_settings.max_tool_result_bytes),
         // Its children share this host, so their parent is the ask's own agent.
-        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.max_tool_result_bytes, null, message.user_typed),
+        .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed),
     };
     ctx.worker.postMail(alloc, .{
         .prompt = text,
@@ -775,6 +782,12 @@ const AskContext = struct {
     deps: RunDeps,
     workspace_root: []const u8,
     workspace_access: workspace_access.WorkspaceAccess = .{},
+    /// This run's agent in the `fx mcp call` bridge (`mcpCallAgent`), given
+    /// on first use.
+    mcp_call_agent_id: std.atomic.Value(u32) = .init(0),
+    /// One permission prompt on the terminal at a time: a command's
+    /// `fx mcp call` can ask while the turn asks too.
+    cli_prompt_mutex: std.Io.Mutex = .init,
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
@@ -786,32 +799,24 @@ const AskContext = struct {
     provider: model_provider.ProviderId = .gateway,
     model_catalog_access: credentials.CatalogAccess = .{ .public_only = .no_credential },
     model: []const u8 = "",
-    /// Resolved review-model override borrowed from the startup state for the
-    /// duration of the run. Empty keeps the reviewer's compiled default.
-    reviewer_model: []const u8 = "",
+    /// The run's turn settings: the startup's, then the run's flags and a
+    /// resumed session's preferences. Their lists are borrowed from the
+    /// startup state for the duration of the run.
+    turn_settings: worker_runtime.AgentTurnSettings = .{},
     agent_step_limit: usize = 0,
-    max_tool_result_bytes: usize = 64 * 1024,
-    auto_compact_percent: u8 = compactor.default_percent,
     context_limits: config_runtime.context_limits.Values = .{},
     /// The built-in tools offered through toolbox, fixed for the run.
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
-    fast_mode: bool = false,
-    /// Profile preference used only when creating a new durable session.
-    /// Process and CLI overrides remain per-run and never rewrite this value.
+    /// The profile's Ultrafast, which a new session saves before the run's
+    /// flags apply. An environment value never rewrites it; a flag is saved
+    /// as the run's choice (`saveRunChoices`).
     persisted_ultrafast_mode: bool = false,
-    ultrafast_mode: bool = false,
-    effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing for this run; startup state owns the
-    /// backing memory.
-    provider_order: []const []const u8 = &.{},
-    provider_strict: bool = false,
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
     /// Owned name of the model that answered in place of the requested one,
     /// from the latest model call that had one.
     served_model: ?[]u8 = null,
-    first_call_tool_choice: types.ToolChoice = .auto,
     permission_mode: PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
     mode_id: []const u8,
@@ -838,6 +843,9 @@ const AskContext = struct {
     /// This run's turn captures, when `workspace_capture` is on (D98).
     turn_capture: turn_capture.TurnCapture = .{},
     requested_resume: ?ResumeTarget = null,
+    /// What a new session starts with (`StartupState.seed_provider`); the
+    /// run's flags then join it as its choices.
+    seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []const u8 = "",
     command_timeout_ms: ?usize = null,
     session: SessionRuntime,
@@ -1146,10 +1154,10 @@ const AskContext = struct {
         }
         const store = &self.v2_store.?;
         const seed_preferences = session_codec.DurableSessionPreferences{
-            .provider = self.provider,
+            .provider = self.seed_provider,
             .model = @constCast(self.seed_model),
-            .effort = self.effort,
-            .fast_mode = self.fast_mode,
+            .effort = self.turn_settings.effort,
+            .fast_mode = self.turn_settings.fast_mode,
             .ultrafast_mode = self.persisted_ultrafast_mode,
         };
         // Converting a v1 session can be slow; stderr says why (D61).
@@ -1193,15 +1201,26 @@ const AskContext = struct {
                 restored.preferences = null;
                 self.provider = preferences.provider;
                 self.model = preferences.model;
-                self.effort = preferences.effort;
-                self.fast_mode = preferences.fast_mode;
-                self.ultrafast_mode = preferences.ultrafast_mode;
+                self.turn_settings.effort = preferences.effort;
+                self.turn_settings.fast_mode = preferences.fast_mode;
+                self.turn_settings.ultrafast_mode = preferences.ultrafast_mode;
             }
         }
         self.session.configureWebFetchArtifactBlobs(self.alloc, try v2.childCapability(), v2.id());
         try self.startV2SubagentHost(v2);
         // Only now: on a failure above, the errdefer closes `v2`.
         self.v2 = v2;
+        if (self.cancelIntent()) |flag| v2.watchCancel(flag);
+    }
+
+    /// The flag only the person's Ctrl+C sets, which the session's cancel
+    /// mark follows (D108). Null without the process's SIGINT handler: then
+    /// nothing in this run is the person's cancel.
+    fn cancelIntent(self: *const AskContext) ?*std.atomic.Value(bool) {
+        if (comptime supports_headless_interrupt) {
+            if (self.use_process_interrupt_flag) return &headless_interrupt.cancel_requested;
+        }
+        return null;
     }
 
     /// Subagents on v2 keep their state in the parent's log (D22). A host
@@ -1255,8 +1274,8 @@ const AskContext = struct {
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = self.max_tool_result_bytes,
-            .auto_compact_percent = self.auto_compact_percent,
+            .max_tool_result_bytes = self.turn_settings.max_tool_result_bytes,
+            .auto_compact_percent = self.turn_settings.auto_compact_percent,
             .api_key = self.api_key,
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
@@ -1267,17 +1286,17 @@ const AskContext = struct {
             .oauth_transport = self.cfg.gateway_provider.oauth_transport,
             .secret_store = self.cfg.secret_store,
             .model = self.model,
-            .reviewer_model = self.reviewer_model,
+            .reviewer_model = self.turn_settings.review_model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
             .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
-            .fast_mode = self.fast_mode,
-            .ultrafast_mode = self.ultrafast_mode,
-            .effort = self.effort,
-            .provider_order = if (self.provider == .gateway) self.provider_order else &.{},
-            .provider_strict = self.provider == .gateway and self.provider_strict,
-            .first_call_tool_choice = self.first_call_tool_choice,
+            .fast_mode = self.turn_settings.fast_mode,
+            .ultrafast_mode = self.turn_settings.ultrafast_mode,
+            .effort = self.turn_settings.effort,
+            .provider_order = if (self.provider == .gateway) self.turn_settings.provider_order else &.{},
+            .provider_strict = self.provider == .gateway and self.turn_settings.provider_strict,
+            .first_call_tool_choice = self.turn_settings.first_call_tool_choice,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
@@ -1327,7 +1346,38 @@ const AskContext = struct {
         };
         if (self.mcp_host) |h| h.catalog.wire(&tc);
         tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities, &self.mcp_terminal_hung_up);
+        tc.mcp_call_agent = self.mcpCallAgent();
         return tc;
+    }
+
+    /// What this run's agent lends its commands' `fx mcp call` for their whole
+    /// life: a check and a call built for each request from the run's state
+    /// then. A check that needs a person asks on the terminal when this run
+    /// may, as the run's own prompts do, and is refused as a direct call's is
+    /// when it may not (R5.2).
+    fn mcpCallAgent(self: *AskContext) mcp_call_capability.AgentCapability {
+        return .{ .context = @ptrCast(self), .id = self.mcpCallAgentId(), .open_fn = openMcpCall };
+    }
+
+    fn mcpCallAgentId(self: *AskContext) u32 {
+        const current = self.mcp_call_agent_id.load(.acquire);
+        if (current != 0) return current;
+        const fresh = mcp_call_capability.nextAgentId();
+        return self.mcp_call_agent_id.cmpxchgStrong(0, fresh, .acq_rel, .acquire) orelse fresh;
+    }
+
+    /// Runs on a bridge thread. The sign-in is read and copied under its lock,
+    /// since a refresh on the turn's thread replaces it.
+    fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+        const self: *AskContext = @ptrCast(@alignCast(raw));
+        self.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer self.credential_mutex.unlock(io_mod.getIo());
+        var ctx = cliAdmissionContext(self, &.{}, null);
+        ctx.api_key = try arena.dupe(u8, self.api_key);
+        ctx.gateway_team = if (self.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (self.account_id) |id| try arena.dupe(u8, id) else null;
+        ctx.cancel_flag = null;
+        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
     }
 
     fn modelVisibleProjectContext(self: *const AskContext) []const u8 {
@@ -1341,15 +1391,16 @@ const AskContext = struct {
 
     fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
+        const reviewer = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.cfg.gateway_chat_url,
-            .reviewer_model = self.reviewer_model,
+            .reviewer_model = self.turn_settings.review_model,
+            .gateway_routing = .on(self.provider, self.turn_settings.provider_order, self.turn_settings.provider_strict),
             .cancel_flag = self.cancelFlag(),
         });
     }
@@ -1718,6 +1769,14 @@ fn runWithParsedOptions(
             }
             return 1;
         }
+        if (err == error.UnavailableReasoningEffort) {
+            // The reason is on stderr already (`chosenEffortRejection`).
+            const code = output_contracts.usage_exit_code;
+            if (options.json_output or options.stream_events) {
+                try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), code);
+            }
+            return code;
+        }
         if (err == error.UnknownConfiguredProvider) {
             // Named by --provider, it's a bad argument; from FX_PROVIDER or a
             // settings file, it's a failure to run.
@@ -2053,23 +2112,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.command_timeout_ms = options.command_timeout_ms;
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
-    ctx.seed_model = startup.configured_model;
+    ctx.seed_provider = startup.seed_provider;
+    ctx.seed_model = startup.seed_model;
     ctx.requested_resume = options.resume_target;
     ctx.agent_step_limit = startup.agent_step_limit;
-    ctx.max_tool_result_bytes = startup.max_tool_result_bytes;
-    ctx.auto_compact_percent = startup.auto_compact_percent;
     ctx.context_limits = startup.context_limits;
     ctx.context_limits.applyCommandLine(cfg.context_limit_overrides);
     ctx.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, cfg.tool_placement_overrides);
-    ctx.fast_mode = startup.fast_mode;
+    ctx.turn_settings = worker_runtime.AgentTurnSettings.fromStartup(&startup);
     ctx.persisted_ultrafast_mode = startup.configured_ultrafast_mode;
-    ctx.ultrafast_mode = startup.ultrafast_mode;
-    ctx.provider_order = startup.provider_order;
-    ctx.provider_strict = startup.provider_strict;
-    ctx.effort = toCoreReasoningEffort(startup.effort);
-    ctx.first_call_tool_choice = startup.first_call_tool_choice;
     ctx.permission_mode = permission_mode;
-    ctx.reviewer_model = startup.review_model;
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
@@ -2102,52 +2154,69 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }
-        // Environment precedence survives resume without rewriting the saved
-        // profile preference. CLI flags below remain the final per-run layer.
-        if (startup.ultrafast_process_override) |ultrafast| ctx.ultrafast_mode = ultrafast;
+        // An environment value wins on a resume without rewriting the saved
+        // preference. CLI flags below are the final layer, and are saved.
+        if (startup.ultrafast_process_override) |ultrafast| ctx.turn_settings.ultrafast_mode = ultrafast;
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
-    // Ask flags are per-run overrides: they win over startup and resumed
-    // session preferences but are never persisted into session preferences.
+    // Ask flags win over startup and over a resumed session's preferences.
+    // Each value goes to `session_codec.runChoices` with its source, and what
+    // it returns is saved below as the session's choices.
+    var run_values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
+    if (options.provider_override != null) {
+        run_values.provider = .{ .value = ctx.provider, .source = .flag };
+    } else if (config_runtime.providerEnvOverride() != null) {
+        run_values.provider = .{ .value = ctx.provider, .source = .env };
+    }
+    if (startup.model_source == .process_override) {
+        run_values.model = .{ .value = ctx.model, .source = .env };
+    }
     if (options.model_override) |model| {
         ctx.model = model;
+        run_values.model = .{ .value = model, .source = .flag };
     }
     if (options.effort_override) |effort| {
-        ctx.effort = effort;
+        ctx.turn_settings.effort = effort;
+        run_values.effort = .{ .value = effort, .source = .flag };
     }
     if (options.fast_override) |fast| {
-        ctx.fast_mode = fast;
-        if (fast) ctx.ultrafast_mode = false;
+        ctx.turn_settings.fast_mode = fast;
+        if (fast) ctx.turn_settings.ultrafast_mode = false;
+        run_values.fast_mode = .{ .value = fast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
         // Default fast mode applies to the compiled default model only; an
-        // explicit model override drops it unless --fast restores it.
-        ctx.fast_mode = false;
+        // explicit model override drops it unless --fast restores it, so
+        // the --model flag chose it off.
+        ctx.turn_settings.fast_mode = false;
+        run_values.fast_mode = .{ .value = false, .source = .flag };
     }
     if (options.ultrafast_override) |ultrafast| {
-        ctx.ultrafast_mode = ultrafast;
-        if (ultrafast) ctx.fast_mode = false;
+        ctx.turn_settings.ultrafast_mode = ultrafast;
+        if (ultrafast) ctx.turn_settings.fast_mode = false;
+        run_values.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
         // Ultrafast mode must never follow an explicit model override by default.
-        ctx.ultrafast_mode = false;
+        ctx.turn_settings.ultrafast_mode = false;
+        run_values.ultrafast_mode = .{ .value = false, .source = .flag };
     }
+    const run_choices = session_codec.runChoices(run_values);
     if (options.provider_order_override) |order| {
-        ctx.provider_order = order;
+        ctx.turn_settings.provider_order = order;
     }
     if (options.provider_strict_override) |strict| {
-        ctx.provider_strict = strict;
+        ctx.turn_settings.provider_strict = strict;
     }
-
     if (options.output_mode.isTerminal()) {
         presenter = try ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
-            .effort = if (ctx.effort.isDefault()) "" else ctx.effort.displayLabel(),
-            .fast_mode = ctx.fast_mode,
-            .ultrafast_mode = ctx.ultrafast_mode,
+            .effort = if (ctx.turn_settings.effort.isDefault()) "" else ctx.turn_settings.effort.displayLabel(),
+            .fast_mode = ctx.turn_settings.fast_mode,
+            .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
         presenter.?.command_rows = .{
             .registry = ctx.toolRegistry(),
@@ -2189,13 +2258,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
                 .cancel_until_sent = true,
             };
-            routed_credential = try auth_runtime.prepareCredential(
-                alloc,
-                routed_transport.provider(),
-                cfg.secret_store,
-                ctx.provider,
-                preferred_source,
-            );
+            // Startup has usually just read this credential; preparing that
+            // read spares a second read of the store, a Keychain helper on macOS.
+            var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
+            routed_credential = if (startup_read) |*read|
+                try auth_runtime.prepareReadCredential(alloc, ctx.provider, read)
+            else
+                try auth_runtime.prepareCredential(
+                    alloc,
+                    routed_transport.provider(),
+                    cfg.secret_store,
+                    ctx.provider,
+                    preferred_source,
+                );
             if (routed_credential == null) {
                 return missingCredentialResult(alloc, options, ctx.provider, preferred_source);
             }
@@ -2260,11 +2335,39 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 debug_trace.logf("token_pass", "start model={s}", .{token_pass.default_model});
                 ctx.model = token_pass.default_model;
                 // Token Pass credit pays only for standard speed.
-                if (options.fast_override == null) ctx.fast_mode = false;
-                if (options.ultrafast_override == null) ctx.ultrafast_mode = false;
+                if (options.fast_override == null) ctx.turn_settings.fast_mode = false;
+                if (options.ultrafast_override == null) ctx.turn_settings.ultrafast_mode = false;
             }
         }
     }
+
+    // The one point where the run's model and its catalog access are final:
+    // after sign-in and Token Pass, and before the first request. The effort
+    // check reads the model's real catalog here, and the run's choices are
+    // saved only once the run goes ahead.
+    if (options.effort_override) |effort| {
+        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
+            defer alloc.free(message);
+            if (options.output_mode != .json) {
+                try ctx.writeStderr("fx ask: ");
+                try ctx.writeStderr(message);
+                try ctx.writeStderr("\n");
+            }
+            return error.UnavailableReasoningEffort;
+        }
+    }
+    if (run_choices.any()) if (ctx.v2) |v2| {
+        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.session_write_mutex.unlock(io_mod.getIo());
+        try saveRunChoices(alloc, v2, run_choices);
+    };
+    if (run_choices.provider_not_kept) |not_kept| if (ctx.v2 != null) {
+        const line = try not_kept.text(alloc);
+        defer alloc.free(line);
+        try ctx.writeStderr("fx ask: note: ");
+        try ctx.writeStderr(line);
+        try ctx.writeStderr("\n");
+    };
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     scope.restored_image_catalog = restored_image_catalog;
@@ -2354,6 +2457,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
+        // The loop reads the turn's settings from the job, as it does for
+        // the terminal's and ACP's turns.
+        .agent_settings = ctx.turn_settings,
     };
 
     const deps = agentRuntimeDeps(&ctx);
@@ -2382,17 +2488,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
-        .max_tool_result_bytes = startup.max_tool_result_bytes,
-        .auto_compact_percent = startup.auto_compact_percent,
+        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
+        .auto_compact_percent = ctx.turn_settings.auto_compact_percent,
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
-        .fast_mode = ctx.fast_mode,
-        .ultrafast_mode = ctx.ultrafast_mode,
-        .effort = ctx.effort,
-        .provider_order = if (ctx.provider == .gateway) ctx.provider_order else &.{},
-        .provider_strict = ctx.provider == .gateway and ctx.provider_strict,
-        .first_call_tool_choice = ctx.first_call_tool_choice,
+        .fast_mode = ctx.turn_settings.fast_mode,
+        .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
+        .effort = ctx.turn_settings.effort,
+        .provider_order = if (ctx.provider == .gateway) ctx.turn_settings.provider_order else &.{},
+        .provider_strict = ctx.provider == .gateway and ctx.turn_settings.provider_strict,
+        .first_call_tool_choice = ctx.turn_settings.first_call_tool_choice,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -2590,6 +2696,7 @@ fn maybeStartAskTitleTask(
         .credential_source = ctx.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
+        .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
     }) catch return null;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -2775,12 +2882,13 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
-        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
+        .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
+        .cancel_intent = if (ctx.v2 != null) ctx.cancelIntent() else null,
         .session_log_turns = ctx.v2 != null,
-        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
-        .record_usage = if (ctx.v2 != null) recordUsage else null,
-        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
+        .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
+        .record_usage = if (ctx.v2 != null) SessionCallbacks.replyUsage else null,
+        .save_prompt_images = if (ctx.v2 != null) SessionCallbacks.promptImages else null,
         .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
         .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
         .propagate_grant = propagateGrant,
@@ -2905,6 +3013,29 @@ fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8
         bundle.fallbackModelCapabilities(model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Saves what a run's flags chose into its session's preferences, so a later
+/// run with no flag goes on with it (`session_codec.RunChoices`).
+fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: session_codec.RunChoices) !void {
+    var current = try v2.currentPreferences(alloc);
+    defer current.deinit(alloc);
+    try v2.setPreferences(current.withRunChoices(choices));
+}
+
+/// Why `--effort` names a level the run's model does not list, or null, by
+/// the decision every host makes (`model_capabilities.effortVerdict`). fx ask
+/// refuses such a run here, before its turn starts, so the refusal exits 2
+/// before any request and before the session records the prompt. Caller
+/// owns the text.
+fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
+    if (effort.isDefault()) return null;
+    // A cancelled resolve ends the run before its first request anyway.
+    const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
+    return switch (try model_capabilities.effortVerdict(alloc, capabilities, ctx.capability_resolver.state != .failed, effort, ctx.model)) {
+        .listed, .catalog_unread => null,
+        .unlisted => |reason| reason,
+    };
 }
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -3235,6 +3366,8 @@ fn promptCliPermissionApproval(
 ) !PermissionApprovalPromptResult {
     if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
+    ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
@@ -3784,70 +3917,22 @@ fn commitContextCompaction(
     ctx.session.commitCompactedHistory(ctx.alloc, prepared);
 }
 
-/// Each completed piece is saved before the next request.
-/// A failed stream is traced and left to the commit, which writes every
-/// piece the stream missed or reports the failure itself.
-fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    v2.appendProgressWithRecord(
-        progress.user,
-        progress.execution,
-        progress.saved_execution,
-        .{ .calls = progress.running_calls, .assistant = progress.running_assistant },
-        progress.recovery_record,
-    ) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
-        return;
-    };
-    // The log now refers to this prompt's images.
-    ctx.prompt_snapshot_committed = true;
-}
+/// The callbacks that save the turn's facts to the session log as the
+/// runtime reaches them, as on every host.
+const SessionCallbacks = session_callbacks.SessionCallbacks(AskContext, struct {
+    pub fn writeMutex(ctx: *AskContext) ?*std.Io.Mutex {
+        return &ctx.session_write_mutex;
+    }
 
-/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
-/// recovery checkpoint on an open turn so resumed runs keep retry state.
-fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return false;
-    return v2.saveRecovery(record);
-}
+    pub fn sink(ctx: *AskContext) session_sink.SessionSink {
+        return if (ctx.v2) |log| .{ .v2 = log } else .none;
+    }
 
-/// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
-/// log as it arrives, so a killed run keeps it (D92).
-fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    try v2.recordUsage(usage);
-}
-
-/// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
-/// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    try v2.saveModelRecovery(status);
-}
-
-/// The prompt's images become the session's blobs before its first request
-/// (D89). A failure leaves the rest inline, with no path, as the adapter
-/// does for one image the store refuses.
-fn savePromptImages(raw_ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    v2.savePromptImages(alloc, images) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ v2.id(), @errorName(err) });
-    };
-}
+    /// The log now refers to this prompt's images.
+    pub fn turnPieceSaved(ctx: *AskContext) void {
+        ctx.prompt_snapshot_committed = true;
+    }
+});
 
 fn startWorkspaceCapture(raw_ctx: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
@@ -4934,7 +5019,7 @@ const AskFlag = enum {
     resume_id,
 };
 
-const ask_flag_ids = cli_flags.idTable(AskFlag, &builtin_commands.ask_options);
+const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
 fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
     var problem: AskUsageProblem = .none;
@@ -4951,7 +5036,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
     var prompt_parts: std.ArrayList([]const u8) = .empty;
     defer prompt_parts.deinit(alloc);
 
-    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    var parser = cli_flags.Parser.init(builtin_commands.ask_options, args);
     while (parser.next() catch {
         problem.* = .{ .flag = parser.failure.? };
         return error.InvalidAskArgs;
@@ -5071,7 +5156,7 @@ fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
 
 fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
     problem.* = .{ .invalid_value = .{
-        .flag = cli_flags.flagName(builtin_commands.ask_options[match.index]),
+        .flag = cli_flags.flagName(builtin_commands.ask_options.flag(match.index)),
         .value = value,
     } };
     return error.InvalidAskArgs;
@@ -5114,7 +5199,7 @@ const ParseErrorMode = enum { text, json, stream_events };
 
 fn parseErrorModeFromArgs(args: []const [:0]const u8) ParseErrorMode {
     var mode: ParseErrorMode = .text;
-    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    var parser = cli_flags.Parser.init(builtin_commands.ask_options, args);
     while (true) {
         const item = (parser.next() catch continue) orelse break;
         const match = switch (item) {
@@ -5411,10 +5496,6 @@ fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});
     if (usage.cache_write_tokens) |tokens| try writer.print(",\"cache_write_tokens\":{d}", .{tokens});
     try writer.writeAll("}");
-}
-
-fn toCoreReasoningEffort(effort: types.ReasoningEffort) types.ReasoningEffort {
-    return effort;
 }
 
 fn toCorePermissionMode(mode: anytype) PermissionMode {
@@ -5735,6 +5816,7 @@ fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provi
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.configured_model = try alloc.dupe(u8, default_model);
+    state.seed_model = try alloc.dupe(u8, default_model);
     return state;
 }
 
@@ -5754,8 +5836,8 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     try std.testing.expect(semantic_presentation == null);
     try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
     // One-second refreshes of the same kind print once.
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 2s (try 2) · 0s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 1s (try 2) · 1s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying (try 2) · 2s"), .attempt = 2 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
@@ -5769,7 +5851,7 @@ fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *co
     const begin = deps.begin_route_recovery_request.?;
     // The first step's request recovers from a 503.
     begin(deps.ctx);
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 1s · attempt 1 · 0s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 1s (try 2) · 0s"), .attempt = 1 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
     // The second step's request fails with HTTP 400 on its first try.
@@ -5782,7 +5864,7 @@ fn testProcessQueuedPromptRetryAdmissionFailure(_: *agent_runtime.Agent, deps: *
     try std.testing.expect(semantic_presentation == null);
     try deps.push_route_recovery_status(deps.ctx, .{
         .kind = .waiting,
-        .text = testRecoveryText("Gateway error · next try in 4s · attempt 1 · 0s"),
+        .text = testRecoveryText("Gateway error · retrying in 4s (try 2) · 0s"),
         .attempt = 1,
     });
     try deps.push_route_recovery_status(deps.ctx, .{
@@ -5857,10 +5939,8 @@ fn testProcessQueuedPromptChecksExecOnlyTerminal(_: *agent_runtime.Agent, deps: 
         if (std.mem.eql(u8, function.name, "shell")) break function;
     } else return error.TestExpectedEqual;
     // The process-only shell is flat and leaves out the terminal fields.
-    try std.testing.expectEqualStrings("action", advertised_shell.input_schema.properties[0].name);
-    for (advertised_shell.input_schema.properties) |property| {
-        try std.testing.expect(!std.mem.eql(u8, property.name, "tty"));
-    }
+    try std.testing.expectEqualStrings("action", advertised_shell.input_schema.propertyName(0));
+    try std.testing.expect(!advertised_shell.input_schema.hasProperty("tty"));
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "action=interact") != null);
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "tty") == null);
     try std.testing.expectEqualStrings(builtin_tools.web_search.description, cfg.custom_tool_guidance);
@@ -6296,7 +6376,7 @@ test "fx ask's report sink queues a report as its subagent's message" {
     defer stderr_capture.deinit(alloc);
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
-    ctx.max_tool_result_bytes = 1024;
+    ctx.turn_settings.max_tool_result_bytes = 1024;
     var reporting_host: subagent_tool_host.Runtime = undefined;
     try postAskReport(&ctx, &reporting_host, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .outcome = .completed, .output = "looks good" } });
     try std.testing.expectEqual(@as(usize, 1), ctx.worker.queuedPromptCount());
@@ -6448,7 +6528,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
     });
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -6583,6 +6663,88 @@ test "fx ask refuses a refreshed login on another team" {
     try std.testing.expectError(error.CredentialAuthorityChanged, adoptRefreshedAskCredential(&ctx, alloc, &refreshed));
     try std.testing.expectEqualStrings("stale-token", ctx.api_key);
     try std.testing.expectEqualStrings("team_123", ctx.gateway_team.?);
+}
+
+test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+    const configured_provider = @import("../config/configured_provider.zig");
+    const Reviewer = struct {
+        var calls: usize = 0;
+
+        fn review(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: permission_auto_classifier.ProviderInput,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            calls += 1;
+            return .evidence_incomplete;
+        }
+
+        fn configuredBundle(_: ?*anyopaque, _: *const configured_provider.Definition) provider_set.Bundle {
+            return .{ .permission_reviewer = .{ .review_fn = review } };
+        }
+    };
+    Reviewer.calls = 0;
+
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    var cfg = testConfig();
+    cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
+    cfg.provider_set.definitions = &definitions;
+    cfg.provider_set.configured_fn = Reviewer.configuredBundle;
+    var ctx = AskContext.init(
+        alloc,
+        cfg,
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    const call: ToolCall = .{
+        .id = "review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch review.txt\"}",
+    };
+    const review_turn = TestReviewTurn.init("Create review.txt.", call);
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = review_turn.context(),
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = call.name, .arguments_json = call.arguments_json } },
+    };
+
+    // A ChatGPT token never goes to AI Gateway's reviewer, and the review
+    // is unavailable, which never approves (R4.2, R4.8).
+    ctx.provider = .gateway;
+    ctx.api_key = "tok_test_chatgpt";
+    ctx.credential_source = .chatgpt_subscription;
+    try std.testing.expectEqual(
+        permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing },
+        try ctx.admissionAutoClassifier().review(alloc, request),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Reviewer.calls);
+
+    // An AI Gateway key, a sign-in the host manages, and a custom
+    // connection with no key each still reach their reviewer.
+    ctx.api_key = "tok_test_123";
+    ctx.credential_source = .ai_gateway_api_key;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), Reviewer.calls);
+    ctx.api_key = "";
+    ctx.credential_source = .host_managed;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 2), Reviewer.calls);
+    ctx.provider = model_provider.parse("local").?;
+    ctx.credential_source = .configured;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 3), Reviewer.calls);
 }
 
 test "fx ask ChatGPT route disables Gateway-backed auxiliary providers" {
@@ -7540,6 +7702,8 @@ test "fx ask automatic review observes worker cancellation" {
         "/tmp/workspace",
     );
     defer ctx.deinit();
+    // A sign-in AI Gateway takes, so the review reaches its reviewer.
+    ctx.credential_source = .ai_gateway_api_key;
     ctx.worker.worker_cancel_requested.store(true, .seq_cst);
 
     const call: ToolCall = .{
@@ -8925,6 +9089,72 @@ test "runWithDeps honors no-save by skipping ask session stores" {
 
     try std.testing.expectEqual(@as(u8, 0), exit_code);
     try std.testing.expectEqual(@as(usize, 0), test_initialize_session_store_calls);
+}
+
+fn testTurnSettingsStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
+    var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
+    errdefer state.deinit(alloc);
+    const order = try alloc.alloc([]const u8, 2);
+    @memset(order, "");
+    state.provider_order = order;
+    order[0] = try alloc.dupe(u8, "azure");
+    order[1] = try alloc.dupe(u8, "anthropic");
+    state.provider_strict = true;
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    state.effort = .literal("high");
+    state.fast_mode = true;
+    state.max_tool_result_bytes = 12_345;
+    state.auto_compact_percent = 70;
+    state.first_call_tool_choice = .required;
+    return state;
+}
+
+/// The settings `testTurnSettingsStartup` gives, with `--effort low`.
+fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), settings.effort);
+    try std.testing.expect(settings.fast_mode and !settings.ultrafast_mode and settings.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), settings.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", settings.review_model);
+    try std.testing.expectEqual(@as(usize, 12_345), settings.max_tool_result_bytes);
+    try std.testing.expectEqual(@as(u8, 70), settings.auto_compact_percent);
+    try std.testing.expectEqual(types.ToolChoice.required, settings.first_call_tool_choice);
+}
+
+fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
+    // The job carries the run's settings, which the loop reads for its
+    // recovery checkpoint, and the turn's config is built from the same value.
+    try expectRunTurnSettings(job.agent_settings);
+    try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
+    try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
+    try std.testing.expectEqual(job.agent_settings.ultrafast_mode, cfg.ultrafast_mode);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.provider_order);
+    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.provider_strict);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, cfg.max_tool_result_bytes);
+    try std.testing.expectEqual(job.agent_settings.auto_compact_percent, cfg.auto_compact_percent);
+    try std.testing.expectEqual(job.agent_settings.first_call_tool_choice, cfg.first_call_tool_choice);
+    // So is the context its tools and its safety review get.
+    const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+    const tools = ctx.toolContext();
+    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.reviewer_model);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.provider_order);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.max_tool_result_bytes);
+    try testPushAssistantText(deps, "assistant text");
+}
+
+test "an fx ask turn takes the startup's settings and the run's flags from one value" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, testProcessQueuedPromptChecksTurnSettings);
+    var with_startup = deps;
+    with_startup.load_startup_state = testTurnSettingsStartup;
+
+    const exit_code = try runWithDeps(alloc, &.{ "--no-save", "--effort", "low", "hello" }, testConfig(), with_startup);
+
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    try std.testing.expectEqualStrings("assistant text", stdout_capture.bytes.items);
 }
 
 test "runWithDeps retains full terminal projection with saved capability" {
@@ -10600,7 +10830,7 @@ test "fx ask JSON recovery keeps stdout structured and reports progress on stder
     try std.testing.expect(recovery.get("message") == null);
     // A host that cannot redraw prints a status only when its kind or attempt changes.
     try std.testing.expectEqualStrings(
-        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
+        "[notice] Offline · retrying in 2s (try 2) · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
         stderr_capture.bytes.items,
     );
 }
@@ -10650,7 +10880,7 @@ test "fx ask JSON reports the consumed attempt after retry admission failure" {
         "TestProviderSerializationFailed",
         parsed.value.object.get("error").?.string,
     );
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "next try in 4s") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "retrying in 4s (try 2)") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "stopped after 1 attempt") != null);
 }
 
@@ -11264,6 +11494,53 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
     defer reopened.close();
     const interrupted = (try reopened.interruptedRequest()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, &rec2, &(interrupted.record orelse return error.TestUnexpectedResult));
+}
+
+test "fx ask returns a tool-call write the session refuses to the runtime" {
+    // A refused write: after the close marked the session, the tool calls of
+    // another prompt would supersede its open turn, and the close holds that
+    // end back. `fx ask` used to trace the error and return, so the runtime
+    // ran the tools with no saved intent; now the runtime ends the turn
+    // (`src/core/agent/runtime/orchestrator.zig` test "running tool calls
+    // reach append_turn_piece before they run").
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var permission_state = try ctx.session.snapshotPermissionState(alloc);
+    defer permission_state.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+        .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
+        .language = ctx.session.languageSnapshot(),
+        .permission_state = permission_state,
+    });
+    defer v2.close();
+    ctx.v2 = v2;
+    defer ctx.v2 = null;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.append_turn_piece.?(deps.ctx, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
+    _ = session_adapter.closeOpenTurns();
+    const running = [_]types.ToolCall{.{ .id = "call_1", .name = "write_file", .arguments_json = "{}" }};
+    try std.testing.expectError(error.TurnEndHeld, deps.append_turn_piece.?(deps.ctx, .{
+        .user = .{ .text = @constCast("another prompt") },
+        .execution = .{},
+        .running_calls = &running,
+    }));
 }
 
 const RefusedStderr = struct {
@@ -12614,4 +12891,66 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
 
     try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
+}
+
+fn testProcessQueuedPromptAnswers(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
+    try testPushAssistantText(deps, "assistant text");
+}
+
+test "fx ask reads the fx login from the store once, and every later read still reaches it" {
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    // The run's own startup: the profile in HOME, the sign-in in the Keychain.
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
+    deps.process_queued_prompt = testProcessQueuedPromptAnswers;
+    const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
+    if (exit_code != 0) std.debug.print("fx ask stderr: {s}\n", .{stderr_capture.bytes.items});
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+
+    const cfg = testConfig();
+    const transport = cfg.gateway_provider.oauth_transport;
+    // A later preparation reads the store again.
+    var later = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
+    later.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), keychain.load_calls);
+
+    // So does the retry after the gateway rejected the token.
+    try std.testing.expect(try auth_runtime.refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "keychain-access") == null);
+    try std.testing.expectEqual(@as(usize, 3), keychain.load_calls);
+
+    // A login that fx writes is what the next read finds.
+    var next = try oauth_session.parse(alloc, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"next-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}");
+    defer next.deinit(alloc);
+    try oauth_session.saveNewSession(alloc, next);
+    const reads_before_login_read = keychain.load_calls;
+    var after_login = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
+    defer after_login.deinit(alloc);
+    try std.testing.expectEqualStrings("next-access", after_login.token);
+    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+
+    // After a logout deletes it, the next read finds none.
+    var logout = (try oauth_session.beginExistingMutation()).?;
+    _ = try logout.delete(alloc);
+    logout.deinit();
+    const reads_before_logout_read = keychain.load_calls;
+    try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null) == null);
+    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
 }

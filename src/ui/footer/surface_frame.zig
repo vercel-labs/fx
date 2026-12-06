@@ -598,7 +598,7 @@ fn buildFooterSurfaceProjection(
         shell.layout.rows,
         geometry.input_extra,
         banner_rows,
-        mcp_host_menu_presentation.max_inline_rows,
+        mcp_host_menu_presentation.maxInlineRows(ctx.mcp_host_menu),
     );
     const fork_picker_row_budget = picker_presentation.inlinePickerRowBudgetCapped(
         shell.layout.rows,
@@ -1555,7 +1555,7 @@ const surface_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product },
 };
-const surface_test_slash_registry = command_specs.SlashRegistry{ .commands = surface_test_slash_specs[0..] };
+const surface_test_slash_registry = command_specs.SlashRegistry.fromSpecs(surface_test_slash_specs[0..]);
 
 fn surfaceTestContext(input: *InputRuntime) RenderContext {
     return .{

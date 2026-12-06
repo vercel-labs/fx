@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import types
 import time
@@ -139,6 +140,99 @@ class PgsoPipelineTests(unittest.TestCase):
             evidence,
         )
 
+    def test_llvm_function_name_decodes_backslashes_quotes_and_high_bytes(self) -> None:
+        from scripts.pgso.pipeline import parse_llvm_function_name
+
+        # Includes a literal backslash followed by hex digits (`\\8d`), a quote
+        # escape (`\22`), a Zig-style `\x8d` escape (`\\x8d`), and UTF-8 bytes >= 0x80.
+        expected = r'core.shared.cold_blob.LazyBlob("blob"[0..4],"\x8d\8d' + "\u0347\u00e9" + '")'
+        ir_line = (
+            'define internal fastcc void @"'
+            r'core.shared.cold_blob.LazyBlob(\22blob\22[0..4],\22\\x8d\\8d\CD\87\C3\A9\22)'
+            '"() unnamed_addr #12 {\n'
+        )
+        self.assertEqual(expected, parse_llvm_function_name(ir_line))
+        self.assertEqual("plain.name_1$2", parse_llvm_function_name("define void @plain.name_1$2() {\n"))
+        self.assertEqual("dash-name", parse_llvm_function_name("define void @dash-name() {\n"))
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"core.Wrap(@import(\\22std\\22))" @actual_target() #0 {\n'
+            ),
+        )
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"trailing\\\\" @actual_target() #0 {\n'
+            ),
+        )
+
+        ir = self.root / "escaped-profile-use.ll"
+        ir.write_text(
+            ir_line
+            + "  call void @outlined_ir_func_0()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @outlined_ir_func_0() { ret void }\n",
+            encoding="utf-8",
+        )
+        symbols = (
+            f"l_{expected} t 10 0\n"
+            "_outlined_ir_func_0 t 20 0\n"
+        )
+        ordered, evidence = order_outlined_ir_helpers((f"l_{expected}",), symbols, ir)
+        self.assertEqual((f"l_{expected}", "_outlined_ir_func_0"), ordered)
+        self.assertEqual({"outlined_helpers": 1, "profile_ranked_outlined_helpers": 1}, evidence)
+
+        for bad_line in (
+            "define void @() {\n",
+            'define void @"bad\\ZZ"() {\n',
+            'define void @"bad\\ZZ"() section "@fake(" #0 {\n',
+            'define void () section "@fake(" #0 {\n',
+            'define void @"dangling\\"() {\n',
+            'define void @"bad_utf8_\\8D\\FF"() {\n',
+        ):
+            with self.subTest(bad_line=bad_line), self.assertRaises(PgsoError):
+                parse_llvm_function_name(bad_line)
+
+    def test_llvm_function_name_round_trips_through_real_llvm_dis(self) -> None:
+        from scripts.pgso.pipeline import parse_llvm_function_name
+
+        llvm_bin = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+        llvm_as = llvm_bin / "llvm-as"
+        llvm_dis = llvm_bin / "llvm-dis"
+        if not llvm_as.is_file() or not llvm_dis.is_file():
+            self.skipTest("pinned LLVM 22 llvm-as/llvm-dis not installed")
+
+        original = r'cold_blob.LazyBlob("pack",\x8d\8d\22' + "\u0347\u00e9)"
+        encoded = "".join(
+            "\\\\"
+            if byte == 0x5C
+            else (chr(byte) if 0x20 <= byte <= 0x7E and byte != 0x22 else f"\\{byte:02X}")
+            for byte in original.encode("utf-8")
+        )
+        src_ll = self.root / "roundtrip.ll"
+        bc = self.root / "roundtrip.bc"
+        src_ll.write_text(
+            '%"core.Wrap(@import(\\22std\\22))" = type { i8 }\n'
+            f'define internal %"core.Wrap(@import(\\22std\\22))" @"{encoded}"() {{\n'
+            '  ret %"core.Wrap(@import(\\22std\\22))" zeroinitializer\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run([str(llvm_as), str(src_ll), "-o", str(bc)], check=True)
+        disassembled = subprocess.run(
+            [str(llvm_dis), str(bc), "-o", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        define_lines = [line for line in disassembled.splitlines() if line.startswith("define ")]
+        self.assertEqual(1, len(define_lines), disassembled)
+        self.assertIn("\\\\", define_lines[0])
+        self.assertIn("\\22", define_lines[0])
+        self.assertEqual(original, parse_llvm_function_name(define_lines[0]))
+
     def test_temporal_order_rejects_ambiguous_empty_or_malformed_input(self) -> None:
         for order, symbols in (
             ("# Ordered 1 functions\nalpha\n", "_alpha T 0 0\nl_alpha t 8 0\n"),
@@ -170,6 +264,54 @@ class PgsoPipelineTests(unittest.TestCase):
                 validate_temporal_link_map(link_map, self.paths.profile_use_object, names)
         with self.assertRaises(PgsoError):
             validate_temporal_link_map(link_map, self.root / "other.o", ("_alpha",))
+
+    def test_link_map_accepts_apple_ld_deduplicated_ordered_symbols(self) -> None:
+        obj = self.paths.profile_use_object
+        # Local folded symbol (l_dup_b at rank 1) promotes surviving atom (l_dup_a at rank 3)
+        # ahead of l_mid (rank 2); Apple ld emits a 0-byte [0] alias and marks [1] <<dead>>.
+        promoted_map = (
+            f"# Object files:\n[  0] linker synthesized\n[  1] {obj}\n"
+            "# Sections:\n0x1000 0x48 __TEXT __text\n"
+            "# Symbols:\n"
+            "0x1000 0x20 [  1] _main\n"
+            "0x1020 0x18 [  1] l_dup_a\n"
+            "0x1020 0x00 [  0] l_dup_b\n"
+            "0x1038 0x10 [  1] l_mid\n"
+            "# Dead Stripped Symbols:\n"
+            "<<dead>> 0x18 [  1] l_dup_b\n"
+        )
+        self.assertEqual(
+            {"ordered_sections": 3, "ordered_bytes": 0x48, "linker_removed_symbols": ["l_dup_b"]},
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_dup_b", "l_mid", "l_dup_a")),
+        )
+        # Folded ordered symbol merged into an unordered surviving atom stays removed.
+        self.assertEqual(
+            {"ordered_sections": 2, "ordered_bytes": 0x30, "linker_removed_symbols": ["l_dup_b"]},
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_dup_b", "l_mid")),
+        )
+        # Folded earlier global symbol whose surviving later symbol stayed at its own rank.
+        unpromoted_map = (
+            f"# Object files:\n[  0] linker synthesized\n[  1] {obj}\n"
+            "# Sections:\n0x1000 0x48 __TEXT __text\n"
+            "# Symbols:\n"
+            "0x1000 0x20 [  1] _main\n"
+            "0x1020 0x10 [  1] _mid\n"
+            "0x1030 0x18 [  1] _dup_a\n"
+            "0x1030 0x00 [  0] _dup_b\n"
+            "# Dead Stripped Symbols:\n"
+            "<<dead>> 0x18 [  1] _dup_b\n"
+        )
+        self.assertEqual(
+            {"ordered_sections": 3, "ordered_bytes": 0x48, "linker_removed_symbols": ["_dup_b"]},
+            validate_temporal_link_map(unpromoted_map, obj, ("_main", "_dup_b", "_mid", "_dup_a")),
+        )
+        # Genuine misordering of non-folded symbols is still rejected.
+        with self.assertRaises(PgsoError):
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_mid", "l_dup_a"))
+        # A [0] alias without a matching [1] <<dead>> record is not accepted as folded.
+        stray_alias_map = promoted_map.split("# Dead Stripped Symbols:\n", 1)[0]
+        with self.assertRaises(PgsoError):
+            validate_temporal_link_map(stray_alias_map, obj, ("_main", "l_dup_b", "l_mid", "l_dup_a"))
 
     def test_link_map_and_minos_fields_stay_on_their_line(self) -> None:
         obj = self.paths.profile_use_object
@@ -241,12 +383,13 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertIn(str(self.paths.logs / "candidate-order.txt"), command)
         for flag in (
             "-order_file",
-            "-no_deduplicate",
+            "-deduplicate",
             "-no_function_starts",
             "-no_compact_unwind",
             "-map",
         ):
             self.assertIn(flag, command)
+        self.assertNotIn("-no_deduplicate", command)
         original = candidate_link_argv(self.toolchain, self.paths)
         probe = candidate_runtime_probe_argv(self.toolchain, self.paths)
         self.assertEqual(original, tuple(arg for arg in probe if arg != "-###"))
@@ -808,7 +951,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -904,7 +1047,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),
@@ -1524,11 +1667,62 @@ print('{{}}')""",
             (self.paths.profiles / "merged-before-startup-exemption.profdata").read_bytes(),
         )
         self.assertEqual("startup.cold\nstartup.hot\nstartup.inlined\nstartup.shared\n", self.paths.startup_order.read_text())
+        self.assertEqual("startup.cold\n", self.paths.startup_exempt.read_text())
+        self.assertEqual(sha256_file(self.paths.startup_exempt), evidence["startup_exempt_sha256"])
         probe = self.paths.candidate / f"{self.paths.binary_name}.startup-probe.bc"
         opt_line = next(line for line in actions.read_text().splitlines() if line.startswith("opt "))
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
+
+    def test_apply_profile_marks_exempt_startup_functions_optsize_and_leaves_macos_unchanged(self) -> None:
+        actions = self.root / "optsize-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        self.paths.startup_order.write_text("startup.cold\nstartup.shared\n")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+            opt_size_functions=self.paths.startup_exempt,
+            no_outline_functions=self.paths.startup_order,
+        )
+
+        lines = actions.read_text().splitlines()
+        self.assertIn("opt-size", lines[0].split())
+        self.assertIn(str(self.paths.startup_exempt), lines[0].split())
+        self.assertTrue(lines[1].startswith("opt "))
+        staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
+        self.assertIn(str(staged), lines[1].split())
+        self.assertFalse(staged.exists())
+        self.assertEqual(b"BC\xc0\xdesame bitcode", self.paths.bitcode.read_bytes())
+        self.assertIn("no-outline", lines[2].split())
+        self.assertIn(str(self.paths.startup_order), lines[2].split())
+
+        # macOS sets STARTUP_SCENARIOS = (), passing neither opt_size_functions nor no_outline_functions.
+        mac_actions = self.root / "mac-actions.log"
+        mac_paths = PipelinePaths.create(self.root / "mac-run")
+        mac_toolchain = self.profile_use_toolchain(mac_actions)
+        mac_paths.bitcode.write_bytes(b"BC\xc0\xdemac bitcode")
+        mac_paths.merged_profile.write_bytes(b"profile")
+        self.assertEqual((), macos.STARTUP_SCENARIOS)
+
+        apply_profile(
+            mac_toolchain,
+            mac_paths,
+            sha256_file(mac_paths.bitcode),
+            opt_size_functions=mac_paths.startup_exempt if macos.STARTUP_SCENARIOS else None,
+            no_outline_functions=mac_paths.startup_order if macos.STARTUP_SCENARIOS else None,
+        )
+
+        mac_lines = mac_actions.read_text().splitlines()
+        self.assertTrue(mac_lines[0].startswith("opt "))
+        self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
+        self.assertFalse(any("opt-size" in line for line in mac_lines))
+        self.assertFalse(any("no-outline" in line for line in mac_lines))
 
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(
@@ -1631,7 +1825,7 @@ print('_main T ---------------- 0')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(17, len(lines))
+        self.assertEqual(18, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1660,7 +1854,7 @@ print('_main T ---------------- 0')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(16, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1690,11 +1884,12 @@ print('_main T ---------------- 0')""",
         self.assertIn("overlay-constants ", lines[10])
         self.assertIn("zero-fill-globals ", lines[11])
         self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("cold-memops ", lines[13])
-        self.assertIn("-passes=globaldce,verify", lines[14])
-        self.assertTrue(lines[14].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[15])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".memops"):
+        self.assertIn("tail-merge-strings ", lines[13])
+        self.assertIn("cold-memops ", lines[14])
+        self.assertIn("-passes=globaldce,verify", lines[15])
+        self.assertTrue(lines[15].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[16])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix

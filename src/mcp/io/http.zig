@@ -524,7 +524,9 @@ pub const Client = struct {
     /// one, and sends `body`. A send that fails never brought the server the
     /// whole request, so it is made once more, on a new connection; and the
     /// connection it failed on is closed, where `std.http` would keep it for
-    /// the next request to fail on too. Null when it couldn't go out.
+    /// the next request to fail on too. Null when it couldn't go out. A new
+    /// connection opens only in the host's `proxy.request`, so fx's door
+    /// (`net_proxy.open`) holds it once a close saved the turns.
     fn openSent(c: *Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8) Io.Cancelable!?std.http.Client.Request {
         // Before any kept connection is taken, so a failure leaves none to release.
         if (c.options.prepare_tls) |prepare| {
@@ -539,10 +541,6 @@ pub const Client = struct {
         while (true) {
             var with = options;
             with.connection = try c.takeKept(uri, fresh);
-            if (with.connection == null) with.connection = c.connectIpv6Loopback(uri) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => return null,
-            };
             var req = c.options.proxy.request(&c.http, switch (method) {
                 .post => .POST,
                 .get => .GET,
@@ -593,16 +591,6 @@ pub const Client = struct {
             pool.release(kept, c.io);
         }
         return null;
-    }
-
-    /// A new connection for plain http to `[::1]`, which `std.http` can't
-    /// open itself (`ipv6_loopback`), or null for any other `uri`, which
-    /// `std.http` connects to on its own.
-    fn connectIpv6Loopback(c: *Client, uri: std.Uri) std.http.Client.ConnectTcpError!?*std.http.Client.Connection {
-        if (!isIpv6Loopback(uri)) return null;
-        var host: [Io.net.HostName.max_len]u8 = undefined;
-        const to = criteriaOf(uri, &host) orelse return null;
-        return try c.http.connectTcp(to.host, to.port, to.protocol);
     }
 
     /// Why the last request never went out because its trusted roots did not
@@ -823,14 +811,17 @@ fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
 /// `std.http` reads a host name only as letters, digits, dots and hyphens,
 /// so it refuses `[::1]`, the IPv6 loopback address as a URL writes it. Its
 /// lookup takes an address as a name, so a connection to `::1` opens, and
-/// is kept, under this one.
-const ipv6_loopback: Io.net.HostName = .{ .bytes = "::1" };
+/// is kept, under this one. The host's direct request opens it there
+/// (`host.zig` directRequest).
+pub const ipv6_loopback: Io.net.HostName = .{ .bytes = "::1" };
 
 /// Whether `uri` is plain http to `[::1]` with no user name or password, its
 /// host as written, never percent-decoded. That is the only IPv6 literal
 /// the client connects to: https to one, or any other, fails as it did.
-fn isIpv6Loopback(uri: std.Uri) bool {
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+/// The scheme is std's own spelling, since `client.request` speaks no
+/// other: a connection opened for `HTTP://[::1]` would carry no request.
+pub fn isIpv6Loopback(uri: std.Uri) bool {
+    if (!std.mem.eql(u8, uri.scheme, "http")) return false;
     if (uri.user != null or uri.password != null) return false;
     const written = switch (uri.host orelse return false) {
         .raw, .percent_encoded => |bytes| bytes,
@@ -1967,6 +1958,9 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
         .{ .before = "http://[::1]:80:", .after = "/mcp" },
         .{ .before = "http://user@[::1]:", .after = "/mcp" },
         .{ .before = "http://%5B::1%5D:", .after = "/mcp" },
+        // `std.http` speaks only its own lowercase scheme, so a connection
+        // opened for this one would carry no request.
+        .{ .before = "HTTP://[::1]:", .after = "/mcp" },
     };
     for (written) |w| {
         var url_buffer: [96]u8 = undefined;

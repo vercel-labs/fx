@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -69,7 +70,8 @@ fn executionFailure(
     domain: []const u8,
     err: anyerror,
 ) Allocator.Error!tool_dispatch.ToolResult {
-    return .{ .failure = try alloc.print(
+    return .{ .failure = try fmt_rt.allocPrint(
+        alloc,
         "The {s} search failed ({s}). Try it again, or open a skill or MCP server by name with toolbox.",
         .{ domain, @errorName(err) },
     ) };
@@ -99,7 +101,7 @@ fn searchMcp(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .model_output = try ctx.allocator.print("{{\"tools\":[],\"count\":0,\"error\":\"{s}\"}}", .{@errorName(err)}) },
+        else => return .{ .model_output = try fmt_rt.allocPrint(ctx.allocator, "{{\"tools\":[],\"count\":0,\"error\":\"{s}\"}}", .{@errorName(err)}) },
     };
 }
 
@@ -167,7 +169,8 @@ fn renderCombined(
         if (index > 0) try out.writer.writeByte(',');
         try text_utils.writeJsonCompact(value, &out.writer);
     }
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         "],\"counts\":{{\"skills\":{d},\"mcp_tools\":{d}}},\"total_matches\":{{\"skills\":{d},\"mcp_tools\":{d}}}",
         .{
             skill_count,

@@ -2762,10 +2762,10 @@ test "Responses tools serialize typed static and dynamic functions once" {
         .model_schema = .{
             .name = "read_file",
             .description = "Read a file.",
-            .input_schema = .{
+            .input_schema = model_tool_schema.ObjectSchema.pack(.{
                 .properties = &.{.{ .name = "path", .json_type = .string }},
                 .required = &.{"path"},
-            },
+            }),
         },
         .decode = Static.decode,
         .call = Static.call,

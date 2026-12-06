@@ -8,7 +8,6 @@ const types = @import("../core/shared/types.zig");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
 const theme_detection = @import("terminal/theme_detection.zig");
 const theme_protocol = @import("terminal/theme_protocol.zig");
-const title_status = @import("terminal/title_status.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
@@ -836,11 +835,11 @@ fn titleOutput(raw: ?*anyopaque) std.Io.File {
 // OSC 0 sets both icon/tab title and window title (OSC 2 only sets the window
 // title and is ignored by iTerm2 tabs and some tab strips). Terminating with
 // ST (`ESC \`) matches fx's other OSC sequences and avoids emitting stray BEL
-// (`0x07`) bytes during live status updates.
+// (`0x07`) bytes.
 const terminal_title_osc_prefix = "\x1b]0;";
 const terminal_title_osc_suffix = "\x1b\\";
 pub const terminal_title_clear_sequence = terminal_title_osc_prefix ++ terminal_title_osc_suffix;
-const terminal_title_max_content_bytes: usize = title_status.max_content_bytes;
+const terminal_title_max_content_bytes: usize = 128;
 const terminal_title_max_label_bytes = terminal_title_max_content_bytes;
 
 fn sanitizedTerminalTitleLabel(raw: []const u8, buffer: *[terminal_title_max_label_bytes]u8) []const u8 {
@@ -946,25 +945,6 @@ test "terminal title clear restores a predictable empty state" {
     const written = try io_mod.readFileToEnd(alloc, &written_file, 32);
     defer alloc.free(written);
     try std.testing.expectEqualStrings("\x1b]0;\x1b\\", written);
-}
-
-test "terminal title preserves the visible end of a long base across status transitions" {
-    var tracker: title_status.Tracker = .{};
-    const long_title = "fx / " ++ text_utils.repeat("终端标题", 15);
-
-    var idle_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const idle_emitted = sanitizedTerminalTitleLabel(tracker.setBase(long_title).?, &idle_buf);
-    var working_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const working_emitted = sanitizedTerminalTitleLabel(tracker.updateStatus(.working, 0).?, &working_buf);
-    var blocked_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const blocked_emitted = sanitizedTerminalTitleLabel(tracker.updateStatus(.blocked, 100).?, &blocked_buf);
-    var error_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const error_emitted = sanitizedTerminalTitleLabel(tracker.updateStatus(.@"error", 200).?, &error_buf);
-
-    try std.testing.expect(std.mem.endsWith(u8, idle_emitted, "..."));
-    try std.testing.expectEqualStrings(idle_emitted, working_emitted["⠋ ".len..]);
-    try std.testing.expectEqualStrings(idle_emitted, blocked_emitted["? ".len..]);
-    try std.testing.expectEqualStrings(idle_emitted, error_emitted["✗ ".len..]);
 }
 
 /// The command gets a line to itself, so selecting that line copies only the

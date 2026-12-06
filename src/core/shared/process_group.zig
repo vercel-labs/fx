@@ -1,7 +1,46 @@
-//! Runs a child the way `std.process.run` does, but in a process group of its
-//! own, so nothing the child starts outlives the run: when the run ends, after
-//! the child exits, a time limit, a cancel, or an error, fx kills whatever is
-//! left in the group, as `fx doctor` does with its checks.
+//! The one door every child fx starts goes through (`spawn`, `runChild`,
+//! `run`), and the one list of the children fx has not reaped yet and of
+//! its connections to the shared MCP owner.
+//!
+//! Each entry is listed with its owner and with how it stops, until its
+//! caller reaps the child, or closes the connection, and calls `release`:
+//! - `group`: a child that leads a process group of its own is killed with
+//!   its group; `process`: one in another's group, fx's own included, is
+//!   killed alone, never by group;
+//! - `supervisor`: a command's foreground supervisor gets its force request
+//!   and stops the command's whole tree itself;
+//! - `terminal`: a terminal's launcher is never signalled. Its terminal stops
+//!   by its own stop (hang-up, grace, kill, record marked lost), which the
+//!   terminal client registers (`setTerminalStop`), and only then is the
+//!   launcher reaped. When fx dies, the launcher's watchdog kills the shell's
+//!   group as fx's end closes its pipe;
+//! - `connection`: a connection to the shared MCP owner is shut down, so the
+//!   owner stops the servers only this fx held.
+//!
+//! The owner is the hooks runtime that started a hook, or 0 for a child that
+//! belongs to fx itself. A cancel stops only what the turns own
+//! (`killTurnChildren`), and leaves fx's own children to fx's exit. A close
+//! stops every entry, each by how it stops, in one pass (`stopEvery`); so
+//! does the window's hang-up while no turn runs. A handler that ends fx in
+//! signal context stops every child it can by signal (`killLive`)
+//! (`tests/tla/recovery/HeadlessClose.tla` CloseStop, StopsByKind,
+//! CancelScope).
+//!
+//! A start takes its slot in one step with the check that fx's end began
+//! (`stopAll`): once it began, no start spawns. From a close's save on, a
+//! start holds on the close's latch until the closer ends fx, and the close's
+//! pass first waits for the starts that took a slot to list their child
+//! (`HeadlessClose.tla` NoStepAfterClose, ChildrenStopped). A child listed
+//! after the save is stopped at once. A child that must outlive fx, the
+//! shared MCP owner and the MCP stop helper, starts through
+//! `spawnOutliving`: it holds and is refused the same way, and is not
+//! listed. scripts/check-process-door-boundary.sh refuses a start anywhere
+//! else.
+//!
+//! `run` runs a child the way `std.process.run` does, but in a process group
+//! of its own, so nothing the child starts outlives the run: when the run
+//! ends, after the child exits, a time limit, a cancel, or an error, fx kills
+//! whatever is left in the group, as `fx doctor` does with its checks.
 //!
 //! The group also keeps the terminal's signals from the child, so fx kills
 //! the group itself when an ending signal (SIGINT, SIGTERM, or SIGHUP) ends
@@ -16,6 +55,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
+const close_latch = @import("close_latch.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -35,7 +75,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     try enter(io);
     defer leave(io);
 
-    var child = try std.process.spawn(io, .{
+    // The door holds from a close's save, lists the group, and kills it at
+    // once when an ending signal, `stopAll`, or a close came between the
+    // spawn and the list (`ProcessGroup.tla` `PromptStop`).
+    const spawned = spawn(io, .{
         .argv = options.argv,
         .cwd = options.cwd,
         .environ_map = options.environ_map,
@@ -43,20 +86,21 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    });
+    }, .{}) catch |err| return switch (err) {
+        error.TooManyChildren => error.SystemResources,
+        else => |e| e,
+    };
+    var child = spawned.child;
     const pid = child.id.?;
-    const slot = list(pid);
+    const slot = spawned.slot;
     var reaped = false;
     defer if (!reaped) {
         // The child is not reaped yet, so the id that names its group is
         // still its own.
         killGroup(pid);
-        unlist(slot);
+        release(slot);
         child.kill(io);
     };
-    // An ending signal or `stopAll` that came between the spawn and the list
-    // missed this group (`ProcessGroup.tla` `PromptStop`).
-    if (stopBegun()) killGroup(pid);
     if (builtin.is_test) if (test_after_listing) |hook| hook(pid);
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -81,7 +125,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
 
     const term = try child.wait(io);
     reaped = true;
-    unlist(slot);
+    release(slot);
     // The group id stays taken while any member lives, so this reaches only
     // what the child started; an empty group fails with no such process,
     // which leaves nothing to do.
@@ -93,30 +137,423 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     return .{ .stdout = stdout_slice, .stderr = stderr_slice, .term = term };
 }
 
-/// Kills every listed group: the groups of the runs in flight. For a handler
-/// that ends fx in signal context, where `stopAll` cannot wait.
-/// Async-signal-safe: atomic loads and kill(2).
-pub fn killLive() void {
-    for (&listed) |*entry| {
-        const pid = entry.load(.seq_cst);
-        if (pid > 0) killGroup(pid);
+/// How a listed entry stops, fixed when it is listed.
+pub const Stop = enum(u3) {
+    /// It runs in fx's own process group, or in another's: only its pid is
+    /// killed, so a signal never reaches fx's own group.
+    process = 1,
+    /// It leads a process group of its own (spawned with `pgid = 0`): its
+    /// whole group is killed.
+    group = 2,
+    /// A foreground supervisor: it gets `supervisor_stop_signal`, its force
+    /// request, and stops the command's whole tree itself. Killing it would
+    /// leave the descendants that left the command's group, and on gVisor
+    /// killing a subreaper that still has children ends the whole sandbox.
+    supervisor = 3,
+    /// A terminal's launcher. It leads the terminal's session, and the shell
+    /// runs in a group of its own, so killing the launcher would lose the
+    /// terminal and leave its command running: its terminal stops by its own
+    /// stop (`setTerminalStop`), and no signal from fx reaches it.
+    terminal = 4,
+    /// A connection to the shared MCP owner, by its descriptor: it is shut
+    /// down. In signal context nothing is done, since fx's end closes it.
+    connection = 5,
+};
+
+/// The signal a foreground supervisor takes as its force request.
+pub const supervisor_stop_signal = std.posix.SIG.USR1;
+
+/// Who started a child, for `killOwned`: a hooks runtime, or 0 for fx itself.
+pub const Owner = u32;
+
+/// Owners fit the list's entries, which keep 28 bits for them.
+pub const owner_limit: Owner = 1 << 28;
+
+/// What a start asks of the door besides `std.process.spawn`'s options.
+pub const How = struct {
+    /// The child is a foreground supervisor (`Stop.supervisor`).
+    supervisor: bool = false,
+    /// The child is a terminal's launcher (`Stop.terminal`).
+    terminal: bool = false,
+    owner: Owner = 0,
+};
+
+/// A listed child: its entry and the value the entry holds, which `release`
+/// frees only while it still holds it.
+pub const Slot = struct {
+    index: usize,
+    value: Word,
+};
+
+/// One list entry. wasm32 has no 64-bit atomics and starts no process, so
+/// there the word is never packed.
+pub const Word = if (@bitSizeOf(usize) >= 64) u64 else usize;
+
+pub const Spawned = struct {
+    child: std.process.Child,
+    slot: Slot,
+};
+
+pub const SpawnError = std.process.SpawnError || error{
+    /// Every entry of the list is taken, so the child does not start: fx
+    /// starts no child it could not stop.
+    TooManyChildren,
+};
+
+/// Starts a child, as `std.process.spawn` does with `options`, and lists it
+/// until the caller reaps it and calls `release`. From a close's save on,
+/// the calling thread holds here until the closer ends fx, and once fx's end
+/// began it fails with `error.Canceled` and spawns nothing. A child listed
+/// after the save, or once a signal's stop began, is stopped at once; its
+/// caller reaps it as any other.
+pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    return if (comptime can_start) spawnListed(io, options, how) else error.OperationUnsupported;
+}
+
+/// wasm starts no process, and its word is too short to pack one.
+const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
+
+fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    const leads_group = if (options.pgid) |group| group == 0 else false;
+    const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
+    // A supervisor and a launcher make their own session; a group of their
+    // own would not be theirs to lead.
+    std.debug.assert(!(how.supervisor or how.terminal) or options.pgid == null);
+    std.debug.assert(!(how.supervisor and how.terminal));
+    try takeStart();
+    defer endStart();
+    const index = reserve() orelse {
+        debug_trace.logf("process_group", "refused kind=child reason=every list entry is taken", .{});
+        return error.TooManyChildren;
+    };
+    if (builtin.is_test) if (test_after_slot) |hook| hook();
+    const child = std.process.spawn(io, options) catch |err| {
+        entries[index].store(0, .seq_cst);
+        return err;
+    };
+    const value = pack(child.id.?, stop, how.owner);
+    entries[index].store(value, .seq_cst);
+    // A close's save, or an ending signal, that came after the slot was taken
+    // may have passed this child: the close's pass waits for it, a signal's
+    // stop does not.
+    if (close_latch.isClosing() or stopBegun()) stopEntry(value);
+    return .{ .child = child, .slot = .{ .index = index, .value = value } };
+}
+
+/// Takes a start's place in the door's word, in one step with the check
+/// that fx's end began (`stopAll`), so a start after it spawns nothing. From
+/// a close's save on it holds instead, until the closer ends fx: a start
+/// that took its place before the save sees the latch after it and leaves,
+/// or the closer's pass sees the start and waits for it to list its child
+/// (`HeadlessClose.tla` reserve_then_check, wait_skips_reserved).
+fn takeStart() error{Canceled}!void {
+    while (true) {
+        close_latch.holdWhileClosing("process_start");
+        var word = door.load(.seq_cst);
+        while (true) {
+            if (word & door_stopping != 0) return error.Canceled;
+            word = door.cmpxchgWeak(word, word + 1, .seq_cst, .seq_cst) orelse break;
+        }
+        if (!close_latch.isClosing()) return;
+        // The save came between the hold and the place: hold now. Outside
+        // tests the hold lasts until fx ends.
+        endStart();
     }
 }
 
+fn endStart() void {
+    _ = door.fetchSub(1, .seq_cst);
+}
+
+/// The starts that took their place and have not listed their child yet.
+fn startsInFlight() u32 {
+    return door.load(.seq_cst) & ~door_stopping;
+}
+
+/// Ends a child's listing once its caller reaped it, or is about to, so no
+/// stop reaches the id after it is free. A second call does nothing.
+pub fn release(slot: Slot) void {
+    _ = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst);
+}
+
+/// Why a child that `spawnOutliving` starts must outlive fx.
+pub const Outlives = enum {
+    /// The shared MCP owner serves every fx on the profile; it stops the
+    /// servers only a session held when that session's connection ends.
+    mcp_owner,
+    /// The MCP stop helper stops the servers that are left once fx is gone.
+    mcp_stop_helper,
+};
+
+/// Starts a child that must outlive fx, as `std.process.spawn` does. It
+/// holds from a close's save as `spawn` does, and is not listed, so no stop
+/// reaches it.
+pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
+    try takeStart();
+    defer endStart();
+    debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
+    return std.process.spawn(io, options);
+}
+
+/// Runs a child as `std.process.run` does with `options`, through `spawn`:
+/// same process group, same pipes, same limits. The caller owns the
+/// result's `stdout` and `stderr`.
+pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions) (std.process.RunError || error{TooManyChildren})!std.process.RunResult {
+    const spawned = try spawn(io, .{
+        .exe = options.exe,
+        .argv = options.argv,
+        .cwd = options.cwd,
+        .environ_map = options.environ_map,
+        .expand_arg0 = options.expand_arg0,
+        .progress_node = options.progress_node,
+        .create_no_window = options.create_no_window,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }, .{});
+    var child = spawned.child;
+    // Released before the kill below reaps a child left running; a child
+    // the wait reaped was released already.
+    defer {
+        release(spawned.slot);
+        child.kill(io);
+    }
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(gpa, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+    while (multi_reader.fill(options.reserve_amount, options.timeout)) |_| {
+        if (options.stdout_limit.toInt()) |limit| {
+            if (stdout_reader.buffered().len > limit) return error.StreamTooLong;
+        }
+        if (options.stderr_limit.toInt()) |limit| {
+            if (stderr_reader.buffered().len > limit) return error.StreamTooLong;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
+
+    const term = try child.wait(io);
+    release(spawned.slot);
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    errdefer gpa.free(stdout_slice);
+    const stderr_slice = try multi_reader.toOwnedSlice(1);
+    errdefer gpa.free(stderr_slice);
+    return .{ .stdout = stdout_slice, .stderr = stderr_slice, .term = term };
+}
+
+/// Stops every listed child that a signal stops: for a handler that ends fx
+/// in signal context, where `stopEvery` cannot wait. A terminal is left to
+/// its launcher's watchdog, which kills the shell's group once fx's end
+/// closes its pipe, and a connection closes with fx. Async-signal-safe:
+/// atomic loads and kill(2).
+pub fn killLive() void {
+    for (&entries) |*entry| stopEntry(entry.load(.seq_cst));
+}
+
+/// Stops the listed children that `owner` started, and no other. Signal-safe
+/// as `killLive`.
+pub fn killOwned(owner: Owner) void {
+    std.debug.assert(owner != 0);
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value != 0 and value != reserved and ownerOf(value) == owner) stopEntry(value);
+    }
+}
+
+/// For a cancel: stops the listed children the turns own, the hooks their
+/// runtimes started, and none that belongs to fx itself, such as a terminal
+/// or a server, which fx's exit ends by its own stop
+/// (`tests/tla/recovery/HeadlessClose.tla` CancelScope). Signal-safe as
+/// `killLive`.
+pub fn killTurnChildren() void {
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value != 0 and value != reserved and ownerOf(value) != 0) stopEntry(value);
+    }
+}
+
+/// Whether an entry is free: a hint for a caller that refuses before it
+/// prepares a start; `spawn` decides.
+pub fn hasRoom() bool {
+    for (&entries) |*entry| {
+        if (entry.load(.seq_cst) == 0) return true;
+    }
+    return false;
+}
+
+/// What a pass of `stopEvery` stops besides the children a signal stops and
+/// the connections.
+pub const Pass = struct {
+    /// The terminals, by their own stop. The window's hang-up while no turn
+    /// runs leaves them to the shutdown that follows (`closeOwnedTerminals`),
+    /// which ends each by its own stop once fx gave its own terminal back,
+    /// and does not wait for them. Ending them before that, on macOS, wrote
+    /// an unexpected errno to the terminal.
+    terminals: bool = true,
+};
+
+/// For a close, after its save, and for the window's hang-up while no turn
+/// runs: in one pass, every listed entry stops by how it stops. The children
+/// a signal stops get it, every connection is shut down, and the terminals
+/// stop by their own stop; then it waits up to `wait_ms` for every child to
+/// be released, which its caller does once it reaped it. It first waits, in
+/// the same bound, for the starts that took their place to list their
+/// child, so the pass reaches each. Returns how many children were left at
+/// the bound; the closer ends fx anyway. It does not stop starts: a close
+/// already holds them from its save (`HeadlessClose.tla` CloseStop,
+/// StopsByKind, ChildrenStopped). Not for signal context.
+pub fn stopEvery(wait_ms: u32, pass: Pass) usize {
+    var waited_ms: u32 = 0;
+    while (startsInFlight() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
+    killLive();
+    if (comptime can_start) shutConnections();
+    if (pass.terminals) if (terminal_stop.load(.acquire)) |stop| stop();
+    while (liveCount(pass.terminals) != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) {
+        // Each child's caller releases it on its own thread and signals no
+        // one, so the pass looks at the list again within its bound.
+        pause();
+    }
+    const left = liveCount(pass.terminals);
+    debug_trace.logf("process_group", "event=close_children_stopped left={d} waited_ms={d}", .{ left, waited_ms });
+    return left;
+}
+
+/// The wait a close and an idle hang-up give `stopEvery`: a command's
+/// supervisor ends the command's whole tree within it.
+pub const stop_every_wait_ms: u32 = 2_000;
+
+/// The terminal client's stop of every terminal fx runs, which `stopEvery`
+/// calls. A terminal's launcher is listed as `Stop.terminal`.
+pub fn setTerminalStop(stop: *const fn () void) void {
+    terminal_stop.store(stop, .release);
+}
+
+/// The children still listed, a start's slot included, and the starts in
+/// flight; connections end with fx and are not waited for, nor are the
+/// terminals unless `terminals`.
+fn liveCount(terminals: bool) usize {
+    var count: usize = startsInFlight();
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value == 0) continue;
+        if (value == reserved) {
+            count += 1;
+            continue;
+        }
+        switch (stopOf(value)) {
+            .connection => {},
+            .terminal => if (terminals) {
+                count += 1;
+            },
+            else => count += 1,
+        }
+    }
+    return count;
+}
+
+fn pause() void {
+    // A plain nanosleep: fx's normal exit stops from atexit, when its
+    // `std.Io` may be gone.
+    const time: std.c.timespec = .{ .sec = 0, .nsec = stop_poll_ms * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&time, null);
+}
+
+/// Takes a connection's place before fx connects to the shared MCP owner:
+/// it holds from a close's save and is refused once fx's end began, as a
+/// child's start is. On success the caller lists the connection
+/// (`listConnection`) or gives the place back (`abandonConnection`).
+pub fn beginConnection() error{Canceled}!void {
+    return takeStart();
+}
+
+pub fn abandonConnection() void {
+    endStart();
+}
+
+/// Lists a connection fx opened to the shared MCP owner until the caller
+/// releases it (`releaseConnection`), before it closes the descriptor. One
+/// listed after a close's save, or once fx's end began, is shut down at
+/// once: the close's pass may have passed it. Null when every entry is
+/// taken; the caller then closes the connection.
+pub fn listConnection(fd: std.posix.fd_t) ?Slot {
+    defer endStart();
+    const index = reserve() orelse {
+        debug_trace.logf("process_group", "refused kind=connection reason=every list entry is taken", .{});
+        return null;
+    };
+    const value = pack(fd, .connection, 0);
+    entries[index].store(value, .seq_cst);
+    if (close_latch.isClosing() or stopBegun()) {
+        lockConnections();
+        defer unlockConnections();
+        _ = shutConnection(value);
+    }
+    return .{ .index = index, .value = value };
+}
+
+/// Ends a connection's listing, before its descriptor closes, so no pass
+/// shuts down a descriptor that another file took since.
+pub fn releaseConnection(slot: Slot) void {
+    lockConnections();
+    defer unlockConnections();
+    release(slot);
+}
+
+fn shutConnections() void {
+    lockConnections();
+    defer unlockConnections();
+    var ended: usize = 0;
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value == 0 or value == reserved or stopOf(value) != .connection) continue;
+        if (shutConnection(value)) ended += 1;
+    }
+    debug_trace.logf("process_group", "event=close_connections_ended count={d}", .{ended});
+}
+
+fn shutConnection(value: Word) bool {
+    return std.c.shutdown(pidOf(value), std.c.SHUT.RDWR) == 0;
+}
+
+/// Held while a pass shuts connections down or a caller releases one, so a
+/// descriptor is never shut after its owner closed it. Never in signal
+/// context, and never with `std.Io`, which atexit may have taken down.
+fn lockConnections() void {
+    // A failed yield only makes this look again sooner.
+    while (connection_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.Thread.yield() catch {};
+}
+
+fn unlockConnections() void {
+    connection_lock.store(false, .release);
+}
+
+/// How many children are listed now.
+pub fn listedCount() usize {
+    var count: usize = 0;
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value != 0 and value != reserved) count += 1;
+    }
+    return count;
+}
+
 /// For code that ends fx because of an ending signal it handles itself, and
-/// for fx's normal exit: no run starts any more, every listed group is
-/// killed, and it waits up to `stop_wait_ms` for the runs in flight to
+/// for fx's normal exit: no run starts any more, every listed child is
+/// stopped, and it waits up to `stop_wait_ms` for the runs in flight to
 /// leave, which they do once their child is gone (`ProcessGroup.tla`
 /// `OwnerStop`, `OwnerEnd`). Not for signal context, since it waits.
 pub fn stopAll() void {
-    stopping.store(true, .seq_cst);
+    _ = door.fetchOr(door_stopping, .seq_cst);
     killLive();
     var waited_ms: u32 = 0;
-    while (in_flight.load(.seq_cst) != 0 and waited_ms < stop_wait_ms) : (waited_ms += stop_poll_ms) {
-        // A plain nanosleep: fx's normal exit calls this from atexit, when
-        // its `std.Io` may be gone.
-        const pause: std.c.timespec = .{ .sec = 0, .nsec = stop_poll_ms * std.time.ns_per_ms };
-        _ = std.c.nanosleep(&pause, null);
+    while ((in_flight.load(.seq_cst) != 0 or startsInFlight() != 0) and waited_ms < stop_wait_ms) : (waited_ms += stop_poll_ms) {
+        pause();
         // A run that listed its group since the last pass.
         killLive();
     }
@@ -126,7 +563,7 @@ pub fn stopAll() void {
 /// later test sees the same state whichever tests ran before it.
 pub fn resetStopForTest() void {
     if (comptime !builtin.is_test) @compileError("resetStopForTest is test-only");
-    stopping.store(false, .seq_cst);
+    _ = door.fetchAnd(~door_stopping, .seq_cst);
 }
 
 const stop_wait_ms = 500;
@@ -136,16 +573,23 @@ const stop_poll_ms = 5;
 const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 const SigInt = @typeInfo(std.posix.SIG).@"enum".tag_type;
 
-/// The groups of the runs in flight: each entry holds a leader's pid, which
-/// is also its group id, or 0. More runs than this at once go unlisted.
-var listed: [max_listed]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
-const max_listed = 64;
+/// The children fx started and has not released: each entry packs a pid, its
+/// stop, and its owner in one word, so a signal handler never reads one
+/// child's pid with another's stop; 0 is free, and `reserved` holds an entry
+/// for a start that has not spawned yet.
+var entries: [max_children]std.atomic.Value(Word) = @splat(.init(0));
+const max_children = 512;
+const reserved: Word = std.math.maxInt(Word);
 /// Runs from before their spawn until their group is killed.
 var in_flight: std.atomic.Value(u32) = .init(0);
+/// The door's word: the starts that took their place and have not listed
+/// their child yet, and `door_stopping` once `stopAll` began.
+var door: std.atomic.Value(u32) = .init(0);
+const door_stopping: u32 = 1 << 31;
+var terminal_stop: std.atomic.Value(?*const fn () void) = .init(null);
+var connection_lock: std.atomic.Value(bool) = .init(false);
 /// The first ending signal the forwarder took, or 0.
 var pending: std.atomic.Value(SigInt) = .init(0);
-/// `stopAll` has begun.
-var stopping: std.atomic.Value(bool) = .init(false);
 /// Held while a run enters or leaves, so the forwarder goes in when the
 /// first run enters and out when the last one leaves.
 var forward_mutex: std.Io.Mutex = .init;
@@ -154,6 +598,9 @@ var taken: [ending_signals.len]bool = @splat(false);
 var exit_hook_set = false;
 
 var test_after_listing: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void =
+    if (builtin.is_test) null else {};
+/// Runs after a start took its slot and before it spawns.
+var test_after_slot: if (builtin.is_test) ?*const fn () void else void =
     if (builtin.is_test) null else {};
 
 const forward_handler: ?std.posix.Sigaction.handler_fn = forwardSignal;
@@ -164,7 +611,7 @@ fn actionOf(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
 }
 
 fn stopBegun() bool {
-    return stopping.load(.seq_cst) or pending.load(.seq_cst) != 0;
+    return door.load(.seq_cst) & door_stopping != 0 or pending.load(.seq_cst) != 0;
 }
 
 /// A run enters before its spawn. The first one in takes each ending signal
@@ -247,24 +694,88 @@ fn killGroup(pid: std.posix.pid_t) void {
     std.posix.kill(-pid, .KILL) catch {};
 }
 
-fn list(pid: std.posix.pid_t) ?usize {
-    for (&listed, 0..) |*entry, index| {
-        if (entry.cmpxchgStrong(0, pid, .seq_cst, .seq_cst) == null) return index;
+/// The pid, or a connection's descriptor, in the low 32 bits, the stop in
+/// the next 3, the owner above.
+fn pack(id: std.posix.pid_t, stop: Stop, owner: Owner) Word {
+    std.debug.assert((id > 0 or (stop == .connection and id == 0)) and owner < owner_limit);
+    return @intCast((@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
+}
+
+fn pidOf(value: Word) std.posix.pid_t {
+    return @bitCast(@as(u32, @truncate(value)));
+}
+
+fn stopOf(value: Word) Stop {
+    return @fromBackingInt(@as(u3, @truncate(@as(u64, value) >> 32)));
+}
+
+fn ownerOf(value: Word) Owner {
+    return @intCast(@as(u64, value) >> 35);
+}
+
+fn reserve() ?usize {
+    for (&entries, 0..) |*entry, index| {
+        if (entry.cmpxchgStrong(0, reserved, .seq_cst, .seq_cst) == null) return index;
     }
-    debug_trace.logf("process_group", "child {d}: no free entry; an ending signal does not reach its group", .{pid});
     return null;
 }
 
-fn unlist(slot: ?usize) void {
-    const index = slot orelse return;
-    listed[index].store(0, .seq_cst);
+/// Stops one listed child by its stop. Signal-safe: kill(2) only. A child
+/// already gone makes kill fail with no such process, which leaves nothing
+/// to do. A group kill reaches only a child that leads its own group, so
+/// never fx's own.
+fn stopEntry(value: Word) void {
+    // With no start, no entry is ever listed.
+    if (comptime can_start) stopListed(value);
+}
+
+fn stopListed(value: Word) void {
+    if (value == 0 or value == reserved) return;
+    const pid = pidOf(value);
+    switch (stopOf(value)) {
+        .group => _ = std.c.kill(-pid, std.c.SIG.KILL),
+        .process => _ = std.c.kill(pid, std.c.SIG.KILL),
+        .supervisor => _ = std.c.kill(pid, supervisor_stop_signal),
+        // Never a signal: the terminal's own stop and fx's end stop these.
+        .terminal, .connection => {},
+    }
 }
 
 fn isListed(pid: std.posix.pid_t) bool {
-    for (&listed) |*entry| {
-        if (entry.load(.seq_cst) == pid) return true;
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value != 0 and value != reserved and pidOf(value) == pid) return true;
     }
     return false;
+}
+
+/// How many children can be listed at once.
+pub const capacity = max_children;
+
+/// Test-only: lists a pid no process has in every free entry, so a start
+/// finds the list full, and returns how many it took; the test gives each
+/// back with `release`. No stop reaches a process through them.
+pub fn fillForTest(out: []Slot) usize {
+    if (comptime !builtin.is_test) @compileError("fillForTest is test-only");
+    const fake_pid: std.posix.pid_t = 0x7ffffff0;
+    var count: usize = 0;
+    while (count < out.len) : (count += 1) {
+        const index = reserve() orelse break;
+        const value = pack(fake_pid, .process, 0);
+        entries[index].store(value, .seq_cst);
+        out[count] = .{ .index = index, .value = value };
+    }
+    return count;
+}
+
+/// Test-only: the stop a listed `pid` was listed with, or null.
+pub fn stopOfListedForTest(pid: std.posix.pid_t) ?Stop {
+    if (comptime !builtin.is_test) @compileError("stopOfListedForTest is test-only");
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value != 0 and value != reserved and pidOf(value) == pid) return stopOf(value);
+    }
+    return null;
 }
 
 // Test-only: a group fx cannot signal (EPERM) must still count as alive
@@ -339,12 +850,12 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
     seen_pid.store(0, .seq_cst);
     test_after_listing = recordListing;
     defer test_after_listing = null;
-    defer stopping.store(false, .seq_cst);
+    defer resetStopForTest();
 
     var abort: std.atomic.Value(bool) = .init(false);
     const started = io_mod.milliTimestamp();
     const result = result: {
-        // Joins the stopper on each exit, before `stopping` is reset above, so
+        // Joins the stopper on each exit, before the stop is reset above, so
         // it never calls stopAll after this test ends.
         const thread = try std.Thread.spawn(.{}, Stopper.run, .{&abort});
         defer thread.join();
@@ -385,4 +896,251 @@ test "the time limit counts from the start of the run, not again after each read
     });
     try std.testing.expectError(error.Timeout, outcome);
     try std.testing.expect(io_mod.milliTimestamp() - started < 3_000);
+}
+
+extern "c" fn getpgid(pid: std.posix.pid_t) std.posix.pid_t;
+
+fn sleeperOptions(pgid: ?std.posix.pid_t) std.process.SpawnOptions {
+    return .{
+        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = pgid,
+    };
+}
+
+fn expectKilled(io: std.Io, child: *std.process.Child) !void {
+    switch (try child.wait(io)) {
+        .signal => |signal| try std.testing.expectEqual(std.posix.SIG.KILL, signal),
+        else => return error.ChildNotSignaled,
+    }
+}
+
+test "a child in fx's own process group is stopped by its pid, never by group" {
+    const io = std.testing.io;
+    // Spawned with no group of its own, as std.process.run spawns: it runs in
+    // the test's own process group.
+    var own = try spawn(io, sleeperOptions(null), .{});
+    defer release(own.slot);
+    var leader = try spawn(io, sleeperOptions(0), .{});
+    defer release(leader.slot);
+    try std.testing.expectEqual(@as(?Stop, .process), stopOfListedForTest(own.child.id.?));
+    try std.testing.expectEqual(@as(?Stop, .group), stopOfListedForTest(leader.child.id.?));
+    try std.testing.expectEqual(getpgid(0), getpgid(own.child.id.?));
+
+    // A stop of every listed child kills each alone or with its own group;
+    // the test, in the same group as `own`, runs on.
+    killLive();
+    try expectKilled(io, &own.child);
+    try expectKilled(io, &leader.child);
+}
+
+test "a supervisor is listed for its force request" {
+    const io = std.testing.io;
+    var supervisor = try spawn(io, sleeperOptions(null), .{ .supervisor = true });
+    defer release(supervisor.slot);
+    try std.testing.expectEqual(@as(?Stop, .supervisor), stopOfListedForTest(supervisor.child.id.?));
+    supervisor.child.kill(io);
+}
+
+fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG) !void {
+    switch (try child.wait(io)) {
+        .signal => |signal| try std.testing.expectEqual(expected, signal),
+        else => return error.ChildNotSignaled,
+    }
+}
+
+test "a start once fx's end began spawns nothing" {
+    defer resetStopForTest();
+    stopAll();
+    try std.testing.expectError(error.Canceled, spawn(std.testing.io, sleeperOptions(0), .{}));
+    try std.testing.expectEqual(@as(usize, 0), liveCount(true));
+}
+
+fn closeAtSlot() void {
+    close_latch.close();
+}
+
+test "a child listed after a close's save is stopped at once, and release unlists it" {
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    test_after_slot = closeAtSlot;
+    defer test_after_slot = null;
+    var late = try spawn(io, sleeperOptions(0), .{});
+    try expectKilled(io, &late.child);
+    release(late.slot);
+    release(late.slot);
+    try std.testing.expectEqual(@as(usize, 0), liveCount(true));
+}
+
+var slot_taken: std.atomic.Value(bool) = .init(false);
+var slot_go: std.atomic.Value(bool) = .init(false);
+
+fn holdAtSlot() void {
+    slot_taken.store(true, .seq_cst);
+    // A failed yield only makes this wait look again sooner.
+    while (!slot_go.load(.seq_cst)) std.Thread.yield() catch {};
+}
+
+test "a close's pass counts a start that took its slot, which then cannot outlive it" {
+    const io = std.testing.io;
+    slot_taken.store(false, .seq_cst);
+    slot_go.store(false, .seq_cst);
+    test_after_slot = holdAtSlot;
+    defer test_after_slot = null;
+    const Start = struct {
+        fn run(start_io: std.Io, out: *?Spawned) void {
+            out.* = spawn(start_io, sleeperOptions(0), .{}) catch null;
+        }
+    };
+    var started: ?Spawned = null;
+    const thread = try std.Thread.spawn(.{}, Start.run, .{ io, &started });
+    // A failed yield only makes this look again sooner.
+    while (!slot_taken.load(.seq_cst)) std.Thread.yield() catch {};
+    // The start holds between its slot and its spawn: the pass waits for it
+    // and counts it at its bound, where a pass that counted only listed
+    // children would return 0 and let fx end while it spawns.
+    const left = stopEvery(20, .{});
+    slot_go.store(true, .seq_cst);
+    thread.join();
+    try std.testing.expect(left >= 1);
+    var spawned = started orelse return error.StartFailed;
+    defer release(spawned.slot);
+    killLive();
+    try expectKilled(io, &spawned.child);
+}
+
+test "a cancel stops what the turns own and leaves fx's own children" {
+    const io = std.testing.io;
+    var own = try spawn(io, sleeperOptions(0), .{});
+    defer release(own.slot);
+    var hook = try spawn(io, sleeperOptions(0), .{ .owner = 7 });
+    defer release(hook.slot);
+    killTurnChildren();
+    try expectKilled(io, &hook.child);
+    // kill(2) sends SIGKILL before it returns, so had the cancel reached fx's
+    // own child, it would end by SIGKILL, not by the SIGTERM sent now.
+    _ = std.c.kill(-own.child.id.?, std.c.SIG.TERM);
+    try expectEndedBy(io, &own.child, .TERM);
+}
+
+var terminal_stops: std.atomic.Value(u32) = .init(0);
+
+fn countTerminalStop() void {
+    _ = terminal_stops.fetchAdd(1, .seq_cst);
+}
+
+test "no signal from fx reaches a terminal's launcher, and the pass runs the terminal's own stop" {
+    const io = std.testing.io;
+    terminal_stops.store(0, .seq_cst);
+    setTerminalStop(countTerminalStop);
+    defer terminal_stop.store(null, .release);
+    var launcher = try spawn(io, sleeperOptions(null), .{ .terminal = true });
+    defer release(launcher.slot);
+    try std.testing.expectEqual(@as(?Stop, .terminal), stopOfListedForTest(launcher.child.id.?));
+    killLive();
+    killTurnChildren();
+    // The launcher stays listed until its terminal's stop reaps it, so the
+    // pass counts it at its bound.
+    try std.testing.expectEqual(@as(usize, 1), stopEvery(0, .{}));
+    try std.testing.expectEqual(@as(u32, 1), terminal_stops.load(.seq_cst));
+    // The idle hang-up's pass leaves the terminals to the shutdown: it runs
+    // no terminal stop and does not wait for the launcher.
+    try std.testing.expectEqual(@as(usize, 0), stopEvery(0, .{ .terminals = false }));
+    try std.testing.expectEqual(@as(u32, 1), terminal_stops.load(.seq_cst));
+    _ = std.c.kill(launcher.child.id.?, std.c.SIG.TERM);
+    try expectEndedBy(io, &launcher.child, .TERM);
+}
+
+/// Whether `fd`'s peer ended within `ms`: its read returns end of file.
+fn peerEnded(fd: std.posix.fd_t, ms: i32) !bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, ms) == 0) return false;
+    var byte: [1]u8 = undefined;
+    return try std.posix.read(fd, &byte) == 0;
+}
+
+fn socketPair() ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    return fds;
+}
+
+test "a close's pass shuts every listed connection, and signal context leaves them" {
+    const pair = try socketPair();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    try beginConnection();
+    const slot = listConnection(pair[0]) orelse return error.ListFull;
+    killLive();
+    try std.testing.expect(!try peerEnded(pair[1], 20));
+    _ = stopEvery(0, .{});
+    try std.testing.expect(try peerEnded(pair[1], 1_000));
+    releaseConnection(slot);
+    try std.testing.expectEqual(@as(usize, 0), liveCount(true));
+}
+
+test "a connection listed after a close's save is shut at once" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    const pair = try socketPair();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    try beginConnection();
+    close_latch.close();
+    const slot = listConnection(pair[0]) orelse return error.ListFull;
+    defer releaseConnection(slot);
+    try std.testing.expect(try peerEnded(pair[1], 1_000));
+}
+
+test "no child starts once a close saved" {
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ dir, "ran" });
+    defer alloc.free(marker);
+    const script = try alloc.print("touch '{s}'", .{marker});
+    defer alloc.free(script);
+
+    close_latch.close();
+    const Start = struct {
+        fn run(start_io: std.Io, argv: []const []const u8, done: *std.atomic.Value(bool)) void {
+            var started = spawn(start_io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }, .{}) catch return;
+            // The test reads only that the child ran; how it ended is not asked.
+            _ = started.child.wait(start_io) catch {};
+            release(started.slot);
+            done.store(true, .seq_cst);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const thread = try std.Thread.spawn(.{}, Start.run, .{ io, &argv, &done });
+    // A failed yield only makes this wait look again sooner.
+    while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
+    const ran_while_closing = blk: {
+        std.Io.Dir.accessAbsolute(io, marker, .{}) catch break :blk false;
+        break :blk true;
+    };
+    const returned_while_closing = done.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    try std.testing.expect(!ran_while_closing);
+    try std.testing.expect(!returned_while_closing);
+}
+
+test "a full list refuses a start before it spawns" {
+    var filled: [capacity]Slot = undefined;
+    const count = fillForTest(&filled);
+    defer for (filled[0..count]) |slot| release(slot);
+    try std.testing.expect(!hasRoom());
+    try std.testing.expectError(error.TooManyChildren, spawn(std.testing.io, sleeperOptions(0), .{}));
 }

@@ -16,14 +16,13 @@ from collections.abc import Mapping, Sequence
 
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
-    _LLVM_FUNCTION_NAME,
     _OUTLINED_IR_CALL,
     PipelinePaths,
-    _decode_llvm_identifier,
     _discover_compiler_runtime,
     _extract_compiler_runtime,
     _require_nonempty_file,
     parse_compiler_runtime,
+    parse_llvm_function_name,
     validate_archive_unchanged,
 )
 from scripts.pgso.runner import CommandResult, run_checked
@@ -289,7 +288,7 @@ def temporal_candidate_link_argv(
         "-dead_strip",
         "-e",
         "_main",
-        "-no_deduplicate",
+        "-deduplicate",
         "-no_function_starts",
         # fx builds without unwind tables; newer ld otherwise emits ~160 KB.
         "-no_compact_unwind",
@@ -396,10 +395,7 @@ def order_outlined_ir_helpers(
     with ir_path.open("r", encoding="utf-8") as stream:
         for line in stream:
             if line.startswith("define "):
-                match = _LLVM_FUNCTION_NAME.search(line)
-                if match is None:
-                    raise PgsoError("invalid LLVM function definition")
-                name = _decode_llvm_identifier(match.group(1))
+                name = parse_llvm_function_name(line)
                 candidates = tuple(
                     value
                     for value in ("_" + name, "l_" + name)
@@ -449,6 +445,22 @@ def order_outlined_ir_helpers(
     }
 
 
+def _ordered_locations_match_order(
+    ranks_by_location: Mapping[int, Sequence[int]],
+) -> bool:
+    """True when each surviving ordered address has a strictly rising rank."""
+    previous = -1
+    for location in sorted(ranks_by_location):
+        next_rank = next(
+            (rank for rank in ranks_by_location[location] if rank > previous),
+            None,
+        )
+        if next_rank is None:
+            return False
+        previous = next_rank
+    return previous >= 0
+
+
 def validate_temporal_link_map(
     link_map: str,
     object_path: pathlib.Path,
@@ -476,6 +488,7 @@ def validate_temporal_link_map(
     if len(indexes) != 1:
         raise PgsoError("linker map must identify the candidate object exactly once")
     live: dict[str, int] = {}
+    folded: dict[str, int] = {}
     sizes: dict[int, int] = {}
     removed: set[str] = set()
     needed = set(ordered)
@@ -491,9 +504,19 @@ def validate_temporal_link_map(
             r"(0x[0-9a-fA-F]+|<<dead>>)\s+0x([0-9a-fA-F]+)\s+\[\s*(\d+)\]\s+(.+)",
             line,
         )
-        if match is None or int(match[3]) != indexes[0]:
+        if match is None:
             continue
-        address, size, _, name = match.groups()
+        address, size, file_index, name = match.groups()
+        index = int(file_index)
+        if section == "live" and address != "<<dead>>" and index == 0 and int(size, 16) == 0:
+            location = int(address, 16)
+            if name in needed and text_start <= location < text_start + text_size:
+                if name in folded and folded[name] != location:
+                    raise PgsoError(f"ambiguous linker map symbol: {name}")
+                folded[name] = location
+            continue
+        if index != indexes[0]:
+            continue
         if section == "removed":
             if name in needed:
                 removed.add(name)
@@ -510,11 +533,18 @@ def validate_temporal_link_map(
     if missing:
         raise PgsoError(f"ordered symbols absent from linker map: {missing[:5]}")
     locations = [live[name] for name in ordered if name in live]
-    if (
-        not locations
-        or locations != sorted(locations)
-        or len(set(locations)) != len(locations)
-    ):
+    live_locations = set(locations)
+    if not locations or len(live_locations) != len(locations):
+        raise PgsoError("linker did not apply the temporal function order")
+    # Apple ld -deduplicate folds identical functions onto a surviving atom,
+    # emitting a 0-byte [0] alias and marking the folded [1] symbol dead.
+    ranks_by_location: dict[int, list[int]] = {}
+    for rank, name in enumerate(ordered):
+        if name in live:
+            ranks_by_location.setdefault(live[name], []).append(rank)
+        elif name in removed and name in folded and folded[name] in live_locations:
+            ranks_by_location.setdefault(folded[name], []).append(rank)
+    if not _ordered_locations_match_order(ranks_by_location):
         raise PgsoError("linker did not apply the temporal function order")
     ordered_bytes = sum(sizes[location] for location in locations)
     if ordered_bytes <= 0:
@@ -906,7 +936,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header",)
+    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",)
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

@@ -9,6 +9,8 @@
 //! non-printing characters become visible escapes), and every part is
 //! bounded. Pure: it formats bytes it is given.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -102,7 +104,7 @@ fn pageProblemText(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?
         const server = tool_args.optionalStringArg(required.object, "server") orelse "this server";
         if (unsetVariable(required.object)) |variable| return try tool_search.missingEnvironmentText(arena, server, variable);
         // The page the bridge asks for (`Request.login_sentence`) carries the sentence `toolbox {open}` says.
-        return tool_args.optionalStringArg(required.object, "message") orelse try arena.print("MCP server '{s}' needs a login.", .{server});
+        return tool_args.optionalStringArg(required.object, "message") orelse try fmt_rt.allocPrint(arena, "MCP server '{s}' needs a login.", .{server});
     };
     if (tool_args.optionalStringArg(page, "error")) |message| return message;
     if (tool_args.optionalStringArg(page, "state")) |state| {
@@ -146,7 +148,7 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
     }
     try out.writeAll("\nArguments, as one JSON object:\n");
     const required = input.object.get("required");
-    var lines: std.ArrayList([]const u8) = .empty;
+    var lines: collections.List([]const u8) = .empty;
     var width: usize = 0;
     var listed: usize = 0;
     var it = properties.?.object.iterator();
@@ -173,7 +175,7 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
         try out.writeByte('\n');
     }
     if (properties.?.object.count() > max_arguments) {
-        try out.print("  … and {d} more\n", .{properties.?.object.count() - max_arguments});
+        try fmt_rt.print(out, "  … and {d} more\n", .{properties.?.object.count() - max_arguments});
     }
 }
 

@@ -15,6 +15,7 @@
 //! https://codeberg.org/ziglang/zig/issues/35294.
 
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const url_authority = @import("url_authority.zig");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
@@ -88,7 +89,7 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
     const url = if (std.mem.find(u8, value, "://") != null)
         value
     else
-        std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
+        fmt_rt.bufPrint(&url_buf, "http://{s}", .{value}) catch return .invalid;
     // A bracketed host and an explicit port follow one rule, shared with the
     // rest of fx: a port is digits, and `userinfo@` is not a port.
     if (url_authority.bracketedAuthorityIsBad(url)) return .invalid;
@@ -130,7 +131,7 @@ fn basicAuthorization(uri: std.Uri, out: *[basic.max_value_len]u8) ?[]const u8 {
     // `toRaw` returns a part with no `%` as it is, at any length.
     if (user.len > basic.max_user_len or password.len > basic.max_password_len) return null;
     var pair_buf: [basic.max_user_len + 1 + basic.max_password_len]u8 = undefined;
-    const pair = std.mem.print(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
+    const pair = fmt_rt.bufPrint(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
     return std.mem.print(out, "Basic {b64}", .{pair}) catch null;
 }
 
@@ -195,11 +196,13 @@ pub fn ignoredProxyNote(alloc: std.mem.Allocator, lookup: Lookup) std.mem.Alloca
         break;
     }
     const found = first orelse return null;
-    if (scheme) |s| return try alloc.print(
+    if (scheme) |s| return try fmt_rt.allocPrint(
+        alloc,
         "{s} names a {s} proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
         .{ found.name, s },
     );
-    return try alloc.print(
+    return try fmt_rt.allocPrint(
+        alloc,
         "{s} is not a valid proxy URL, so fx connects directly.",
         .{found.name},
     );
@@ -350,7 +353,7 @@ pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Pr
 ///
 /// Every request fx sends opens here, a kept connection's too: each model
 /// request of every agent and provider, the safety reviewer's, and the MCP
-/// servers' and sign-in's around them (`scripts/check-request-door.sh`). So
+/// servers' and sign-in's around them (`scripts/check-request-door-boundary.sh`). So
 /// once a close saved the turns, no request leaves: each holds here until
 /// the closer ends fx (`tests/tla/recovery/HeadlessClose.tla`
 /// NoStepAfterClose). A request whose open runs on a job of its own holds on
@@ -483,8 +486,8 @@ fn writeConnect(w: *std.Io.Writer, host: []const u8, port: u16, authorization: ?
     const bracket = std.mem.findScalar(u8, host, ':') != null;
     const open_b: []const u8 = if (bracket) "[" else "";
     const close_b: []const u8 = if (bracket) "]" else "";
-    try w.print("CONNECT {s}{s}{s}:{d} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n", .{ open_b, host, close_b, port, open_b, host, close_b, port });
-    if (authorization) |value| try w.print("Proxy-Authorization: {s}\r\n", .{value});
+    try fmt_rt.print(w, "CONNECT {s}{s}{s}:{d} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n", .{ open_b, host, close_b, port, open_b, host, close_b, port });
+    if (authorization) |value| try fmt_rt.print(w, "Proxy-Authorization: {s}\r\n", .{value});
     try w.writeAll("\r\n");
     try w.flush();
 }
@@ -872,17 +875,20 @@ fn namedBy(list: []const u8, host: []const u8) bool {
 }
 
 test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzProxyNoProxy, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "example.com,.internal.example.com",
-            "localhost,127.0.0.1,::1",
-            "*",
-            "proxy.test:8080,10.0.0.0/8",
-            "",
-            ",,,",
-            ".example.com",
-        }) ++ @import("fuzz_corpus").proxy_no_proxy.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each list with no host, a host under a listed domain, a loopback name, and a bracketed address.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "api.example.com" }}, &.{.{ .bytes = "localhost" }}, &.{.{ .bytes = "[::1]" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "example.com,.internal.example.com",
+        "localhost,127.0.0.1,::1",
+        "*",
+        "proxy.test:8080,10.0.0.0/8",
+        "",
+        ",,,",
+        ".example.com",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzProxyNoProxy, &seeds);
+    try std.testing.fuzz({}, fuzzProxyNoProxy, .{ .corpus = &(seeds ++ @import("fuzz_corpus").proxy_no_proxy.*) });
 }
 
 test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {

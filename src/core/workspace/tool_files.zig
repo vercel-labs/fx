@@ -8,6 +8,7 @@
 //! trace under `file-index/` under the fx profile folder.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const file_index = @import("file_index.zig");
 const indexer = @import("../indexer/indexer.zig");
@@ -213,18 +214,18 @@ pub const Completeness = struct {
     /// fx could not read, overlong paths, or entries skipped by name.
     pub fn writeNotes(self: Completeness, writer: *std.Io.Writer) error{OutOfMemory}!void {
         if (self.cap_reached) {
-            writer.print("... candidate list may be incomplete; candidate cap {d} reached before all files were discovered\n", .{self.candidate_cap}) catch return error.OutOfMemory;
+            fmt_rt.print(writer, "... candidate list may be incomplete; candidate cap {d} reached before all files were discovered\n", .{self.candidate_cap}) catch return error.OutOfMemory;
         } else if (self.incomplete) {
             writer.writeAll("... candidate list may be incomplete; some folders or git files could not be read\n") catch return error.OutOfMemory;
         }
         if (self.skipped_overlong > 0) {
-            writer.print("... skipped {d} overlong candidate path{s}\n", .{ self.skipped_overlong, if (self.skipped_overlong == 1) "" else "s" }) catch return error.OutOfMemory;
+            fmt_rt.print(writer, "... skipped {d} overlong candidate path{s}\n", .{ self.skipped_overlong, if (self.skipped_overlong == 1) "" else "s" }) catch return error.OutOfMemory;
         }
         const skipped = self.skipped_by_name;
         if (skipped.count > 0) {
-            writer.print("... skipped {d} entr{s} named ", .{ skipped.count, if (skipped.count == 1) "y" else "ies" }) catch return error.OutOfMemory;
+            fmt_rt.print(writer, "... skipped {d} entr{s} named ", .{ skipped.count, if (skipped.count == 1) "y" else "ies" }) catch return error.OutOfMemory;
             for (skipped.names, 0..) |name, index| {
-                writer.print("{s}{s}", .{ if (index == 0) "" else ", ", name }) catch return error.OutOfMemory;
+                fmt_rt.print(writer, "{s}{s}", .{ if (index == 0) "" else ", ", name }) catch return error.OutOfMemory;
             }
             writer.writeAll(" outside a git repository; pass path to search one\n") catch return error.OutOfMemory;
         }
@@ -362,15 +363,18 @@ test "a saved file-index snapshot loads or is refused on fuzzed bytes" {
     defer tmp.cleanup();
     const dir = try @import("../shared/io.zig").dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
     defer std.testing.allocator.free(dir);
-    try std.testing.fuzz(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "build",
-            "app/build\x00web/node_modules\x00.next",
-            "odd\nname\x00/\x00dist/",
-            "\xff\xfe\x01",
-            "",
-        }) ++ @import("fuzz_corpus").file_index_snapshot.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each listing saved and loaded, then with noise written at the start of the payload and 40 bytes in.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{ .{ .bytes = "\x00\x00\xff\xffjunk" }, .{ .int = 0 } }, &.{ .{ .bytes = "z" }, .{ .int = 40 } } };
+    const seeds = fuzz_seed.slicesThen(.{
+        "build",
+        "app/build\x00web/node_modules\x00.next",
+        "odd\nname\x00/\x00dist/",
+        "\xff\xfe\x01",
+        "",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, &seeds);
+    try std.testing.fuzz(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, .{ .corpus = &(seeds ++ @import("fuzz_corpus").file_index_snapshot.*) });
 }
 
 test "every saved input of the file_index_snapshot fuzz target starts with the length of the bytes it holds" {

@@ -10,6 +10,7 @@
 //! `src/core/themes/` finds themes by name and loads them.
 
 const std = @import("std");
+const cold_blob = @import("cold_blob.zig");
 const debug_trace = @import("debug_trace.zig");
 const text_utils = @import("text_utils.zig");
 
@@ -1271,11 +1272,11 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
 pub const NamedTheme = struct {
     name: []const u8,
     description: []const u8,
-    dark: []const u8,
-    light: []const u8,
+    index: u8,
 
     pub fn bytes(self: NamedTheme, light: bool) []const u8 {
-        return if (light) self.light else self.dark;
+        const slot: usize = @as(usize, self.index) * 2 + @intFromBool(light);
+        return cold_blob.themes.slice(slot);
     }
 };
 
@@ -1283,14 +1284,12 @@ fn shipped(comptime name: []const u8, comptime description: []const u8) NamedThe
     return .{
         .name = name,
         .description = description,
-        .dark = comptime withoutJsonSpace(@embedFile("themes/" ++ name ++ "-dark.json")),
-        .light = comptime withoutJsonSpace(@embedFile("themes/" ++ name ++ "-light.json")),
+        .index = cold_blob.themeIndex(name),
     };
 }
 
-/// `json` without the spaces and line breaks between its tokens, so the
-/// binary carries the theme files compact while the repository keeps them
-/// readable. Text inside strings stays as it is.
+/// `json` without the spaces and line breaks between its tokens, used by unit
+/// tests to verify that build-time theme packing matches byte for byte.
 fn withoutJsonSpace(comptime json: []const u8) []const u8 {
     @setEvalBranchQuota(64 * json.len + 1000);
     comptime var out: [json.len]u8 = undefined;
@@ -1318,8 +1317,19 @@ fn withoutJsonSpace(comptime json: []const u8) []const u8 {
     return &compact;
 }
 
-test "shipped themes drop JSON spacing but keep every value" {
+test "shipped themes drop JSON spacing and inflate byte for byte" {
     try std.testing.expectEqualStrings("{\"a\":\"x y\\\" z\",\"b\":[1,2]}", comptime withoutJsonSpace("{\n  \"a\": \"x y\\\" z\",\n  \"b\": [ 1, 2 ]\n}\n"));
+    inline for (.{ "geist", "breadbin", "dotmatrix", "beige" }) |name| {
+        const theme = namedTheme(name).?;
+        try std.testing.expectEqualStrings(
+            comptime withoutJsonSpace(@embedFile("themes/" ++ name ++ "-dark.json")),
+            theme.bytes(false),
+        );
+        try std.testing.expectEqualStrings(
+            comptime withoutJsonSpace(@embedFile("themes/" ++ name ++ "-light.json")),
+            theme.bytes(true),
+        );
+    }
     for (named_themes) |theme| {
         for ([_]bool{ false, true }) |light| {
             try std.testing.expect(std.mem.findScalar(u8, theme.bytes(light), '\n') == null);

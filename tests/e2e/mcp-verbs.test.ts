@@ -1553,6 +1553,58 @@ describe("/mcp in the shell", () => {
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
+    // 120 words: at 40 columns the question takes 2 lines and the target 18,
+    // more than the menu's own 14 rows hold.
+    const words = Array.from({ length: 120 }, (_, i) => `x${String(i + 1).padStart(3, "0")}`);
+    const root = createRoot(undefined, { mcpServers: { proj: { command: "node", args: ["proj.js", ...words] } } });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 40,
+      height: 44,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForText(/proj +waiting/, 10_000);
+    // At 40 columns the server's screen leaves out each choice's command.
+    const approveRow = /^ {2}Approve\s*$/m;
+    await tui.sendKeys("Enter");
+    await tui.waitForText(approveRow, 10_000);
+    await tui.sendKeys("Enter");
+
+    // The question and the target, wrapped at spaces to 38 and 36 bytes.
+    const lines = ["  Approve proj for this project? It", "  runs:", `    node proj.js ${words.slice(0, 4).join(" ")}`];
+    for (let i = 4; i < words.length; i += 7) lines.push(`    ${words.slice(i, i + 7).join(" ")}`);
+    expect(lines.length).toBe(20);
+    const rows = (pane: string) => pane.split("\n").map((row) => row.trimEnd());
+    const whole = (pane: string) => {
+      const r = rows(pane);
+      const at = r.indexOf(lines[0]);
+      return at >= 0 && lines.every((line, i) => r[at + i] === line) && !pane.includes("hidden");
+    };
+    await tui.waitForPane(whole, 5_000);
+
+    // A short terminal keeps what fits, in order, and its last row names the
+    // rest: what it shows and what it hides add up to every line.
+    await tui.resizeWindow(40, 16);
+    await tui.waitForPane((pane) => /⋯ \d+ lines hidden · resize to review/.test(pane) && !pane.includes(lines[19]), 5_000);
+    const short = rows(await tui.capturePane());
+    const hidden = Number(/⋯ (\d+) lines hidden/.exec(short.join("\n"))![1]);
+    const shown = lines.filter((line) => short.includes(line));
+    expect(shown).toEqual(lines.slice(0, shown.length));
+    expect(shown.length + hidden).toBe(lines.length);
+
+    // Growing again shows it whole; Esc leaves it unapproved.
+    await tui.resizeWindow(40, 44);
+    await tui.waitForPane(whole, 5_000);
+    await tui.sendKeys("Escape");
+    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    expect(await tui.capturePane()).toMatch(approveRow);
+  }, 60_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
     try {

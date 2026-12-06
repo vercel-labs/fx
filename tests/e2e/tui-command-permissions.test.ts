@@ -21,6 +21,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -366,9 +367,11 @@ function startFakeGateway(
   const confirmationRequests: GatewayRequest[] = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
   const confirmations = confirmationReplay();
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
+    fetch: (req) => untilStopped(pending, (async () => {
       const url = new URL(req.url);
       if (url.pathname === "/v1/models") {
         return Response.json({
@@ -397,7 +400,7 @@ function startFakeGateway(
       const response = responses.shift();
       if (!response) return new Response("unexpected request", { status: 500 });
       return typeof response === "function" ? await response(body) : response;
-    },
+    })(), "fake gateway stopped"),
   });
   const gateway = {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -407,6 +410,7 @@ function startFakeGateway(
     confirmationRequests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
   gateways.push(gateway);
@@ -4396,6 +4400,75 @@ describe("effect-aware command permissions", () => {
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();
       activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  // provider_strict keeps every AI Gateway request with the listed
+  // providers, the session title and the safety review too.
+  test.skipIf(!tmuxAvailable())(
+    "TUI provider_strict sends its provider list on the session title and the safety review",
+    async () => {
+      const root = createIsolatedRoot();
+      const order = ["azure", "anthropic"];
+      const marker = join(root.workspace, "strict-reviewed.txt");
+      let titleSent!: () => void;
+      const titled = new Promise<void>((resolve) => (titleSent = resolve));
+      let calls = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        calls += 1;
+        if (calls > 1) return finalText("TUI strict routing reviewed.");
+        // The title goes out before the first reply.
+        await titled;
+        return toolCall(`printf strict > ${JSON.stringify(marker)}`, {}, "strict_review_1");
+      }, {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+        titleResponses: [() => {
+          titleSent();
+          return fakeGatewayTitleDefault();
+        }],
+      });
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "fake-command-permission-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_MODEL: MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_PERMISSION_MODE: "auto",
+            FX_PROVIDER_ORDER: order.join(","),
+            FX_PROVIDER_STRICT: "true",
+          },
+          width: 160,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText("Run the strict routing fixture.");
+        await activeSession.waitForText("TUI strict routing reviewed.", TIMEOUT);
+        expect(readFileSync(marker, "utf8")).toBe("strict");
+        const only = (body: string) => {
+          const options = JSON.parse(body).providerOptions?.gateway ?? {};
+          return { order: options.order, only: options.only };
+        };
+        const strict = { order: undefined, only: order };
+        expect(gateway.requests.map((request) => only(request.body))).toEqual([strict, strict]);
+        expect(gateway.titleRequests.map((request) => only(request.body))).toEqual([strict]);
+        expect(gateway.classifierRequests.map((request) => only(request.body))).toEqual([strict]);
+
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd()).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+      } finally {
+        gateway.stop();
+      }
     },
     TIMEOUT,
   );

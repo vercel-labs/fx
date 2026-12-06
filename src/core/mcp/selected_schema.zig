@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const context_limits = @import("../config/context_limits.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
@@ -24,7 +26,7 @@ pub const AlwaysLoadedTools = struct {
 /// order they are added. Once one doesn't fit, it and every later one are
 /// only counted, and stay reachable through toolbox.
 pub const AlwaysLoaded = struct {
-    selected: std.ArrayList(tool_mcp_runtime.SelectedTool) = .empty,
+    selected: collections.List(tool_mcp_runtime.SelectedTool) = .empty,
     remaining: usize,
     omitted: usize = 0,
 
@@ -70,7 +72,8 @@ pub const AlwaysLoaded = struct {
 
     /// Hands the tools over, with a notice when the budget left any out.
     pub fn finish(b: *AlwaysLoaded, alloc: Allocator) !AlwaysLoadedTools {
-        const notice = if (b.omitted > 0) try alloc.print(
+        const notice = if (b.omitted > 0) try fmt_rt.allocPrint(
+            alloc,
             "[context] {d} always-loaded MCP tool{s} exceeded the mcp_selected_schema_bytes budget and stay available through toolbox",
             .{ b.omitted, if (b.omitted == 1) "" else "s" },
         ) else null;
@@ -96,7 +99,7 @@ pub fn project(alloc: Allocator, tool: McpTool, server_instructions: ?[]const u8
         defer out.deinit();
         try out.writer.writeAll("{\"context_limit_rejection\":{\"name\":\"mcp_selected_schema_bytes\",\"tool\":");
         try model_context_encoding.writeJsonScalar(alloc, &out.writer, tool.prefixed_name);
-        try out.writer.print(",\"action\":\"rejected\",\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":\"{s}\",\"override\":\"--context-limit mcp_selected_schema_bytes=BYTES|off\"}}}}", .{ schema_bytes, limit.effectiveBytes(), limit.source.label() });
+        try fmt_rt.print(&out.writer, ",\"action\":\"rejected\",\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":\"{s}\",\"override\":\"--context-limit mcp_selected_schema_bytes=BYTES|off\"}}}}", .{ schema_bytes, limit.effectiveBytes(), limit.source.label() });
         const output = try out.toOwnedSlice();
         errdefer alloc.free(output);
         return .{ .rejected = .{ .model_output = output, .notice = try renderSchemaNotice(alloc, tool.prefixed_name, "rejected", schema_bytes, limit, "mcp_selected_schema_bytes") } };
@@ -121,12 +124,13 @@ fn buildToolSchemaJsonWithLimitMarker(
     defer if (encoded_instructions) |text| alloc.free(text);
     const merged_description = if (instructions != null)
         if (instructions_truncated)
-            try alloc.print(
+            try fmt_rt.allocPrint(
+                alloc,
                 "{s}\n\nServer instructions: {s}\n<context_limit name=\"mcp_server_instructions_bytes\" action=\"truncated\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" source=\"{s}\" override=\"--context-limit mcp_server_instructions_bytes=BYTES|off\" />",
                 .{ encoded_description, encoded_instructions.?, instruction_observed_bytes, limit.effectiveBytes(), limit.source.label() },
             )
         else
-            try alloc.print("{s}\n\nServer instructions: {s}", .{ encoded_description, encoded_instructions.? })
+            try fmt_rt.allocPrint(alloc, "{s}\n\nServer instructions: {s}", .{ encoded_description, encoded_instructions.? })
     else
         try alloc.dupe(u8, encoded_description);
     defer alloc.free(merged_description);
@@ -150,7 +154,8 @@ fn renderSchemaNotice(
     defer out.deinit();
     try out.writer.writeAll("[context] MCP schema \"");
     try model_context_encoding.writeScalar(&out.writer, tool_name);
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         "\" {s}: observed={d} bytes effective={d} bytes source={s}; override with --context-limit {s}=BYTES|off",
         .{ action, observed_bytes, limit.effectiveBytes(), limit.source.label(), limit_name },
     );

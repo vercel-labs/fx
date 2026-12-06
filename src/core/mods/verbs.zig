@@ -277,17 +277,17 @@ fn isHelp(a: []const u8) bool {
 }
 
 const Flag = enum { yes, json };
-const VerbFlags = struct { docs: []const OptionDoc, ids: []const Flag };
+const VerbFlags = struct { docs: command_specs.PackedOptionList, ids: []const Flag };
 
-fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
+fn verbFlagsFor(comptime docs: command_specs.PackedOptionList) VerbFlags {
     const ids = comptime ids: {
-        var ids: [docs.len]Flag = undefined;
-        for (docs, &ids) |doc, *id| {
-            const name = cli_flags.flagName(doc)[2..];
+        var ids: [docs.items.len]Flag = undefined;
+        for (0..docs.items.len) |i| {
+            const name = cli_flags.flagName(docs.flag(i))[2..];
             var field: [name.len]u8 = undefined;
             for (name, &field) |c, *f| f.* = if (c == '-') '_' else c;
             const final = field;
-            id.* = @field(Flag, &final);
+            ids[i] = @field(Flag, &final);
         }
         break :ids ids;
     };
@@ -296,10 +296,10 @@ fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
 
 fn verbFlags(verb: Verb, surface: Surface) VerbFlags {
     return switch (verb) {
-        .add, .update => verbFlagsFor(&builtin_commands.mod_add_options),
-        .list => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_list_options) else verbFlagsFor(&.{}),
-        .show => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_show_options) else verbFlagsFor(&.{}),
-        .enable, .disable, .remove => verbFlagsFor(&.{}),
+        .add, .update => verbFlagsFor(builtin_commands.mod_add_options),
+        .list => if (surface == .cli) verbFlagsFor(builtin_commands.mod_list_options) else verbFlagsFor(.empty),
+        .show => if (surface == .cli) verbFlagsFor(builtin_commands.mod_show_options) else verbFlagsFor(.empty),
+        .enable, .disable, .remove => verbFlagsFor(.empty),
     };
 }
 
@@ -685,7 +685,8 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             try c.out.writeAll(preview_text);
         } else {
             // A closed stderr loses only the preview: the install still runs, unless the terminal
-            // hung up, and the check below stops the command then (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+            // hung up, and the check below stops the command then (`tests/e2e/mods.test.ts` "fx mod on a terminal
+            // that hung up before the command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
             c.err.writeAll(preview_text) catch {};
             // Flush now, so a terminal shows the preview before the buffered result line.
             c.err.flush() catch {};
@@ -770,6 +771,8 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     var any_failed = false;
     var any_changed = false;
     for (listing.mods) |item| {
+        // Only a write finds a hang-up, and a batch result is written after its mod. So check before the next mod changes anything.
+        if (c.errHungUp()) return error.TerminalHungUp;
         switch (try runSingleUpdate(c, arena, root, item.name, yes, true)) {
             .ok, .shell_pending => {},
             .changed => any_changed = true,
@@ -811,7 +814,8 @@ noinline fn runSingleUpdate(
                         try writeUpdatePreview(c.out, preview_text, diff);
                     } else {
                         // A closed stderr loses only the preview: the update still runs, unless the terminal
-                        // hung up, and the check below stops the command then (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+                        // hung up, and the check below stops the command then (`tests/e2e/mods.test.ts` "fx mod on a terminal
+                        // that hung up before the command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
                         writeUpdatePreview(c.err, preview_text, diff) catch {};
                         // Flush now, so a terminal shows the preview before the buffered result line.
                         c.err.flush() catch {};

@@ -6,6 +6,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const command_runner = @import("command_runner.zig");
+const child_env = @import("../child_env/child_env.zig");
 const contract = @import("managed_execution_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const execution_router = @import("router.zig");
@@ -37,16 +38,6 @@ fn capturedWaitPollMs() i64 {
         if (test_captured_wait_poll_ms) |ms| return ms;
     }
     return captured_wait_poll_ms;
-}
-
-/// Test builds only: runs when a held wait has steering due, which the hold
-/// keeps from yielding.
-var test_held_steer_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
-
-fn noteHeldSteerYield() void {
-    if (builtin.is_test) {
-        if (test_held_steer_hook) |hook| hook();
-    }
 }
 
 fn traceDroppedCrossing(
@@ -127,13 +118,12 @@ pub const StartCapturedInput = struct {
     /// When set, `startCaptured` stops waiting before `yield_time_ms` and
     /// returns the command running (`steerYieldDue`). It never stops it.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Where the agent that starts the command runs (`child_env`). Copied
+    /// before `startCaptured` returns.
+    identity: child_env.Identity = .{},
     /// Added to the command's environment. Copied before `startCaptured`
     /// returns.
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
-    /// While this count is above zero, `startCaptured` waits past
-    /// `yield_time_ms`: the command is waiting on an `fx mcp call` whose
-    /// owner is this call, which must not end before the answer does.
-    yield_hold: ?*const std.atomic.Value(u32) = null,
     /// Sent once: when the command this input starts has ended, or before
     /// `startCaptured` returns when the input starts none.
     end_notice: ?EndNotice = null,
@@ -463,6 +453,7 @@ const Entry = struct {
     forwards_output: bool = false,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
+    identity: child_env.Identity = .{},
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
     output_handle: ?[]const u8 = null,
     output_framed_bytes: usize = 0,
@@ -525,6 +516,7 @@ const Entry = struct {
         const cwd = try owned.dupe(u8, input.cwd);
         const execution_id = try owned.dupe(u8, input.execution_id);
         const environment = try dupeEnvironment(owned, input.environment);
+        const identity = try input.identity.dupe(owned);
         const extra_environment = try owned.alloc(command_runner.EnvironmentVariable, input.extra_environment.len);
         for (input.extra_environment, extra_environment) |source, *target| {
             target.* = .{ .name = try owned.dupe(u8, source.name), .value = try owned.dupe(u8, source.value) };
@@ -581,6 +573,7 @@ const Entry = struct {
             .output_chunk_ctx = input.output_chunk_ctx,
             .on_output_chunk = input.on_output_chunk,
             .forwards_output = input.on_output_chunk != null,
+            .identity = identity,
             .extra_environment = extra_environment,
             .end_notice = input.end_notice,
         };
@@ -679,7 +672,8 @@ const Entry = struct {
             self.environment.eql(input.environment) and
             self.max_output_bytes == input.max_output_bytes and
             self.timeout_ms == input.timeout_ms and
-            optionalStringEql(self.command_artifact_dir, input.command_artifact_dir);
+            optionalStringEql(self.command_artifact_dir, input.command_artifact_dir) and
+            self.identity.eql(input.identity);
     }
 
     fn statusSnapshot(self: *Entry) SnapshotState {
@@ -859,6 +853,7 @@ const Entry = struct {
             .timeout_ms = self.timeout_ms,
             .timeout_started_ms = started_ms,
             .command_artifact_dir = self.command_artifact_dir,
+            .identity = self.identity,
             .extra_environment = self.extra_environment,
             .process_observer_ctx = self,
             .on_process_started = onProcessStarted,
@@ -1169,20 +1164,17 @@ pub const Runtime = struct {
             }
             const now_ms = io_mod.milliTimestamp();
             const elapsed = now_ms - started_ms;
-            const held = if (input.yield_hold) |hold| hold.load(.acquire) > 0 else false;
-            if (!held) {
-                const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
-                quiet_wait = step.wait;
-                if (step.end == .ceiling) {
-                    quiet_crossed = step.crossed;
-                    yield_test_controls.holdTimedYield();
-                    break;
-                }
-                if (steerYieldDue(input.tool_yield_flag, started_ms, now_ms, yield_grace_ms)) {
-                    quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                    debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d}", .{ entry.execution_id, elapsed });
-                    break;
-                }
+            const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
+            quiet_wait = step.wait;
+            if (step.end == .ceiling) {
+                quiet_crossed = step.crossed;
+                yield_test_controls.holdTimedYield();
+                break;
+            }
+            if (steerYieldDue(input.tool_yield_flag, started_ms, now_ms, yield_grace_ms)) {
+                quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
+                debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d}", .{ entry.execution_id, elapsed });
+                break;
             }
             entry.waitForWorkerOrPoll(zio, poll_ms);
         }
@@ -1482,13 +1474,11 @@ pub const Runtime = struct {
     ) !PreparedSnapshot {
         // `waitOrYield` without steering, for callers no steering reaches,
         // such as tests.
-        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null, null);
+        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null);
     }
 
     /// `wait`, which also returns the command running once `tool_yield_flag`
     /// is set and `steerYieldDue` passes, so steering need not wait for it.
-    /// While `yield_hold` is above zero, neither that yield nor the ceiling
-    /// ends the wait (`StartCapturedInput.yield_hold`).
     pub fn waitOrYield(
         self: *Runtime,
         alloc: Allocator,
@@ -1496,7 +1486,6 @@ pub const Runtime = struct {
         wait_ceiling_ms: u32,
         cancel_flag: ?*std.atomic.Value(bool),
         tool_yield_flag: ?*const std.atomic.Value(bool),
-        yield_hold: ?*const std.atomic.Value(u32),
     ) !PreparedSnapshot {
         if (wait_ceiling_ms > contract.max_wait_ceiling_ms) {
             return error.InvalidWaitCeiling;
@@ -1562,18 +1551,14 @@ pub const Runtime = struct {
                 }
             }
             const now_ms = io_mod.milliTimestamp();
-            const held = if (yield_hold) |hold| hold.load(.acquire) > 0 else false;
             if (steerYieldDue(tool_yield_flag, wait_started_ms, now_ms, yield_grace_ms)) {
-                if (!held) {
-                    quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                    debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d}", .{ execution_id, now_ms - wait_started_ms });
-                    break;
-                }
-                noteHeldSteerYield();
+                quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
+                debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d}", .{ execution_id, now_ms - wait_started_ms });
+                break;
             }
             const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
             quiet_wait = step.wait;
-            if (!held and step.end == .ceiling) {
+            if (step.end == .ceiling) {
                 quiet_crossed = step.crossed;
                 break;
             }
@@ -2952,7 +2937,7 @@ test "steering yield returns a captured command running and keeps it running" {
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
     // A follow-up wait yields too, and the command still runs.
-    var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag, null);
+    var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag);
     defer followed.deinit(alloc);
     try std.testing.expectEqual(SnapshotState.running, followed.snapshot.state);
     try runtime.commitDelivery(followed.snapshot.execution_id, followed.reservation_id);
@@ -3103,90 +3088,6 @@ test "a start that is refused or reuses an entry sends its end notice" {
     try std.testing.expectEqual(@as(u64, 4), Notices.last_id.load(.acquire));
     try std.testing.expectEqual(@as(u32, 3), Notices.count.load(.acquire));
     try std.testing.expectEqual(@as(?u64, 1), runtime.endNoticeId(owner_input.execution_id));
-}
-
-test "waitOrYield does not end at its ceiling or for steering while held, and ends once released" {
-    if (comptime builtin.target.os.tag == .wasi) return;
-    const alloc = std.testing.allocator;
-    const Hold = struct {
-        var value: std.atomic.Value(u32) = .init(1);
-        var held_steer_yields: u32 = 0;
-
-        fn releaseAtHeldSteer() void {
-            held_steer_yields += 1;
-            value.store(0, .release);
-        }
-    };
-    Hold.value.store(1, .release);
-    Hold.held_steer_yields = 0;
-    test_held_steer_hook = Hold.releaseAtHeldSteer;
-    defer test_held_steer_hook = null;
-    var runtime = Runtime.init(alloc);
-    defer runtime.deinit();
-    var yield_flag = std.atomic.Value(bool).init(true);
-    var input = StartCapturedInput{
-        .execution_id = "managed-held-wait",
-        .command = "sleep 5; printf done",
-        .cwd = "/tmp",
-        .environment = .legacy,
-        .authority = undefined,
-        .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
-        .command_artifact_dir = null,
-        .yield_time_ms = 0,
-    };
-    input.authority = testAuthority(input);
-    var started = try runtime.startCaptured(alloc, input);
-    defer started.deinit(alloc);
-    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
-
-    // A zero ceiling has passed at the first look. The steering grace passes
-    // while the hold is up; the hook releases it there, so the wait returns
-    // only after that.
-    var held = try runtime.waitOrYield(alloc, input.execution_id, 0, null, &yield_flag, &Hold.value);
-    defer held.deinit(alloc);
-    try std.testing.expectEqual(@as(u32, 1), Hold.held_steer_yields);
-    try std.testing.expectEqual(SnapshotState.running, held.snapshot.state);
-    try runtime.commitDelivery(held.snapshot.execution_id, held.reservation_id);
-}
-
-test "waitOrYield still ends at cancel and at the command's end while held" {
-    if (comptime builtin.target.os.tag == .wasi) return;
-    const alloc = std.testing.allocator;
-    var runtime = Runtime.init(alloc);
-    defer runtime.deinit();
-    var hold = std.atomic.Value(u32).init(1);
-    var input = StartCapturedInput{
-        .execution_id = "managed-held-wait-ends",
-        .command = "sleep 0.2; printf done",
-        .cwd = "/tmp",
-        .environment = .legacy,
-        .authority = undefined,
-        .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
-        .command_artifact_dir = null,
-        .yield_time_ms = 0,
-    };
-    input.authority = testAuthority(input);
-    var started = try runtime.startCaptured(alloc, input);
-    defer started.deinit(alloc);
-    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
-
-    var cancel = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(
-        error.Cancelled,
-        runtime.waitOrYield(alloc, input.execution_id, 10_000, &cancel, null, &hold),
-    );
-
-    // Once the command ends, the held wait returns its result.
-    var completed = try runtime.waitOrYield(alloc, input.execution_id, 10_000, null, null, &hold);
-    defer completed.deinit(alloc);
-    switch (completed.snapshot.state) {
-        .completed => {},
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expect(std.mem.find(u8, completed.snapshot.output_delta, "done") != null);
-    try runtime.commitDelivery(completed.snapshot.execution_id, completed.reservation_id);
 }
 
 var timed_yield_holds: u32 = 0;
@@ -3408,7 +3309,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer wait_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.Cancelled,
-            runtime.waitOrYield(alloc, wait_execution_id, 5_000, &wait_cancel, null, null),
+            runtime.waitOrYield(alloc, wait_execution_id, 5_000, &wait_cancel, null),
         );
     }
     try std.testing.expect(!wait_timed_out.load(.seq_cst));
@@ -3442,7 +3343,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer preempt_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.WaitPreempted,
-            runtime.waitOrYield(alloc, preempt_execution_id, 5_000, null, null, null),
+            runtime.waitOrYield(alloc, preempt_execution_id, 5_000, null, null),
         );
     }
     try std.testing.expect(!preempt_timed_out.load(.seq_cst));

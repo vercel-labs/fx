@@ -52,6 +52,7 @@ const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 const transcript_painter = @import("../../ui/transcript/painter.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
+const transcript_io = @import("../../ui/transcript/io.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -1195,6 +1196,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // Owed bytes go out as soon as the terminal takes bytes, before
+            // and without any frame (`transcript_io.drainOwedBytes`).
+            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) app.shell.drainOwedBytes(&app.metrics);
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
             }
@@ -1203,6 +1207,12 @@ pub fn Runtime(comptime App: type) type {
                 @hasField(@TypeOf(app.shell), "pending_resize_observation");
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
+            }
+            // A busy terminal that took only part of the last write gets no
+            // new frame until it can take bytes again; the requests stay, and
+            // the loop keeps reading keys.
+            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
+                if (!app.shell.terminalTakesBytes()) return;
             }
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
@@ -2135,6 +2145,7 @@ pub fn Runtime(comptime App: type) type {
                     .none => {},
                     .restore_normal_screen => app_lifecycle.commitApprovalInlineRestore(
                         &app.terminal,
+                        &app.shell,
                     ),
                 }
             }
@@ -2248,11 +2259,18 @@ pub fn Runtime(comptime App: type) type {
                 request.file != null or screen.document_scrollable,
             ) catch |err| return failApprovalScreen(app, agent, request.id, err);
 
-            app_lifecycle.writeLifecycleTerminalBytes(
-                &app.shell,
-                &app.metrics,
-                screen.bytes,
-            ) catch |err| return failApprovalScreen(app, agent, request.id, err);
+            // The paint is a frame: a busy terminal that takes only part of
+            // it is owed its cleanup, and the rows it did not take go out
+            // once it takes bytes again (`writeScreenFrame`), so a screen
+            // larger than one write still reaches it whole. The request
+            // stays open: a busy terminal never decides it (R3.8).
+            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen.bytes) catch |err|
+                return failApprovalScreen(app, agent, request.id, err);
+            if (painted == .cut) return .{
+                .shadow_state = .terminal_partial_write,
+                .animation_visible = false,
+            };
+            app_lifecycle.feedLifecycleShadow(&app.shell, screen.bytes);
 
             app.approval_screen.recordScreenCommit(request.id, .{
                 .request_id = request.id,
@@ -2502,6 +2520,7 @@ pub fn Runtime(comptime App: type) type {
                 .settle_delivery_epoch = App.loopSettleInputDeliveryEpoch,
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
+                .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
             };
         }
     };
@@ -5223,9 +5242,7 @@ const coordinator_test_slash_specs = [_]command_specs.SlashSpec{.{
     .completion_description = "show available slash commands",
     .presentation_category = .general,
 }};
-const coordinator_test_slash_registry = command_specs.SlashRegistry{
-    .commands = coordinator_test_slash_specs[0..],
-};
+const coordinator_test_slash_registry = command_specs.SlashRegistry.fromSpecs(coordinator_test_slash_specs[0..]);
 
 const CoordinatorTestTerminalClient = struct {
     snapshot_alloc: std.mem.Allocator = std.testing.allocator,
@@ -6284,7 +6301,7 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
         &steering,
     );
 
-    try std.testing.expectEqualStrings("/help", ctx.slash_registry.commands[0].command);
+    try std.testing.expectEqualStrings("/help", ctx.slash_registry.commandText(ctx.slash_registry.commands[0]));
     try std.testing.expectEqualStrings("lp", ctx.inline_completion_suffix);
     try std.testing.expectEqualStrings("explain /he", ctx.input.edit_state.input.items);
 }
@@ -6970,7 +6987,7 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PublicationFaultSink.write };
         app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent()) catch |err| {
-            if (err != error.WriteFailed and err != error.DocumentAppendInterrupted) return err;
+            if (err != error.WriteFailed) return err;
         };
         app.shell.test_frame_sink = null;
         try std.testing.expect(sink.calls > 0 and sink.failed);
@@ -9031,6 +9048,225 @@ test "core.app_render_runtime approval screen failure denies after leaving alter
         types.ToolPermissionDecision.deny,
         app.agent().worker.submitted_permission.?,
     );
+}
+
+/// A file of rows of characters of three bytes, each nearly as wide as a
+/// 240-column terminal, so its approval screen paints over 16 KiB.
+const large_approval_file = text_utils.repeat(text_utils.repeat("日本語テスト", 18) ++ "\n", 120);
+
+fn largeApprovalRequest(id: u64) permission_request.PermissionRequest {
+    return .{
+        .id = id,
+        .label = "file_mutation",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .preview = .{
+                .path = "big.txt",
+                .lines = &.{.{ .op = .addition, .new_line = 1, .text = "日本語テスト" }},
+                .additions = 120,
+                .deletions = 0,
+                .truncated = true,
+            },
+            .scope = .workspace_files,
+        },
+    };
+}
+
+/// Opens `largeApprovalRequest(id)` with `review` as its file review.
+fn openLargeApprovalRequest(app: *CoordinatorTestApp, alloc: std.mem.Allocator, id: u64, review: *const diff_mod.FileReview) !void {
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, largeApprovalRequest(id)));
+    try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, id, review, try diff_mod.OwnedReview.init(alloc, review)));
+}
+
+/// An app on a 240x72 terminal with a file approval request for
+/// `large_approval_file`, whose screen paints over 16 KiB.
+fn initLargeApprovalTestApp(app: *CoordinatorTestApp, alloc: std.mem.Allocator, file: std.Io.File, review: *const diff_mod.FileReview) !void {
+    app.* = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 72, .cols = 240, .content_bottom = 68, .divider_top_row = 69, .input_row = 70, .divider_bottom_row = 71, .hint_row = 72 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    };
+    errdefer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    errdefer app.shell.disableShadowVt();
+    try openLargeApprovalRequest(app, alloc, 91, review);
+}
+
+test "an approval screen over 16 KiB opens on an idle terminal and the request stays open" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "approval-large.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var review = try diff_mod.FileReview.init(alloc, "", large_approval_file);
+    defer review.deinit(alloc);
+    var app: CoordinatorTestApp = undefined;
+    try initLargeApprovalTestApp(&app, alloc, file, &review);
+    defer app.deinit();
+    defer app.shell.disableShadowVt();
+    // The approval screen keeps the main screen's grid while it is open.
+    defer app_lifecycle.leaveApprovalScreen(&app.terminal, &app.shell, &app.metrics) catch {};
+
+    app.shell.render_requests.request(.modal);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    try std.testing.expect(try file.length(std.testing.io) > 16 * 1024);
+    try std.testing.expect(app.terminal.fileApprovalScreenActive());
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
+}
+
+test "a busy terminal that takes only part of an approval screen never decides the request, and the screen paints once it reads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "approval-busy.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var review = try diff_mod.FileReview.init(alloc, "", large_approval_file);
+    defer review.deinit(alloc);
+    var app: CoordinatorTestApp = undefined;
+    try initLargeApprovalTestApp(&app, alloc, file, &review);
+    defer app.deinit();
+    defer app.shell.disableShadowVt();
+    // The approval screen keeps the main screen's grid while it is open.
+    defer app_lifecycle.leaveApprovalScreen(&app.terminal, &app.shell, &app.metrics) catch {};
+    var tty = transcript_io.TestTty{ .file = file, .budget = 4096 };
+    app.shell.test_tty = &tty;
+
+    app.shell.render_requests.request(.modal);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    // The paint was cut: its cleanup is owed, the request stays open, and
+    // the screen waits to be painted again.
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try std.testing.expect(app.shell.terminal_owed.len > 0);
+    try std.testing.expect(app.shell.render_requests.hasPending());
+
+    // The terminal reads again: the cleanup goes out, then the whole screen.
+    tty.budget = std.math.maxInt(usize);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try std.testing.expect(app.approval_screen.screen_commit != null);
+}
+
+test "an approval screen larger than any one write a busy terminal takes still reaches it whole, a part each time it reads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The same screen painted at once, for the cells the terminal must end with.
+    var whole_file = try tmp.dir.createFile(std.testing.io, "approval-whole.log", .{ .read = true });
+    defer whole_file.close(io_mod.getIo());
+    var review = try diff_mod.FileReview.init(alloc, "", large_approval_file);
+    defer review.deinit(alloc);
+    var whole: CoordinatorTestApp = undefined;
+    try initLargeApprovalTestApp(&whole, alloc, whole_file, &review);
+    defer whole.deinit();
+    defer whole.shell.disableShadowVt();
+    defer app_lifecycle.leaveApprovalScreen(&whole.terminal, &whole.shell, &whole.metrics) catch {};
+    whole.shell.render_requests.request(.modal);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&whole, (&whole).agent());
+    try std.testing.expect(whole.approval_screen.screen_commit != null);
+
+    var file = try tmp.dir.createFile(std.testing.io, "approval-parts.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var app: CoordinatorTestApp = undefined;
+    try initLargeApprovalTestApp(&app, alloc, file, &review);
+    defer app.deinit();
+    defer app.shell.disableShadowVt();
+    defer app_lifecycle.leaveApprovalScreen(&app.terminal, &app.shell, &app.metrics) catch {};
+    var tty = transcript_io.TestTty{ .file = file };
+    app.shell.test_tty = &tty;
+
+    app.shell.render_requests.request(.modal);
+    var frames: usize = 0;
+    while (app.approval_screen.screen_commit == null) : (frames += 1) {
+        try std.testing.expect(frames < 40);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        tty.budget = 6000;
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    }
+    // It took several writes, and never started again from the top.
+    try std.testing.expect(frames > 2);
+    try std.testing.expect(try file.length(std.testing.io) < 2 * try whole_file.length(std.testing.io));
+    try std.testing.expectEqual(@as(usize, 0), app.shell.screen_paint_cut.items.len);
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+
+    tty.budget = std.math.maxInt(usize);
+    app.shell.drainOwedBytes(&app.metrics);
+    try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
+    const want = try readApprovalTestWire(alloc, whole_file);
+    defer alloc.free(want);
+    const got = try readApprovalTestWire(alloc, file);
+    defer alloc.free(got);
+    var want_grid = try vt_emulator.Grid.init(alloc, 240, 72);
+    defer want_grid.deinit();
+    try want_grid.feed(want);
+    var got_grid = try vt_emulator.Grid.init(alloc, 240, 72);
+    defer got_grid.deinit();
+    try got_grid.feed(got);
+    var want_row: std.ArrayList(u8) = .empty;
+    defer want_row.deinit(alloc);
+    var got_row: std.ArrayList(u8) = .empty;
+    defer got_row.deinit(alloc);
+    for (1..73) |row| {
+        want_row.clearRetainingCapacity();
+        got_row.clearRetainingCapacity();
+        try want_grid.rowText(@intCast(row), &want_row);
+        try got_grid.rowText(@intCast(row), &got_row);
+        try std.testing.expectEqualStrings(want_row.items, got_row.items);
+    }
+    try std.testing.expectEqual(want_grid.cursor_visible, got_grid.cursor_visible);
+}
+
+fn readApprovalTestWire(alloc: std.mem.Allocator, file: std.Io.File) ![]u8 {
+    const len: usize = @intCast(try file.length(std.testing.io));
+    const bytes = try alloc.alloc(u8, len);
+    errdefer alloc.free(bytes);
+    _ = try file.readPositionalAll(std.testing.io, bytes, 0);
+    return bytes;
+}
+
+test "owed bytes go out once the terminal reads, with no frame to draw" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "idle-drain.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 96, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    };
+    defer app.deinit();
+    var tty = transcript_io.TestTty{ .file = file, .budget = 0 };
+    app.shell.test_tty = &tty;
+    app.shell.writeTerminalProgress(&app.metrics, "\x1b]9;4;0\x07");
+    try std.testing.expect(app.shell.terminal_owed.len > 0);
+    try std.testing.expect(app.shell.owedOutputHandle() != null);
+
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expect(!app.shell.render_requests.hasPending());
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
+    try std.testing.expect(app.shell.owedOutputHandle() == null);
+    var wire: [16]u8 = undefined;
+    const n = try file.readPositionalAll(std.testing.io, &wire, 0);
+    try std.testing.expectEqualStrings("\x1b]9;4;0\x07", wire[0..n]);
 }
 
 test "approval screen clear decision rebuilds first request replacements and resizes only" {

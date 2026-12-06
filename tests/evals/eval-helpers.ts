@@ -575,6 +575,12 @@ export const CREDENTIAL_ENV_KEYS = [
   "VERCEL_TOKEN",
 ] as const;
 
+/// A name that fx never reads and no test sets. Every test process sets it
+/// below, and fxChildEnv removes it with the rest of DEFAULT_UNSET_ENV_KEYS,
+/// so an environment that carries it is a copy of process.env, which
+/// TmuxSession refuses (buildTmuxLaunchCommand).
+export const RUNNER_CANARY_ENV_KEY = "FX_TEST_RUNNER_CANARY";
+
 /// Names that a developer's shell, or a long-lived tmux server, can hold and
 /// that must reach a test's fx only when the test sets them itself.
 export const DEFAULT_UNSET_ENV_KEYS = [
@@ -618,8 +624,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_PROVIDER_STRICT",
   "FX_REVIEW_MODEL",
   // The same holds for every other setting fx reads from the environment
-  // (`src/core/config/env_settings.zig`), except FX_SOUND, which every
-  // launcher sets to 0 itself.
+  // (`src/core/config/env_settings.zig`), except FX_SOUND, which
+  // `fxChildEnv` sets to 0 itself.
   "FX_MODEL",
   "FX_MAX_AGENT_STEPS",
   "FX_ULTRAFAST",
@@ -638,6 +644,13 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
+  // The fx session that started a developer's tmux server, the subagent in
+  // it, the fx outside that one, or that fx's binary, would reach every
+  // test's fx.
+  "FX_SESSION_ID",
+  "FX_AGENT",
+  "FX_PARENT_SESSION_ID",
+  "FX_BIN",
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
@@ -655,14 +668,19 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_CACHE_WARMING_TTL_MS",
   "FX_TEST_CLOSER_FINISH_HELD",
   "FX_TEST_CLOSER_FINISH_RELEASE",
+  "FX_TEST_CANCEL_END_HELD",
+  "FX_TEST_CANCEL_END_RELEASE",
+  "FX_TEST_CANCEL_MARK_SYNCED",
+  "FX_TEST_CANCEL_MARK_DEFERRED",
   "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT",
   "FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT",
   "FX_TEST_DOCTOR_DEADLINE_MS",
   "FX_TEST_FAIL_ON_DURABLE_MUTATION",
+  "FX_TEST_SESSION_TOOL_CALLS_FAIL",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
   "FX_TEST_INSTANCES",
-  "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS",
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
+  "FX_TEST_MCP_CALL_TURN_WAIT_MS",
   "FX_TEST_MCP_IDLE_MS",
   "FX_TEST_MONITOR_GAP_MS",
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
@@ -711,23 +729,66 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PROMPT_RELEASE",
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
+  RUNNER_CANARY_ENV_KEY,
 ] as const;
 
-/// The environment a test starts fx with: `inherited` without
-/// `DEFAULT_UNSET_ENV_KEYS`, then `own` on top, so each key the caller sets,
-/// even one on that list, reaches fx as given. With `keepCredentials` the
-/// inherited credentials stay, for runs on the developer's own key, such as
-/// evals and live tests.
+process.env[RUNNER_CANARY_ENV_KEY] = "1";
+
+/// How a test changes the environment it starts fx with: each name of
+/// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
+/// key the caller sets, even one on that list, reaches fx as given, and a key
+/// it sets to `undefined` is removed. A test never plays sound unless it sets
+/// `FX_SOUND` itself: fx plays host audio through afplay on macOS even when
+/// its output goes to pipes. With `keepCredentials` the inherited credentials
+/// stay, for runs on the developer's own key, such as evals and live tests.
+/// `fxChildEnv` applies the changes to a process's environment, and
+/// `fxPaneEnvArgs` writes them for a tmux pane's command.
+export function fxEnvChanges(
+  own: Record<string, string | undefined> = {},
+  options: { keepCredentials?: boolean } = {},
+): { unset: string[]; set: Record<string, string> } {
+  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
+  const set: Record<string, string> = { FX_SOUND: "0" };
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
+  for (const [key, value] of Object.entries(own)) {
+    if (value === undefined) {
+      delete set[key];
+      unset.add(key);
+    } else {
+      set[key] = value;
+      unset.delete(key);
+    }
+  }
+  return { unset: [...unset], set };
+}
+
+/// The environment a test starts fx with: `inherited` with `fxEnvChanges`.
 export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
-  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
-  for (const key of DEFAULT_UNSET_ENV_KEYS) {
-    if (!kept.has(key)) delete env[key];
-  }
-  return { ...env, ...own };
+  const changes = fxEnvChanges(own, options);
+  for (const key of changes.unset) delete env[key];
+  for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
+  return { ...env, ...changes.set };
+}
+
+/// `fxEnvChanges` as the arguments of `env` before a tmux pane's command,
+/// `-u NAME ... NAME=value ...`, each one quoted for the shell. A pane starts
+/// from the tmux server's environment, not from the client that asked for
+/// it, so a server that runs already, such as a developer's with
+/// `FX_SOUND=max`, would give the pane its own values without them.
+export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
+  const changes = fxEnvChanges(own);
+  return [
+    ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
+    ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),
+  ];
+}
+
+function shellQuoteArg(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 export async function runFx(
@@ -754,10 +815,6 @@ export async function runFx(
       NO_COLOR: "1",
       HOME: process.env.HOME ?? "",
       PATH: process.env.PATH ?? "",
-      // Spawned runs must stay silent: fx plays host audio through afplay on
-      // macOS even when stdout and stderr are pipes. A test that exercises
-      // sound passes its own FX_SOUND value.
-      FX_SOUND: "0",
     }, { keepCredentials: true, inherited: { ...dotEnvVars, ...process.env } });
     for (const [key, value] of Object.entries(opts.env ?? {})) {
       if (value === undefined) {

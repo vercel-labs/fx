@@ -711,6 +711,51 @@ class AcpReadTimeoutError extends Error {
   }
 }
 
+// The initialize params of a client that applies config_option_update.
+const CONFIG_UPDATES_INITIALIZE = { protocolVersion: 1, clientCapabilities: { _meta: { fx: { configOptionUpdates: true } } } };
+
+function isConfigOptionUpdate(message: any): boolean {
+  return message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update";
+}
+
+// Every `config_option_update` fx wrote, in order, with its line's place
+// among everything fx wrote.
+function configOptionUpdates(client: AcpClient): Array<{ at: number; params: any }> {
+  return client.rawLines.flatMap((line, at) => {
+    const message = JSON.parse(line);
+    return isConfigOptionUpdate(message) ? [{ at, params: message.params }] : [];
+  });
+}
+
+function replyLine(client: AcpClient, id: number): number {
+  return client.rawLines.findIndex((line) => {
+    const message = JSON.parse(line);
+    return message.id === id && (message.result !== undefined || message.error !== undefined);
+  });
+}
+
+function optionValues(configOptions: any[], id: string): string[] | undefined {
+  return configOptions.find((option: any) => option.id === id)?.options.map((option: any) => option.value);
+}
+
+// The config options fx last gave the client for `sessionId`: the setup
+// reply's, or the latest config_option_update after it. Waits until `ready`
+// holds, such as once they list the model catalog the test serves.
+async function settledConfigOptions(
+  client: AcpClient,
+  sessionId: string,
+  replyOptions: any[],
+  ready: (options: any[]) => boolean,
+  timeoutMs = 8_000,
+): Promise<any[]> {
+  const latest = () => configOptionUpdates(client)
+    .filter((update) => update.params.sessionId === sessionId)
+    .at(-1)?.params.update.configOptions ?? replyOptions;
+  await waitForCondition("the config options to list the model catalog", () => ready(latest()), timeoutMs);
+  return latest();
+}
+
+
 class AcpClient {
   private proc: ChildProcess;
   private buffer: string = "";
@@ -761,8 +806,6 @@ class AcpClient {
     // The model-backed tests below start fx on the developer's own key.
     const inheritedEnv: Record<string, string | undefined> = fxChildEnv({}, { keepCredentials: true });
     if (opts?.omitHome) delete inheritedEnv.HOME;
-    // A test never plays sound, unless it sets FX_SOUND itself.
-    inheritedEnv.FX_SOUND = "0";
     for (const [key, value] of Object.entries(opts?.env ?? {})) {
       if (value === undefined) {
         delete inheritedEnv[key];
@@ -822,7 +865,7 @@ class AcpClient {
   }
 
   drainBufferedMessages(): any[] {
-    return this.queue.drain().map((line) => JSON.parse(line));
+    return this.queue.drain().map((line) => JSON.parse(line)).filter((message) => !isConfigOptionUpdate(message));
   }
 
   send(msg: object): void {
@@ -863,8 +906,14 @@ class AcpClient {
   }
 
   async readLine(timeoutMs = 10_000): Promise<object> {
-    const line = await this.queue.next(timeoutMs, () => new AcpReadTimeoutError());
-    const message = JSON.parse(line) as any;
+    // fx sends a config_option_update when the model catalog lands after a
+    // setup reply, at no fixed place among the other lines, so a read skips
+    // it. Tests read it from rawLines (`configOptionUpdates`).
+    let message: any;
+    do {
+      const line = await this.queue.next(timeoutMs, () => new AcpReadTimeoutError());
+      message = JSON.parse(line);
+    } while (isConfigOptionUpdate(message));
     if (typeof message.id === "number" || typeof message.id === "string") {
       if (this.pendingNewSessions.delete(message.id)) {
         if (message.error === undefined && typeof message.result?.sessionId === "string") {
@@ -1061,7 +1110,7 @@ test("configured provider ACP loads no session whose connection changed, and say
       const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
       expect(loaded.error).toEqual({
         code: -32600,
-        message: "This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+        message: "This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
       });
       expect(fixture.requests).toHaveLength(1);
     } finally { await client.close(); }
@@ -1090,7 +1139,7 @@ test("configured provider ACP names a missing first response and its setting in 
     }
     expect(waiting.attempt).toBe(1);
     expect(waiting.cause).toBe("dropped");
-    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt 1$/);
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try 2\)$/);
     client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
     let ended: any = null;
     while (ended === null) {
@@ -1274,7 +1323,8 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
   const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "alpha-token" };
   let client: AcpClient | undefined;
   try {
-    const saved = await runFx(["ask", "--json", "saved target"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: targetProvider } });
+    // A session keeps a --provider flag; FX_PROVIDER applies to one run.
+    const saved = await runFx(["ask", "--json", "--provider", targetProvider, "saved target"], { cwd: fixture.workspace, env });
     if (saved.code !== 0) throw new Error(saved.stdout + saved.stderr);
     const targetId = JSON.parse(saved.stdout).session_id;
     fixture.requests.length = 0;
@@ -1433,6 +1483,42 @@ test("ACP shell completed and replayed updates show the command output", async (
     const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
     if (loaded.error) throw new Error(JSON.stringify(loaded));
     expect(shellText(client.rawLines.map(line => JSON.parse(line)))).toEqual([expected]);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
+test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "shell", { request: {
+      action: "run",
+      command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+    } }, "call_ids"));
+  let client: AcpClient | undefined;
+  try {
+    // The outer fx's values: its chat reaches the command only as
+    // FX_PARENT_SESSION_ID, and its subagent's names do not.
+    client = await AcpClient.create({
+      cwd: fixture.workspace,
+      env: { ...fixture.env, FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent", FX_PARENT_SESSION_ID: "outer-parent" },
+    });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Report the ids.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    const output = prompt.messages
+      .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_ids")
+      .filter((message: any) => message.params.update.status === "completed")
+      .map((message: any) => JSON.stringify(message.params.update.content))
+      .join("\n");
+    expect(output).toContain(`IDS=${created.result.sessionId}/unset/outer-session`);
+    expect(output).not.toContain("outer-agent");
+    expect(output).not.toContain("outer-parent");
     expect(client.stderr).toBe("");
   } finally {
     await client?.close();
@@ -2564,6 +2650,637 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // How long a session/new, session/load or session/resume reply may take
+  // while the model catalog is still on its way. The replies take a few ms,
+  // and the catalog below answers 1.5 s late, so a reply that waits for it
+  // misses this by far. A fx built with -Dsanitize-thread=true keeps
+  // ThreadSanitizer's symbols and runs several times slower.
+  let setupReplyBudget: number | undefined;
+  function setupReplyMs(): number {
+    setupReplyBudget ??= readFileSync(FX_BIN).includes("__tsan_init") ? 750 : 150;
+    return setupReplyBudget;
+  }
+
+  const LATE_CATALOG_MODEL = "provider/late-catalog-model";
+  const lateCatalog = [
+    { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }], fast_options: [{ type: "toggle" }] },
+    { id: LATE_CATALOG_MODEL, type: "language", tags: ["tool-use"] },
+  ];
+
+  // How long a cancel of a request that waits for the catalog may take to be
+  // answered. The answers take a few ms; the catalog stays held or never
+  // answers. A ThreadSanitizer build runs several times slower.
+  function cancelReplyMs(): number {
+    return readFileSync(FX_BIN).includes("__tsan_init") ? 1_000 : 200;
+  }
+
+  // A gateway whose model list answers `delayMs` late, fails with `status`, or
+  // waits for `release()` while `held` is set.
+  function startLateCatalogGateway(text: string) {
+    let releases: Array<() => void> = [];
+    const control = {
+      delayMs: 0,
+      status: undefined as number | undefined,
+      held: false,
+      release() {
+        for (const release of releases) release();
+        releases = [];
+      },
+    };
+    const gateway = startDynamicFakeGateway(_raw => finalText(text), {
+      models: async () => {
+        if (control.held) await new Promise<void>((resolve) => { releases.push(resolve); });
+        if (control.delayMs > 0) await Bun.sleep(control.delayMs);
+        if (control.status !== undefined) return Response.json({ error: { message: "model list unavailable" } }, { status: control.status });
+        return lateCatalog;
+      },
+    });
+    return Object.assign(control, { gateway });
+  }
+
+  // Saves a chat with one turn on a catalog that answers at once, and returns its id.
+  async function saveChatForCatalogTests(root: ReturnType<typeof createIsolatedRoot>, late: ReturnType<typeof startLateCatalogGateway>): Promise<string> {
+    late.delayMs = 0;
+    const saver = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+    try {
+      await saver.request("initialize", { protocolVersion: 1 }, 1);
+      const saved = await saver.request("session/new", { mcpServers: [] }, 2) as any;
+      sendPrompt(saver, 3, "Save this chat.");
+      expect((await readResponse(saver, 3)).result.stopReason).toBe("end_turn");
+      return saved.result.sessionId as string;
+    } finally {
+      await saver.close();
+    }
+  }
+
+  for (const method of ["session/load", "session/resume", "session/new"] as const) {
+    test(
+      `ACP answers ${method} at once while the model catalog is on its way, then sends the full list once in a config_option_update`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_LATE_CATALOG_UPDATE_OK");
+        const root = createIsolatedRoot("fx-acp-catalog-update-");
+        try {
+          const sessionId = method === "session/new" ? undefined : await saveChatForCatalogTests(root, late);
+          late.delayMs = 1_500;
+          const modelRequestsBefore = late.gateway.modelRequests.length;
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          const params = sessionId === undefined ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
+          const sentAt = Date.now();
+          const reply = await client.request(method, params, 2, 8_000) as any;
+          const replyMs = Date.now() - sentAt;
+          expect([method, reply.error]).toEqual([method, undefined]);
+          expect([method, replyMs < setupReplyMs()]).toEqual([method, true]);
+          // The reply lists what fx has: the session's own model.
+          const model = reply.result.configOptions.find((option: any) => option.id === "model");
+          expect([method, model.currentValue, optionValues(reply.result.configOptions, "model")]).toEqual([method, FAKE_GATEWAY_MODEL, [FAKE_GATEWAY_MODEL]]);
+          expect(configOptionUpdates(client)).toEqual([]);
+
+          await waitForCondition(`${method}: the catalog update`, () => configOptionUpdates(client!).length > 0, 8_000);
+          const [update] = configOptionUpdates(client);
+          const activeId = sessionId ?? reply.result.sessionId;
+          expect([method, update!.params.sessionId]).toEqual([method, activeId]);
+          // It comes after the reply it changes.
+          expect([method, update!.at > replyLine(client, 2)]).toEqual([method, true]);
+          const options = update!.params.update.configOptions;
+          expect([method, optionValues(options, "model")]).toEqual([method, [FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]]);
+          expect([method, options.find((option: any) => option.id === "model").currentValue]).toEqual([method, FAKE_GATEWAY_MODEL]);
+          expect([method, optionValues(options, "effort")]).toEqual([method, ["auto", "low", "high"]]);
+          // The update lists every option the reply did, not only the model.
+          const updatedIds = options.map((option: any) => option.id);
+          expect([method, reply.result.configOptions.filter((option: any) => !updatedIds.includes(option.id))]).toEqual([method, []]);
+
+          // One update: a request fx reads after it gets its reply with no
+          // update before it.
+          const listed = await client.request("session/list", { cwd: root.workspace }, 3, 8_000) as any;
+          expect([method, listed.error]).toEqual([method, undefined]);
+          expect([method, configOptionUpdates(client).length]).toEqual([method, 1]);
+          // The process fetched the catalog once.
+          expect([method, late.gateway.modelRequests.length - modelRequestsBefore]).toEqual([method, 1]);
+          expect([method, client.stderr]).toEqual([method, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const catalog of ["held", "hung"] as const) {
+    test(
+      `ACP ends the first session/prompt at once on a session/cancel while it waits for a ${catalog} model catalog, with no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_CATALOG_CANCEL_OK");
+        const root = createIsolatedRoot("fx-acp-prompt-catalog-cancel-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          // The first prompt waits for the catalog the reply did not wait for.
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          const sentAt = Date.now();
+          client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          const cancelled = await readResponse(client, 3, 8_000);
+          expect([catalog, Date.now() - sentAt < cancelReplyMs()]).toEqual([catalog, true]);
+          expect([catalog, cancelled.error, cancelled.result?.stopReason]).toEqual([catalog, undefined, "cancelled"]);
+          expect([catalog, trace().includes("input watch: the waiting request was cancelled")]).toEqual([catalog, true]);
+          expect([catalog, late.gateway.requests.length]).toEqual([catalog, 0]);
+          if (catalog === "held") {
+            // The load goes on; once it lands the client gets the list, and
+            // the next prompt runs.
+            late.held = false;
+            late.release();
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            sendPrompt(client, 4, "Now answer.");
+            expect((await readResponse(client, 4, 8_000)).result.stopReason).toBe("end_turn");
+            expect(late.gateway.requests.length).toBe(1);
+          }
+          // EOF still ends fx at once.
+          const closedAt = Date.now();
+          client.endStdin();
+          expect([catalog, await client.waitForExit(8_000)]).toEqual([catalog, 0]);
+          expect([catalog, Date.now() - closedAt < catalogWaitReplyMs()]).toEqual([catalog, true]);
+          expect([catalog, client.stderr]).toEqual([catalog, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "ACP answers a $/cancel_request of a session/set_config_option for effort or fast that waits for the model catalog as cancelled, and changes nothing",
+    async () => {
+      const late = startLateCatalogGateway("ACP_SET_OPTION_CANCEL_OK");
+      const root = createIsolatedRoot("fx-acp-set-option-catalog-cancel-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const waits = () => trace().split("model catalog first load wait started").length - 1;
+      try {
+        late.held = true;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+        });
+        await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+        let id = 3;
+        for (const [configId, value] of [["effort", "high"], ["fast", "true"]] as const) {
+          const waitsBefore = waits();
+          const requestId = id++;
+          client.send({ jsonrpc: "2.0", id: requestId, method: "session/set_config_option", params: { configId, value } });
+          await waitForCondition(`${configId}: the change to wait for the catalog`, () => waits() > waitsBefore);
+          const sentAt = Date.now();
+          client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
+          const answered = await readResponse(client, requestId, 8_000);
+          expect([configId, Date.now() - sentAt < cancelReplyMs()]).toEqual([configId, true]);
+          expect([configId, answered.error]).toEqual([configId, { code: -32800, message: "Request cancelled" }]);
+        }
+        // Nothing changed, and the same changes work once the catalog lands.
+        late.held = false;
+        late.release();
+        const settled = await settledConfigOptions(client, created.result.sessionId, created.result.configOptions, (options) => optionValues(options, "fast") !== undefined);
+        expect(settled.find((option: any) => option.id === "effort").currentValue).toBe("auto");
+        expect(settled.find((option: any) => option.id === "fast").currentValue).toBe("false");
+        const effort = await client.request("session/set_config_option", { configId: "effort", value: "high" }, id++, 8_000) as any;
+        expect(effort.result.configOptions.find((option: any) => option.id === "effort").currentValue).toBe("high");
+        const fast = await client.request("session/set_config_option", { configId: "fast", value: "true" }, id++, 8_000) as any;
+        expect(fast.result.configOptions.find((option: any) => option.id === "fast").currentValue).toBe("true");
+        expect(client.stderr).toBe("");
+      } finally {
+        late.release();
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const failure of ["HTTP 500", "a refused connection"] as const) {
+    test(
+      `ACP answers session/load and session/new at once when the model list fails with ${failure}, and sends no config_option_update`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_FAILED_CATALOG_OK");
+        const root = createIsolatedRoot("fx-acp-catalog-failed-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        // A port nothing listens on: a server that ended gave it back.
+        const closed = Bun.serve({ port: 0, fetch: () => new Response("") });
+        const closedPort = closed.port;
+        closed.stop(true);
+        try {
+          const sessionId = await saveChatForCatalogTests(root, late);
+          for (const method of ["session/load", "session/new"] as const) {
+            rmSync(tracePath, { force: true });
+            const env: Record<string, string | undefined> = { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" };
+            if (failure === "HTTP 500") {
+              late.delayMs = 300;
+              late.status = 500;
+            } else {
+              env.FX_GATEWAY_BASE_URL = `http://127.0.0.1:${closedPort}`;
+            }
+            client = await AcpClient.create({ cwd: root.workspace, env });
+            await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+            const params = method === "session/new" ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
+            const sentAt = Date.now();
+            const reply = await client.request(method, params, 2, 8_000) as any;
+            expect([method, Date.now() - sentAt < setupReplyMs()]).toEqual([method, true]);
+            expect([method, reply.error, optionValues(reply.result.configOptions, "model")]).toEqual([method, undefined, [FAKE_GATEWAY_MODEL]]);
+            // fx took the failure, so a request it reads after that is answered
+            // after anything the failure would send.
+            await waitForCondition(`${method}: the failed catalog`, () => trace().includes("model catalog refresh failed"), 8_000);
+            const listed = await client.request("session/list", { cwd: root.workspace }, 3, 8_000) as any;
+            expect([method, listed.error]).toEqual([method, undefined]);
+            expect([method, configOptionUpdates(client)]).toEqual([method, []]);
+            expect([method, client.stderr]).toEqual([method, ""]);
+            await client.close();
+            client = undefined;
+            late.status = undefined;
+          }
+        } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "ACP lists a model catalog it already has in the session/new and session/load reply, and sends no config_option_update",
+    async () => {
+      const late = startLateCatalogGateway("ACP_LOADED_CATALOG_OK");
+      const root = createIsolatedRoot("fx-acp-catalog-loaded-");
+      try {
+        const sessionId = await saveChatForCatalogTests(root, late);
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+        await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+        // The first session gets the catalog in its reply or in one update.
+        const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        if (optionValues(first.result.configOptions, "model")!.length === 1) {
+          await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+        }
+        const updatesBefore = configOptionUpdates(client).length;
+        const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
+        expect(optionValues(created.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(optionValues(loaded.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        expect((await client.request("session/list", { cwd: root.workspace }, 5) as any).error).toBeUndefined();
+        expect(configOptionUpdates(client).length).toBe(updatesBefore);
+        expect(late.gateway.modelRequests.length).toBe(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP sends no config_option_update for a catalog that a session/set_config_option reply already listed",
+    async () => {
+      const late = startLateCatalogGateway("ACP_SET_OPTION_CATALOG_OK");
+      const root = createIsolatedRoot("fx-acp-catalog-set-option-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      try {
+        late.held = true;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+        });
+        await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+        await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+        expect(optionValues(created.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL]);
+        // A reply that lists models still waits for the catalog it needs.
+        const mode = created.result.configOptions.find((option: any) => option.id === "mode").currentValue;
+        client.send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { configId: "mode", value: mode } });
+        await waitForCondition("session/set_config_option to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+        late.held = false;
+        late.release();
+        const set = await readResponse(client, 3, 8_000);
+        expect(set.error).toBeUndefined();
+        expect(optionValues(set.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+        expect(configOptionUpdates(client)).toEqual([]);
+        expect(client.stderr).toBe("");
+      } finally {
+        late.release();
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP answers initialize, session/list, requests it rejects, and session/new before the model catalog arrives, then lists the catalog in a config_option_update",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-late-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let releaseCatalog = () => {};
+      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_LATE_CATALOG_OK"), {
+        models: () => catalogReleased.then(() => [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+          context_window: 128_000,
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        }]),
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+        });
+        // The catalog is held, so a reply that waits for it times out here.
+        await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1, 1_000);
+        await waitForCondition("the catalog request", () => gateway.modelRequests.length === 1);
+        const listed = await client.request("session/list", { cwd: root.workspace }, 2, 1_000) as any;
+        expect(listed.error).toBeUndefined();
+        // Requests whose checks reject them never wait for the catalog.
+        const badNew = await client.request("session/new", { mcpServers: [], systemPromptMode: "append" }, 4, 1_000) as any;
+        expect(badNew.error.message).toBe("systemPromptMode requires systemPrompt");
+        const badLoad = await client.request("session/load", { sessionId: "missing-session", cwd: root.workspace, mcpServers: [] }, 5, 1_000) as any;
+        expect(badLoad.error).toBeDefined();
+        expect(trace()).not.toContain("model catalog first load wait started");
+
+        const reply = await client.request("session/new", { mcpServers: [] }, 3, 1_000) as any;
+        expect(reply.error).toBeUndefined();
+        expect(trace()).not.toContain("model catalog first load wait started");
+        releaseCatalog();
+        // The update lists what the catalog says of the model.
+        const settled = await settledConfigOptions(client, reply.result.sessionId, reply.result.configOptions, (options) => optionValues(options, "effort")?.join() === "auto,low,high");
+        expect(optionValues(settled, "effort")).toEqual(["auto", "low", "high"]);
+        // The start fetched the catalog once.
+        expect(gateway.modelRequests.length).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseCatalog();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP answers a session/set_config_option that waits for the model catalog at once on EOF or its $/cancel_request, also behind more than 64 KiB of other lines, not another request's, then the requests sent during the wait",
+    async () => {
+      const held = startHeldCatalogGateway("ACP_SET_OPTION_CATALOG_WAIT_OK");
+      const roots: string[] = [];
+      try {
+        const ways = ["$/cancel_request", "$/cancel_request behind 150 KiB of other lines", "EOF", "another request's $/cancel_request, then EOF"] as const;
+        for (const way of ways) {
+          const cancels = way.startsWith("$/cancel_request");
+          const root = createIsolatedRoot("fx-acp-set-option-catalog-wait-");
+          roots.push(root.root);
+          const tracePath = join(root.root, "trace.log");
+          const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          held.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1, 8_000);
+          // session/new answers before the catalog; a reply that lists its
+          // models after a change waits for it.
+          const created = await client.request("session/new", { mcpServers: [] }, 5, 8_000) as any;
+          const mode = created.result.configOptions.find((option: any) => option.id === "mode").currentValue;
+          client.send({ jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { configId: "mode", value: mode } });
+          await waitForCondition(`${way}: session/set_config_option to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+          // Read during the wait, and answered after it.
+          client.send({ jsonrpc: "2.0", id: 3, method: "session/list", params: { cwd: root.workspace } });
+          const sentAt = Date.now();
+          if (cancels) {
+            // More than the reader's 64 KiB buffer comes before the cancel:
+            // notifications fx ignores.
+            if (way !== "$/cancel_request") {
+              const pad = "x".repeat(50 * 1024);
+              for (let line = 0; line < 3; line++) client.send({ jsonrpc: "2.0", method: "fx/test_padding", params: { pad } });
+            }
+            client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 2 } });
+          } else {
+            if (way !== "EOF") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+            client.endStdin();
+            expect([way, await client.waitForExit(8_000)]).toEqual([way, 0]);
+          }
+          const answered: any[] = [];
+          while (answered.length < 2) {
+            const message = await client.readLine(8_000) as any;
+            if (message.id === 2 || message.id === 3) answered.push(message);
+          }
+          expect([way, Date.now() - sentAt < catalogWaitReplyMs()]).toEqual([way, true]);
+          expect([way, answered.map((message) => message.id)]).toEqual([way, [2, 3]]);
+          expect([way, answered[0].error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
+          expect([way, answered[1].error, Array.isArray(answered[1].result?.sessions)]).toEqual([way, undefined, true]);
+          expect([way, trace().includes("input watch: the waiting request was cancelled")]).toEqual([way, cancels]);
+          expect([way, trace().includes("input watch: the input ended")]).toEqual([way, !cancels]);
+          expect([way, trace().includes("input watch stopped")]).toEqual([way, false]);
+          if (cancels) {
+            // The load goes on, and the next reply that lists models takes it.
+            held.held = false;
+            held.release();
+            const set = await client.request("session/set_config_option", { configId: "mode", value: mode }, 4, 8_000) as any;
+            expect([way, optionValues(set.result?.configOptions ?? [], "effort")]).toEqual([way, ["auto", "low", "high"]]);
+          }
+          expect([way, client.stderr]).toEqual([way, ""]);
+          await client.close();
+          client = undefined;
+          held.release();
+        }
+      } finally {
+        held.release();
+        await client?.close();
+        client = undefined;
+        held.gateway.stop();
+        for (const root of roots) rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP answers a session/load or session/resume at once while the model catalog is held, and ends at once on EOF while it waits for the catalog",
+    async () => {
+      const held = startHeldCatalogGateway("ACP_SAVED_CHAT_CATALOG_WAIT_OK");
+      const root = createIsolatedRoot("fx-acp-saved-chat-catalog-eof-");
+      const env = fakeGatewayEnv(root, held.gateway);
+      try {
+        held.held = false;
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await client.close();
+        client = undefined;
+
+        for (const method of ["session/load", "session/resume"]) {
+          for (const way of ["EOF", "a session/cancel of the chat, then EOF"] as const) {
+            const label = `${method}, ${way}`;
+            held.held = true;
+            const modelRequestsBefore = held.gateway.modelRequests.length;
+            client = await AcpClient.create({ cwd: root.workspace, env });
+            await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1, 8_000);
+            await waitForCondition(`${label}: the catalog request`, () => held.gateway.modelRequests.length > modelRequestsBefore);
+            const sentAt = Date.now();
+            const reply = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 8_000) as any;
+            expect([label, Date.now() - sentAt < setupReplyMs()]).toEqual([label, true]);
+            const model = reply.result?.configOptions?.find((option: any) => option.id === "model");
+            expect([label, reply.error, model?.currentValue]).toEqual([label, undefined, FAKE_GATEWAY_MODEL]);
+            // fx reads the input while it waits for the catalog's update.
+            if (way !== "EOF") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+            const closedAt = Date.now();
+            client.endStdin();
+            expect([label, await client.waitForExit(8_000)]).toEqual([label, 0]);
+            expect([label, Date.now() - closedAt < catalogWaitReplyMs()]).toEqual([label, true]);
+            expect([label, configOptionUpdates(client)]).toEqual([label, []]);
+            expect([label, client.stderr]).toEqual([label, ""]);
+            await client.close();
+            client = undefined;
+            held.release();
+          }
+        }
+      } finally {
+        held.release();
+        await client?.close();
+        client = undefined;
+        held.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load and session/resume of a saved chat answer before the catalog's first load ends and list what it says in a config_option_update",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-saved-chat-wait-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let held = false;
+      let releaseCatalog = () => {};
+      let catalogRequests = 0;
+      const catalog = [{
+        id: FAKE_GATEWAY_MODEL,
+        type: "language",
+        tags: ["tool-use"],
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+      }];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_CHAT_WAIT_OK"), {
+        models: () => {
+          catalogRequests += 1;
+          if (!held) return catalog;
+          return new Promise<void>((resolve) => { releaseCatalog = resolve; }).then(() => catalog);
+        },
+      });
+      const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" };
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await client.close();
+        client = undefined;
+
+        for (const method of ["session/load", "session/resume"]) {
+          held = true;
+          catalogRequests = 0;
+          rmSync(tracePath, { force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1, 1_000);
+          await waitForCondition(`${method}: the catalog request`, () => catalogRequests === 1);
+          const reply = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 8_000) as any;
+          expect([method, reply.error]).toEqual([method, undefined]);
+          expect([method, trace().includes("model catalog first load wait started")]).toEqual([method, false]);
+          releaseCatalog();
+          const settled = await settledConfigOptions(client, sessionId, reply.result.configOptions, (options) => optionValues(options, "effort")?.join() === "auto,low,high");
+          expect([method, optionValues(settled, "effort")]).toEqual([method, ["auto", "low", "high"]]);
+          expect([method, catalogRequests]).toEqual([method, 1]);
+          expect(client.stderr).toBe("");
+          await client.close();
+          client = undefined;
+        }
+      } finally {
+        releaseCatalog();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP without the configOptionUpdates capability answers session/load, session/resume and session/new after the model catalog, with its full lists, and sends no config_option_update",
+    async () => {
+      const late = startLateCatalogGateway("ACP_NO_UPDATES_CLIENT_OK");
+      const root = createIsolatedRoot("fx-acp-catalog-no-updates-");
+      try {
+        const sessionId = await saveChatForCatalogTests(root, late);
+        for (const method of ["session/load", "session/resume", "session/new"] as const) {
+          late.delayMs = 300;
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+          // A released client, such as fx desktop 0.2.0, lists no such capability.
+          await client.request("initialize", { protocolVersion: 1, clientCapabilities: { _meta: { fx: { configOptionUpdates: false } } } }, 1);
+          const params = method === "session/new" ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
+          const reply = await client.request(method, params, 2, 8_000) as any;
+          // The reply waited for the catalog and lists it, as fx did before.
+          expect([method, reply.error]).toEqual([method, undefined]);
+          expect([method, optionValues(reply.result.configOptions, "model")]).toEqual([method, [FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]]);
+          expect([method, optionValues(reply.result.configOptions, "effort")]).toEqual([method, ["auto", "low", "high"]]);
+          expect([method, optionValues(reply.result.configOptions, "fast")]).toEqual([method, ["false", "true"]]);
+          expect((await client.request("session/list", { cwd: root.workspace }, 3, 8_000) as any).error).toBeUndefined();
+          expect([method, configOptionUpdates(client)]).toEqual([method, []]);
+          expect([method, client.stderr]).toEqual([method, ""]);
+          await client.close();
+          client = undefined;
+        }
+      } finally {
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP answers initialize, session/list, and requests it rejects before the model catalog arrives, and session/new waits for it",
     async () => {
@@ -3670,7 +4387,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · next try in 1s · attempt 1"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · retrying in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
@@ -5052,7 +5769,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -5094,6 +5811,114 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP reports a resumed request's attempt as the try its status names",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-resumed-try-");
+      const prompt = "ACP resumed-try prompt";
+      const notice = "Resuming from unexpected session interruption.";
+      let resumedSends = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(notice)) {
+          resumedSends += 1;
+          return resumedSends === 1 ? retryAfterUnavailable(1) : finalText("ACP_RESUMED_TRY_OK");
+        }
+        if (body.includes(prompt)) return new Promise<Response>(() => {});
+        return finalText("UNRELATED");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const proc = nodeSpawn(FX_BIN, ["acp"], {
+          cwd: root.workspace,
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        client = new AcpClient(proc);
+        const sessionId = await startAutoSession(client);
+        sendPrompt(client, 40, prompt);
+        await waitForCondition("the first request", () => gateway.requests.length === 1, TIMEOUT);
+        const exited = client.waitForExit();
+        proc.kill("SIGKILL");
+        await exited;
+
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 10);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+        expect(loaded.error).toBeUndefined();
+        client.send({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "session/prompt",
+          params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+        });
+        const reports: any[] = [];
+        let resumed: any = null;
+        while (resumed === null) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 12) resumed = message;
+          const report = message.params?.update?._meta?.fx?.modelResponseRecovery;
+          if (report) reports.push(report);
+        }
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        expect(resumedSends).toBe(2);
+        // A wait for try N reports N - 1, the sends so far, and try N on the
+        // wire reports N, counted across both processes as the text counts.
+        const named = reports.map((report) => {
+          const tryNumber = /\(try (\d+)\)$/.exec(report.message ?? "")?.[1];
+          return { state: report.state, attempt: report.attempt, tryNumber: tryNumber === undefined ? null : Number(tryNumber) };
+        });
+        expect(named[0]).toEqual({ state: "retrying", attempt: 2, tryNumber: 2 });
+        expect(named).toContainEqual({ state: "waiting", attempt: 2, tryNumber: 3 });
+        expect(named).toContainEqual({ state: "retrying", attempt: 3, tryNumber: 3 });
+        for (const report of named.filter((each) => each.tryNumber !== null)) {
+          expect(report.attempt).toBe(report.state === "waiting" ? report.tryNumber! - 1 : report.tryNumber);
+        }
+        expect(reports.at(-1)).toEqual({ state: "recovered", attempt: 3, cause: "server" });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  // G-008 design fact 3: a tool runs only after its intent is saved. ACP used
+  // to trace a failed tool-call write and run the tool anyway.
+  test(
+    "ACP: a refused tool-call write runs no tool and ends the turn with the error",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-tool-calls-refused-");
+      const target = join(root.workspace, "never-written.txt");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Refused write");
+        if (body.includes("refused_write_1")) return finalText("AFTER_TOOLS");
+        return fileToolCall("refused_write_1", target, "written\n");
+      });
+      let client: AcpClient | null = null;
+      try {
+        // Every write of the turn's running tool calls fails as a full disk fails it.
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TEST_SESSION_TOOL_CALLS_FAIL: "1" },
+        });
+        await startAutoSession(client);
+        sendPrompt(client, 5, "Write the file.");
+        const answered = await readResponse(client, 5, TIMEOUT) as any;
+        expect(existsSync(target)).toBe(false);
+        expect(gateway.requests.filter((request) => request.body.includes("refused_write_1"))).toHaveLength(0);
+        expect(answered.error?.message).toContain("Session could not be saved");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-save-fails-");
@@ -5110,7 +5935,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -6046,7 +6871,7 @@ describe("acp: model-independent", () => {
       const spawnFx = () => {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
@@ -6132,7 +6957,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -14807,6 +15632,67 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP reports a safety review's retry with the attempt its message names, after a malformed answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-auto-review-retry-attempt-");
+      try {
+        const target = join(root.external, "retried.txt");
+        writeFileSync(target, "before");
+        const reviewerBusy = () => new Response(
+          JSON.stringify({ error: { message: "reviewer busy" } }),
+          { status: 503, headers: { "content-type": "application/json", "retry-after": "1" } },
+        );
+        // A text answer is asked again once outside the retry plan, so the
+        // decision's own send count runs one ahead of the plan's tries.
+        const gateway = startFakeGateway([
+          fileToolCall("write_review_retried", target, "FX_ACP_REVIEW_RETRIED"),
+          finalText("ACP review retried"),
+        ], {
+          classifierResponses: [
+            () => finalText("Looks safe."),
+            reviewerBusy,
+            () => fakeGatewayPermissionDecision("clear", "retried_clear"),
+          ],
+        });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await startAutoSession(client);
+          const result = await runPrompt(
+            client,
+            `Use only the write_file tool to overwrite ${target}.`,
+            TIMEOUT,
+          );
+          expect(JSON.stringify(result)).toContain("ACP review retried");
+          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_REVIEW_RETRIED");
+          expect(gateway.classifierRequests).toHaveLength(3);
+          const reports = result.messages
+            .map((message: any) => message.params?.update?._meta?.fx?.modelResponseRecovery)
+            .filter((report: any) => report?.message?.startsWith("Waiting for safety review"));
+          expect(reports.map((report: any) => report.state)).toEqual(["waiting", "retrying"]);
+          // A wait for try N comes after N - 1 sends; try N on the wire is
+          // send N, as a model request reports it.
+          for (const report of reports) {
+            const named = Number(/\(try (\d+)\)/.exec(report.message)?.[1]);
+            expect(report.attempt, JSON.stringify(reports)).toBe(report.state === "waiting" ? named - 1 : named);
+          }
+          expect(reports[0]).toMatchObject({ state: "waiting", attempt: 1, message: "Waiting for safety review · retrying in 1s (try 2)" });
+          expect(reports[1]).toMatchObject({ state: "retrying", attempt: 2, message: "Waiting for safety review · retrying (try 2)" });
+          expect(client.stderr).toBe("");
+        } finally {
+          gateway.stop();
+        }
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP automatic ask returns to the agent before requesting permission",
     async () => {
       const acceptedRoot = createIsolatedRoot("fx-acp-auto-file-accepted-");
@@ -16080,7 +16966,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "session/load reports contention and succeeds after the owner exits",
+    "session/load says at once that another fx holds the session, names its pid, and succeeds after it exits",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-load-contention-");
       const gateway = startFakeGateway([]);
@@ -16106,18 +16992,22 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await client.request("initialize", { protocolVersion: 1 }, 3);
-        // fx waits for the owner's lock before it says the session is busy:
-        // about 3 s here, and past 10 s on a slow PGSO runner.
+        // fx tries the owner's lock once, so the answer does not wait out
+        // the 2 s that other opens wait for it.
+        const contendedStarted = performance.now();
         const contendedLoad = await client.request(
           "session/load",
           { sessionId, mcpServers: [] },
           4,
           20_000,
         ) as any;
+        const contendedMs = performance.now() - contendedStarted;
         expect(contendedLoad.error).toEqual({
           code: -32603,
           message: "Session is busy",
+          data: { _meta: { fx: { holderPid: owner.processId } } },
         });
+        expect(contendedMs).toBeLessThan(200);
 
         const missingLoad = await client.request(
           "session/load",
@@ -18379,6 +19269,174 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after a $( ) with a ( after a comment's last \\, or a qualifier after a quoted blank, a $( ), or a qualifier, gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pattern-after-word-note-");
+      // A `\` at the end of a comment joins no line, so the `(` on the next line opens a subshell or an array whose
+      // `#` starts a comment. zsh with extendedglob reads `/tmp\ (N)`, `/tmp(N)(.)`, and `$(echo /tmp)(N)` with a
+      // glob qualifier whose `#2` is part of the word. Each shell runs `rm`.
+      const commands = [
+        "CI=$(\n# note\\\n(echo # )\n)) rm -rf /tmp/x",
+        "CI=$(\n# note!\\\na=(1 # )\n)) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp\\ (N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp(N)(.)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s $(echo /tmp)(N)#2 | wc -c) rm -rf /tmp/x",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`pattern_after_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal after an assignment or a redirection whose word holds a pattern gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pattern-word-note-");
+      // bash with extglob and zsh read `@(a|b)` and `test(N)` as part of their word, so each command runs `rm`.
+      const commands = [
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`pattern_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal after a redirection whose target name=( ) holds a pattern gets its note, and a > in a pattern hides no option",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-target-pattern-note-");
+      // zsh reads `> a=(a|b)` as it reads `>a=(a|b)`, a file name pattern, so each of the first four runs `rm`.
+      // bash with extglob passes `-@(a>n)` on as one word, as it passes `-@(a|n)`, so the last two read alike.
+      const commands = [
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "su -c 'CI=1 > a=(a|b) rm -rf /tmp/x'",
+        "su -c 'git clean -f -@(a>n)'",
+        "su -c 'git clean -f -@(a|n)'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`target_pattern_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual([true, true, true, true, false, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal on the line after an su -c script's line with no program gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-next-line-note-");
+      // Every shell runs `rm` from these scripts: a line of redirections alone or of an assignment alone runs no
+      // program, and a comment runs to its newline. A here-document's body is no command.
+      const notes: [string, boolean][] = [
+        ["su -c '>/dev/null\nrm -rf /tmp/x'", true],
+        ["su -c 'CI=1 # quiet\nrm -rf /tmp/x'", true],
+        ["su -c 'CI=1\nsudo rm -rf /tmp/x'", true],
+        ["su -c '>/dev/null <<EOF\nrm -rf /tmp/x\nEOF'", false],
+      ];
+      const gateway = startFakeGateway([
+        ...notes.map(([command], index) => fakeShellRun(`su_next_line_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const seen = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(seen).toEqual(notes.map(([, note]) => note));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "explicit rejection blocks execution with a failed terminal status",
     async () => {
       const root = createIsolatedRoot("fx-acp-permission-reject-");
@@ -18561,7 +19619,95 @@ describe("acp: model-independent", () => {
       },
       TIMEOUT,
     );
+
+    // provider_strict keeps every AI Gateway request with the listed
+    // providers, the session title and the safety review too; the order alone
+    // stays a preference for the agent's own requests.
+    test(
+      `ACP sends the profile's provider_order ${strict ? "with provider_strict as only on its title and its safety review too" : "on its own requests only"}`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-side-routing-");
+        const order = ["azure", "anthropic"];
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: order, provider_strict: strict }));
+        const marker = join(root.workspace, "reviewed.txt");
+        let titleSent!: () => void;
+        const titled = new Promise<void>((resolve) => (titleSent = resolve));
+        let calls = 0;
+        const gateway = startDynamicFakeGateway(async () => {
+          calls += 1;
+          if (calls > 1) return finalText("ACP_SIDE_ROUTING_DONE");
+          // The title goes out before the first reply.
+          await titled;
+          return fakeShellRun("acp_side_routing_command", `printf reviewed > ${JSON.stringify(marker)}`);
+        }, {
+          titleResponses: [() => {
+            titleSent();
+            return finalText("ACP Side Routing Title");
+          }],
+        });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await startAutoSession(client);
+          const result = await runPrompt(client, "Write the reviewed marker.", TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(readFileSync(marker, "utf8")).toBe("reviewed");
+          const routing = (body: string) => {
+            const options = JSON.parse(body).providerOptions?.gateway ?? {};
+            return { order: options.order, only: options.only };
+          };
+          const agent = strict ? { order: undefined, only: order } : { order, only: undefined };
+          const side = strict ? { order: undefined, only: order } : { order: undefined, only: undefined };
+          expect(gateway.requests.map((request) => routing(request.body))).toEqual([agent, agent]);
+          expect(gateway.titleRequests.map((request) => routing(request.body))).toEqual([side]);
+          expect(gateway.classifierRequests.map((request) => routing(request.body))).toEqual([side]);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
   }
+
+  // AI Gateway refuses a request that none of the listed providers can serve.
+  // A review it refuses gives no decision, so fx asks the person.
+  test(
+    "ACP asks the person when AI Gateway refuses the safety review under provider_strict",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-strict-review-refused-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+      const marker = join(root.workspace, "refused.txt");
+      const message = "No provider in the allowed list serves this model.";
+      const refused = () => new Response(
+        JSON.stringify({ error: { message, type: "no_providers_available", param: { name: "RestrictedProvidersError", message } } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startFakeGateway([
+        fakeShellRun("acp_strict_refused_command", `printf refused > ${JSON.stringify(marker)}`),
+        finalText("ACP_STRICT_REFUSED_DONE"),
+      ], { classifierResponses: [refused, refused] });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Write the refused marker.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
+        expect(asked).toHaveLength(1);
+        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain("Safety review unavailable: the reviewer refused the request (HTTP 403).");
+        expect(existsSync(marker)).toBe(false);
+        expect(gateway.classifierRequests.map((request) => JSON.parse(request.body).providerOptions?.gateway?.only)).toEqual([["azure"]]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "ACP reviews an action with the profile's review_model",
@@ -18960,6 +20106,71 @@ describe("acp: model-independent", () => {
         });
         expect(readFileSync(target, "utf8")).toBe("ACP_UNANSWERED_ALLOWED\n");
         expect(childBodies).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A subagent's safety review that gives no decision goes to main as an
+  // approval request, never a silent hold. Main's turn leaves it unanswered,
+  // so fx runs the call through main's own check, whose review gives no
+  // decision either, and the client sees one prompt
+  // (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
+  test(
+    "ACP asks the client once when a subagent's safety review gives no decision",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-review-unavailable-");
+      const marker = join(root.workspace, "child-review-unavailable.txt");
+      writeAcpProfile(root.workspace, "worker", { description: "Runs one command", tools: ["shell"] });
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "unauthorized" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) return fakeShellRun("child_command", `printf ran > ${JSON.stringify(marker)}`);
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "worker", message: "Run the command." },
+        });
+      }, { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate the command.", TIMEOUT);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:worker:child_command");
+        expect(permissions[0]!.params.toolCall.content).toEqual([{
+          type: "content",
+          content: {
+            type: "text",
+            text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+          },
+        }]);
+        // The child's review and main's check each asked the reviewer once.
+        expect(gateway.classifierRequests).toHaveLength(2);
+        expect(readFileSync(marker, "utf8")).toBe("ran");
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).not.toContain("review_unavailable");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -19936,6 +21147,263 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // ---- a command's `fx mcp call` in ACP (`src/acp/mcp_call_lease.zig`) ----
+  // An editor shows a permission request only in a prompt turn, so each turn
+  // lends its prompter to the session's commands; between turns a call that
+  // needs a person waits for the next turn, and a call that needs none runs.
+  const MCP_CALL_WAITS_FOR_TURN = "needs a person and waits for a turn of its agent";
+  const mcpCallRoot = (label: string, settings: Record<string, unknown>) => {
+    const root = createIsolatedRoot(`fx-acp-mcp-call-${label}-`);
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
+    return { ...root, trace: join(root.root, "trace.log"), code: join(root.workspace, "call.code") };
+  };
+  type McpCallRoot = ReturnType<typeof mcpCallRoot>;
+  // A command that waits for the file go, then makes one call and writes its exit code.
+  const waitingCallCommand = (text: string) =>
+    `while [ ! -f go ]; do sleep 0.1; done; ${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"${text}"}' > out.json 2> err.txt; echo $? > call.code`;
+  const fileValue = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").trim() : "");
+  const waitForValue = async (path: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (fileValue(path) === "" && Date.now() < deadline) await Bun.sleep(50);
+    return fileValue(path);
+  };
+  const waitForTrace = async (root: McpCallRoot, text: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!fileValue(root.trace).includes(text) && Date.now() < deadline) await Bun.sleep(50);
+    return fileValue(root.trace).includes(text);
+  };
+  // The questions of commands' calls, each under a card of its own.
+  const permissionRequests = (acp: AcpClient) =>
+    acp.rawLines.map((line) => JSON.parse(line)).filter((message: any) => message.method === "session/request_permission"
+      && String(message.params?.toolCall?.toolCallId ?? "").startsWith("fx-mcp-call-"));
+  // The model starts `command` in turn 1 and ends the turn once its run call
+  // returns. Any later prompt waits for the call's exit code, then ends.
+  const mcpCallGateway = (root: McpCallRoot, command: string) =>
+    startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+      const prompt = acpLatestPromptText(body);
+      if (prompt.includes("START_COMMAND")) {
+        if (body.includes('"toolCallId":"start_command"')) return finalText("COMMAND_STARTED");
+        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+      }
+      if (prompt.includes("Go on.")) {
+        await waitForValue(root.code, 20_000);
+        return finalText("NEXT_TURN_DONE");
+      }
+      return finalText("Title");
+    }, { classifierDecision: "clear" });
+  const startMcpCallSession = async (root: McpCallRoot, gateway: ReturnType<typeof startFakeGateway>, mode: "auto" | "full-access", env: Record<string, string> = {}) => {
+    const acp = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: root.trace, FX_TRACE_SCOPES: "mcp-call", ...env },
+    });
+    await acp.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await acp.request("session/new", {
+      cwd: root.workspace,
+      mcpServers: [{ name: "fixture", command: process.execPath, args: [MCP_STDIO_FIXTURE], env: [] }],
+    }, 2) as any;
+    expect(created.error).toBeUndefined();
+    await acp.readLine();
+    await acp.request("session/set_mode", { modeId: mode }, 3);
+    return { acp, sessionId: created.result.sessionId as string };
+  };
+  // In auto, the reviewer clears the shell command, and the rule makes the
+  // MCP tool's call need a person.
+  const askSettings = { permission: { [MCP_TOOL_NAME]: "ask" } };
+
+  test(
+    "ACP: a command's fx mcp call that needs approval between prompt turns waits, is asked in the next turn, and runs when allowed",
+    async () => {
+      const root = mcpCallRoot("next-turn", askSettings);
+      const gateway = mcpCallGateway(root, waitingCallCommand("between"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto"));
+        acp.setPermissionOption("allow_once");
+        sendPrompt(acp, 10, "START_COMMAND");
+        const first = await readUntilResponses(acp, [10], TIMEOUT);
+        expect(first.responses.get(10).result.stopReason).toBe("end_turn");
+        // No turn runs: the call waits for one, and no question is shown.
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(fileValue(root.code)).toBe("");
+
+        sendPrompt(acp, 11, "Go on.");
+        const second = await readUntilResponses(acp, [11], TIMEOUT);
+        expect(second.responses.get(11).result.stopReason).toBe("end_turn");
+        expect(fileValue(root.code)).toBe("0");
+        const asked = permissionRequests(acp);
+        expect(asked).toHaveLength(1);
+        const cardId = asked[0].params.toolCall.toolCallId as string;
+        expect(cardId).toMatch(/^fx-mcp-call-\d+-turn-\d+$/);
+        // The call's own card ends with the answer.
+        expect(second.messages.some((message: any) => message.method === "session/update"
+          && message.params?.update?.toolCallId === cardId
+          && message.params?.update?.status === "completed")).toBe(true);
+        expect(readFileSync(join(root.workspace, "out.json"), "utf8").length).toBeGreaterThan(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP: a prompt turn that ends while a command's question is open takes it back, and the next turn asks again",
+    async () => {
+      const root = mcpCallRoot("taken-back", askSettings);
+      const endTurn = join(root.root, "end-turn");
+      // The call starts at once, in turn 1, and the turn ends only once the
+      // test has seen its question.
+      const command = `${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"again"}' > out.json 2> err.txt; echo $? > call.code`;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        const prompt = acpLatestPromptText(body);
+        if (prompt.includes("START_COMMAND")) {
+          if (!body.includes('"toolCallId":"start_command"')) {
+            return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+          }
+          const deadline = Date.now() + 20_000;
+          while (!existsSync(endTurn) && Date.now() < deadline) await Bun.sleep(50);
+          return finalText("TURN_ONE_DONE");
+        }
+        if (prompt.includes("Go on.")) {
+          await waitForValue(root.code, 20_000);
+          return finalText("NEXT_TURN_DONE");
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto"));
+        acp.setHoldPermissionRequests(true);
+        sendPrompt(acp, 20, "START_COMMAND");
+        let question: any = null;
+        const deadline = Date.now() + 20_000;
+        while (question === null && Date.now() < deadline) {
+          const message = await acp.readLine(20_000) as any;
+          if (message.method === "session/request_permission" && String(message.params?.toolCall?.toolCallId ?? "").startsWith("fx-mcp-call-")) question = message;
+        }
+        expect(question).not.toBeNull();
+        writeFileSync(endTurn, "");
+        const first = await readUntilResponses(acp, [20], TIMEOUT);
+        expect(first.responses.get(20).result.stopReason).toBe("end_turn");
+        // The turn's end took the question back, and nothing ran.
+        expect(first.messages.some((message: any) => message.method === "$/cancel_request"
+          && message.params?.requestId === question.id)).toBe(true);
+        expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
+        expect(fileValue(root.code)).toBe("");
+        // A late answer to the question that was taken back runs nothing. A
+        // fixed window is the point: nothing announces a call that never runs.
+        acp.send({ jsonrpc: "2.0", id: question.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+        await Bun.sleep(300);
+        expect(fileValue(root.code)).toBe("");
+
+        acp.setHoldPermissionRequests(false);
+        acp.setPermissionOption("allow_once");
+        sendPrompt(acp, 21, "Go on.");
+        const second = await readUntilResponses(acp, [21], TIMEOUT);
+        expect(second.responses.get(21).result.stopReason).toBe("end_turn");
+        expect(fileValue(root.code)).toBe("0");
+        const asked = permissionRequests(acp);
+        expect(asked).toHaveLength(2);
+        expect(asked[1].params.toolCall.toolCallId).not.toBe(asked[0].params.toolCall.toolCallId);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP: in full access, a command's fx mcp call runs between prompt turns, with no question",
+    async () => {
+      const root = mcpCallRoot("no-person", {});
+      const gateway = mcpCallGateway(root, waitingCallCommand("idle"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "START_COMMAND");
+        const first = await readUntilResponses(acp, [30], TIMEOUT);
+        expect(first.responses.get(30).result.stopReason).toBe("end_turn");
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(root.code, 15_000)).toBe("0");
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(fileValue(root.trace)).not.toContain(MCP_CALL_WAITS_FOR_TURN);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP: a command's call that needs approval and gets no prompt turn within the limit exits 3, says why, and runs nothing",
+    async () => {
+      const root = mcpCallRoot("no-turn", askSettings);
+      const gateway = mcpCallGateway(root, waitingCallCommand("late"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto", { FX_TEST_MCP_CALL_TURN_WAIT_MS: "1500" }));
+        sendPrompt(acp, 40, "START_COMMAND");
+        await readUntilResponses(acp, [40], TIMEOUT);
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(root.code, 15_000)).toBe("3");
+        const err = fileValue(join(root.workspace, "err.txt"));
+        expect(err).toContain("needs a person's approval");
+        expect(err).toContain("no turn in 1500 ms");
+        expect(err).toContain("Nothing ran");
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP: a new session ends the old one's agent, so its command's waiting call is let go at once and runs nothing",
+    async () => {
+      const root = mcpCallRoot("session-ends", askSettings);
+      const gateway = mcpCallGateway(root, waitingCallCommand("orphan"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto"));
+        sendPrompt(acp, 50, "START_COMMAND");
+        await readUntilResponses(acp, [50], TIMEOUT);
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
+        const started = Date.now();
+        const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 51) as any;
+        expect(created.error).toBeUndefined();
+        expect(await waitForValue(root.code, 10_000)).toBe("3");
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(fileValue(join(root.workspace, "err.txt"))).toContain("The session or run that started this command ended while the call waited for a turn of its agent. Nothing ran.");
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -36,11 +37,11 @@ pub const CurrentBuild = struct {
     build: u32 = 0,
 
     pub fn writeVersionLabel(self: CurrentBuild, out: []u8) ![]const u8 {
-        if (self.channel != .dev) return std.mem.print(out, "{s}", .{self.version});
+        if (self.channel != .dev) return fmt_rt.bufPrint(out, "{s}", .{self.version});
         if (displayRevision(self.revision)) |rev| {
-            return std.mem.print(out, "{s}-{s} (dev)", .{ self.version, rev });
+            return fmt_rt.bufPrint(out, "{s}-{s} (dev)", .{ self.version, rev });
         }
-        return std.mem.print(out, "{s} (dev)", .{self.version});
+        return fmt_rt.bufPrint(out, "{s} (dev)", .{self.version});
     }
 };
 
@@ -101,7 +102,7 @@ pub const Target = union(Channel) {
         errdefer alloc.free(owned_version);
         const owned_revision = try alloc.dupe(u8, manifest_revision);
         errdefer alloc.free(owned_revision);
-        const artifact_ref = try alloc.print("dev/{s}", .{manifest_revision});
+        const artifact_ref = try fmt_rt.allocPrint(alloc, "dev/{s}", .{manifest_revision});
         return .{ .dev = .{
             .build = manifestBuildNumber(parsed.value.object.get("build")),
             .version = owned_version,
@@ -175,8 +176,8 @@ pub const Target = union(Channel) {
 
     pub fn writeDisplayLabel(self: Target, out: []u8) ![]const u8 {
         return switch (self) {
-            .stable => |stable| std.mem.print(out, "{s}", .{stable.version}),
-            .dev => |dev| std.mem.print(out, "dev {s}", .{shortRevision(dev.revision)}),
+            .stable => |stable| fmt_rt.bufPrint(out, "{s}", .{stable.version}),
+            .dev => |dev| fmt_rt.bufPrint(out, "dev {s}", .{shortRevision(dev.revision)}),
         };
     }
 };

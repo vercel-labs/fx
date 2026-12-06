@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -151,14 +152,14 @@ pub const ReviewWaitLine = struct {
         return .{ .context = self, .show_fn = show, .clear_fn = clear };
     }
 
-    fn show(raw: *anyopaque, text: []const u8, try_number: usize) void {
+    /// Shows the module's status as a model request's is shown: a wait as a
+    /// warning with its countdown, and the resend as a live line whose
+    /// bullet blinks (`types.RouteRecoveryStatus.fromRecovery`).
+    fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, attempt: usize) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
-        var line: types.RouteRecoveryStatus = .{ .kind = .waiting, .attempt = try_number };
-        const len = @min(text.len, line.text.bytes.len);
-        @memcpy(line.text.bytes[0..len], text[0..len]);
-        line.text.len = @intCast(len);
+        const line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_dropped try={d} err={s}", .{ try_number, @errorName(err) });
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
     }
 
     fn clear(raw: *anyopaque) void {
@@ -388,7 +389,8 @@ pub fn appendIdenticalFailureEscalation(
     model_output: []const u8,
     failure_count: u32,
 ) Allocator.Error![]const u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}\n\nThis exact call has already failed {d} times this turn with the same arguments. Do not retry it unchanged.",
         .{ model_output, failure_count },
     );
@@ -1607,4 +1609,31 @@ test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failur
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{tools[0..]});
+}
+
+test "a safety review's wait shows as a warning and its resend as a live line that blinks" {
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var line: ReviewWaitLine = .{ .deps = &deps };
+    const wait_status = line.status();
+    wait_status.show_fn(wait_status.context, .{
+        .kind = .waiting,
+        .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)"),
+    }, 1);
+    wait_status.show_fn(wait_status.context, .{
+        .kind = .retrying,
+        .text = types.testRecoveryText("Waiting for safety review · retrying (try 2)"),
+    }, 2);
+    const shown = fake.route_recovery_statuses.items;
+    try std.testing.expectEqual(@as(usize, 2), shown.len);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, shown[0].kind);
+    try std.testing.expectEqual(types.RouteRecoveryStatusTone.warning, shown[0].tone());
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", shown[0].text.slice());
+    try std.testing.expectEqual(@as(usize, 1), shown[0].attempt);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, shown[1].kind);
+    try std.testing.expectEqual(types.RouteRecoveryStatusTone.live, shown[1].tone());
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", shown[1].text.slice());
+    try std.testing.expectEqual(@as(usize, 2), shown[1].attempt);
 }

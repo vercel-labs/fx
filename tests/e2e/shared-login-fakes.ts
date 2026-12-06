@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, fxChildEnv } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -257,10 +258,12 @@ export function startSharedLoginWorld(opts: {
     });
   }
 
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const base = `http://127.0.0.1:${server.port}`;
       if (url.pathname === "/.well-known/openid-configuration") {
@@ -290,27 +293,43 @@ export function startSharedLoginWorld(opts: {
         return model(body, request.headers.get("authorization") ?? "");
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake issuer stopped"),
   });
   const issuerUrl = `http://127.0.0.1:${server.port}`;
 
   // fx login's model requests go to the gateway; for a subscription it only
   // keeps fx away from the real gateway.
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
-  gateway = startDynamicFakeGateway(async (body) => {
-    if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
-    // serveFakeGateway records each request just before it calls this, so
-    // the newest record is this one. Read it before the first await.
-    const headers = gateway.requests[gateway.requests.length - 1]!.headers;
-    return model(body, headers.get("authorization") ?? "");
-  });
-
-  writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  // A world that fails to start leaves nothing running: what started before
+  // the throw is stopped.
+  let startedGateway: { stop(): void } | undefined;
+  try {
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
+      // serveFakeGateway records each request just before it calls this, so
+      // the newest record is this one. Read it before the first await.
+      const headers = gateway.requests[gateway.requests.length - 1]!.headers;
+      return model(body, headers.get("authorization") ?? "");
+    });
+    startedGateway = gateway;
+    writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  } catch (error) {
+    startedGateway?.stop();
+    server.stop(true);
+    endPending(pending);
+    throw error;
+  }
 
   return {
     home,
     provider,
     issuerUrl,
+    // How many replies are still out on the issuer and the gateway: held by
+    // a test, or not sent yet. `opts.hold` runs on the gateway for fx login
+    // and on the issuer for a subscription.
+    heldReplyCount() {
+      return pending.size + gateway.heldReplyCount();
+    },
     gateway,
     events,
     tokenRequests,
@@ -381,6 +400,7 @@ export function startSharedLoginWorld(opts: {
     stop() {
       gateway.stop();
       server.stop(true);
+      endPending(pending);
     },
   };
 }

@@ -578,26 +578,16 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
     try driveCore(FuzzDraws{ .smith = smith });
 }
 
-/// A fuzz corpus entry: the draws `driveCore` reads, one little-endian u64
-/// each, as the fuzzer's input format holds them.
-fn corpusOf(comptime values: []const u64) []const u8 {
-    comptime {
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, index| std.mem.writeInt(u64, bytes[index * 8 ..][0..8], value, .little);
-        const final = bytes;
-        return &final;
-    }
-}
-
 test "the core keeps the model's laws on arbitrary event sequences" {
+    const fuzz_seed = @import("fuzz_seed");
     try std.testing.fuzz({}, fuzzCore, .{
         .corpus = &(.{
-            // The reported session: a turn starts with support unknown, its
-            // request holds only an earlier image while the catalog is down, and
-            // the catalog check answers unknown.
-            comptime corpusOf(&.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
+            // The draws `driveCore` reads, in order. The reported session: a turn starts with support
+            // unknown, its request holds only an earlier image while the catalog is down, and the catalog
+            // check answers unknown.
+            comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
             // An image attached now while the catalog is down still fails.
-            comptime corpusOf(&.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
+            comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
         } ++ @import("fuzz_corpus").image_route.*),
     });
 }

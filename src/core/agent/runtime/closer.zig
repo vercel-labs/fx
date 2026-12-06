@@ -9,8 +9,9 @@
 //! clean (`RequestRecovery.closeActive`) and marks every open session turn as
 //! closed (`session_adapter.closeOpenTurns`), so the next launch resumes each
 //! without counting a crash. From then on no request leaves fx, no hook
-//! runs, and no tool starts (`close_latch`). It then stops fx's process
-//! groups and calls the host's `Finish`, which ends fx by the signal.
+//! runs, and no tool starts (`close_latch`). It then stops every process fx
+//! started, commands included, and calls the host's `Finish`, which ends fx
+//! by the signal.
 //!
 //! One decision ends fx: the first close signal, or the host's own exit
 //! (`claimExit`), whichever comes first. The other never ends it.
@@ -115,19 +116,40 @@ fn claimOrHold(claim: i32) void {
 
 /// Saves every request in flight marked clean and marks every open session
 /// turn as closed, so a close during a tool is not read as a crash
-/// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops fx's process
-/// groups. Returns how many records it saved. A terminal that hangs up
-/// closes through this on the main thread.
+/// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops every process
+/// fx started (`stopEveryProcess`). Returns how many records it saved. A
+/// terminal that hangs up closes through this on the main thread.
 pub fn saveAndStop() usize {
     // This thread ends fx after the save, so it must never hold for it.
     close_latch.enterClose();
+    // From here on no child starts: the process door holds on the latch
+    // that `closeActive` sets.
     const saved = request_recovery.RequestRecovery.closeActive();
+    // Before the first mark, so no session takes an unfinished end from here
+    // on, also one the marks skip (`Session.admit`).
+    close_latch.beginMarks();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
-    // After the save, so a helper killed here cannot change the saved
-    // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
-    process_group.stopAll();
+    stopEveryProcess();
     return saved;
+}
+
+/// Stops every child fx started and every connection it holds, through the
+/// process door's one list and in one pass: each stops by how it was listed,
+/// a command's supervisor by its force request, a hook or a server by its
+/// group, a terminal by its own stop, and a connection to the shared MCP
+/// owner by its shutdown, so the owner stops the servers only this process
+/// held. Nothing fx started acts after the close's save. It runs after the
+/// save, so nothing it ends can change what the close saved
+/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop, StopsByKind,
+/// `tests/tla/process_group/ProcessGroup.tla` `OwnerStop`). A process that
+/// left its session with setsid outside a command's supervisor is not fx's
+/// to find, and runs on.
+fn stopEveryProcess() void {
+    close_latch.stopProcesses();
+    const left = process_group.stopEvery(process_group.stop_every_wait_ms, .{});
+    // Each command's supervisor stops it once fx is gone.
+    if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }
 
 /// Starts the closer thread once per process, with the first host's

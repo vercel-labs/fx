@@ -1,7 +1,9 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
@@ -173,7 +175,7 @@ fn logUnfinished(parts: Parts, budget_ms: u32) void {
     var dropped: std.Io.Writer = .fixed(&buffer);
     for (std.enums.values(Part)) |part| {
         const reason = parts.unfinished.get(part) orelse continue;
-        dropped.print("{s}{s}:{s}", .{ if (dropped.end == 0) "" else ",", @tagName(part), @tagName(reason) }) catch break;
+        fmt_rt.print(&dropped, "{s}{s}:{s}", .{ if (dropped.end == 0) "" else ",", @tagName(part), @tagName(reason) }) catch break;
     }
     debug_trace.logf("core", "trace git left out parts git did not finish limit_ms={d} timed_out={s} signal={d} dropped={s}", .{
         budget_ms,
@@ -337,7 +339,7 @@ fn runGit(alloc: Allocator, ready: safe_git.Ready, query: Query) !?[]u8 {
     const arena = arena_state.allocator();
     var environment = try safe_git.environment(arena);
 
-    const result = std.process.run(alloc, io_mod.getIo(), .{
+    const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = try buildGitArgv(arena, ready, query),
         .environ_map = &environment,
     }) catch |err| switch (err) {
@@ -366,7 +368,7 @@ fn formatSnapshot(
     defer out.deinit();
 
     try out.writer.writeAll("Git snapshot\n");
-    try out.writer.print("Branch: {s}\n", .{branch orelse "unavailable"});
+    try fmt_rt.print(&out.writer, "Branch: {s}\n", .{branch orelse "unavailable"});
     try out.writer.writeAll("\nStatus:\n");
     try writeBody(&out.writer, status, "unavailable");
     try out.writer.writeAll("\nRecent commits:\n");
@@ -496,11 +498,11 @@ fn testRepo(arena: Allocator, dir: std.Io.Dir, index: enum { file, fifo }) ![]co
     try env.put("HOME", root);
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     const git = struct {
-        fn run(a: Allocator, cwd: []const u8, environ: *const std.process.Environ.Map, argv: []const []const u8) !void {
+        fn runForTest(a: Allocator, cwd: []const u8, environ: *const std.process.Environ.Map, argv: []const []const u8) !void {
             const result = std.process.run(a, io_mod.getIo(), .{ .argv = argv, .cwd = .{ .path = cwd }, .environ_map = environ }) catch return error.SkipZigTest;
             if (!result.term.success()) return error.SkipZigTest;
         }
-    }.run;
+    }.runForTest;
     try git(arena, root, &env, &.{ "git", "init", "-q", "--template=", "-b", "trace-probe" });
     try dir.writeFile(std.testing.io, .{ .sub_path = "tracked.txt", .data = "one\n" });
     try git(arena, root, &env, &.{ "git", "add", "tracked.txt" });
