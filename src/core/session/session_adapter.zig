@@ -1413,9 +1413,15 @@ fn finishFork(store: *Store, alloc: Allocator, source: []const u8, copy: sm.Sess
 /// The turn a fork at the source's current state keeps: the last turn that
 /// ended. An open turn ends the one before it, so 0 means before the first.
 fn latestForkTurn(state: sm.State) u64 {
-    if (state.committed + state.interrupted == 0) return 0;
+    if (state.committed == 0 and state.interrupted == 0) return 0;
     if (state.open_turn) |open| return if (open > 0) open - 1 else 0;
     return state.last_turn;
+}
+
+test "the latest fork turn reads counts at the top of the range without crashing (R3.1)" {
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u64, 5), latestForkTurn(.{ .committed = max, .interrupted = 1, .last_turn = 5 }));
+    try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
 }
 
 /// The fork's workspace: the source's own when it saved a non-empty one,
