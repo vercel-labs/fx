@@ -7122,13 +7122,8 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
     App.AgentsAppRuntime.dropHosted(&app, child);
 
-    var waited_ms: usize = 0;
-    const finished = while (true) : (waited_ms += 1) {
-        if (app.clipboard_read.take()) |taken| break taken;
-        try std.testing.expect(waited_ms < 10_000);
-        io_mod.sleep(std.time.ns_per_ms);
-    };
-    var owned = finished;
+    app.clipboard_read.waitFinished(subagent_tool_host.test_wait_limit) catch return error.ReadNeverFinished;
+    var owned = app.clipboard_read.take() orelse return error.ReadNeverStarted;
     defer owned.outcome.deinit(alloc);
     try std.testing.expect(owned.requester == null);
 }
@@ -8786,6 +8781,33 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
     try std.testing.expect(second.agent.child_run == null);
 }
 
+/// Runs the main loop's pass over the hand-offs until `posts` are all on
+/// the list (`all_queued`) or none is (`all_withdrawn`), waking on the
+/// list's own signal (`Handoffs.changed`), at most `test_wait_limit`.
+fn waitForHandoffs(app: *App, posts: []app_agents_runtime.Post, want: enum { all_queued, all_withdrawn }) !void {
+    const io = io_mod.getIo();
+    const deadline = subagent_tool_host.test_wait_limit.toDeadline(io);
+    while (true) {
+        App.AgentsAppRuntime.takePosts(app);
+        app.child_handoffs.mutex.lockUncancelable(io);
+        defer app.child_handoffs.mutex.unlock(io);
+        var queued: usize = 0;
+        for (posts) |*post| {
+            for (app.child_handoffs.posts.items) |item| {
+                if (item == post) queued += 1;
+            }
+        }
+        switch (want) {
+            .all_queued => if (queued == posts.len) return,
+            .all_withdrawn => if (queued == 0) return,
+        }
+        app.child_handoffs.changed.waitTimeout(io, &app.child_handoffs.mutex, deadline) catch return switch (want) {
+            .all_queued => error.PostsNeverAllQueued,
+            .all_withdrawn => error.PostsNeverAllWithdrawn,
+        };
+    }
+}
+
 test "slot threads that cancel runs held by a pending handoff get them back" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -8832,32 +8854,18 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
         }
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
+        // A check that fails cancels every post first, so each thread
+        // withdraws its own and the joins above end.
+        errdefer for (&cancels) |*cancel| cancel.store(true, .seq_cst);
         for (0..count) |index| {
             threads[index] = try std.Thread.spawn(.{}, Poster.run, .{ &app.child_handoffs, &posts[index], &cancels[index], &results[index] });
             started += 1;
         }
         // The loop holds the runs while the threads post them.
-        for (0..20) |_| {
-            App.AgentsAppRuntime.takePosts(&app);
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        try waitForHandoffs(&app, &posts, .all_queued);
         for (&cancels) |*cancel| cancel.store(true, .seq_cst);
         // The loop keeps holding runs while each thread withdraws its own.
-        const deadline = io_mod.milliTimestamp() + 10_000;
-        while (true) {
-            App.AgentsAppRuntime.takePosts(&app);
-            var done = true;
-            for (&posts) |*post| {
-                app.child_handoffs.mutex.lockUncancelable(io_mod.getIo());
-                defer app.child_handoffs.mutex.unlock(io_mod.getIo());
-                for (app.child_handoffs.posts.items) |queued| if (queued == post) {
-                    done = false;
-                };
-            }
-            if (done) break;
-            try std.testing.expect(io_mod.milliTimestamp() < deadline);
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        try waitForHandoffs(&app, &posts, .all_withdrawn);
         for (threads[0..started]) |thread| thread.join();
         started = 0;
         for (results) |result| try std.testing.expectEqual(@as(?anyerror, error.Cancelled), result);
@@ -11170,19 +11178,22 @@ test "quitting waits for a subagent's slot thread to let go before it frees the 
     const child = try addTestChildAgent(&app, "child-1");
 
     // Stands in for the run's slot thread: it still reads the subagent's
-    // worker as it detaches, and only then lets go.
+    // worker as it detaches, and only then lets go, once shutdown waits for
+    // it.
     const Slot = struct {
-        fn run(held: *app_agents_runtime.ChildAgent, whole: *bool) void {
-            io_mod.sleep(100 * std.time.ns_per_ms);
+        fn run(held: *app_agents_runtime.ChildAgent, whole: *bool, waited: *bool) void {
+            waited.* = if (held.bound.waiting.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit)) |_| true else |_| false;
             whole.* = held.agent.role == .subagent;
             held.bound.release();
         }
     };
     child.bound.hold();
     var whole = false;
-    const thread = try std.Thread.spawn(.{}, Slot.run, .{ child, &whole });
+    var waited = false;
+    const thread = try std.Thread.spawn(.{}, Slot.run, .{ child, &whole, &waited });
     App.AgentsAppRuntime.shutdownChildren(&app);
     thread.join();
+    try std.testing.expect(waited);
     try std.testing.expect(whole);
 }
 
@@ -11983,7 +11994,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
             began.set(io_mod.getIo());
             // The test lets the runs go before it closes the host, so a run
             // still held after 10 s was never let go: it ends as cancelled.
-            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.Cancelled;
+            release.waitTimeout(io_mod.getIo(), subagent_tool_host.test_hold_limit) catch return error.Cancelled;
             if (cancel.load(.seq_cst)) return error.Cancelled;
             turn.commit(turn.active_work_id.?, .{ .assistant = .{
                 .user = .{ .text = message.content },
@@ -12018,7 +12029,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     var first = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer first.deinit(alloc);
     _ = try subagent_host.executeManaged(arena, &first, options);
-    try Held.began.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try Held.began.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
     var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "and this" } });
     defer second.deinit(alloc);
     var second_options = options;
@@ -12046,7 +12057,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     try std.testing.expectEqualStrings("reviewer", app.queuedWorkElsewhere(&buf) orelse "");
 
     Held.release.set(io_mod.getIo());
-    try Held.both_ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try Held.both_ended.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
 }
 
 test "an upgrade's restart waits for a subagent's start that has not reached its worker" {
@@ -12066,7 +12077,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
 
         fn hold(_: []const u8) void {
             held.set(io_mod.getIo());
-            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {};
+            release.waitTimeout(io_mod.getIo(), subagent_tool_host.test_hold_limit) catch {};
         }
 
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -12105,7 +12116,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    try Held.held.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try Held.held.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
 
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
@@ -12124,7 +12135,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
     try std.testing.expect(app.anyTurnRunning());
 
     Held.release.set(io_mod.getIo());
-    try Held.ran.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try Held.ran.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
     try std.testing.expect(!subagent_host.startInFlight());
 }
 
