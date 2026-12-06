@@ -256,12 +256,13 @@ const SystemSignalEffects = struct {
         defer alloc.free(path);
         var file = (try openLinuxProcFile(path)) orelse return;
         defer file.close(io_mod.getIo());
-        var buffer: [64 * 1024]u8 = undefined;
-        const read_len = readLinuxChildrenFile(file, &buffer) catch |err| switch (err) {
+        var listed: std.ArrayList(u8) = .empty;
+        defer listed.deinit(alloc);
+        readLinuxChildrenFile(alloc, file, &listed) catch |err| switch (err) {
             error.ProcessNotFound => return,
             else => return err,
         };
-        var children = std.mem.tokenizeAny(u8, buffer[0..read_len], " \t\r\n");
+        var children = std.mem.tokenizeAny(u8, listed.items, " \t\r\n");
         while (children.next()) |pid_text| {
             const pid = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch continue;
             try out.append(alloc, pid);
@@ -1432,12 +1433,19 @@ fn inspectSession(pid: std.posix.pid_t) SessionState {
 
 extern "c" fn getsid(pid: std.posix.pid_t) std.posix.pid_t;
 
-fn readLinuxChildrenFile(file: std.Io.File, buffer: []u8) !usize {
+/// Reads a task's whole `children` list into `out`. It is a seq file, and
+/// one read returns at most about a page of it, so it reads until the end.
+fn readLinuxChildrenFile(alloc: Allocator, file: std.Io.File, out: *std.ArrayList(u8)) !void {
     if (comptime builtin.target.os.tag != .linux) return error.ProcessTreeUnsupported;
     while (true) {
-        const result = std.posix.system.read(file.handle, buffer.ptr, buffer.len);
+        try out.ensureUnusedCapacity(alloc, 4096);
+        const room = out.unusedCapacitySlice();
+        const result = std.posix.system.read(file.handle, room.ptr, room.len);
         switch (std.posix.errno(result)) {
-            .SUCCESS => return @intCast(result),
+            .SUCCESS => {
+                if (result == 0) return;
+                out.items.len += @intCast(result);
+            },
             .INTR => continue,
             .SRCH, .NOENT => return error.ProcessNotFound,
             else => return error.ProcessTreeInspectionFailed,
@@ -1984,6 +1992,52 @@ const UnreadableProcessEffects = struct {
         sent_count += 1;
     }
 };
+
+test "a listing finds every child of a process with more children than one read of its list returns" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    // The parent starts 1,500 children, then writes a byte to a named pipe.
+    // One read of its `children` list returns at most about a page, which
+    // 1,500 pids of 4 digits or more do not fit in. Each child ends by itself
+    // after a minute, in case the test does not.
+    var ready_path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const ready_path = try std.mem.printSentinel(&ready_path_buf, "{s}/ready", .{dir}, 0);
+    const fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    if (fifo.mkfifo(ready_path, 0o600) != 0) return error.PipeFailed;
+    const ready = std.c.open(ready_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+    if (ready < 0) return error.PipeFailed;
+    defer _ = std.c.close(ready);
+    const script =
+        \\import os, signal, sys
+        \\for _ in range(1500):
+        \\    if os.fork() == 0:
+        \\        signal.alarm(60)
+        \\        signal.pause()
+        \\        os._exit(0)
+        \\os.write(os.open(sys.argv[1], os.O_WRONLY), b"x")
+        \\signal.pause()
+    ;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/usr/bin/env", "python3", "-c", script, ready_path }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+    defer child.kill(io);
+    var fds = [_]std.posix.pollfd{.{ .fd = ready, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((try std.posix.poll(&fds, 30_000)) == 0) return error.TestChildrenNeverStarted;
+    var tree = try Tracker.init(alloc);
+    defer tree.deinit();
+    defer _ = tree.signalAll(.KILL);
+    try tree.refresh(child.id.?);
+    var live: usize = 0;
+    for (tree.processes.items) |process| {
+        if (!process.exited) live += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1500), live);
+}
 
 test "a scan skips a child it cannot read and still tracks its sibling" {
     var tracker = Tracker{ .alloc = std.testing.allocator };
