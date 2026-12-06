@@ -569,7 +569,7 @@ def _unescape_ir_ident(raw: str) -> str:
                     continue
             out.extend(inner[i].encode("utf-8"))
             i += 1
-        return out.decode("utf-8", "replace")
+        return out.decode("utf-8", "surrogateescape")
     return raw
 
 
@@ -997,7 +997,7 @@ def merge_similar_cold(
         def value_name(val: Any) -> str:
             ln = C.c_size_t()
             raw = api.GetValueName2(val, C.byref(ln))
-            return raw[: ln.value].decode("utf-8", "replace") if raw else ""
+            return raw[: ln.value].decode("utf-8", "surrogateescape") if raw else ""
 
         def abi_attrs_at(fn: Any, idx: int) -> tuple[tuple[str, int, int], ...]:
             cnt = api.GetAttributeCountAtIndex(fn, idx)
