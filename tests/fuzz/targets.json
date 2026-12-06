@@ -11,6 +11,7 @@
     {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 1000000},
     {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 1000000},
     {"name": "acp_mcp_servers", "module": "fx", "test": "ACP MCP parser handles fuzzed request bytes", "iterations": 1500000},
+    {"name": "acp_history_request", "module": "fx", "test": "a history request parses or is refused on fuzzed bytes, and its cursor writes back the same", "iterations": 1000000},
     {"name": "oauth_reply_secrets", "module": "fx", "test": "an OAuth reply gives back no block that still holds its secrets on fuzzed replies", "iterations": 60000},
     {"name": "vision_json", "module": "fx", "test": "Vision JSON parsers tolerate arbitrary bounded bytes", "iterations": 1200000},
     {"name": "doctor_child_status", "module": "fx", "test": "doctor child status parser tolerates arbitrary bytes", "iterations": 1500000},

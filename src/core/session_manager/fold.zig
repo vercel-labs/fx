@@ -54,6 +54,18 @@ pub const Child = struct {
     }
 };
 
+/// An input the log accepted that it has neither delivered nor withdrawn:
+/// its id and its `input_accepted` line.
+pub const OpenInput = struct {
+    id: u64,
+    seq: u64,
+    offset: u64,
+};
+
+/// The most open inputs the state keeps. Past it the state stops keeping
+/// them, and readers scan the log for them, as before the state kept them.
+pub const max_open_inputs = 256;
+
 /// Everything the log implies about a session except its identity, which
 /// is line 1. Owns every slice; free with `deinit`.
 pub const State = struct {
@@ -85,6 +97,15 @@ pub const State = struct {
     /// Byte offset of the newest `compacted` line. fx's `data` there may
     /// keep a tail of earlier lines, which the adapter reads back to.
     compaction_offset: ?u64 = null,
+    /// The open inputs, oldest first, while `inputs_known`. A state resumed
+    /// from a snapshot an older fx wrote doesn't know them, and so neither
+    /// does any state folded or snapshotted from it.
+    open_inputs: std.ArrayList(OpenInput) = .empty,
+    inputs_known: bool = true,
+    /// The newest id an `input_accepted` line gave, while `inputs_known`.
+    /// Ids only grow, and a settle names an accepted one, which keeps the
+    /// list equal to a scan of the whole log.
+    last_input_id: u64 = 0,
     /// The last line is `closed`.
     clean_exit: bool = false,
     last_seq: u64 = 0,
@@ -100,7 +121,34 @@ pub const State = struct {
         }
         for (state.children.items) |child| child.deinit(gpa);
         state.children.deinit(gpa);
+        state.open_inputs.deinit(gpa);
         state.* = undefined;
+    }
+
+    /// Stops keeping the open inputs: readers scan the log for them.
+    pub fn forgetOpenInputs(state: *State, gpa: std.mem.Allocator) void {
+        state.open_inputs.clearAndFree(gpa);
+        state.inputs_known = false;
+        state.last_input_id = 0;
+    }
+
+    fn acceptInput(state: *State, gpa: std.mem.Allocator, line: Line, id: u64) error{OutOfMemory}!void {
+        if (!state.inputs_known) return;
+        if (id <= state.last_input_id or state.open_inputs.items.len >= max_open_inputs) return state.forgetOpenInputs(gpa);
+        try state.open_inputs.append(gpa, .{ .id = id, .seq = line.seq, .offset = line.offset });
+        state.last_input_id = id;
+    }
+
+    fn settleInput(state: *State, gpa: std.mem.Allocator, id: u64) void {
+        if (!state.inputs_known) return;
+        for (state.open_inputs.items, 0..) |input, index| {
+            if (input.id == id) {
+                _ = state.open_inputs.orderedRemove(index);
+                return;
+            }
+        }
+        // A settle of an id no line accepted yet would hide a later accept.
+        if (id > state.last_input_id) state.forgetOpenInputs(gpa);
     }
 
     /// Forgets every child: a fork owns none of its source's (D5).
@@ -113,6 +161,7 @@ pub const State = struct {
     pub fn clone(state: *const State, gpa: std.mem.Allocator) error{OutOfMemory}!State {
         var copy: State = state.*;
         copy.children = .empty;
+        copy.open_inputs = .empty;
         inline for (setting_fields) |name| @field(copy, name) = null;
         errdefer copy.deinit(gpa);
         inline for (setting_fields) |name| {
@@ -120,6 +169,7 @@ pub const State = struct {
         }
         try copy.children.ensureTotalCapacity(gpa, state.children.items.len);
         for (state.children.items) |child| copy.children.appendAssumeCapacity(try child.clone(gpa));
+        try copy.open_inputs.appendSlice(gpa, state.open_inputs.items);
         return copy;
     }
 
@@ -178,6 +228,16 @@ pub const State = struct {
     /// Field-by-field equality of the folded fields (not the two times),
     /// used by the fold-equivalence checks.
     pub fn eql(a: *const State, b: *const State) bool {
+        if (a.inputs_known != b.inputs_known or a.last_input_id != b.last_input_id) return false;
+        if (a.open_inputs.items.len != b.open_inputs.items.len) return false;
+        for (a.open_inputs.items, b.open_inputs.items) |x, y| {
+            if (!std.meta.eql(x, y)) return false;
+        }
+        return a.eqlBesideInputs(b);
+    }
+
+    /// `eql` but for the open inputs, for a state that doesn't know them.
+    pub fn eqlBesideInputs(a: *const State, b: *const State) bool {
         if (a.open_turn != b.open_turn or a.last_turn != b.last_turn) return false;
         if (a.open_turn_cancelling != b.open_turn_cancelling) return false;
         if (a.committed != b.committed or a.interrupted != b.interrupted) return false;
@@ -222,7 +282,9 @@ const Line = struct {
 /// before `fork_seq` belong to the source and are skipped.
 pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) error{OutOfMemory}!void {
     switch (line.body) {
-        .session_created, .item, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn => {},
+        .session_created, .item, .snapshot, .closed => {},
+        .input_accepted => |accepted| try state.acceptInput(gpa, line, accepted.id),
+        .input_delivered, .input_withdrawn => |settled| state.settleInput(gpa, settled.id),
         .turn_started => |t| {
             state.open_turn = t.turn;
             state.open_turn_cancelling = false;
@@ -404,6 +466,16 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
     try printOptional(gpa, out, state.last_compaction_seq);
     try out.appendSlice(gpa, ",\"compaction_offset\":");
     try printOptional(gpa, out, state.compaction_offset);
+    // Only a state that knows its open inputs writes them; a snapshot without
+    // them tells the reader to scan.
+    if (state.inputs_known) {
+        try out.print(gpa, ",\"open_inputs\":{{\"last_id\":{d},\"open\":[", .{state.last_input_id});
+        for (state.open_inputs.items, 0..) |input, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try out.print(gpa, "[{d},{d},{d}]", .{ input.id, input.seq, input.offset });
+        }
+        try out.appendSlice(gpa, "]}");
+    }
     try out.append(gpa, '}');
 }
 
@@ -434,6 +506,17 @@ pub fn decodeState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []cons
     inline for (setting_fields) |name| {
         if (f.raw(name)) |value| @field(state, name) = try gpa.dupe(u8, value);
     }
+    if (f.raw("open_inputs")) |raw_inputs| {
+        const inputs = try schema.Fields.parseObject(arena, raw_inputs);
+        state.last_input_id = try inputs.req(u64, "last_id");
+        for (try schema.rawElements(arena, try inputs.rawReq("open"))) |raw_input| {
+            const numbers = try schema.rawElements(arena, raw_input);
+            if (numbers.len != 3 or state.open_inputs.items.len >= max_open_inputs) return error.BadBody;
+            var values: [3]u64 = undefined;
+            for (numbers, &values) |text, *value| value.* = std.fmt.parseInt(u64, text, 10) catch return error.BadBody;
+            try state.open_inputs.append(gpa, .{ .id = values[0], .seq = values[1], .offset = values[2] });
+        }
+    } else state.inputs_known = false;
     for (try schema.rawElements(arena, try f.rawReq("children"))) |raw_child| {
         const c = try schema.Fields.parseObject(arena, raw_child);
         const id = try gpa.dupe(u8, try c.req([]const u8, "id"));
@@ -903,4 +986,114 @@ test "input_accepted, input_delivered, and input_withdrawn plan and apply inside
     try testing.expectEqual(@as(u64, 0), state.interrupted);
     try testing.expectEqual(@as(?Interruption, null), state.last_interrupted);
     try testing.expectEqual(@as(u64, 7), state.last_seq);
+}
+
+/// The inputs a scan of every line finds open, oldest first: each
+/// `input_accepted` id that no `input_delivered` or `input_withdrawn` names,
+/// as the session's pending-input reader scans for them.
+fn scannedOpenInputs(m: *const MemLog, out: *std.ArrayList(OpenInput)) !void {
+    for (m.lines.items) |line| {
+        if (line.body != .input_accepted) continue;
+        const id = line.body.input_accepted.id;
+        const settled = for (m.lines.items) |other| switch (other.body) {
+            .input_delivered, .input_withdrawn => |ref| if (ref.id == id) break true,
+            else => {},
+        } else false;
+        if (!settled) try out.append(testing.allocator, .{ .id = id, .seq = line.seq, .offset = line.offset });
+    }
+}
+
+test "the open inputs a resumed state keeps are a scan of the whole log, or unknown after an older fx's snapshot" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var known_resumes: usize = 0;
+    for (0..400) |_| {
+        var m = MemLog.init();
+        defer m.deinit();
+        var state: State = .{};
+        defer state.deinit(testing.allocator);
+        var next_id: u64 = 1;
+        var accepted: std.ArrayList(u64) = .empty;
+        defer accepted.deinit(testing.allocator);
+        for (0..random.uintLessThan(usize, 40)) |_| {
+            const event: ?Event = switch (random.uintLessThan(u8, 7)) {
+                0, 1 => blk: {
+                    // Ids only grow, and may skip, as `recordInputAccepted` gives them.
+                    next_id += random.uintLessThan(u64, 3);
+                    try accepted.append(testing.allocator, next_id);
+                    defer next_id += 1;
+                    break :blk .{ .input_accepted = .{ .id = next_id, .text = "queued" } };
+                },
+                2 => if (accepted.items.len == 0) null else .{ .input_delivered = .{ .id = accepted.items[random.uintLessThan(usize, accepted.items.len)] } },
+                3 => if (accepted.items.len == 0) null else .{ .input_withdrawn = .{ .id = accepted.items[random.uintLessThan(usize, accepted.items.len)] } },
+                4 => .turn_started,
+                5 => .turn_committed,
+                else => blk: {
+                    // A snapshot of the state so far: this fx's, or an older fx's without the inputs.
+                    var encoded: std.ArrayList(u8) = .empty;
+                    var written = try state.clone(testing.allocator);
+                    defer written.deinit(testing.allocator);
+                    if (random.uintLessThan(u8, 3) == 0) written.forgetOpenInputs(testing.allocator);
+                    try encodeState(m.arena.allocator(), &encoded, &written);
+                    try m.add(.{ .snapshot = .{ .covers_seq = state.last_seq, .state = encoded.items, .compaction_offset = state.compaction_offset } });
+                    try apply(testing.allocator, &state, 0, m.lines.items[m.lines.items.len - 1]);
+                    break :blk null;
+                },
+            };
+            const one = event orelse continue;
+            var out: [1]schema.Body = undefined;
+            plan(&state, &.{one}, &out) catch continue;
+            try m.add(out[0]);
+            try apply(testing.allocator, &state, 0, m.lines.items[m.lines.items.len - 1]);
+        }
+        var full = try m.fullFold(false);
+        defer full.deinit(testing.allocator);
+        var resumed = try m.resumeFold();
+        defer resumed.deinit(testing.allocator);
+        var scanned: std.ArrayList(OpenInput) = .empty;
+        defer scanned.deinit(testing.allocator);
+        try scannedOpenInputs(&m, &scanned);
+        // A full fold always knows them, and they are the scan's.
+        try testing.expect(full.inputs_known);
+        try testing.expectEqual(scanned.items.len, full.open_inputs.items.len);
+        for (scanned.items, full.open_inputs.items) |want, got| try testing.expect(std.meta.eql(want, got));
+        // A resume knows them unless it starts at an older fx's snapshot, and then agrees on the rest.
+        try testing.expect(resumed.eqlBesideInputs(&full));
+        if (resumed.inputs_known) {
+            known_resumes += 1;
+            try testing.expect(resumed.eql(&full));
+        }
+    }
+    try testing.expect(known_resumes > 100);
+}
+
+test "a snapshot without open inputs, as an older fx wrote it, decodes to a state that doesn't know them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const old = "{\"open_turn\":null,\"last_turn\":1,\"committed\":1,\"interrupted\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
+    var decoded = try decodeState(testing.allocator, arena.allocator(), old);
+    defer decoded.deinit(testing.allocator);
+    try testing.expect(!decoded.inputs_known);
+    // It stays unknown through new accepts, and a snapshot of it says so again.
+    try apply(testing.allocator, &decoded, 0, .{ .seq = 9, .offset = 900, .body = .{ .input_accepted = .{ .id = 9, .text = "later" } } });
+    try testing.expect(!decoded.inputs_known);
+    var out: std.ArrayList(u8) = .empty;
+    try encodeState(arena.allocator(), &out, &decoded);
+    try testing.expect(std.mem.find(u8, out.items, "open_inputs") == null);
+
+    var state: State = .{};
+    defer state.deinit(testing.allocator);
+    try apply(testing.allocator, &state, 0, .{ .seq = 2, .offset = 120, .body = .{ .input_accepted = .{ .id = 2, .text = "a" } } });
+    try apply(testing.allocator, &state, 0, .{ .seq = 3, .offset = 190, .body = .{ .input_accepted = .{ .id = 5, .text = "b" } } });
+    try apply(testing.allocator, &state, 0, .{ .seq = 4, .offset = 260, .body = .{ .input_delivered = .{ .id = 2 } } });
+    out.clearRetainingCapacity();
+    try encodeState(arena.allocator(), &out, &state);
+    try testing.expect(std.mem.find(u8, out.items, ",\"open_inputs\":{\"last_id\":5,\"open\":[[5,3,190]]}") != null);
+    var round = try decodeState(testing.allocator, arena.allocator(), out.items);
+    defer round.deinit(testing.allocator);
+    round.last_seq = state.last_seq;
+    try testing.expect(round.eql(&state));
+    // A settle of an id no line accepted would hide a later accept: the state stops keeping them.
+    try apply(testing.allocator, &state, 0, .{ .seq = 5, .offset = 330, .body = .{ .input_withdrawn = .{ .id = 8 } } });
+    try testing.expect(!state.inputs_known);
 }

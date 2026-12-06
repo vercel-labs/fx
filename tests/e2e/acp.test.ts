@@ -25260,3 +25260,146 @@ test(
   },
   TIMEOUT,
 );
+
+// History pages (src/acp/history_pages.zig): a client that asks for them gets
+// the newest page of a saved chat, then the pages above it on request.
+
+/// Repeats the chat's turns `times` more times after its last turn, numbered
+/// on, as a long chat holds many turns.
+function repeatChatTurns(home: string, sessionId: string, times: number) {
+  const turnKinds = new Set(["turn_started", "item", "turn_committed", "turn_interrupted"]);
+  const lines = endedLogLines(home, sessionId) as any[];
+  // Each copy keeps its keys in order; rebuildLog numbers the lines again.
+  const turnLines = lines.filter((line) => turnKinds.has(line.kind)).map(({ crc: _crc, ...line }) => line);
+  const lastTurn = Math.max(...turnLines.map((line) => line.turn ?? 0));
+  const lastCommit = turnLines.filter((line) => line.kind === "turn_committed").length;
+  let commits = 0;
+  rebuildLog(home, sessionId, (line) => {
+    if (line.kind !== "turn_committed" || ++commits !== lastCommit) return line;
+    const copies = [];
+    for (let copy = 1; copy <= times; copy++) {
+      for (const turnLine of turnLines) copies.push({ ...turnLine, turn: turnLine.turn + copy * lastTurn });
+    }
+    return [line, ...copies];
+  });
+}
+
+/// The updates a `session/load` of `sessionId` sends, from a fresh `fx acp`:
+/// the whole history, or, with `paged`, every page from the newest to the
+/// top joined oldest first, each read row's rename applied and each cut
+/// message joined under its first id, as the client joins them.
+async function loadedHistory(cwd: string, env: Record<string, string>, sessionId: string, paged: boolean) {
+  const client = await AcpClient.create({ cwd, env });
+  try {
+    const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1) as any;
+    expect(init.result.agentCapabilities._meta.fx.historyPages).toBe(true);
+    const start = client.rawLines.length;
+    const params: Record<string, unknown> = { sessionId, cwd, mcpServers: [] };
+    if (paged) params._meta = { fx: { historyPages: true } };
+    const loaded = await client.request("session/load", params, 2) as any;
+    expect(loaded.error).toBeUndefined();
+    const sent = client.rawLines.slice(start).map((line) => JSON.parse(line)).filter((message) => message.method === "session/update").map((message) => message.params);
+    const tail = new Set(["session_info_update", "available_commands_update"]);
+    if (!paged) {
+      expect(loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+      expect(sent.some((params) => params._meta?.fx?.historyNewestEnd)).toBe(false);
+      return { updates: sent.filter((params) => !tail.has(params.update.sessionUpdate)), pages: 1, newest: sent.length };
+    }
+    const marker = sent.findIndex((params) => params._meta?.fx?.historyNewestEnd === true);
+    expect(marker).toBeGreaterThan(0);
+    expect(sent[marker].update).toEqual({ sessionUpdate: "session_info_update" });
+    const newest = sent.slice(0, marker);
+    const renames = sent.slice(marker + 1).filter((params) => !tail.has(params.update.sessionUpdate));
+    // Newest first, each with whether its last message goes on in the page below it.
+    const pages: { updates: any[]; continues: boolean }[] = [{ updates: newest, continues: false }];
+    let cursor = loaded.result._meta.fx.historyCursor ?? null;
+    expect(JSON.stringify(cursor).length).toBeLessThanOrEqual(1024);
+    let id = 3;
+    while (cursor !== null) {
+      const page = await client.request("_fx/session/history", { sessionId, cursor }, id++) as any;
+      expect(page.error).toBeUndefined();
+      expect(page.result.damaged).toBe(false);
+      expect(page.result.updates.length).toBeGreaterThan(0);
+      for (const params of page.result.updates) expect(params.sessionId).toBe(sessionId);
+      pages.push({ updates: page.result.updates, continues: page.result.continues });
+      cursor = page.result.cursor;
+    }
+    for (let older = pages.length - 1; older > 0; older--) {
+      if (!pages[older]!.continues) continue;
+      const head = pages[older]!.updates.at(-1).update.messageId;
+      const newer = pages[older - 1]!.updates;
+      const first = newer[0].update.messageId;
+      for (const params of newer) {
+        if (params.update.messageId !== first) break;
+        params.update.messageId = head;
+      }
+    }
+    const joined = pages.reverse().flatMap((page) => page.updates);
+    for (const rename of renames) {
+      expect(Object.keys(rename.update).sort()).toEqual(["sessionUpdate", "title", "toolCallId"]);
+      for (const params of joined) {
+        if (params.update.sessionUpdate === "tool_call" && params.update.toolCallId === rename.update.toolCallId) params.update.title = rename.update.title;
+      }
+    }
+    expect(client.stderr).toBe("");
+    return { updates: joined, pages: pages.length, newest: newest.length };
+  } finally {
+    await client.close();
+  }
+}
+
+/// Each update as JSON, its message ids numbered in order: every load names each message afresh.
+function withNumberedMessages(updates: any[]): string[] {
+  const ids = new Map<string, number>();
+  return updates.map((params) => {
+    const copy = structuredClone(params);
+    const id = copy.update.messageId;
+    if (typeof id === "string") {
+      if (!ids.has(id)) ids.set(id, ids.size);
+      copy.update.messageId = ids.get(id);
+    }
+    return JSON.stringify(copy);
+  });
+}
+
+test(
+  "ACP history pages: a long chat opens at its newest page, and its pages joined to the top are the whole load",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-history-pages-");
+    writeFileSync(join(root.workspace, "notes.md"), "notes the chat reads\n");
+    let requests = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      requests += 1;
+      return requests % 2 === 1 ? fakeGatewayToolCall(`notes_${requests}`, "read_file", { path: "notes.md" }) : finalText(`answer ${requests}`);
+    }, { titleResponses: [() => finalText("Pages chat")] });
+    const env = { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } as Record<string, string>;
+    try {
+      const writer = await AcpClient.create({ cwd: root.workspace, env });
+      let sessionId = "";
+      try {
+        writer.setPermissionOption("allow_once");
+        await writer.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await writer.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        sessionId = created.result.sessionId;
+        for (const text of ["read the notes", "read them again", "and once more"]) {
+          const result = await runPrompt(writer, text, TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+        }
+      } finally {
+        await writer.close();
+      }
+      repeatChatTurns(root.home, sessionId, 120);
+
+      const whole = await loadedHistory(root.workspace, env, sessionId, false);
+      const paged = await loadedHistory(root.workspace, env, sessionId, true);
+      expect(whole.updates.length).toBeGreaterThan(1000);
+      expect(paged.newest).toBeLessThanOrEqual(256);
+      expect(paged.pages).toBeGreaterThan(3);
+      expect(withNumberedMessages(paged.updates)).toEqual(withNumberedMessages(whole.updates));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  LIVE_TIMEOUT,
+);

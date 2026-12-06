@@ -1582,8 +1582,12 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
             error.OutOfMemory => error.OutOfMemory,
             error.BadBody => error.Corrupt,
         };
-        // A snapshot copied from a fork's source carries the source's children.
-        if (snap.seq <= fork_seq) state.clearChildren(gpa);
+        // A snapshot copied from a fork's source carries the source's
+        // children, and its inputs' offsets are the source's: line 1 differs.
+        if (snap.seq <= fork_seq) {
+            state.clearChildren(gpa);
+            state.forgetOpenInputs(gpa);
+        }
         state.last_seq = snap.seq;
         from = snap.end;
         expected = snap.seq + 1;
@@ -2819,9 +2823,16 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
                 defer decoded.deinit(gpa);
                 decoded.last_seq = state.last_seq;
                 decoded.clean_exit = state.clean_exit;
-                // A snapshot copied from a fork's source carries its children.
-                if (line.header.seq <= fork_seq) decoded.clearChildren(gpa);
-                if (!decoded.eql(&state)) result.bad_snapshots += 1;
+                // A snapshot copied from a fork's source carries its children
+                // and the source's offsets for its inputs.
+                if (line.header.seq <= fork_seq) {
+                    decoded.clearChildren(gpa);
+                    decoded.forgetOpenInputs(gpa);
+                }
+                // One that doesn't know the open inputs, as an older fx wrote
+                // it, must hold everything else.
+                const same = if (decoded.inputs_known) decoded.eql(&state) else decoded.eqlBesideInputs(&state);
+                if (!same) result.bad_snapshots += 1;
             },
             else => {},
         }
@@ -5355,14 +5366,19 @@ const session_model_tests = struct {
                 .turn_started => "Start",
                 .turn_committed => "Commit",
                 .snapshot => "Snapshot",
+                .input_accepted => "Accept",
+                .input_delivered, .input_withdrawn => "Settle",
                 else => return,
             };
             t.emit(session.id(), event, w.seq);
         }
 
-        const St = struct { pref: []const u8, turns: u64, open: bool };
-        const TestEntry = struct { k: []const u8, v: []const u8, st: St };
-        const empty: St = .{ .pref = "none", .turns = 0, .open = false };
+        /// A TLA+ set, as `to_tla.py` reads it.
+        const Ids = struct { @"$set": []const u64 };
+        const St = struct { pref: []const u8, turns: u64, open: bool, inputs: Ids, known: bool };
+        const TestEntry = struct { k: []const u8, v: std.json.Value, st: St };
+        const empty: St = .{ .pref = "none", .turns = 0, .open = false, .inputs = .{ .@"$set" = &.{} }, .known = true };
+        const none: std.json.Value = .{ .string = "none" };
 
         /// The disk view holds the lines up to `upto_seq` (one batch, one write).
         fn emit(t: *SnapTracer, id: []const u8, event: []const u8, upto_seq: u64) void {
@@ -5377,21 +5393,31 @@ const session_model_tests = struct {
                 if (line.seq > upto_seq) break;
                 const body = line.body orelse continue;
                 const entry: TestEntry = switch (body) {
-                    .set => |s| .{ .k = "set", .v = unquote(s.value), .st = empty },
-                    .turn_started => .{ .k = "start", .v = "none", .st = empty },
-                    .turn_committed => .{ .k = "commit", .v = "none", .st = empty },
+                    .set => |s| .{ .k = "set", .v = .{ .string = unquote(s.value) }, .st = empty },
+                    .turn_started => .{ .k = "start", .v = none, .st = empty },
+                    .turn_committed => .{ .k = "commit", .v = none, .st = empty },
+                    .input_accepted => |a| .{ .k = "accept", .v = .{ .integer = @intCast(a.id) }, .st = empty },
+                    .input_delivered, .input_withdrawn => |r| .{ .k = "settle", .v = .{ .integer = @intCast(r.id) }, .st = empty },
                     .snapshot => |snap| blk: {
                         var state = fold.decodeState(gpa, arena, snap.state) catch return;
                         defer state.deinit(gpa);
                         const pref = if (state.prefs) |p| arena.dupe(u8, unquote(p)) catch return else "none";
-                        break :blk .{ .k = "snap", .v = "none", .st = .{ .pref = pref, .turns = state.committed, .open = state.open_turn != null } };
+                        const ids = arena.alloc(u64, state.open_inputs.items.len) catch return;
+                        for (state.open_inputs.items, ids) |input, *slot| slot.* = input.id;
+                        break :blk .{ .k = "snap", .v = none, .st = .{
+                            .pref = pref,
+                            .turns = state.committed,
+                            .open = state.open_turn != null,
+                            .inputs = .{ .@"$set" = ids },
+                            .known = state.inputs_known,
+                        } };
                     },
                     else => continue,
                 };
                 entries.append(arena, entry) catch return;
             }
             const last = entries.items[entries.items.len - 1];
-            if (std.mem.eql(u8, event, "Set")) {
+            if (std.mem.eql(u8, event, "Set") or std.mem.eql(u8, event, "Accept") or std.mem.eql(u8, event, "Settle")) {
                 t.trace.write(.{ .event = event, .v = last.v, .log = entries.items });
             } else {
                 t.trace.write(.{ .event = event, .log = entries.items });
@@ -5418,9 +5444,9 @@ const session_model_tests = struct {
 
         const s = try session_mod.openNew(&env, .{ .workspace = "/w", .host = .app });
         _ = try s.append(&.{ v1, .turn_started });
-        _ = try s.append(&.{v2});
-        _ = try s.append(&.{.turn_committed});
-        _ = try s.append(&.{ .turn_started, v1 });
+        _ = try s.append(&.{ v2, .{ .input_accepted = .{ .id = 1, .text = "next" } } });
+        _ = try s.append(&.{ .turn_committed, .{ .input_accepted = .{ .id = 2, .text = "later" } } });
+        _ = try s.append(&.{ .{ .input_delivered = .{ .id = 1 } }, .turn_started, v1 });
         _ = try s.append(&.{ .turn_committed, .turn_started });
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
@@ -5435,6 +5461,8 @@ const session_model_tests = struct {
         if (planted == .none) {
             try testing.expectEqualStrings("\"v1\"", state.prefs.?);
             try testing.expectEqual(@as(u64, 2), state.committed);
+            try testing.expectEqual(@as(usize, 1), state.open_inputs.items.len);
+            try testing.expectEqual(@as(u64, 2), state.open_inputs.items[0].id);
         }
         try tracer.trace.finish();
     }

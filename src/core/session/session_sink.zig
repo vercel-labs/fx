@@ -340,6 +340,60 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    // -- history pages (`src/acp/history_pages.zig`) ------------------------
+
+    /// Whether the store reads its history back a page at a time.
+    pub fn readsHistoryPages(self: SessionSink) bool {
+        return switch (self) {
+            .none => false,
+            .v2 => true,
+        };
+    }
+
+    /// Where the history page that ends before `before`, or at the newest
+    /// line when null, begins.
+    pub fn historyPageStart(self: SessionSink, alloc: Allocator, before: ?session_adapter.LogCursor) !Session.PageStart {
+        return switch (self) {
+            .none => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.historyPageStart(alloc, before),
+        };
+    }
+
+    /// Whether `at` is a line a history page can begin at.
+    pub fn isHistoryPageStart(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+        return switch (self) {
+            .none => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.isHistoryPageStart(alloc, at),
+        };
+    }
+
+    /// Visits the saved history from `from`, or from the start when null, up
+    /// to the line at `stop_offset`. Returns whether a damaged line stopped
+    /// it first.
+    pub fn visitHistoryRange(self: SessionSink, alloc: Allocator, from: ?session_adapter.LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
+        return switch (self) {
+            .none => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.visitHistoryRange(alloc, from, stop_offset, visitor),
+        };
+    }
+
+    /// The newest line, where a paged load's pages end; null when it can't
+    /// be read.
+    pub fn historyEnd(self: SessionSink, alloc: Allocator) !?session_adapter.LogCursor {
+        return switch (self) {
+            .none => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.historyEnd(alloc),
+        };
+    }
+
+    /// Whether the line `at` names is still there, with its seq.
+    pub fn hasHistoryLine(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+        return switch (self) {
+            .none => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.hasHistoryLine(alloc, at),
+        };
+    }
+
     /// What the store says of the session, or null when nothing keeps it.
     pub fn info(self: SessionSink, alloc: Allocator) !?Session.Info {
         return switch (self) {

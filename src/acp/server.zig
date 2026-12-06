@@ -23,6 +23,7 @@ const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
+const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
@@ -115,6 +116,7 @@ const AcpMethod = enum {
     libfx_journal_open,
     libfx_journal_images,
     mcp_message,
+    fx_session_history,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -142,6 +144,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_open")) return .libfx_journal_open;
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
+        if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         return .unknown;
     }
 
@@ -161,6 +164,8 @@ const AcpMethod = enum {
             .libfx_handoff,
             .libfx_yield,
             .libfx_follow_up,
+            // A page reads saved lines only, so it is answered while a turn runs.
+            .fx_session_history,
             => false,
             .session_list,
             .session_remove,
@@ -1128,16 +1133,36 @@ fn destroyActiveSession(state: *ServerState) void {
 }
 
 pub fn enableSubagentHost(state: *ServerState) void {
+    enableSubagentHostResuming(state, .now);
+}
+
+/// When a new host posts the reports a restart left owed.
+pub const OwedReports = enum {
+    now,
+    /// The caller posts them with `postOwedReports`: a paged load, once its
+    /// newest page is sent, since finding them reads the whole log.
+    later,
+};
+
+pub fn enableSubagentHostResuming(state: *ServerState, owed: OwedReports) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
     const log = active.sink.childLog() orelse return;
-    enableSubagentHostV2(state, active, log);
+    enableSubagentHostV2(state, active, log, owed);
+}
+
+/// Posts the reports the active session's log still owes, for a host enabled
+/// with `.later`. They wait for the session's next prompt either way.
+pub fn postOwedReports(state: *ServerState) void {
+    if (state.subagent_host == null) return;
+    const active = if (state.active_session) |*session| session else return;
+    resumeOwedReports(state, active.sink.childLog() orelse return);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *session_adapter.Session) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *session_adapter.Session, owed: OwedReports) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
@@ -1158,9 +1183,14 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_v2_children = children;
-    // What a restart left owed reaches the session as its next turns. The
-    // notice of a subagent the host left out is held until the open sends
-    // it after the history it replays (`prompt.sendHeldStoreNotices`).
+    // What a restart left owed reaches the session as its next turns.
+    if (owed == .now) resumeOwedReports(state, log);
+}
+
+/// Posts the reports `log` still owes. The notice of a subagent the host
+/// left out is held until the open sends it after the history it replays
+/// (`prompt.sendHeldStoreNotices`).
+fn resumeOwedReports(state: *ServerState, log: *session_adapter.Session) void {
     state.clearStoreNotices();
     const kept = log.store.notice;
     if (kept == null) log.store.notice = .{ .context = state, .emit = holdStoreNotice };
@@ -2095,6 +2125,10 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
+        .fx_session_history => if (comptime has_v2_session_store)
+            history_pages.handleHistory(state, alloc, msg)
+        else
+            state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.method_not_found, .message = "Method not found" }),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -4343,6 +4377,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
+        .history_pages = !host_target.is_wasm and has_v2_session_store,
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
