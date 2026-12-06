@@ -865,11 +865,12 @@ pub fn approvalInlineRestoreTransition(
     } };
 }
 
-pub fn commitApprovalInlineRestore(terminal: *TerminalState) void {
+pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
     terminal.alternate_screen_owner = .none;
     terminal.alternate_frame_layout = .{};
+    shell.forgetScreenPaintCut();
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -993,6 +994,7 @@ fn enterAlternateScreen(
     // Keep the flag set if the write fails so shutdown still attempts a restore.
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
+    shell.forgetScreenPaintCut();
     try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
 }
 
@@ -1068,6 +1070,11 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
 /// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
     try shell.writeTerminalBytes(metrics, bytes);
+    feedLifecycleShadow(shell, bytes);
+}
+
+/// Feeds bytes fx wrote outside a frame commit to the shadow grid.
+pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
@@ -1211,7 +1218,11 @@ test "approval inline restore keeps ownership armed until frame commit" {
     try std.testing.expect(terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u64, 51), terminal.alternate_frame_layout.layout_id);
 
-    commitApprovalInlineRestore(&terminal);
+    var shell = TranscriptRuntime{ .stdout_file = std.Io.File.stdout() };
+    defer shell.deinit(std.testing.allocator);
+    try shell.screen_paint_cut.appendSlice(std.testing.allocator, "\x1b[?25l");
+    commitApprovalInlineRestore(&terminal, &shell);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
     try std.testing.expect(!terminal.fileApprovalScreenActive());
     try std.testing.expect(!terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
