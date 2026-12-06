@@ -1066,6 +1066,20 @@ fn terminalEndNotice(registration: *const mcp_call_bridge.Registration) terminal
     return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
 }
 
+/// Ends the `fx mcp call` access of terminal `session_id`'s command at once, as
+/// a stop of it asks, also when the stop cannot signal the terminal, such as
+/// when its shell is already gone. Only a caller that holds the terminal's
+/// authority revokes it.
+fn revokeTerminalBridgeAccess(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
+    var claim = reloadTerminalAuthority(ctx, session_id) catch |err| {
+        // The stop's own terminal call reports the refusal; nothing is revoked.
+        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={s}", .{ session_id, @errorName(err) });
+        return;
+    };
+    claim.deinit();
+    if (ctx.terminal_client) |client| client.sendEndNoticeNow(session_id);
+}
+
 /// Makes this shell call follow the command `id` names, when it has one, so
 /// the rows of the command's `fx mcp call` requests show in its group while
 /// it waits. The caller must `unfollow` what this returns.
@@ -2217,6 +2231,7 @@ fn callTtyStop(
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
     runtime.preemptWait(session_id);
+    revokeTerminalBridgeAccess(ctx, session_id);
     var signaled = executeAuthorizedTerminal(ctx, session_id, .{ .signal = .{
         .session_id = session_id,
         .signal = if (input.force) .kill else .terminate,

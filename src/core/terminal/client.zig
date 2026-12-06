@@ -491,7 +491,8 @@ pub const Runtime = struct {
         return value.registry.attachEndNotice(session_id, notice);
     }
 
-    /// The id of the notice attached to terminal `session_id` while it runs.
+    /// The id of the notice attached to terminal `session_id` while its
+    /// command runs.
     pub fn endNoticeId(self: *Runtime, session_id: []const u8) ?u64 {
         const zio = io_mod.getIo();
         self.backend_mutex.lockUncancelable(zio);
@@ -499,6 +500,18 @@ pub const Runtime = struct {
         self.backend_mutex.unlock(zio);
         const value = backend orelse return null;
         return value.registry.endNoticeId(session_id);
+    }
+
+    /// Sends the notice attached to terminal `session_id` now, whatever its
+    /// state, so a stop ends what the caller holds for its command even when
+    /// the stop cannot end the terminal.
+    pub fn sendEndNoticeNow(self: *Runtime, session_id: []const u8) void {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        const backend = self.backend;
+        self.backend_mutex.unlock(zio);
+        const value = backend orelse return;
+        value.registry.sendEndNoticeNow(session_id);
     }
 
     /// Ends every terminal this runtime started, with no prompt, and refuses
@@ -1778,6 +1791,57 @@ test "a terminal stopped by close, or ended by fx's exit, sends its end notice o
     try EndNotices.waitForOne();
     try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
     try std.testing.expectEqual(@as(u64, 12), EndNotices.last_id.load(.acquire));
+}
+
+test "a terminal's end notice goes when its command ends, though a child it left holds the terminal open" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+    EndNotices.reset();
+
+    var alive: LifeSignal = undefined;
+    try alive.init(fixture.home, LifeSignal.late_child);
+    defer alive.deinit();
+    try writeLateScript(&fixture);
+    // `late.py` leaves a child that leads its own process group, ignores the
+    // hangup, and holds the terminal for 30 s; the command then ends.
+    const session_id = try fixture.start("python3 ./late.py ./" ++ LifeSignal.late_child ++ "; exit 0");
+    defer alloc.free(session_id);
+    try alive.waitStarted(10_000);
+    const late = TestProcess.init(try readPid(&fixture, "late.pid"));
+    defer late.end();
+    try std.testing.expect(fixture.runtime.attachEndNotice(session_id, .{ .id = 31, .notify = EndNotices.notify }));
+    try EndNotices.waitForOne();
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 31), EndNotices.last_id.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), fixture.runtime.endNoticeId(session_id));
+}
+
+test "a stop's end notice goes before the terminal ends, and the terminal's end sends no second one" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+    EndNotices.reset();
+
+    const session_id = try fixture.start("printf 'SLEEP%s\\n' ING; sleep 30");
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "SLEEPING");
+    try std.testing.expect(fixture.runtime.attachEndNotice(session_id, .{ .id = 41, .notify = EndNotices.notify }));
+    fixture.runtime.sendEndNoticeNow(session_id);
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 41), EndNotices.last_id.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), fixture.runtime.endNoticeId(session_id));
+
+    var closed = try fixture.run(.{ .close = .{
+        .session_id = session_id,
+        .policy = .force,
+        .authority = fixture.claim(),
+    } });
+    defer closed.deinit(alloc);
+    try std.testing.expect(closed.view() == .success);
+    try std.testing.expectEqual(@as(u32, 1), EndNotices.count.load(.acquire));
 }
 
 test "cancelling a start after its terminal launched closes that terminal" {
