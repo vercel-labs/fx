@@ -429,6 +429,17 @@ pub const ServerState = struct {
     /// session starts from a copy.
     turn_settings: AgentTurnSettings = .{},
     configured_ultrafast_mode: bool = false,
+    /// What this server's flags chose for every session it starts or loads
+    /// (`session_codec.runChoices`); each session saves them. An environment
+    /// value shapes the turns but is never a session's choice. Its model is
+    /// `launch_choice_model`.
+    launch_choices: session_codec.RunChoices = .{},
+    /// Owned bytes of `launch_choices.model`.
+    launch_choice_model: []u8 = &.{},
+    /// The provider and model a new session saves before the flags
+    /// (`StartupState.seed_provider`, `seed_model`). `seed_model` is owned.
+    seed_provider: model_provider.ProviderId = .gateway,
+    seed_model: []u8 = &.{},
     process_ultrafast_override: ?bool = null,
     context_enabled: bool = true,
     session_titles: bool = true,
@@ -554,6 +565,8 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
+        if (self.launch_choice_model.len > 0) self.alloc.free(self.launch_choice_model);
+        if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -4004,6 +4017,31 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
     );
 }
 
+/// Records what `fx acp`'s flags chose for its sessions, after `initialize`
+/// accepted them. A libfx host's options are not saved session choices: it
+/// keeps no session store of fx's.
+fn adoptLaunchChoices(state: *ServerState, startup: *const startup_state.StartupState) !void {
+    if (state.launch_choice_model.len > 0) state.alloc.free(state.launch_choice_model);
+    state.launch_choice_model = &.{};
+    state.launch_choices = .{};
+    if (state.cfg.minimalKernel()) return;
+    const effort: ?types.ReasoningEffort = if (state.cfg.effort_override) |raw| types.ReasoningEffort.parse(raw) else null;
+    const env_model: ?session_codec.Sourced([]const u8) = if (state.process_model_override) .{ .value = state.selected_model, .source = .env } else null;
+    var choices = session_codec.runChoices(.{
+        .provider = if (state.cfg.provider_override) |provider| .{ .value = provider, .source = .flag } else null,
+        .model = if (state.cfg.model_override) |model| .{ .value = model, .source = .flag } else env_model,
+        .durable_provider_model = startup.durable_provider_model,
+        .effort = if (effort) |value| .{ .value = value, .source = .flag } else null,
+        .fast_mode = if (state.cfg.fast_override) |fast| .{ .value = fast, .source = .flag } else null,
+        .ultrafast_mode = if (state.cfg.ultrafast_override) |ultrafast| .{ .value = ultrafast, .source = .flag } else null,
+    });
+    if (choices.model) |model| {
+        state.launch_choice_model = try state.alloc.dupe(u8, model);
+        choices.model = state.launch_choice_model;
+    }
+    state.launch_choices = choices;
+}
+
 fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.StartupState) void {
     state.configured_ultrafast_mode = startup.configured_ultrafast_mode;
     state.process_ultrafast_override = state.cfg.ultrafast_override orelse startup.ultrafast_process_override;
@@ -4120,6 +4158,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
     state.configured_model = &.{};
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
+    if (state.seed_model.len > 0) state.alloc.free(state.seed_model);
+    state.seed_model = &.{};
+    state.seed_model = try alloc.dupe(u8, startup.seed_model);
+    state.seed_provider = startup.seed_provider;
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         // No session exists before `initialize` succeeds, so nothing borrows
@@ -4255,6 +4297,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (!try applyFastOverride(state, alloc, msg, fast)) return;
     }
     if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode)) return;
+    try adoptLaunchChoices(state, &startup);
 
     state.terminal_ui = request.terminal_ui;
     state.client_fs_read = request.client_fs_read;
@@ -4414,6 +4457,28 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
 /// advertised efforts whenever the catalog resolves; a catalog outage leaves
 /// the override in place, matching turn-time capability fallback. Returns
 /// false after writing the rejection response.
+/// Why a loaded session on `provider` and `model` cannot take the `--effort`
+/// flag, by the check `initialize` gives it; null when the model lists it or
+/// the catalog cannot judge it, so the flag stands and the turn-time check
+/// fits it. The catalog covers the server's provider only. Caller owns the
+/// text.
+pub fn loadedEffortRefusal(
+    state: *ServerState,
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    effort: types.ReasoningEffort,
+) !?[]u8 {
+    if (effort.isDefault() or !provider.eql(state.provider)) return null;
+    if (state.capability_resolver.state == .idle) return null;
+    const fallback = state.cfg.provider_set.select(provider).fallbackModelCapabilities(model);
+    const capabilities = state.capability_resolver.available(model, fallback);
+    return switch (try model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.state != .failed, effort, model)) {
+        .unlisted => |message| message,
+        else => null,
+    };
+}
+
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
     state.turn_settings.effort = effort;
     if (effort.isDefault()) return true;

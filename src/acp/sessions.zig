@@ -496,13 +496,7 @@ fn startV2Session(
     server.cancelAndReapActivePrompt(state);
     try server.awaitTokenPassForNewSession(state);
     const sink: session_sink.SessionSink = .{ .v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
-        .preferences = .{
-            .provider = state.provider,
-            .model = state.configured_model,
-            .effort = state.turn_settings.effort,
-            .fast_mode = state.turn_settings.fast_mode,
-            .ultrafast_mode = state.configured_ultrafast_mode,
-        },
+        .preferences = newSessionPreferences(state),
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
     }) catch
@@ -552,6 +546,7 @@ fn startV2Session(
     session_rt_owned = false;
     session_host_owned = false;
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
+    try sendLaunchChoiceNotices(state, alloc, session_id, null, state.turn_settings.effort, false);
 }
 
 fn writeNewSessionResponse(
@@ -894,14 +889,19 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
+    // The server's flags win over what the session saved, and the session
+    // saves them; an environment value wins for this server's turns alone.
+    const loaded = try loadedPreferences(state, alloc, durable.preferences);
+    defer if (loaded.refused_effort) |text| alloc.free(text);
+    const chosen = loaded.preferences;
     const effective_provider = if (state.process_provider_override)
         state.provider
     else
-        durable.preferences.provider;
+        chosen.provider;
     const effective_model = if (state.process_model_override or state.process_provider_override)
         state.selected_model
     else
-        durable.preferences.model;
+        chosen.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
@@ -948,6 +948,15 @@ fn handleRestoreSession(
     defer if (client_system_prompt) |text| state.alloc.free(text);
     // The session's downloads are its blobs (D44).
     session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
+    if (sink.keeps(.preferences) and !samePreferences(chosen, durable.preferences)) {
+        sink.preferencesChanged(chosen) catch |err| {
+            debug_trace.logf("acp", "could not save the server's flags into a loaded session: {s}", .{@errorName(err)});
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.internal_error,
+                .message = v2StorageFaultMessage("Session could not be saved", err) orelse "Failed to save session preferences",
+            });
+        };
+    }
     server.cancelAndReapActivePrompt(state);
     activateSession(state, .{
         .session_id = sid_copy,
@@ -955,9 +964,9 @@ fn handleRestoreSession(
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
-        .fast_mode = durable.preferences.fast_mode,
-        .ultrafast_mode = restoredUltrafastMode(state, durable.preferences.ultrafast_mode),
-        .effort = durable.preferences.effort,
+        .fast_mode = chosen.fast_mode,
+        .ultrafast_mode = restoredUltrafastMode(state, chosen.ultrafast_mode),
+        .effort = chosen.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
         .client_system_prompt = client_system_prompt,
@@ -980,6 +989,7 @@ fn handleRestoreSession(
         try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
     }
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
+    try sendLaunchChoiceNotices(state, alloc, session_id, loaded.refused_effort, chosen.effort, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);
@@ -1320,8 +1330,88 @@ fn freshAcpState(
     };
 }
 
+/// The Ultrafast a loaded session's turns run with: the server's flag or
+/// `FX_ULTRAFAST` when set, else `preference`. Only the flag is saved
+/// (`ServerState.launch_choices`).
 fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
     return state.process_ultrafast_override orelse preference;
+}
+
+/// A new session's saved preferences: the settings' provider and model, the
+/// server's effort and speeds, then the server's flags (`launch_choices`).
+/// An environment value, such as `FX_MODEL` or `FX_PROVIDER`, shapes the
+/// session's turns but is not saved. A server whose startup read no
+/// settings, as libfx's, has no seed and saves its configured provider and
+/// model. Borrows the server's models.
+fn newSessionPreferences(state: *const server.ServerState) session_codec.DurableSessionPreferences {
+    const seeded = state.seed_model.len > 0;
+    const settings: session_codec.DurableSessionPreferences = .{
+        .provider = if (seeded) state.seed_provider else state.provider,
+        .model = if (seeded) state.seed_model else state.configured_model,
+        .effort = state.turn_settings.effort,
+        .fast_mode = state.turn_settings.fast_mode,
+        .ultrafast_mode = state.configured_ultrafast_mode,
+    };
+    return settings.withRunChoices(state.launch_choices);
+}
+
+/// A loaded session's preferences: what it saved, with the server's flags
+/// on top, as fx ask's flags win on a resume (`session_codec.RunChoices`).
+/// A flagged effort the session's model does not list is left out, and
+/// `refused_effort` says why (caller owns it). Borrows the models.
+const LoadedPreferences = struct {
+    preferences: session_codec.DurableSessionPreferences,
+    refused_effort: ?[]u8 = null,
+};
+
+fn loadedPreferences(
+    state: *server.ServerState,
+    alloc: Allocator,
+    saved: session_codec.DurableSessionPreferences,
+) !LoadedPreferences {
+    var choices = state.launch_choices;
+    var refused: ?[]u8 = null;
+    if (choices.effort) |effort| {
+        const chosen = saved.withRunChoices(choices);
+        // The turn runs on the server's provider and model when a flag or an
+        // environment value names them, as the load does below.
+        const provider = if (state.process_provider_override) state.provider else chosen.provider;
+        const model = if (state.process_model_override or state.process_provider_override) state.selected_model else chosen.model;
+        refused = try server.loadedEffortRefusal(state, alloc, provider, model, effort);
+        if (refused != null) {
+            debug_trace.logf("acp", "launch effort left out of a loaded session: effort={s} model_bytes={d}", .{ effort.label(), model.len });
+            choices.effort = null;
+        }
+    }
+    return .{ .preferences = saved.withRunChoices(choices), .refused_effort = refused };
+}
+
+/// Tells the client what of the server's flags a session did not take: an
+/// effort its model does not list, and a `--provider` with no model of its
+/// own (`session_codec.ProviderNotKept`).
+fn sendLaunchChoiceNotices(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session_id: []const u8,
+    refused_effort: ?[]const u8,
+    effort: types.ReasoningEffort,
+    replays_history: bool,
+) !void {
+    if (refused_effort) |reason| {
+        const text = try std.fmt.allocPrint(alloc, "{s}. This session keeps its effort, {s}, and does not save --effort.", .{ reason, effort.displayLabel() });
+        defer alloc.free(text);
+        prompt_handler.sendStoreNotice(state, session_id, text, replays_history);
+    }
+    if (state.launch_choices.provider_not_kept) |not_kept| {
+        const text = try not_kept.text(alloc);
+        defer alloc.free(text);
+        prompt_handler.sendStoreNotice(state, session_id, text, replays_history);
+    }
+}
+
+fn samePreferences(a: session_codec.DurableSessionPreferences, b: session_codec.DurableSessionPreferences) bool {
+    return a.provider.eql(b.provider) and std.mem.eql(u8, a.model, b.model) and a.effort.eql(b.effort) and
+        a.fast_mode == b.fast_mode and a.ultrafast_mode == b.ultrafast_mode;
 }
 
 /// What a saved session keeps of its own turn settings.
@@ -3573,6 +3663,58 @@ fn initAcpSessionTestState(
         .configured_model = configured_model,
         .agent_step_limit = 8,
     };
+}
+
+test "a new fx acp session saves the settings' model and the server's flags, not an environment model" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "new.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(alloc, "/tmp/workspace", capture);
+    defer state.deinit();
+    // FX_MODEL chose the server's model; the settings name another.
+    alloc.free(state.selected_model);
+    state.selected_model = try alloc.dupe(u8, "env/model");
+    state.process_model_override = true;
+    state.seed_model = try alloc.dupe(u8, "settings/model");
+    state.launch_choices = .{ .effort = .literal("high"), .fast_mode = true };
+
+    const preferences = newSessionPreferences(&state);
+    try std.testing.expectEqualStrings("settings/model", preferences.model);
+    try std.testing.expect(preferences.effort.eql(.literal("high")));
+    try std.testing.expect(preferences.fast_mode and !preferences.ultrafast_mode);
+
+    // A flagged model is the session's.
+    state.launch_choices.model = "flag/model";
+    try std.testing.expectEqualStrings("flag/model", newSessionPreferences(&state).model);
+}
+
+test "a loaded fx acp session takes the server's flags over what it saved, and only they change it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "load.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(alloc, "/tmp/workspace", capture);
+    defer state.deinit();
+    var saved_model = "saved/model".*;
+    const saved: session_codec.DurableSessionPreferences = .{ .model = &saved_model, .effort = .literal("low"), .fast_mode = true };
+
+    // No flags: the session goes on with what it saved.
+    const unchanged = try loadedPreferences(&state, alloc, saved);
+    try std.testing.expect(unchanged.refused_effort == null);
+    try std.testing.expect(samePreferences(unchanged.preferences, saved));
+
+    // The catalog has not loaded, so the flagged effort stands; Ultrafast
+    // turns Fast off, as the flags do.
+    state.launch_choices = .{ .effort = .literal("high"), .ultrafast_mode = true };
+    const flagged = try loadedPreferences(&state, alloc, saved);
+    try std.testing.expect(flagged.refused_effort == null);
+    try std.testing.expectEqualStrings("saved/model", flagged.preferences.model);
+    try std.testing.expect(flagged.preferences.effort.eql(.literal("high")));
+    try std.testing.expect(flagged.preferences.ultrafast_mode and !flagged.preferences.fast_mode);
+    try std.testing.expect(!samePreferences(flagged.preferences, saved));
 }
 
 test "ACP session tests refresh the model catalog without AI Gateway" {
