@@ -6247,7 +6247,7 @@ test {
     // compiles them (scripts/unit_test_shards.py).
     _ = @import("unit_test_files.zig");
     _ = @import("core/agent/runtime/journal.zig");
-    _ = @import("acp/libfx_journal.zig");
+    _ = @import("core/session/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
     _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
