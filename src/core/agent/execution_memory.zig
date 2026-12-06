@@ -1196,11 +1196,15 @@ test "redactToolArgumentsJson masks arguments deeper than fx writes as text, wit
     try std.testing.expect(std.mem.find(u8, walked, " ") == null);
 }
 
+/// The most bytes of a call's arguments the `tool_arguments_redaction` fuzz
+/// target reads.
+const fuzz_redaction_input_bytes = 1024;
+
 /// Fuzzed bytes as a call's arguments: no error but running out of the fixed
 /// buffer, and valid JSON that fx can write stays valid once masked, so a
 /// host can read the call's start.
 fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
-    var input_buf: [1024]u8 = undefined;
+    var input_buf: [fuzz_redaction_input_bytes]u8 = undefined;
     const input = input_buf[0..smith.slice(&input_buf)];
     var storage: [256 * 1024]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&storage);
@@ -1221,6 +1225,10 @@ test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
             "[[[[\"password=hunter2\"]]]]",
         }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
     });
+}
+
+test "every saved input of the tool_arguments_redaction fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_arguments_redaction, fuzz_redaction_input_bytes);
 }
 
 test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
