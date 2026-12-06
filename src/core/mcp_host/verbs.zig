@@ -478,9 +478,10 @@ const KeptSignOutRetry = struct {
         }
         tellDropped(r.hung_up, outcome.dropped, err) catch {
             // Nobody heard of the dropped count the retry took, so it goes
-            // back for the next retry to tell. Only a hang-up ends the verb;
+            // back for the next retry to tell. With none, nothing goes back,
+            // and the store is not looked for. Only a hang-up ends the verb;
             // a line that failed on a live terminal leaves it to go on.
-            kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            if (outcome.dropped != 0) kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
             if (hungUp(r.hung_up)) return error.TerminalHungUp;
         };
     }
@@ -500,12 +501,12 @@ const KeptSignOutRetry = struct {
         if (hungUp(hung_up)) return error.NotTold;
         if (dropped == 0) return;
         const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
-        err.print("fx: {f}\n", .{notice}) catch return notTold(dropped);
-        err.flush() catch return notTold(dropped);
+        err.print("fx: {f}\n", .{notice}) catch |write_err| return notTold(dropped, write_err);
+        err.flush() catch |write_err| return notTold(dropped, write_err);
     }
 
-    fn notTold(dropped: u32) error{NotTold} {
-        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d}", .{dropped});
+    fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={s}", .{ dropped, @errorName(write_err) });
         return error.NotTold;
     }
 };

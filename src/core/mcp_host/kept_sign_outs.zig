@@ -135,8 +135,11 @@ pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Prov
 }
 
 /// Puts back dropped MCP sign-outs that a retry took but nobody told the
-/// person about (`pending_revocation.restoreDroppedIn`).
+/// person about (`pending_revocation.restoreDroppedIn`). With none, it reads
+/// nothing, not even which store is in use: on macOS that look starts
+/// `/usr/bin/security`, which would delay a hang-up's exit (R2.5).
 pub fn restoreDropped(alloc: Allocator, home: []const u8, count: u32) void {
+    if (count == 0) return;
     const store = credentials.Store.detect(alloc, home);
     pending_revocation.restoreDroppedIn(alloc, placeOf(store), count);
 }
