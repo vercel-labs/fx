@@ -238,6 +238,8 @@ function startAuthFixture(
     revokeStatus?: number;
     /** Answer the authorization server's metadata this late, like a slow sign-in. */
     discoveryDelayMs?: number;
+    /** Make the metadata's authorization endpoint this many bytes longer, with a `pad` query. */
+    authorizationEndpointPad?: number;
     /**
      * Each refresh token works once, as WorkOS and RFC 9700 have it: a refresh
      * returns a new one and retires the one sent. The one just retired still
@@ -407,7 +409,7 @@ function startAuthFixture(
         if (options.discoveryDelayMs) await Bun.sleep(options.discoveryDelayMs);
         const metadata = {
           issuer: origin,
-          authorization_endpoint: `${origin}/authorize`,
+          authorization_endpoint: `${origin}/authorize${options.authorizationEndpointPad ? `?pad=${"a".repeat(options.authorizationEndpointPad)}` : ""}`,
           token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
           revocation_endpoint: `${origin}/revoke`,
           ...(options.omitScopes
@@ -2012,6 +2014,29 @@ describe("MCP login", () => {
     await tui.waitForText(`Couldn't sign in to fixture: ${REFUSED_NEW}.`, 20_000);
     expect(await tui.captureFullScrollback()).not.toContain("Signed in to fixture");
     expect(readFileSync(storePath, "utf8")).toBe(before);
+  }, 120_000);
+
+  // From FXC-3348: a typed login links its sign-in address in the transcript, and
+  // an address past the terminal engine's 4096-byte limit failed the frame, so fx
+  // ended with "out of memory".
+  test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { authorizationEndpointPad: 5 * 1024 });
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 140, height: 36,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp login fixture");
+    await tui.waitForText("Sign in to fixture in your browser.", 20_000);
+    await tui.waitForComposer(10_000);
+    expect(tui.isAlive()).toBe(true);
+    expect(await tui.captureFullScrollback()).not.toContain("out of memory");
+    await tui.sendText("/quit");
+    expect(await tui.waitForSessionEnd(15_000)).toBe(true);
   }, 120_000);
 
   test("fx mcp show says the server refused the saved login, with its error, in text and in --json", async () => {
