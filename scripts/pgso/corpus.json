@@ -163,6 +163,7 @@
     {"name": "verify-google-sign-in", "argv": ["bun", "test", "--max-concurrency", "1", "./google-sign-in.test.ts"], "test_file": "google-sign-in.test.ts"},
     {"name": "verify-tui-turn-screen", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-turn-screen.test.ts"], "test_file": "tui-turn-screen.test.ts"},
     {"name": "verify-tui-reply-screen", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-reply-screen.test.ts"], "test_file": "tui-reply-screen.test.ts"},
+    {"name": "verify-cancelled-wait-hosts", "argv": ["bun", "test", "--max-concurrency", "1", "./cancelled-wait-hosts.test.ts"], "test_file": "cancelled-wait-hosts.test.ts"},
     {"name": "verify-tui-joiner", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-joiner.test.ts"], "test_file": "tui-joiner.test.ts"}
   ]
 }
