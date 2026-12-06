@@ -182,6 +182,9 @@ jobs:
       - name: Check session log writer boundary
         run: ./scripts/check-session-log-writer-boundary.sh
 
+      - name: Check session store boundary
+        run: ./scripts/check-session-store-boundary.sh
+
       - name: Check gateway routing boundary
         run: ./scripts/check-gateway-routing-boundary.sh
 
@@ -1780,6 +1783,7 @@ jobs:
             scripts/check-recovery-boundary.sh
             scripts/check-request-door-boundary.sh
             scripts/check-session-log-writer-boundary.sh
+            scripts/check-session-store-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-thread-start-boundary.sh
             scripts/check-tmux-door-boundary.sh
