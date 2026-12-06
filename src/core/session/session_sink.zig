@@ -456,7 +456,7 @@ pub const SessionSink = union(enum) {
     /// Whether the store reads its history back a page at a time.
     pub fn readsHistoryPages(self: SessionSink) bool {
         return switch (self) {
-            .none => false,
+            .none, .journal => false,
             .v2 => true,
         };
     }
@@ -465,7 +465,7 @@ pub const SessionSink = union(enum) {
     /// line when null, begins.
     pub fn historyPageStart(self: SessionSink, alloc: Allocator, before: ?session_adapter.LogCursor) !Session.PageStart {
         return switch (self) {
-            .none => error.SessionPersistenceUnavailable,
+            .none, .journal => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.historyPageStart(alloc, before),
         };
     }
@@ -473,7 +473,7 @@ pub const SessionSink = union(enum) {
     /// Whether `at` is a line a history page can begin at.
     pub fn isHistoryPageStart(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
         return switch (self) {
-            .none => error.SessionPersistenceUnavailable,
+            .none, .journal => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.isHistoryPageStart(alloc, at),
         };
     }
@@ -483,7 +483,7 @@ pub const SessionSink = union(enum) {
     /// it first.
     pub fn visitHistoryRange(self: SessionSink, alloc: Allocator, from: ?session_adapter.LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
         return switch (self) {
-            .none => error.SessionPersistenceUnavailable,
+            .none, .journal => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.visitHistoryRange(alloc, from, stop_offset, visitor),
         };
     }
@@ -492,7 +492,7 @@ pub const SessionSink = union(enum) {
     /// be read.
     pub fn historyEnd(self: SessionSink, alloc: Allocator) !?session_adapter.LogCursor {
         return switch (self) {
-            .none => error.SessionPersistenceUnavailable,
+            .none, .journal => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.historyEnd(alloc),
         };
     }
@@ -500,7 +500,7 @@ pub const SessionSink = union(enum) {
     /// Whether the line `at` names is still there, with its seq.
     pub fn hasHistoryLine(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
         return switch (self) {
-            .none => error.SessionPersistenceUnavailable,
+            .none, .journal => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.hasHistoryLine(alloc, at),
         };
     }
