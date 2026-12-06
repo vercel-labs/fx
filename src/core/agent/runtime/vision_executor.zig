@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const observation = @import("observation.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../stream_provider.zig");
@@ -397,7 +398,8 @@ fn runBatchAttempt(
 
 fn failedArguments(alloc: Allocator, err: anyerror) !tool_contracts.ToolExecutionResult {
     return .{
-        .model_output = try alloc.print(
+        .model_output = try fmt_rt.allocPrint(
+            alloc,
             "Vision request rejected before image access: {s}",
             .{@errorName(err)},
         ),
@@ -429,7 +431,7 @@ fn writeUserPrompt(
     try writer.writeAll(focus);
     try writer.writeAll("\n\nRequested images:\n");
     for (image_ids, images) |image_id, image| {
-        try writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
+        try fmt_rt.print(writer, "- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
     }
 }
 

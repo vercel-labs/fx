@@ -277,7 +277,7 @@ pub const HelpMenuProjection = struct {
         return command_specs.helpCatalogCountForCategory(self.registry, self.category, self.query);
     }
 
-    pub fn itemAt(self: HelpMenuProjection, display_index: usize) ?*const command_specs.SlashSpec {
+    pub fn itemAt(self: HelpMenuProjection, display_index: usize) ?*const command_specs.PackedSlashSpec {
         return command_specs.helpCatalogSpecAtForCategory(self.registry, self.category, self.query, display_index);
     }
 };
