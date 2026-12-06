@@ -588,8 +588,21 @@ const App = struct {
             host.unavailable_clipboard;
     }
 
+    /// The title goes through the shell's one tty writer, after any bytes a
+    /// busy terminal is still owed (`TranscriptRuntime.writeTerminalTitle`).
     pub fn terminalTitle(self: *const Self) host.TerminalTitle {
-        return ui_render.terminalTitleFor(&self.shell.stdout_file);
+        return .{ .context = @constCast(self), .set_fn = setTerminalTitle, .clear_fn = clearTerminalTitle };
+    }
+
+    fn setTerminalTitle(context: ?*anyopaque, label: []const u8) void {
+        const self: *Self = @ptrCast(@alignCast(context.?));
+        var buffer: ui_render.TerminalTitleBuffer = undefined;
+        self.shell.writeTerminalTitle(&self.metrics, ui_render.terminalTitleSequence(&buffer, label));
+    }
+
+    fn clearTerminalTitle(context: ?*anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(context.?));
+        self.shell.writeTerminalTitle(&self.metrics, ui_render.terminal_title_clear_sequence);
     }
 
     pub fn hasProgramResumeToken() bool {

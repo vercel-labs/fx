@@ -244,6 +244,9 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     cfg.shell.history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(cfg.alloc);
     cfg.shell.layout = minimalLayout();
     try cfg.shell.initBacking(cfg.alloc);
+    // From here every byte fx writes to the terminal goes through the shell's
+    // one writer, after the bytes a busy terminal is still owed.
+    cfg.terminal.tty_writer = .{ .shell = cfg.shell, .metrics = cfg.metrics };
 
     var state = try startup_state.loadInteractiveStartupState(
         cfg.alloc,
@@ -511,6 +514,7 @@ fn shutdownInteractiveShellWithOptions(
     record_tape.shutdown();
     holdBeforeDisableRawMode();
     finishLeavingInteractiveMode(terminal, shell, metrics);
+    terminal.tty_writer = null;
     terminal.uninstallResizeSignal();
     if (uninstall_close_handlers) uninstallAbnormalExitHandlers();
 }
