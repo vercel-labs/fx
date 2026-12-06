@@ -131,6 +131,16 @@ class CheckUnusedImportsTests(unittest.TestCase):
                 os.environ["PATH"] = path
         self.assertTrue(str(raised.exception.code).startswith("cannot run git ls-files: "), raised.exception.code)
 
+    def test_a_git_listing_that_fails_gives_its_status_and_reason(self) -> None:
+        # The gate of #4536: outside a repository, git ls-files exits 128 and
+        # the check ended with a CalledProcessError traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as raised:
+                check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
+        message = str(raised.exception.code)
+        self.assertTrue(message.startswith("git ls-files failed with status 128: "), message)
+        self.assertIn("not a git repository", message)
+
     def test_files_are_read_from_the_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
