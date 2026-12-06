@@ -1508,7 +1508,6 @@ fn closeOnEndOfInput() noreturn {
     closer.claimClose(null);
     const saved = closer.saveAndStop();
     debug_trace.logf("acp", "event=closing cause=end_of_input records_saved={d} turn=left_open", .{saved});
-    hooks_host.killLiveGroups();
     std.c._exit(0);
 }
 
