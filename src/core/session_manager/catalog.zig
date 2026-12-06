@@ -44,7 +44,8 @@ pub const Summary = struct {
     parent: ?[]const u8 = null,
     created_ms: u64,
     updated_ms: u64,
-    /// Turns that ended, committed or interrupted.
+    /// Turns that ended, committed or interrupted, but a turn that continues
+    /// an earlier one (D111).
     turns: u64,
     /// For each host, the session's message time when that host last
     /// worked in it (D104, D110); older indexes hold the open time. 0 means
@@ -96,9 +97,10 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
                 try payload.print(gpa, "{d}", .{ts});
             }
             try payload.append(gpa, ']');
-            // The log the entry was made from, and the rule its time
-            // follows. An entry without them, such as one an older fx
-            // wrote, is repaired by the next list (D107, D110).
+            // The log the entry was made from, and the rules its time and
+            // turn count follow. An entry without them, such as one an
+            // older fx wrote, is repaired by the next list (D107, D110,
+            // D111).
             try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\",\"turns_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key, turns_key });
         },
         .opened => |o| {
