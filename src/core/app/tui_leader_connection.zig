@@ -950,3 +950,164 @@ test "TUI leader: while a joiner reads slowly mid-replay, the UI thread's holds 
     }
     try expectShortUiHolds(&served, 8, 200);
 }
+
+/// Connects to `leader`, joins `session_id` with a load, and reads until the join's answer came,
+/// then waits until the joiner is live: the turn's next update goes to its connection's queue.
+fn startLiveJoin(io: std.Io, alloc: Allocator, leader: *leader_mod.Leader, served: *TestServed) !std.Io.net.Stream {
+    const address = try std.Io.net.UnixAddress.init(leader.socket_path);
+    const client = try address.connect(io);
+    errdefer client.close(io);
+    const load = try loadLine(alloc, served.v2.id());
+    defer alloc.free(load);
+    const lines = try std.mem.concat(alloc, u8, &.{ initializeLine(""), load });
+    defer alloc.free(lines);
+    var send_buffer: [1024]u8 = undefined;
+    var send = client.writer(io, &send_buffer);
+    try send.interface.writeAll(lines);
+    try send.interface.flush();
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(alloc);
+    var buffer: [4096]u8 = undefined;
+    while (std.mem.find(u8, seen.items, "\"id\":2,\"result\"") == null) {
+        const n = try std.posix.read(client.socket.handle, &buffer);
+        if (n == 0) return error.EndOfStream;
+        try seen.appendSlice(alloc, buffer[0..n]);
+    }
+    const entry = served.session.current.?;
+    while (true) {
+        entry.audience.lockUncancelable(io_mod.getIo());
+        const live = entry.joiners.members.items.len == 1 and entry.joiners.members.items[0].pending == null;
+        entry.audience.unlock(io_mod.getIo());
+        if (live) return client;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+}
+
+/// One live update of `frame_bytes` from the UI thread, as the TUI's turn sends it, and how long
+/// the delivery took in ms.
+fn timedLiveDelivery(served: *TestServed, params: []const u8) i64 {
+    const started = io_mod.milliTimestamp();
+    served.session.deliver(served.session.current.?, std.testing.allocator, "session/update", .none, params, null);
+    return io_mod.milliTimestamp() - started;
+}
+
+fn testParams(alloc: Allocator, bytes: usize) ![]u8 {
+    const params = try alloc.alloc(u8, bytes);
+    @memset(params, ' ');
+    params[0] = '{';
+    params[params.len - 1] = '}';
+    return params;
+}
+
+fn joinerListed(served: *TestServed) bool {
+    const entry = served.session.current.?;
+    entry.audience.lockUncancelable(io_mod.getIo());
+    defer entry.audience.unlock(io_mod.getIo());
+    return entry.joiners.members.items.len > 0;
+}
+
+/// Fails on the first delivery past `max_ui_hold_wait_ms`.
+fn expectShortDelivery(waited: i64) !void {
+    if (waited < max_ui_hold_wait_ms) return;
+    std.debug.print("a live delivery from the UI thread waited {d} ms\n", .{waited});
+    return error.UiWaitedOnJoiner;
+}
+
+/// A trace file for one test, and the trace it holds once `read` ends the trace.
+const TestTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(self: *TestTrace) !void {
+        const alloc = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        defer alloc.free(root);
+        self.path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        errdefer alloc.free(self.path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, self.path);
+    }
+
+    /// The caller frees the trace.
+    fn read(self: *TestTrace) ![]u8 {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(std.testing.io, self.path, .{});
+        defer file.close(std.testing.io);
+        return io_mod.readFileToEnd(std.testing.allocator, &file, 1024 * 1024);
+    }
+
+    fn deinit(self: *TestTrace) void {
+        debug_trace.resetForTest();
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+/// Delivers live updates of `frame_bytes` from the UI thread, as fast as it can, until the joiner
+/// is dropped. Each delivery must wait less than `max_ui_hold_wait_ms`, and the joiner must be cut
+/// at its connection's byte cap, with its trace line.
+fn expectCutAtCap(served: *TestServed, trace: *TestTrace, frame_bytes: usize) !void {
+    const alloc = std.testing.allocator;
+    const params = try testParams(alloc, frame_bytes);
+    defer alloc.free(params);
+    // The queue's cap, the socket's buffers and the frame on the wire, with room to spare.
+    const max_frames = 4 * session_join.RunningCopy.outbox_limit_bytes / frame_bytes;
+    var delivered: usize = 0;
+    while (joinerListed(served)) : (delivered += 1) {
+        if (delivered == max_frames) return error.TestJoinerNotCut;
+        try expectShortDelivery(timedLiveDelivery(served, params));
+    }
+    try std.testing.expect(delivered >= session_join.RunningCopy.outbox_limit_bytes / frame_bytes);
+    const text = try trace.read();
+    defer alloc.free(text);
+    if (!build_options.trace_log) return;
+    const line = try std.fmt.allocPrint(alloc, "event=follower_dropped session={s} connection=", .{served.v2.id()});
+    defer alloc.free(line);
+    try std.testing.expect(std.mem.find(u8, text, line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "reason=outbox_full") != null);
+}
+
+test "TUI leader: while a live joiner stops reading, each delivery from the UI thread waits less than max_ui_hold_wait_ms, and the joiner is cut at its byte cap with a trace line" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var trace: TestTrace = undefined;
+    try trace.start();
+    defer trace.deinit();
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    const leader = try leader_mod.Leader.start(alloc, io, null, served.served.runner());
+    defer leader.stop(io);
+    const client = try startLiveJoin(io, alloc, leader, &served);
+    defer client.close(io);
+    // The client reads nothing more: the turn's updates fill its connection's queue.
+    try expectCutAtCap(&served, &trace, 64 * 1024);
+}
+
+test "TUI leader: while a live joiner reads slowly, each delivery from the UI thread waits less than max_ui_hold_wait_ms, and the joiner is cut at its byte cap with a trace line" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var trace: TestTrace = undefined;
+    try trace.start();
+    defer trace.deinit();
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    const leader = try leader_mod.Leader.start(alloc, io, null, served.served.runner());
+    defer leader.stop(io);
+    const client = try startLiveJoin(io, alloc, leader, &served);
+    defer client.close(io);
+    var trickle: TrickleReader = .{ .fd = client.socket.handle };
+    const reader = try std.Thread.spawn(.{}, TrickleReader.run, .{&trickle});
+    defer {
+        trickle.stop.store(true, .release);
+        // A failed shutdown means the socket is gone already, and the reader's read ends anyway.
+        _ = std.c.shutdown(client.socket.handle, std.c.SHUT.RDWR);
+        reader.join();
+    }
+    // Frames of 16 KiB, which the reader takes inside the per-frame send limit, so only the cap
+    // cuts it: the turn sends faster than it reads.
+    try expectCutAtCap(&served, &trace, 16 * 1024);
+}
