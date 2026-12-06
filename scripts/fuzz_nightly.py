@@ -39,7 +39,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from scripts import child_process
-from scripts.zig_imports import show_error
+from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
@@ -446,7 +446,8 @@ def _run_debug_check(
         if not outcome.output.endswith("\n"):
             sys.stdout.write("\n")
     if status != STATUS_OK:
-        print(f"error: Debug fuzz check failed ({status}) for {target.name}", file=sys.stderr)
+        # The target's name comes from tests/fuzz/targets.json.
+        print(f"error: Debug fuzz check failed ({display(status)}) for {display(target.name)}", file=sys.stderr)
         return 1
     return 0
 

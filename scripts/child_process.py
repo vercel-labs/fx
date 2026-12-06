@@ -282,10 +282,12 @@ class Child:
         """Writes `data` to the child's stdin while the block waits in the
         Child, then closes it. A child that ends without reading it all loses
         the rest."""
-        if isinstance(data, str) and not isinstance(self._pipes.get("stdin"), io.TextIOBase):
-            raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
+        # A child with no stdin pipe of its own is told so first, whatever
+        # `data` is.
         pipe = self._take_pipe("stdin")
         if isinstance(data, str):
+            if not isinstance(pipe, io.TextIOBase):
+                raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
             data = data.encode(pipe.encoding, pipe.errors)
         self._input = memoryview(data)
         if not self._input:

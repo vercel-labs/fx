@@ -202,6 +202,16 @@ class ChildProcessTests(Scratch):
         with self.assertRaises(TypeError):
             child_process.run(["cat"], timeout_s=10, input="in")
 
+    def test_a_feed_to_a_child_with_no_stdin_pipe_says_so_for_text_and_bytes(self) -> None:
+        # The #4559 gate (N3): a str gave a TypeError about text mode.
+        for data in ("in", b"in"):
+            with self.subTest(data=data), child_process.started(["true"], stdout=subprocess.PIPE) as child:
+                with self.assertRaisesRegex(ValueError, "no stdin pipe"):
+                    child.feed(data)
+                child.read("stdout", lambda chunk: None)
+                self.assertTrue(child.wait(10))
+                child.finish()
+
     def test_run_needs_a_time_limit(self) -> None:
         with self.assertRaises(TypeError):
             child_process.run(["true"])
