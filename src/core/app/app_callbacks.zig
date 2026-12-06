@@ -2,6 +2,9 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
@@ -1571,6 +1574,13 @@ pub fn Bindings(comptime App: type) type {
                     turn.setFailureDiagnostic("provider_http_error", masked);
                 };
             }
+            var configured_repair: ?[]u8 = null;
+            defer if (configured_repair) |note| std.heap.c_allocator.free(note);
+            if (auth_failure) |failure| {
+                if (failure.source == .configured) {
+                    configured_repair = try configuredRepairNote(std.heap.c_allocator, provider_runtime.configuredDefinition(app, provider_runtime.providerOf(app, agent)));
+                }
+            }
             const label = if (auth_failure) |failure|
                 try std.heap.c_allocator.print(
                     "⚠ {s} · {s}",
@@ -1583,7 +1593,7 @@ pub fn Bindings(comptime App: type) type {
                             .google_subscription => "Reconnect Google through /login to repair this source.",
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
-                            .configured => "Check the connection's auth in ~/.fx/settings.json.",
+                            .configured => configured_repair.?,
                         },
                     },
                 )
@@ -2241,6 +2251,42 @@ const FakeAgent = struct {
     session: FakeSession = .{},
     worker: FakeWorker = .{},
 };
+
+/// The end of a custom connection's auth-failure label: where its auth is set.
+/// Caller owns the text.
+fn configuredRepairNote(alloc: std.mem.Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
+    const where = try config_runtime.connectionAuthHome(alloc, definition);
+    defer alloc.free(where);
+    return alloc.print("Check the connection's auth in {s}.", .{where});
+}
+
+test "a custom connection's auth-failure label names its mod, or settings.json, by where the connection came from" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+
+    const from_mod = try configuredRepairNote(alloc, mod_registry.get("vault"));
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("Check the connection's auth in mod demo-kit.", from_mod);
+    const from_settings = try configuredRepairNote(alloc, settings_registry.get("vault"));
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("Check the connection's auth in ~/.fx/settings.json.", from_settings);
+    const unknown = try configuredRepairNote(alloc, null);
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("Check the connection's auth in ~/.fx/settings.json or its mod.", unknown);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try configuredRepairNote(alloc, null);
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("Check the connection's auth in $FX_HOME/settings.json or its mod.", moved);
+}
 
 const FakeApp = struct {
     alloc: std.mem.Allocator,

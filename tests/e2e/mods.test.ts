@@ -2878,6 +2878,36 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider to a mod connection whose bearer variable is unset names its mod in the notice and changes neither the provider nor settings.json", async () => {
+    const f = fixture(() => completion(MODEL, "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      const manifest = glmManifest(f.settings.providers.local.base_url, null);
+      (manifest.providers as Record<string, Record<string, unknown>>).glm.auth = { type: "bearer", env: "GLM_TOKEN" };
+      const folder = makeModFolder(f, "glm", manifest);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const before = readFileSync(f.settingsPath, "utf8");
+
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: { ...f.env, GLM_TOKEN: undefined },
+        width: 200,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider glm");
+      await waitForPane(session, (text) => text.includes("/provider glm"), 10_000);
+      await session.sendKeys("Enter");
+      await session.waitForText("Configured provider authentication is unavailable. Check the connection's auth in mod glm. The current provider is unchanged.", TIMEOUT_MS);
+
+      expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
+      expect(f.requests).toHaveLength(0);
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/provider to a connection whose base_url changed on disk after startup names the change and keeps the provider", async () => {
     const f = fixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;

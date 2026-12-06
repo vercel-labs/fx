@@ -28,6 +28,7 @@ const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -774,7 +775,6 @@ const CancelledCredentialTransport = struct {
 };
 
 test "a cancel during an expired Codex login refresh stays a cancel through prepareCredential" {
-    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
@@ -2712,7 +2712,7 @@ pub const StatusSnapshot = struct {
             .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
             .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
-            .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
+            .configured => profile_paths.displayText("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected."),
         };
     }
 
@@ -5841,6 +5841,20 @@ test "auth status snapshot labels every credential source without exposing token
         try std.testing.expect(std.mem.find(u8, detail, snapshot.activeSourceLabel()) != null);
         try std.testing.expect(std.mem.find(u8, detail, "credential-secret") == null);
     }
+}
+
+test "a missing custom connection credential names settings.json or its mod, and FX_HOME moves the name" {
+    const configured: StatusSnapshot = .{ .required_source = .configured };
+    try std.testing.expectEqualStrings(
+        "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json or its mod; no other provider was selected.",
+        configured.missingHelp(.cli).?,
+    );
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqualStrings(
+        "The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json or its mod; no other provider was selected.",
+        configured.missingHelp(.cli).?,
+    );
 }
 
 test "auth status snapshot preserves display team and surface-specific missing help" {
