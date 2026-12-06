@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import types
 import time
@@ -138,6 +139,99 @@ class PgsoPipelineTests(unittest.TestCase):
             },
             evidence,
         )
+
+    def test_llvm_function_name_decodes_backslashes_quotes_and_high_bytes(self) -> None:
+        from scripts.pgso.pipeline import parse_llvm_function_name
+
+        # Includes a literal backslash followed by hex digits (`\\8d`), a quote
+        # escape (`\22`), a Zig-style `\x8d` escape (`\\x8d`), and UTF-8 bytes >= 0x80.
+        expected = r'core.shared.cold_blob.LazyBlob("blob"[0..4],"\x8d\8d' + "\u0347\u00e9" + '")'
+        ir_line = (
+            'define internal fastcc void @"'
+            r'core.shared.cold_blob.LazyBlob(\22blob\22[0..4],\22\\x8d\\8d\CD\87\C3\A9\22)'
+            '"() unnamed_addr #12 {\n'
+        )
+        self.assertEqual(expected, parse_llvm_function_name(ir_line))
+        self.assertEqual("plain.name_1$2", parse_llvm_function_name("define void @plain.name_1$2() {\n"))
+        self.assertEqual("dash-name", parse_llvm_function_name("define void @dash-name() {\n"))
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"core.Wrap(@import(\\22std\\22))" @actual_target() #0 {\n'
+            ),
+        )
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"trailing\\\\" @actual_target() #0 {\n'
+            ),
+        )
+
+        ir = self.root / "escaped-profile-use.ll"
+        ir.write_text(
+            ir_line
+            + "  call void @outlined_ir_func_0()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @outlined_ir_func_0() { ret void }\n",
+            encoding="utf-8",
+        )
+        symbols = (
+            f"l_{expected} t 10 0\n"
+            "_outlined_ir_func_0 t 20 0\n"
+        )
+        ordered, evidence = order_outlined_ir_helpers((f"l_{expected}",), symbols, ir)
+        self.assertEqual((f"l_{expected}", "_outlined_ir_func_0"), ordered)
+        self.assertEqual({"outlined_helpers": 1, "profile_ranked_outlined_helpers": 1}, evidence)
+
+        for bad_line in (
+            "define void @() {\n",
+            'define void @"bad\\ZZ"() {\n',
+            'define void @"bad\\ZZ"() section "@fake(" #0 {\n',
+            'define void () section "@fake(" #0 {\n',
+            'define void @"dangling\\"() {\n',
+            'define void @"bad_utf8_\\8D\\FF"() {\n',
+        ):
+            with self.subTest(bad_line=bad_line), self.assertRaises(PgsoError):
+                parse_llvm_function_name(bad_line)
+
+    def test_llvm_function_name_round_trips_through_real_llvm_dis(self) -> None:
+        from scripts.pgso.pipeline import parse_llvm_function_name
+
+        llvm_bin = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+        llvm_as = llvm_bin / "llvm-as"
+        llvm_dis = llvm_bin / "llvm-dis"
+        if not llvm_as.is_file() or not llvm_dis.is_file():
+            self.skipTest("pinned LLVM 22 llvm-as/llvm-dis not installed")
+
+        original = r'cold_blob.LazyBlob("pack",\x8d\8d\22' + "\u0347\u00e9)"
+        encoded = "".join(
+            "\\\\"
+            if byte == 0x5C
+            else (chr(byte) if 0x20 <= byte <= 0x7E and byte != 0x22 else f"\\{byte:02X}")
+            for byte in original.encode("utf-8")
+        )
+        src_ll = self.root / "roundtrip.ll"
+        bc = self.root / "roundtrip.bc"
+        src_ll.write_text(
+            '%"core.Wrap(@import(\\22std\\22))" = type { i8 }\n'
+            f'define internal %"core.Wrap(@import(\\22std\\22))" @"{encoded}"() {{\n'
+            '  ret %"core.Wrap(@import(\\22std\\22))" zeroinitializer\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run([str(llvm_as), str(src_ll), "-o", str(bc)], check=True)
+        disassembled = subprocess.run(
+            [str(llvm_dis), str(bc), "-o", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        define_lines = [line for line in disassembled.splitlines() if line.startswith("define ")]
+        self.assertEqual(1, len(define_lines), disassembled)
+        self.assertIn("\\\\", define_lines[0])
+        self.assertIn("\\22", define_lines[0])
+        self.assertEqual(original, parse_llvm_function_name(define_lines[0]))
 
     def test_temporal_order_rejects_ambiguous_empty_or_malformed_input(self) -> None:
         for order, symbols in (
@@ -857,7 +951,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -953,7 +1047,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),
@@ -1708,11 +1802,21 @@ with pathlib.Path({str(actions)!r}).open('a') as stream:
 print('__mh_execute_header W ---------------- 0')
 print('_main T ---------------- 0')""",
         )
+        ir_size = self.write_ir_size(actions)
+        ir_merge_similar = self.write_executable(
+            "fake-ir-merge-similar",
+            f"""import pathlib,sys
+with pathlib.Path({str(actions)!r}).open('a') as stream:
+    stream.write('merge-similar-cold ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xde' + b'merged')
+print('{{"pass": "merge-similar-cold"}}')""",
+        )
         return dataclasses.replace(
             self.toolchain,
             opt=opt,
             llvm_nm=nm,
-            ir_size=self.write_ir_size(actions),
+            ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
         )
 
     def test_listed_functions_are_marked_nooutline_before_outlining(self) -> None:
@@ -1731,7 +1835,7 @@ print('_main T ---------------- 0')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(18, len(lines))
+        self.assertEqual(19, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1760,7 +1864,7 @@ print('_main T ---------------- 0')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(17, len(lines))
+        self.assertEqual(18, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1792,10 +1896,11 @@ print('_main T ---------------- 0')""",
         self.assertIn("compact-error-names ", lines[12])
         self.assertIn("tail-merge-strings ", lines[13])
         self.assertIn("cold-memops ", lines[14])
-        self.assertIn("-passes=globaldce,verify", lines[15])
-        self.assertTrue(lines[15].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[16])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops"):
+        self.assertTrue(lines[15].startswith("merge-similar-cold --libllvm "))
+        self.assertIn("-passes=globaldce,verify", lines[16])
+        self.assertTrue(lines[16].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[17])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".tail-merged", ".memops", ".merged-similar"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -1803,6 +1908,136 @@ print('_main T ---------------- 0')""",
             )
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
+
+    def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench_profile = self.paths.profiles / "bench.profdata"
+        bench_profile.write_bytes(b"bench")
+        self.paths.startup_profiles.mkdir(parents=True, exist_ok=True)
+        startup_profile = self.paths.startup_profiles / "direct-help.profdata"
+        startup_profile.write_bytes(b"startup")
+
+        llvm_profdata = self.write_executable(
+            "fake-profdata",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+src = sys.argv[sys.argv.index('--counts') + 1]
+if src.endswith('bench.profdata'):
+    out.write_text(
+        'Counters:\\n'
+        '  approval-review-bench;bench.executed:\\n'
+        '    Hash: 0x1\\n'
+        '    Counters: 1\\n'
+        '    Block counts: [42]\\n'
+        '  approval-review-bench;bench.unexecuted:\\n'
+        '    Hash: 0x2\\n'
+        '    Counters: 1\\n'
+        '    Block counts: [0]\\n',
+        encoding='utf-8',
+    )
+else:
+    out.write_text(
+        'Counters:\\n'
+        '  fx;startup.executed:\\n'
+        '    Hash: 0x3\\n'
+        '    Counters: 1\\n'
+        '    Block counts: [3]\\n',
+        encoding='utf-8',
+    )""",
+        )
+        actions = self.root / "no-merge-actions.log"
+        opt = self.write_executable(
+            "fake-opt",
+            f"""import pathlib, sys
+with open({str(actions)!r}, 'a') as stream:
+    stream.write('opt ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'BC\\xc0\\xde')""",
+        )
+        ir_size = self.write_executable(
+            "fake-ir-size",
+            f"""import pathlib, sys
+with open({str(actions)!r}, 'a') as stream:
+    stream.write('ir_size ' + ' '.join(sys.argv[1:]) + '\\n')
+args = sys.argv[1:]
+if 'dropped-outputs' in args:
+    print('{{"pass": "dropped-outputs", "instances": [], "callers": []}}')
+elif 'check-outlined' in args:
+    print('{{"pass": "check-outlined", "outlined_functions": 0}}')
+else:
+    pathlib.Path(args[-1]).write_bytes(b'BC\\xc0\\xde')
+    print('{{"pass": "ok"}}')""",
+        )
+        ir_merge_similar = self.write_executable(
+            "fake-ir-merge-similar",
+            f"""import pathlib, sys
+with open({str(actions)!r}, 'a') as stream:
+    stream.write('merge-similar-cold ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xde')
+print('{{"pass": "merge-similar-cold"}}')""",
+        )
+        llvm_nm = self.write_executable("fake-nm", "print('main T 0 1')")
+        toolchain = self.make_toolchain(
+            opt=opt,
+            llvm_nm=llvm_nm,
+            llvm_profdata=llvm_profdata,
+            ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
+        )
+        self.paths.bitcode.write_bytes(b"BC\xc0\xde")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        no_merge_path = collect_no_merge_functions(
+            toolchain,
+            self.paths,
+            benchmark_profiles=(bench_profile,),
+            startup_scenarios=("direct-help",),
+        )
+        self.assertEqual(self.paths.no_merge_functions, no_merge_path)
+        self.assertEqual(
+            "bench.executed\nstartup.executed\n",
+            self.paths.no_merge_functions.read_text(encoding="utf-8"),
+        )
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+            no_merge_functions=no_merge_path,
+        )
+        merge_lines = [
+            line
+            for line in actions.read_text(encoding="utf-8").splitlines()
+            if line.startswith("merge-similar-cold ")
+        ]
+        self.assertEqual(1, len(merge_lines))
+        self.assertIn(f"--exclude-functions {no_merge_path}", merge_lines[0])
+
+    def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench_profile = self.paths.profiles / "empty-bench.profdata"
+        bench_profile.write_bytes(b"bench")
+        llvm_profdata = self.write_executable(
+            "fake-empty-profdata",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_text(
+    'Counters:\\n'
+    '  approval-review-bench;bench.unexecuted:\\n'
+    '    Hash: 0x1\\n'
+    '    Counters: 1\\n'
+    '    Block counts: [0]\\n',
+    encoding='utf-8',
+)""",
+        )
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+        with self.assertRaisesRegex(PgsoError, "executed no functions"):
+            collect_no_merge_functions(
+                toolchain,
+                self.paths,
+                benchmark_profiles=(bench_profile,),
+            )
 
     def test_profile_use_rejects_optimizer_warnings(self) -> None:
         opt = self.write_executable(

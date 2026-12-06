@@ -3,7 +3,7 @@
 //! No I/O, no clock, no hidden allocation: every function takes its inputs
 //! and returns or updates a value it owns. `plan` decides what a batch may
 //! write; `apply` folds a written line into the state; `encodeState` and
-//! `decodeState` turn the state into a snapshot and back. Resuming from the
+//! `decodeSnapshotState` turn the state into a snapshot and back. Resuming from the
 //! newest snapshot must equal a full fold (`tests/tla/session_manager/ResumeSnapshot.tla`).
 
 const std = @import("std");
@@ -66,6 +66,13 @@ pub const State = struct {
     last_turn: u64 = 0,
     committed: u64 = 0,
     interrupted: u64 = 0,
+    /// Of the ended turns, those that continue an earlier one, as fx sends a
+    /// turn a crash cut off again: their start holds an item of a type the
+    /// host names as a continuation. The list counts the turn they continue,
+    /// not them (D111).
+    continued: u64 = 0,
+    /// The open turn holds a continuation item (D111).
+    open_turn_continues: bool = false,
     last_interrupted: ?Interruption = null,
     /// Newest `set` value per key, as raw JSON.
     prefs: ?[]u8 = null,
@@ -88,8 +95,8 @@ pub const State = struct {
     /// The last line is `closed`.
     clean_exit: bool = false,
     last_seq: u64 = 0,
-    /// `ts` of line 1 and of the newest turn or item line; 0 before the first
-    /// turn (D20, D104). The session fills both in the copies it hands out, from the
+    /// `ts` of line 1 and of the newest message, else the created time; 0
+    /// before the publish (D20, D110). The session fills both in the copies it hands out, from the
     /// log it reads and writes; the fold and snapshots leave them alone.
     created_ms: u64 = 0,
     updated_ms: u64 = 0,
@@ -175,12 +182,26 @@ pub const State = struct {
         known.seq = seq;
     }
 
+    /// The turns the list counts: each that ended, but a turn that
+    /// continues an earlier one, which the earlier one already counts (D111).
+    pub fn listedTurns(state: *const State) u64 {
+        // Saturating: an older snapshot counted from lines that disagree
+        // with it must not crash a listing (R3.1).
+        return (state.committed +| state.interrupted) -| state.continued;
+    }
+
+    fn endContinuation(state: *State) void {
+        if (state.open_turn_continues) state.continued +|= 1;
+        state.open_turn_continues = false;
+    }
+
     /// Field-by-field equality of the folded fields (not the two times),
     /// used by the fold-equivalence checks.
     pub fn eql(a: *const State, b: *const State) bool {
         if (a.open_turn != b.open_turn or a.last_turn != b.last_turn) return false;
         if (a.open_turn_cancelling != b.open_turn_cancelling) return false;
         if (a.committed != b.committed or a.interrupted != b.interrupted) return false;
+        if (a.continued != b.continued or a.open_turn_continues != b.open_turn_continues) return false;
         if (!std.meta.eql(a.last_interrupted, b.last_interrupted)) return false;
         inline for (setting_fields) |name| {
             if (!optionalEql(@field(a, name), @field(b, name))) return false;
@@ -215,6 +236,10 @@ const Line = struct {
     /// Byte offset of the line in the log.
     offset: u64,
     body: schema.Body,
+    /// An item of a type the host names as a continuation: its turn
+    /// continues an earlier one (D111). The caller knows the names; the
+    /// fold only counts (D17).
+    continues: bool = false,
 };
 
 /// Folds one written line into `state`. Snapshot lines change nothing but
@@ -222,10 +247,14 @@ const Line = struct {
 /// before `fork_seq` belong to the source and are skipped.
 pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) error{OutOfMemory}!void {
     switch (line.body) {
-        .session_created, .item, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn => {},
+        .session_created, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn => {},
+        .item => if (line.continues and state.open_turn != null) {
+            state.open_turn_continues = true;
+        },
         .turn_started => |t| {
             state.open_turn = t.turn;
             state.open_turn_cancelling = false;
+            state.open_turn_continues = false;
             state.last_turn = @max(state.last_turn, t.turn);
         },
         .turn_cancelling => state.open_turn_cancelling = true,
@@ -236,12 +265,16 @@ pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) e
         .turn_committed => {
             state.open_turn = null;
             state.open_turn_cancelling = false;
-            state.committed += 1;
+            // Saturating: a snapshot is outside data, and its counts may sit
+            // at the top of the range (R3.1).
+            state.committed +|= 1;
+            state.endContinuation();
         },
         .turn_interrupted => |i| {
             state.open_turn = null;
             state.open_turn_cancelling = false;
-            state.interrupted += 1;
+            state.interrupted +|= 1;
+            state.endContinuation();
             state.last_interrupted = .{ .turn = i.turn, .reason = i.reason };
         },
         .set => |s| {
@@ -300,7 +333,8 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
         out[i] = switch (event) {
             .turn_started => blk: {
                 if (open_turn != null) return error.InvalidTransition;
-                last_turn += 1;
+                // No turn follows the largest number (R3.1).
+                last_turn = std.math.add(u64, last_turn, 1) catch return error.InvalidTransition;
                 open_turn = last_turn;
                 cancelling = false;
                 break :blk .{ .turn_started = .{ .turn = last_turn } };
@@ -376,8 +410,9 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
     // Written only when set, so a snapshot an older fx wrote, without the
     // field, reads the same (D108).
     if (state.open_turn_cancelling) try out.appendSlice(gpa, ",\"open_turn_cancelling\":true");
-    try out.print(gpa, ",\"last_turn\":{d},\"committed\":{d},\"interrupted\":{d},\"last_interrupted\":", .{
-        state.last_turn, state.committed, state.interrupted,
+    if (state.open_turn_continues) try out.appendSlice(gpa, ",\"open_turn_continues\":true");
+    try out.print(gpa, ",\"last_turn\":{d},\"committed\":{d},\"interrupted\":{d},\"continued\":{d},\"last_interrupted\":", .{
+        state.last_turn, state.committed, state.interrupted, state.continued,
     });
     if (state.last_interrupted) |i| {
         try out.print(gpa, "{{\"turn\":{d},\"reason\":\"{s}\"}}", .{ i.turn, @tagName(i.reason) });
@@ -416,16 +451,25 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
     if (value) |v| try out.print(gpa, "{d}", .{v}) else try out.appendSlice(gpa, "null");
 }
 
-/// Rebuilds a State from a snapshot's `state` object. `arena` holds only
-/// parsing scratch; the result is owned through `gpa`.
-pub fn decodeState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []const u8) schema.BodyError!State {
+/// A snapshot's state, and whether the snapshot counted the turns that
+/// continue earlier ones. One an older fx wrote did not, and its
+/// `continued` reads 0 until the caller counts them (D111).
+pub const DecodedState = struct { state: State, counts_continued: bool };
+
+/// Rebuilds a State from a snapshot's `state` object, and says whether the
+/// snapshot held `continued`. `arena` holds only parsing scratch; the result
+/// is owned through `gpa`.
+pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []const u8) schema.BodyError!DecodedState {
     const f = try schema.Fields.parseObject(arena, raw);
+    const continued = try f.opt(u64, "continued");
     var state: State = .{
         .open_turn = try f.opt(u64, "open_turn"),
         .open_turn_cancelling = try f.opt(bool, "open_turn_cancelling") orelse false,
         .last_turn = try f.req(u64, "last_turn"),
         .committed = try f.req(u64, "committed"),
         .interrupted = try f.req(u64, "interrupted"),
+        .continued = continued orelse 0,
+        .open_turn_continues = try f.opt(bool, "open_turn_continues") orelse false,
         .last_interrupted = try f.opt(Interruption, "last_interrupted"),
         .last_compaction_seq = try f.opt(u64, "last_compaction_seq"),
         .compaction_offset = try f.opt(u64, "compaction_offset"),
@@ -454,7 +498,13 @@ pub fn decodeState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []cons
             .seq = try c.req(u64, "seq"),
         });
     }
-    return state;
+    // A turn continues another only once it ended, so more continued turns
+    // than ended ones, or counts that overflow, are a damaged snapshot (R3.1).
+    const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
+    if (state.continued > ended) return error.BadBody;
+    // The next turn's number must exist (R3.1).
+    if (state.last_turn == std.math.maxInt(u64)) return error.BadBody;
+    return .{ .state = state, .counts_continued = continued != null };
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +548,7 @@ const MemLog = struct {
         }
         const start = newest orelse return m.fullFold(false);
         const snap = m.lines.items[start];
-        var state = try decodeState(testing.allocator, m.arena.allocator(), snap.body.snapshot.state);
+        var state = (try decodeSnapshotState(testing.allocator, m.arena.allocator(), snap.body.snapshot.state)).state;
         errdefer state.deinit(testing.allocator);
         state.last_seq = snap.seq;
         for (m.lines.items[start + 1 ..]) |line| try apply(testing.allocator, &state, 0, line);
@@ -731,7 +781,7 @@ test "snapshot state round trips" {
     });
     var out: std.ArrayList(u8) = .empty;
     try encodeState(arena.allocator(), &out, &state);
-    var decoded = try decodeState(testing.allocator, arena.allocator(), out.items);
+    var decoded = (try decodeSnapshotState(testing.allocator, arena.allocator(), out.items)).state;
     defer decoded.deinit(testing.allocator);
     try testing.expect(decoded.eql(&state));
     try testing.expectEqualStrings("null", decoded.usage.?);
@@ -741,7 +791,7 @@ test "snapshot state round trips" {
 test "a snapshot an older fx wrote, without open_turn_cancelling, reads as unmarked" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var decoded = try decodeState(testing.allocator, arena.allocator(), "{\"open_turn\":2,\"last_turn\":2,\"committed\":1,\"interrupted\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}");
+    var decoded = (try decodeSnapshotState(testing.allocator, arena.allocator(), "{\"open_turn\":2,\"last_turn\":2,\"committed\":1,\"interrupted\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}")).state;
     defer decoded.deinit(testing.allocator);
     try testing.expectEqual(@as(?u64, 2), decoded.open_turn);
     try testing.expect(!decoded.open_turn_cancelling);
@@ -903,4 +953,94 @@ test "input_accepted, input_delivered, and input_withdrawn plan and apply inside
     try testing.expectEqual(@as(u64, 0), state.interrupted);
     try testing.expectEqual(@as(?Interruption, null), state.last_interrupted);
     try testing.expectEqual(@as(u64, 7), state.last_seq);
+}
+
+test "a snapshot with more continued turns than ended ones, or counts that overflow, is damaged, and the listed count never underflows (D111, R3.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tail = ",\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
+    for ([_][]const u8{
+        "{\"open_turn\":null,\"last_turn\":2,\"committed\":1,\"interrupted\":0,\"continued\":2",
+        "{\"open_turn\":null,\"last_turn\":2,\"committed\":18446744073709551615,\"interrupted\":1,\"continued\":0",
+    }) |head| {
+        const raw = try std.mem.concat(arena.allocator(), u8, &.{ head, tail });
+        try testing.expectError(error.BadBody, decodeSnapshotState(testing.allocator, arena.allocator(), raw));
+    }
+    var decoded = (try decodeSnapshotState(testing.allocator, arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ "{\"open_turn\":null,\"last_turn\":3,\"committed\":2,\"interrupted\":1,\"continued\":3", tail }))).state;
+    defer decoded.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), decoded.listedTurns());
+    const mismatched: State = .{ .committed = 1, .interrupted = 0, .continued = 3 };
+    try testing.expectEqual(@as(u64, 0), mismatched.listedTurns());
+    const huge: State = .{ .committed = std.math.maxInt(u64), .interrupted = 1 };
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), huge.listedTurns());
+}
+
+test "folding past counts at the top of the range saturates instead of crashing (R3.1)" {
+    const max = std.math.maxInt(u64);
+    var state: State = .{ .committed = max, .interrupted = max, .continued = max, .last_turn = 1 };
+    defer state.deinit(testing.allocator);
+    const lines = [_]schema.Body{
+        .{ .turn_started = .{ .turn = 2 } },
+        .{ .item = .{ .turn = 2, .type = "turn_continued", .data = "{}" } },
+        .{ .turn_committed = .{ .turn = 2 } },
+        .{ .turn_started = .{ .turn = 3 } },
+        .{ .turn_interrupted = .{ .turn = 3, .reason = .crash } },
+    };
+    for (lines, 0..) |body, i| try apply(testing.allocator, &state, 0, .{ .seq = i + 2, .offset = 0, .body = body, .continues = body == .item });
+    try testing.expectEqual(max, state.committed);
+    try testing.expectEqual(max, state.interrupted);
+    try testing.expectEqual(max, state.continued);
+    // The ended turns saturate at the top, and so does the continued count.
+    try testing.expectEqual(@as(u64, 0), state.listedTurns());
+}
+
+/// The most bytes of a snapshot state `fuzzSnapshotState` reads.
+const snapshot_state_buffer_bytes = 1024;
+
+fn fuzzSnapshotState(_: void, smith: *testing.Smith) anyerror!void {
+    var buffer: [snapshot_state_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const read = decodeSnapshotState(testing.allocator, arena.allocator(), buffer[0..len]) catch |err| switch (err) {
+        error.BadBody => return,
+        error.OutOfMemory => return err,
+    };
+    var state = read.state;
+    defer state.deinit(testing.allocator);
+    // What decodes holds counts a listing can use without crashing (R3.1).
+    const ended = try std.math.add(u64, state.committed, state.interrupted);
+    try testing.expect(state.continued <= ended);
+    const turns = state.listedTurns();
+    try testing.expectEqual(ended - state.continued, turns);
+    // And what decodes writes back as a snapshot that decodes to the same counts.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try encodeState(testing.allocator, &out, &state);
+    const again = try decodeSnapshotState(testing.allocator, arena.allocator(), out.items);
+    var reread = again.state;
+    defer reread.deinit(testing.allocator);
+    try testing.expect(again.counts_continued);
+    try testing.expectEqual(turns, reread.listedTurns());
+    // The whole state, not only its counts, survives the round trip.
+    try testing.expect(state.eql(&reread));
+}
+
+test "a snapshot state decodes or is refused on fuzzed bytes" {
+    try testing.fuzz({}, fuzzSnapshotState, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_snapshot_state.*) });
+}
+
+test "every saved input of the snapshot_state fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("testing_corpus.zig").expectSavedSlicesWithin(@import("build_options").fuzz_corpus_snapshot_state, snapshot_state_buffer_bytes);
+}
+
+test "a snapshot whose last turn has no next number is damaged, and no turn starts past it (R3.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tail = ",\"committed\":0,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
+    const raw = try std.mem.concat(arena.allocator(), u8, &.{ "{\"open_turn\":null,\"last_turn\":18446744073709551615", tail });
+    try testing.expectError(error.BadBody, decodeSnapshotState(testing.allocator, arena.allocator(), raw));
+    const top: State = .{ .last_turn = std.math.maxInt(u64) };
+    var out: [1]schema.Body = undefined;
+    try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
 }

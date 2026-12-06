@@ -6,6 +6,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
@@ -978,7 +979,9 @@ pub fn formatCompactCommandStatus(
             alloc.dupe(u8, line);
     }
 
-    const prefix = display_width.prefixByWidthIgnoringAnsi(line, cols - 1);
+    // When the first line fits, the marker stands for the lines after it, so
+    // the sequences at the line's end, which are for those lines, stay out.
+    const prefix = display_width.withoutTrailingSequences(display_width.cutPrefixIgnoringAnsi(line, cols - 1));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
@@ -1892,7 +1895,10 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
 /// drop the closes of the styles and links that part opens, so the line
 /// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
 fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    // The sequences right before the first character that does not fit are
+    // for the text the cut leaves out, so they stay out: an opener there would
+    // only open a link or a style for the closes below.
+    const prefix = display_width.cutPrefixIgnoringAnsi(text, width);
     var style: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
     const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
@@ -1914,9 +1920,23 @@ const notice_osc8_close = "\x1b]8;;\x1b\\";
 /// an omission marker after such text writes `link_close` first, so the
 /// marker and what the terminal draws after it stay out of the link.
 pub fn linkOpenAfter(text: []const u8) bool {
+    return openLinkAfter(text) != null;
+}
+
+/// `linkOpenAfter` for a text written in parts, read in order: a sequence in
+/// a later part that is no link changes nothing, so a link an earlier part
+/// opened stays open.
+pub fn linkOpenAfterParts(parts: []const []const u8) bool {
+    var link: ?[]const u8 = null;
+    for (parts) |part| updateNoticeHyperlinkState(part, &link);
+    return link != null;
+}
+
+/// The OSC 8 sequence that opened the link still open after `text`, or null.
+pub fn openLinkAfter(text: []const u8) ?[]const u8 {
     var link: ?[]const u8 = null;
     updateNoticeHyperlinkState(text, &link);
-    return link != null;
+    return link;
 }
 
 pub const link_close = notice_osc8_close;
@@ -1974,12 +1994,14 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
 /// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
 const max_full_url_cells: usize = 40;
 
-/// Host of a notice URL, or the URL itself when it has no host. Userinfo is
-/// dropped, so the shown host is the one the link opens.
+/// Host and port of a notice URL as `url_reader` reads them, or the URL
+/// itself when it reads none. Userinfo is dropped, so the shown host is the
+/// one the link opens.
 fn urlHost(url: []const u8) []const u8 {
-    const authority = text_utils.urlAuthority(url) orelse return url;
-    const host = url[authority.host_start..authority.end];
-    return if (host.len == 0) url else host;
+    return switch (url_reader.read(url)) {
+        .url => |parts| parts.host_and_port,
+        .unreadable => url,
+    };
 }
 
 /// URL an fx OSC 8 opener carries: the payload after its first ';'.
@@ -4438,6 +4460,21 @@ test "a malformed link escape does not stop the link tracker" {
     try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;\x07bb"));
 }
 
+test "openLinkAfter returns the sequence that opened the link still open" {
+    const bel = "\x1b]8;id=1;https://example.com\x07";
+    const st = "\x1b]8;;https://other.example\x1b\\";
+    try std.testing.expect(openLinkAfter("") == null);
+    try std.testing.expect(openLinkAfter("aa") == null);
+    // The whole sequence, with its parameters and terminator.
+    try std.testing.expectEqualStrings(bel, openLinkAfter("aa" ++ bel ++ "bb").?);
+    // A later link takes its place.
+    try std.testing.expectEqualStrings(st, openLinkAfter(bel ++ "aa" ++ st ++ "bb").?);
+    // A close ends it.
+    try std.testing.expect(openLinkAfter(bel ++ "aa\x1b]8;;\x1b\\bb") == null);
+    // A malformed escape changes nothing.
+    try std.testing.expectEqualStrings(st, openLinkAfter(st ++ "aa\x1b]8;bad\x1b\\bb").?);
+}
+
 test "tool status cuts read past a malformed link escape" {
     const alloc = std.testing.allocator;
     // The preview still closes the link that opens after a malformed escape.
@@ -4476,10 +4513,31 @@ test "compact tool status closes a link that its cut leaves open before the mark
             .text = "\x1b]8;id=1;https://example.com\x07aaaaaaaaaa",
             .want = "\x1b]8;id=1;https://example.com\x07aaaaa\x1b]8;;\x1b\\\u{2026}\x1b[0m",
         },
+        // A style that starts right at the cut is left out with its text,
+        // so the marker is plain and needs no reset.
+        .{
+            .text = "aaaaa\x1b[1mbbbb",
+            .want = "aaaaa\u{2026}",
+        },
         // The text closes its link before the cut, so no second close.
         .{
             .text = "\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbbbbbbbbb",
             .want = "\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bb\u{2026}\x1b[0m",
+        },
+        // The first line fits, and the marker stands for the next lines, so a
+        // style or a link that opens at the first line's end, for them, stays out.
+        .{
+            .text = "ab\x1b[1m\ncd",
+            .want = "ab\u{2026}",
+        },
+        .{
+            .text = "ab\x1b]8;;https://example.com\x1b\\\ncd\x1b]8;;\x1b\\",
+            .want = "ab\u{2026}",
+        },
+        // A link that the first line leaves open still closes first.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\ab\ncd",
+            .want = "\x1b]8;;https://example.com\x1b\\ab\x1b]8;;\x1b\\\u{2026}\x1b[0m",
         },
     };
     for (cases) |case| {
@@ -6547,6 +6605,28 @@ test "renderTableForTranscript closes the styles and links of every line at ever
             defer alloc.free(out);
             try expectLinesClose(out);
         }
+    }
+}
+
+test "a table field line cut right where a style or a link opens leaves it out" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // The opener is for the text the cut leaves out, so neither it nor a
+        // close for it is written.
+        .{ .text = "ab\x1b[1mcd\x1b[22m", .want = "ab\n" },
+        .{ .text = "ab" ++ link ++ "cd" ++ notice_osc8_close, .want = "ab\n" },
+        // A cut inside the link still closes it.
+        .{ .text = link ++ "abcd" ++ notice_osc8_close, .want = link ++ "ab" ++ notice_osc8_close ++ "\n" },
+        // A line that fits keeps its closes.
+        .{ .text = "\x1b[1mab\x1b[22m", .want = "\x1b[1mab\x1b[22m\x1b[0m\n" },
+    };
+    for (cases) |case| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try appendCutLine(alloc, &out, case.text, 2);
+        try std.testing.expectEqualStrings(case.want, out.items);
     }
 }
 

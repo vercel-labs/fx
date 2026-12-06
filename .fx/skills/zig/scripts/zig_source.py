@@ -110,10 +110,18 @@ class Lines:
         return bisect.bisect_right(self.starts, pos)
 
 
+# Characters that change how a terminal lays out the text around them
+# without showing themselves: the bidirectional marks, embeddings, overrides
+# and isolates, which can make a name read as another, and the line and
+# paragraph separators. They are written as \\uNNNN.
+INVISIBLE_LAYOUT = frozenset((0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x2028, 0x2029))
+
+
 def display(path):
     """A path that is safe to print: control bytes and bytes the file system
-    name did not decode are written as \\xNN, so a file name cannot drive the
-    terminal."""
+    name did not decode are written as \\xNN, and the characters that change
+    the layout around them (INVISIBLE_LAYOUT) as \\uNNNN, so a file name
+    cannot drive the terminal or read as another name."""
     out = []
     for ch in path:
         o = ord(ch)
@@ -121,6 +129,8 @@ def display(path):
             out.append(f"\\x{o - 0xDC00:02x}")
         elif o < 0x20 or 0x7F <= o < 0xA0:
             out.append(f"\\x{o:02x}")
+        elif o in INVISIBLE_LAYOUT:
+            out.append(f"\\u{o:04x}")
         else:
             out.append(ch)
     return "".join(out)

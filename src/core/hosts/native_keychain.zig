@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
@@ -547,7 +548,7 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     defer if (input_open) input.close(io_mod.getIo());
 
     var header_buffer: [96]u8 = undefined;
-    const header = std.mem.print(
+    const header = fmt_rt.bufPrint(
         &header_buffer,
         "{d}\n{d}\n{d}\n",
         .{ account.len, service.len, value.len },

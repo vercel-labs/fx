@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const process_group = @import("../core/shared/process_group.zig");
 const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
@@ -17,15 +16,13 @@ const cursor_probe = @import("terminal/cursor_probe.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const tmux_command = @import("tmux_command.zig");
 const wasm_terminal = if (builtin.target.os.tag == .wasi) @import("terminal/wasm_terminal.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
 const Metrics = types.Metrics;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
-
-const TmuxHistoryClearRunner = *const fn (Allocator, []const []const u8) anyerror!void;
-var tmux_history_clear_test_runner: if (builtin.is_test) ?TmuxHistoryClearRunner else void = if (builtin.is_test) null else {};
 
 pub const supports_resize_signal = resize_runtime.supports_resize_signal;
 pub const ResizeHandler = if (builtin.target.os.tag == .wasi)
@@ -94,8 +91,6 @@ fn pollResultFromRevents(revents: i16) PollResult {
 
 pub const PollResult = struct {
     readable: bool = false,
-    /// The terminal has room again (`pollInputOrWritable`).
-    writable: bool = false,
     hung_up: bool = false,
     has_error: bool = false,
 
@@ -123,7 +118,18 @@ pub const TerminalState = struct {
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
+    /// The one tty writer, from the moment the interactive shell exists
+    /// until it shuts down (`app_lifecycle.bootstrapInteractiveApp`). The
+    /// control writes below go through it, after any bytes a busy terminal
+    /// is still owed (`transcript_io.OwedBytes`); without it they write to
+    /// stdout themselves.
+    tty_writer: ?TtyWriter = null,
     resize_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+
+    const TtyWriter = struct {
+        shell: *transcript_runtime.TranscriptRuntime,
+        metrics: *types.Metrics,
+    };
 
     pub fn fileApprovalScreenActive(self: TerminalState) bool {
         return self.alternate_screen_owner == .file_approval;
@@ -277,6 +283,18 @@ pub const TerminalState = struct {
         return cursor_probe.parsePositionResponse(buf[0..len]);
     }
 
+    /// Writes `bytes` through the one tty writer, or null when there is none
+    /// yet and the caller writes them itself.
+    fn writeThroughShell(self: TerminalState, bytes: []const u8) ?anyerror!void {
+        const writer = self.tty_writer orelse return null;
+        return writer.shell.writeTerminalBytes(writer.metrics, bytes);
+    }
+
+    /// Writes to stdout itself, not through the one tty writer: the reset
+    /// frame right after it writes the same clear through the writer, and
+    /// tmux must show the cleared screen before fx drops the pane's history,
+    /// which a busy terminal would hold back. Bytes still owed before it can
+    /// only finish a sequence that this clear and the reset frame then wipe.
     pub fn clearTmuxScreenAndHistory(_: *TerminalState, alloc: Allocator) void {
         if (comptime builtin.is_test) return;
         if (io_mod.getenv("TMUX") == null) return;
@@ -292,9 +310,10 @@ pub const TerminalState = struct {
     }
 
     pub fn requestResizeCursorPosition(
-        _: TerminalState,
+        self: TerminalState,
         protocol: cursor_probe.Protocol,
     ) !void {
+        if (self.writeThroughShell(cursor_probe.queryBytes(protocol))) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), cursor_probe.queryBytes(protocol));
     }
@@ -310,26 +329,31 @@ pub const TerminalState = struct {
                 return;
             }
         }
+        if (self.writeThroughShell(seq)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), seq);
     }
 
-    pub fn enableThemeNotifications(_: TerminalState) !void {
+    pub fn enableThemeNotifications(self: TerminalState) !void {
+        if (self.writeThroughShell(ui_terminal.theme_notification_enable_sequence)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_notification_enable_sequence);
     }
 
-    pub fn requestThemeColorScheme(_: TerminalState) !void {
+    pub fn requestThemeColorScheme(self: TerminalState) !void {
+        if (self.writeThroughShell(ui_terminal.theme_color_scheme_query)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_color_scheme_query);
     }
 
-    pub fn requestThemeResponseFence(_: TerminalState) !void {
+    pub fn requestThemeResponseFence(self: TerminalState) !void {
+        if (self.writeThroughShell(ui_terminal.theme_response_fence_query)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_response_fence_query);
     }
 
-    pub fn requestThemeBackground(_: TerminalState) !void {
+    pub fn requestThemeBackground(self: TerminalState) !void {
+        if (self.writeThroughShell(ui_terminal.theme_background_query_with_fence)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_background_query_with_fence);
     }
@@ -342,6 +366,7 @@ pub const TerminalState = struct {
                 return;
             }
         }
+        if (self.writeThroughShell(clipboard_protocol.image_read_request)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), clipboard_protocol.image_read_request);
     }
@@ -354,6 +379,7 @@ pub const TerminalState = struct {
                 return;
             }
         }
+        if (self.writeThroughShell(request_bytes)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), request_bytes);
     }
@@ -366,6 +392,7 @@ pub const TerminalState = struct {
                 return;
             }
         }
+        if (self.writeThroughShell(ui_terminal.paste_events_disable_sequence)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.paste_events_disable_sequence);
     }
@@ -440,9 +467,9 @@ pub const TerminalState = struct {
             drainNonblockingPipe(wake_fd);
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
-        var result = pollResultFromRevents(fds[0].revents);
-        result.writable = fds[2].revents != 0;
-        return result;
+        // A wake for room needs no flag: the loop drains owed bytes after
+        // every poll (`drainOwedBytes`).
+        return pollResultFromRevents(fds[0].revents);
     }
 
     fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
@@ -489,9 +516,7 @@ fn waitForTmuxScreenClear(alloc: Allocator, pane: []const u8) void {
 }
 
 fn tmuxScreenIsClear(alloc: Allocator, pane: []const u8) !bool {
-    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
-        .argv = &.{ "tmux", "capture-pane", "-p", "-t", pane },
-    });
+    const result = try tmux_command.run(alloc, &.{ "capture-pane", "-p", "-t", pane });
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) return error.TmuxCapturePaneFailed;
@@ -504,16 +529,11 @@ fn runTmuxHistoryClear(alloc: Allocator, pane: []const u8) !void {
     // Decide inside tmux, not with a separate client-side mode query. -C runs
     // tmux commands, not a shell; only tmux's own pane_id enters command text.
     // Keep the explicit target: nested commands need not inherit run-shell's -t.
-    const argv = [_][]const u8{
-        "tmux",                                          "run-shell", "-C", "-t", pane,
+    const args = [_][]const u8{
+        "run-shell",                                     "-C", "-t", pane,
         "#{?pane_in_mode,,clear-history -t #{pane_id}}",
     };
-    if (comptime builtin.is_test) {
-        if (tmux_history_clear_test_runner) |runner| return runner(alloc, &argv);
-    }
-    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
-        .argv = &argv,
-    });
+    const result = try tmux_command.run(alloc, &args);
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) return error.TmuxClearHistoryFailed;
@@ -528,30 +548,31 @@ fn failTmuxHistoryClearForTest(_: Allocator, _: []const []const u8) !void {
 
 test "tmux history clear failure does not escape the reset boundary" {
     tmux_history_clear_test_calls = 0;
-    tmux_history_clear_test_runner = failTmuxHistoryClearForTest;
-    defer tmux_history_clear_test_runner = null;
+    tmux_command.test_runner = failTmuxHistoryClearForTest;
+    defer tmux_command.test_runner = null;
 
     clearTmuxHistoryForPane(std.testing.allocator, "%1");
 
     try std.testing.expectEqual(@as(usize, 1), tmux_history_clear_test_calls);
 }
 
-fn expectModeSafeTmuxHistoryClearForTest(_: Allocator, argv: []const []const u8) !void {
+// tmux_command.run puts `tmux` before these arguments.
+fn expectModeSafeTmuxHistoryClearForTest(_: Allocator, args: []const []const u8) !void {
     tmux_history_clear_test_calls += 1;
     const expected = [_][]const u8{
-        "tmux",                                          "run-shell", "-C", "-t", "%42",
+        "run-shell",                                     "-C", "-t", "%42",
         "#{?pane_in_mode,,clear-history -t #{pane_id}}",
     };
-    try std.testing.expectEqual(expected.len, argv.len);
-    for (expected, argv) |want, actual| {
+    try std.testing.expectEqual(expected.len, args.len);
+    for (expected, args) |want, actual| {
         try std.testing.expectEqualStrings(want, actual);
     }
 }
 
 test "tmux history clear preserves pane modes with a server-owned target" {
     tmux_history_clear_test_calls = 0;
-    tmux_history_clear_test_runner = expectModeSafeTmuxHistoryClearForTest;
-    defer tmux_history_clear_test_runner = null;
+    tmux_command.test_runner = expectModeSafeTmuxHistoryClearForTest;
+    defer tmux_command.test_runner = null;
 
     try runTmuxHistoryClear(std.testing.allocator, "%42");
 
@@ -625,6 +646,21 @@ pub fn presentActiveToolCancellation(
         return false;
     }
     return shell.presentActiveToolCancellation(alloc);
+}
+
+pub fn presentActiveToolCancelling(alloc: Allocator, shell: anytype) !bool {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "presentActiveToolCancelling")) return false;
+    return shell.presentActiveToolCancelling(alloc);
+}
+
+pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
+    try shell.writeTurnCancelling(alloc, metrics);
+}
+
+pub fn finishTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "finishTurnCancelling")) return;
+    try shell.finishTurnCancelling(alloc, metrics);
 }
 
 pub fn writeTurnCancellation(
@@ -1101,6 +1137,49 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     closeWakePipe(&terminal.resize_wake_pipe);
 }
 
+test "pollInputOrWritable wakes when the terminal has room again" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const output_pipe = try testNonblockingPipe();
+    defer closeTestPipe(output_pipe);
+
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const started_ms = io_mod.milliTimestamp();
+    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+
+    try std.testing.expect(!poll_result.readable);
+    try std.testing.expect(!poll_result.closed());
+    try std.testing.expect(elapsed_ms < @divTrunc(test_winch.poll_timeout_ms, 2));
+}
+
+test "a hang-up or error on the output leaves the input open" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const output_pipe = try testNonblockingPipe();
+    defer _ = std.c.close(output_pipe[1]);
+    // No reader: the output reports POLLERR or POLLHUP.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.close(output_pipe[0]));
+
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const started_ms = io_mod.milliTimestamp();
+    const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+
+    try std.testing.expect(!poll_result.hung_up);
+    try std.testing.expect(!poll_result.has_error);
+    try std.testing.expect(elapsed_ms < @divTrunc(test_winch.poll_timeout_ms, 2));
+
+    // Input that closes still reports it.
+    const stdin_gone = try testNonblockingPipe();
+    defer _ = std.c.close(stdin_gone[0]);
+    _ = std.c.close(stdin_gone[1]);
+    const gone = TerminalState{ .stdin_fd = stdin_gone[0] };
+    try std.testing.expect((try gone.pollInputOrWritable(0, output_pipe[1])).closed());
+}
+
 test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
@@ -1274,18 +1353,92 @@ test {
 }
 
 test "the tmux pane checks hold at the process door once a close saved" {
+    // The checks reach only a server of the test's own, which never runs, so
+    // the call after the hold fails and touches no tmux of the developer's.
+    // The pane, %-1, can be no pane on any server, so the checks would find
+    // none even on a server they should not reach.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(folder);
+    const socket = try std.Io.Dir.path.join(std.testing.allocator, &.{ folder, "tmux.sock" });
+    defer std.testing.allocator.free(socket);
+    tmux_command.test_socket = socket;
+    defer tmux_command.test_socket = null;
+
     const Capture = struct {
         fn run() void {
             // Only whether the start held counts; tmux may be missing.
-            _ = tmuxScreenIsClear(std.testing.allocator, "%0") catch return;
+            _ = tmuxScreenIsClear(std.testing.allocator, "%-1") catch return;
         }
     };
     const Clear = struct {
         fn run() void {
             // Only whether the start held counts; tmux may be missing.
-            runTmuxHistoryClear(std.testing.allocator, "%0") catch return;
+            runTmuxHistoryClear(std.testing.allocator, "%-1") catch return;
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Capture.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(Clear.run, .{}));
+    // Neither call started a server of its own.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "tmux.sock", .{}));
+}
+
+test "terminal queries and modes on a busy terminal go out after the bytes it still owes, in order" {
+    const transcript_io = @import("transcript/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    var shell = transcript_runtime.TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file, .budget = 0 };
+    shell.test_tty = &tty;
+    // A cut frame's cleanup the busy terminal has not taken yet.
+    try std.testing.expect(shell.terminal_owed.append(.event, "\x18\x1b[0m"));
+    var metrics: types.Metrics = .{};
+    var terminal = TerminalState{ .tty_writer = .{ .shell = &shell, .metrics = &metrics } };
+
+    try terminal.requestThemeBackground();
+    try terminal.requestResizeCursorPosition(.ansi_tagged);
+    try terminal.disablePasteEvents();
+    try std.testing.expect(shell.terminal_owed.len > 0);
+
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expect(transcript_io.writeFrameBytes(&shell, &metrics, "") == .complete);
+    const len = try file.length(std.testing.io);
+    const wire = try alloc.alloc(u8, @intCast(len));
+    defer alloc.free(wire);
+    _ = try file.readPositionalAll(std.testing.io, wire, 0);
+    const expected = try std.mem.concat(alloc, u8, &.{ "\x18\x1b[0m", ui_terminal.theme_background_query_with_fence, cursor_probe.queryBytes(.ansi_tagged), ui_terminal.paste_events_disable_sequence });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, wire);
+}
+
+test "a terminal title a busy terminal cannot take gives way to the newer one" {
+    const transcript_io = @import("transcript/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    var shell = transcript_runtime.TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file, .budget = 0 };
+    shell.test_tty = &tty;
+    var metrics: types.Metrics = .{};
+    // The session title changes many times while nothing reads.
+    for (0..3600) |second| {
+        var label: [32]u8 = undefined;
+        shell.writeTerminalTitle(&metrics, try std.mem.print(&label, "\x1b]0;{d} fx\x1b\\", .{second}));
+    }
+    try std.testing.expectEqual(@as(usize, 1), shell.terminal_owed.count(.terminal_title));
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expect(transcript_io.writeFrameBytes(&shell, &metrics, "") == .complete);
+    var wire: [32]u8 = undefined;
+    const n = try file.readPositionalAll(std.testing.io, &wire, 0);
+    try std.testing.expectEqualStrings("\x1b]0;3599 fx\x1b\\", wire[0..n]);
 }

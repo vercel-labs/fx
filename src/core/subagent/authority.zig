@@ -19,8 +19,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const PermissionAdmissionError = error{PermissionEscalation};
-
 fn permissionRank(mode: types.PermissionMode) u2 {
     return switch (mode) {
         .ask => 0,
@@ -29,15 +27,10 @@ fn permissionRank(mode: types.PermissionMode) u2 {
     };
 }
 
-pub fn admitChildPermission(
-    parent: types.PermissionMode,
-    requested: ?types.PermissionMode,
-) PermissionAdmissionError!types.PermissionMode {
-    const child = requested orelse parent;
-    if (permissionRank(child) > permissionRank(parent)) {
-        return error.PermissionEscalation;
-    }
-    return child;
+/// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
+/// for, whoever wrote the profile that asks (`RULES.md` R4.3).
+fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
+    return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
 
 pub const Error = error{
@@ -463,7 +456,8 @@ pub const Resolver = struct {
 
     /// The permission mode child `child_id` works in now, whatever its work
     /// was sent under: the mode chosen on its own screen, else its
-    /// profile's, else the one its parent works in now. Its tool calls are
+    /// profile's, never above the one its parent works in now, else the
+    /// parent's. Its tool calls are
     /// decided in this mode, and the host that started it asks here for
     /// the mode its own subagents follow. Reads the registry without the
     /// store lock, so the main loop can call it while a save runs.
@@ -501,9 +495,9 @@ pub const Resolver = struct {
         return cache.failureOf(alloc, child_id);
     }
 
-    /// Child `child_id`'s mode, given the one it would otherwise follow:
-    /// the mode chosen on its own screen, else its profile's, which wins
-    /// even when looser than `inherited`, else `inherited`.
+    /// Child `child_id`'s mode, given `inherited`, the mode of the session
+    /// it works for: the mode chosen on its own screen, else its profile's,
+    /// never above `inherited`, else `inherited`.
     fn modeFor(
         self: *Resolver,
         child_id: []const u8,
@@ -511,7 +505,18 @@ pub const Resolver = struct {
         inherited: types.PermissionMode,
     ) types.PermissionMode {
         if (self.host.childPermissionMode(child_id)) |own| return own;
-        return if (profile) |value| profiles.permissionMode(value, inherited) else inherited;
+        const value = profile orelse return inherited;
+        const requested = profiles.permissionMode(value, inherited);
+        const mode = capChildMode(inherited, requested);
+        if (mode != requested) {
+            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
+                child_id,
+                value.name,
+                @tagName(inherited),
+                @tagName(requested),
+            });
+        }
+        return mode;
     }
 
     fn resolveWith(
@@ -887,15 +892,24 @@ fn hashU64(hash: *std.crypto.hash.sha2.Sha256, value: u64) void {
     hash.update(&bytes);
 }
 
-test "child permission admission inherits without elevation" {
-    try std.testing.expectEqual(
-        types.PermissionMode.auto,
-        try admitChildPermission(.auto, null),
-    );
-    try std.testing.expectError(
-        error.PermissionEscalation,
-        admitChildPermission(.ask, .auto),
-    );
+test "a child's mode is the stricter of its parent's and the one it asks for, for every pair" {
+    const Case = struct { parent: types.PermissionMode, requested: types.PermissionMode, expected: types.PermissionMode };
+    const cases = [_]Case{
+        .{ .parent = .ask, .requested = .ask, .expected = .ask },
+        .{ .parent = .ask, .requested = .auto, .expected = .ask },
+        .{ .parent = .ask, .requested = .yolo, .expected = .ask },
+        .{ .parent = .auto, .requested = .ask, .expected = .ask },
+        .{ .parent = .auto, .requested = .auto, .expected = .auto },
+        .{ .parent = .auto, .requested = .yolo, .expected = .auto },
+        .{ .parent = .yolo, .requested = .ask, .expected = .ask },
+        .{ .parent = .yolo, .requested = .auto, .expected = .auto },
+        .{ .parent = .yolo, .requested = .yolo, .expected = .yolo },
+    };
+    const mode_count = std.enums.values(types.PermissionMode).len;
+    try std.testing.expectEqual(mode_count * mode_count, cases.len);
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, capChildMode(case.parent, case.requested));
+    }
 }
 
 test "tool authority refuses a tool the host lacks" {
@@ -1361,8 +1375,9 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     try std.testing.expectEqualStrings("github", profiled.mcp_view.?.servers[0].name);
     try std.testing.expectEqual(@as(usize, 1), profiled.mcp_view.?.tools.len);
     try std.testing.expectEqualStrings("github_issue", profiled.mcp_view.?.tools[0].name);
-    // The profile's own mode wins, even looser than the parent's.
-    try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
+    // A profile's mode never goes above its session's: auto, asked for by
+    // a child whose work was sent under ask, stays ask.
+    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
 
     // Saving the profile again does not change a child that started in it.
     try writeProfile(tmp.dir, "{\"description\": \"Reviewer\", \"tools\": [\"write_file\"]}");
@@ -1523,13 +1538,13 @@ test "a turn no work started is limited by the child's profile and the user's mo
     // A run's authority needs main's work in flight.
     try std.testing.expectError(error.ChildNotAttached, resolver.resolve(alloc, "profiled-child"));
 
-    // A turn the user typed is still narrowed by the profile, whose own
-    // mode wins.
+    // A turn the user typed is still narrowed by the profile, whose mode
+    // never goes above the user's.
     var profiled = try resolver.resolveForUser(alloc, "profiled-child", .ask);
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), profiled.tools.len);
     try std.testing.expectEqualStrings("read_file", profiled.tools[0]);
-    try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
 
     // Without a profile the user's mode decides, and nesting stays out.
     var plain = try resolver.resolveForUser(alloc, "plain-child", .ask);
@@ -1622,10 +1637,11 @@ test "a child with no mode of its own follows its parent's current mode, under i
     defer typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
 
-    // A profile's mode wins over the parent's either way.
+    // A profile's mode never goes above the parent's: under ask it is ask,
+    // and under full access it is the profile's own auto.
     var profiled = try resolver.resolve(alloc, "profiled-child");
     defer profiled.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
     parent_mode = .yolo;
     try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "profiled-child"));
 
@@ -1857,7 +1873,9 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
 
-    var host: LiveHost = .{};
+    // The parent starts in full access, so the saved mode, not the edited
+    // file's ask, is the one the child runs in.
+    var host: LiveHost = .{ .parent_mode = .yolo };
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
     var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
@@ -1874,11 +1892,12 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     host.tools = &.{ "read_file", "write_file", "shell", "subagent" };
     host.integrations = &.{"slack_post"};
 
-    // A mode the profile set stays, whatever the parent does.
+    // A mode the profile set never goes above the parent's: the child
+    // follows the parent down to auto.
     var loose_after = try resolver.resolve(alloc, "loose");
     defer loose_after.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.yolo, loose_after.permission_mode);
-    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "loose"));
+    try std.testing.expectEqual(types.PermissionMode.auto, loose_after.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
     try std.testing.expectEqual(@as(usize, 1), loose_after.integrations.len);
     try std.testing.expectEqualStrings("slack_post", loose_after.integrations[0]);
 
@@ -2111,7 +2130,9 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const store = parent.stateStore();
     var registry = try child_state.Registry.init(alloc, parent.parent.id());
     defer registry.deinit(alloc);
-    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .ask, .created_at_ms = 1 };
+    // The work is sent under full access, so each profile's mode, never above
+    // its session's, is the one its child runs in.
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .yolo, .created_at_ms = 1 };
     defer work.deinit(alloc);
     try registry.appendOneOff(alloc, "auto-child", work);
     try registry.setProfile(alloc, "auto-child", "autoer");

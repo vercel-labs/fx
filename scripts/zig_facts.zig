@@ -1,7 +1,7 @@
 //! Facts about Zig files, read with Zig's own parser, for the repository's
 //! Python checks. scripts/zig_facts.py builds and runs it:
 //!
-//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls]
+//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings]
 //!
 //! LIST holds the paths of the files to read, relative to ROOT, each ended
 //! by a NUL byte. OUTPUT gets one JSON line for each path, in the same
@@ -20,7 +20,8 @@
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
-//!      "code": HEX}                        only with --code
+//!      "code": HEX,                        only with --code
+//!      "strings": HEX}                     only with --strings
 //!
 //! `eql` holds each call of std.mem.eql, through any name the file gives
 //! std, std.mem, or std.mem.eql, with each value its arguments name: every
@@ -35,12 +36,14 @@
 //! and START, the byte its declaration starts at.
 //!
 //! `decls` holds each top-level declaration, in source order: its first and
-//! last lines, whether it is a test and whether it is `pub` (1 or 0), and the
-//! name it declares, or null for a test or a `comptime` block. `uses` holds
-//! each name the parser reads as a reference to something in scope, and that
-//! a top-level declaration of this file declares, with its line, in no
-//! order. A field's or a declaration's own name, an enum value, and a name
-//! after a dot are not references.
+//! last lines, whether it is a test and whether code outside the file can
+//! reach it, as `pub` or `export` (1 or 0), and the name it declares, or null
+//! for a test or a `comptime` block. `uses` holds each name the parser reads
+//! as a reference to something in scope, and that a top-level declaration of
+//! this file declares, with its line, in no order. A field's or a
+//! declaration's own name, an enum value, and a name after a dot are not
+//! references. A quoted name, such as `@"wait"`, is held as Zig reads it, so
+//! it is the same name as `wait`.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -55,6 +58,8 @@
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
+//! `strings` is its other side for strings: the file with everything but
+//! its strings and multiline string lines blanked, comments too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
@@ -65,12 +70,13 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls]\n";
+const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings]\n";
 
 /// Which facts beyond the default ones a run reports.
 const Wanted = struct {
     code: bool = false,
     calls: bool = false,
+    strings: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -80,7 +86,13 @@ pub fn main(init: std.process.Init) !void {
     var wanted: Wanted = .{};
     var flags_known = args.len >= 4;
     if (flags_known) for (args[4..]) |flag| {
-        if (std.mem.eql(u8, flag, "--code")) wanted.code = true else if (std.mem.eql(u8, flag, "--calls")) wanted.calls = true else flags_known = false;
+        if (std.mem.eql(u8, flag, "--code")) {
+            wanted.code = true;
+        } else if (std.mem.eql(u8, flag, "--calls")) {
+            wanted.calls = true;
+        } else if (std.mem.eql(u8, flag, "--strings")) {
+            wanted.strings = true;
+        } else flags_known = false;
     };
     if (!flags_known) {
         var stderr_buffer: [256]u8 = undefined;
@@ -505,8 +517,10 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             @intFromBool(named.public),
         });
         if (named.token) |token| {
-            try writeHex(out, tree.tokenSlice(token));
-            try top_names.put(gpa, tree.tokenSlice(token), {});
+            // `@"wait"` and `wait` are one name, as Zig reads them.
+            const name = try source.name(token);
+            try writeHex(out, name);
+            try top_names.put(gpa, name, {});
         } else {
             try out.writeAll("null");
         }
@@ -538,11 +552,12 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         const node = nodeAt(i);
         if (tree.nodeTag(node) != .identifier or field_names.contains(node)) continue;
         const token = tree.nodeMainToken(node);
-        if (!top_names.contains(tree.tokenSlice(token))) continue;
+        const name = try source.name(token);
+        if (!top_names.contains(name)) continue;
         if (uses > 0) try out.writeByte(',');
         uses += 1;
         try out.print("[{d},", .{source.line(token)});
-        try writeHex(out, tree.tokenSlice(token));
+        try writeHex(out, name);
         try out.writeByte(']');
     }
     try out.writeByte(']');
@@ -552,16 +567,31 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeAll(",\"code\":");
         try writeHex(out, try codeView(gpa, text));
     }
+    if (wanted.strings) {
+        try out.writeAll(",\"strings\":");
+        try writeHex(out, try stringsView(gpa, text));
+    }
     try out.writeAll("}\n");
 }
 
-/// The name token of a top-level declaration and whether it is `pub`; no
+/// The name token of a top-level declaration and whether code outside the
+/// file can reach it: it is `pub`, or `export` gives it to the linker. No
 /// token for a test or a `comptime` block.
 fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIndex, public: bool } {
-    if (tree.fullVarDecl(decl)) |var_decl| return .{ .token = var_decl.ast.mut_token + 1, .public = var_decl.visib_token != null };
+    if (tree.fullVarDecl(decl)) |var_decl| return .{
+        .token = var_decl.ast.mut_token + 1,
+        .public = var_decl.visib_token != null or isExport(tree, var_decl.extern_export_token),
+    };
     var buffer: [1]Ast.Node.Index = undefined;
-    if (tree.fullFnProto(&buffer, decl)) |proto| return .{ .token = proto.name_token, .public = proto.visib_token != null };
+    if (tree.fullFnProto(&buffer, decl)) |proto| return .{
+        .token = proto.name_token,
+        .public = proto.visib_token != null or isExport(tree, proto.extern_export_inline_token),
+    };
     return .{ .token = null, .public = false };
+}
+
+fn isExport(tree: *const Ast, token: ?Ast.TokenIndex) bool {
+    return if (token) |at| tree.tokenTag(at) == .keyword_export else false;
 }
 
 /// How many bytes of a callee or an argument `calls` keeps.
@@ -761,6 +791,24 @@ fn codeView(gpa: Allocator, text: [:0]const u8) Allocator.Error![]const u8 {
             .eof => break,
             .string_literal, .char_literal, .multiline_string_literal_line, .doc_comment, .container_doc_comment => {},
             else => @memcpy(view[token.loc.start..token.loc.end], text[token.loc.start..token.loc.end]),
+        }
+    }
+    return view;
+}
+
+/// The file with everything but its strings and multiline string lines
+/// blanked, as the tokenizer reads it: a comment is never a token, so it is
+/// blanked too.
+fn stringsView(gpa: Allocator, text: [:0]const u8) Allocator.Error![]const u8 {
+    const view = try gpa.alloc(u8, text.len);
+    for (text, view) |byte, *shown| shown.* = if (byte == '\n') '\n' else ' ';
+    var tokenizer = std.zig.Tokenizer.init(text);
+    while (true) {
+        const token = tokenizer.next();
+        switch (token.tag) {
+            .eof => break,
+            .string_literal, .multiline_string_literal_line => @memcpy(view[token.loc.start..token.loc.end], text[token.loc.start..token.loc.end]),
+            else => {},
         }
     }
     return view;

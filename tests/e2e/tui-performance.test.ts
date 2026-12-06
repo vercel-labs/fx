@@ -430,7 +430,7 @@ function sendOverlappingSkillCommands(
   session: TmuxSession,
   newestSkill: string,
 ): void {
-  execFileSync("tmux", [
+  session.run([
     "send-keys", "-t", session.name, "-l", "--", "/skills",
     ";", "send-keys", "-t", session.name, "Enter",
     ";", "send-keys", "-t", session.name, "-l", "--",

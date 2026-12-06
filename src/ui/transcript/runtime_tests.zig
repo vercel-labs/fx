@@ -11239,6 +11239,46 @@ test "writeTranscriptClassified records raw entry class" {
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
 }
 
+test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, or is followed by it (D108)" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
+    try runtime.writeTurnCancelling(alloc, &metrics);
+    {
+        var source = try runtime.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        // `tests/tla/recovery/Resume.tla` ShownCancelKept: no "Cancelled"
+        // before the cancel's mark is synced.
+        try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
+        try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
+    }
+    try runtime.finishTurnCancelling(alloc, &metrics);
+    {
+        var source = try runtime.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") == null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "Cancelled"));
+    }
+
+    // A line that came after "Cancelling" stays, and "Cancelled" follows it.
+    var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer later.deinit(alloc);
+    var later_metrics = Metrics{};
+    try later.writeTurnCancelling(alloc, &later_metrics);
+    try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
+    try later.finishTurnCancelling(alloc, &later_metrics);
+    var source = try later.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
+    const cancelled_at = std.mem.find(u8, source.bytes, "Cancelled").?;
+    try std.testing.expect(later_at < cancelled_at);
+    // One cancel asks what fx can do differently once, on its first line.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "What can fx do differently?"));
+    try std.testing.expect(std.mem.find(u8, source.bytes, "What can fx do differently?").? < later_at);
+}
+
 test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
     const alloc = std.testing.allocator;
     var runtime: TranscriptRuntime = .{

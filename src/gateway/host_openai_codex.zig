@@ -7,7 +7,6 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const openai_codex = @import("openai_codex.zig");
@@ -97,14 +96,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0..count], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
@@ -174,6 +166,56 @@ test "host Codex stream returns the error body of a rejected request" {
     try std.testing.expectEqualStrings("{\"detail\":\"token expired\"}", result.failed.detail.?);
     try std.testing.expectEqual(@as(usize, 0), fake.consumed);
     try std.testing.expectEqual(@as(usize, 1), fake.closed);
+}
+
+test "host Codex stream masks the token a refusal quotes, plain and JSON-escaped" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } };
+    for ([_][]const u8{
+        "{\"detail\":\"token SECRET_MARK was refused\"}",
+        "{\"detail\":\"token \\u0053ECRET_MARK was refused\"}",
+    }) |body| {
+        var fake = FakeTransport{ .responses = &.{.{ .status = 401, .body = body }} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(alloc, fake.request(lease));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        const detail = result.failed.detail.?;
+        // The host shows the detail as the recovery diagnostic, which decodes JSON escapes.
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "SECRET_MARK") == null);
+            try std.testing.expect(std.mem.find(u8, text, "u0053ECRET_MARK") == null);
+            try std.testing.expect(std.mem.find(u8, text, "was refused") != null);
+        }
+    }
+}
+
+test "host Codex stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token: the token's own header sites are not
+    // what this checks, and only wipes keep an unnamed secret out of freed blocks.
+    const leases = [_]stream_provider.CredentialLease{
+        .host_managed,
+        .{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+    };
+    for (leases) |lease| {
+        for (FakeTransport.quoting_refusals) |refusal| {
+            var fake = FakeTransport{ .responses = &.{refusal} };
+            defer fake.deinit();
+            var context = Context{ .transport = fake.transport() };
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var result = try provider(&context).stream(alloc, fake.request(lease));
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+            // The detail keeps the body's own text; every other block went back wiped.
+            try scan.expectWiped();
+        }
+    }
 }
 
 test "host Codex stream refuses a Gateway credential without sending" {

@@ -676,6 +676,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT",
   "FX_TEST_DOCTOR_DEADLINE_MS",
   "FX_TEST_FAIL_ON_DURABLE_MUTATION",
+  "FX_TEST_SESSION_TOOL_CALLS_FAIL",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
   "FX_TEST_INSTANCES",
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
@@ -729,7 +730,17 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
   RUNNER_CANARY_ENV_KEY,
+  // The tmux server and pane of the shell that ran the tests. An fx started
+  // with them runs tmux commands on that server, such as the history clear
+  // after a resize (src/ui/shell_runtime.zig clearTmuxScreenAndHistory).
+  "TMUX",
+  "TMUX_PANE",
 ] as const;
+
+/// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it
+/// starts, naming the pane's own server: a test's private one
+/// (tests/e2e/tmux-helpers.ts TEST_TMUX_SERVER). A pane's command keeps them.
+export const PANE_OWN_ENV_KEYS: readonly string[] = ["TMUX", "TMUX_PANE"];
 
 process.env[RUNNER_CANARY_ENV_KEY] = "1";
 
@@ -780,8 +791,9 @@ export function fxChildEnv(
 /// `FX_SOUND=max`, would give the pane its own values without them.
 export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
   const changes = fxEnvChanges(own);
+  const kept = (key: string) => PANE_OWN_ENV_KEYS.includes(key) && !Object.prototype.hasOwnProperty.call(own, key);
   return [
-    ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
+    ...changes.unset.filter((key) => !kept(key)).flatMap((key) => ["-u", shellQuoteArg(key)]),
     ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),
   ];
 }

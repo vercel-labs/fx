@@ -110,6 +110,16 @@ pub const ProviderSelection = struct {
     model: []const u8,
 };
 
+/// Whether fx has a model of its own for `provider` when nothing names one:
+/// AI Gateway's default and Google's. Codex, Grok, and custom connections
+/// need a model from the settings, a flag, or `FX_MODEL`.
+pub fn hasDefaultModel(provider: ProviderId) bool {
+    return switch (provider) {
+        .gateway, .google => true,
+        .codex, .grok, .configured => false,
+    };
+}
+
 fn configured_with_name(value: []const u8) ProviderId {
     var result: ProviderId = .{ .configured = .{ .len = @intCast(value.len) } };
     @memcpy(result.configured.bytes[0..value.len], value);
@@ -152,6 +162,23 @@ pub fn parse_saved(value: std.json.Value) error{InvalidProviderBinding}!Provider
     _ = std.fmt.hexToBytes(&binding, encoded.string) catch return error.InvalidProviderBinding;
     provider.configured.binding = binding;
     return provider;
+}
+
+/// True when requests on `provider`'s route carry no credential of fx's
+/// because the host adds one at its fetch edge: every route but Gateway, in a
+/// host that manages provider routes. ACP's agent and its subagents read it.
+pub fn hostManagesRoute(provider: ProviderId, host_manages_provider_routes: bool) bool {
+    return host_manages_provider_routes and provider != .gateway;
+}
+
+test "a host that manages provider routes manages every route but Gateway" {
+    const configured = parse("local").?;
+    for ([_]ProviderId{ .codex, .grok, .google, configured }) |provider| {
+        try std.testing.expect(hostManagesRoute(provider, true));
+        try std.testing.expect(!hostManagesRoute(provider, false));
+    }
+    try std.testing.expect(!hostManagesRoute(.gateway, true));
+    try std.testing.expect(!hostManagesRoute(.gateway, false));
 }
 
 pub fn authorizesCredential(provider: ProviderId, source: ?types.CredentialSource) bool {

@@ -168,6 +168,13 @@ pub const Surface = enum { interactive, ask, acp, libfx, subagent };
 pub const Scope = struct {
     surface: Surface,
     session_id: ?[]const u8 = null,
+    /// The chat at the top of a subagent's tree, or the empty id when that
+    /// chat is not saved. Null when `session_id` is the chat, as it is for
+    /// the agent at the top.
+    chat_session_id: ?[]const u8 = null,
+    /// A subagent's names below the chat, joined by `/`, such as
+    /// `reviewer/helper`. Null for the agent at the top.
+    agent: ?[]const u8 = null,
     turn_id: ?u64 = null,
     subagent_id: ?u64 = null,
     /// The directory hook processes start in.

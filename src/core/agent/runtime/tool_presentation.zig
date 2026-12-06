@@ -9,6 +9,7 @@ const permission_auto_classifier = @import("../../permissions/auto_classifier.zi
 const types = @import("../../shared/types.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const url_reader = @import("../../shared/url_reader.zig");
 const execution_memory = @import("../execution_memory.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
@@ -194,7 +195,7 @@ pub const ProvisionalToolStatuses = struct {
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
             const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = tool_dispatch.presentationLabelValue(presentation, args) orelse break :resource null;
+            const value = try tooling_presentation.statusLabelValue(scratch.allocator(), presentation, args) orelse break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
             if (encoded.truncated) break :resource null;
             const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
@@ -213,7 +214,10 @@ pub const ProvisionalToolStatuses = struct {
         // read opens, once that value streams in.
         const builtin = hooks.tool_registry.lookup(tool_name);
         const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
-            tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")
+            if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")) |value|
+                try tooling_presentation.shownLabelValue(scratch.allocator(), spec.label_arg_kind, value)
+            else
+                null
         else
             null else null;
         if (streamed_value) |value| observed_label = value;
@@ -990,8 +994,11 @@ fn toolboxBuiltinRunRow(
         const presentation = tool_dispatch.presentationForArgs(spec.*, args);
         action_label = presentation.action_label;
         activity_kind = presentation.activity_kind;
-        break :parsed tool_dispatch.presentationLabelValue(presentation, args);
-    } else tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json);
+        break :parsed try tooling_presentation.statusLabelValue(scratch, presentation, args);
+    } else if (tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json)) |value|
+        try tooling_presentation.shownLabelValue(scratch, spec.label_arg_kind, value)
+    else
+        null;
     const value = target orelse "";
     if (value.len == 0) return .{ .tool_name = shown.name, .activity_kind = activity_kind, .label = null, .label_value = null };
     const encoded = try text_utils.encodeTerminalSafe(scratch, value, 240);
@@ -2202,7 +2209,9 @@ fn failureStatusDetail(
         }
 
         if (safe_result.len == 0) return detail;
-        const masked = try text_utils.maskSecrets(arena, safe_result);
+        // A URL the result already names as `url_reader.writeDisplay` shows
+        // it keeps its tail; the rest of the result keeps its mask.
+        const masked = try url_reader.maskSecretsKeepingShownUrls(arena, safe_result);
         const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
         return if (encoded.bytes.len == 0) detail else encoded.bytes;
     }
@@ -3013,6 +3022,43 @@ test "a streaming builtin call's row names its target once that value arrives, a
         defer alloc.free(more);
         try statuses.observeArguments(&hooks, alloc, 7, "call_1", more);
         try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    }
+}
+
+test "a streaming fetch's row names its URL as url_reader.writeDisplay shows it, never a credential" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { arguments: []const u8, shown: []const u8 }{
+        .{ .arguments = "{\"url\":\"https://user:tok_test_S1@example.com/p?token=tok_test_S2&q=zig\"", .shown = "https://[redacted]@example.com/p?token=[redacted]&q=zig" },
+        .{ .arguments = "{\"url\":\"https://user:pw@host:tok_test_S3/x\"", .shown = "[redacted URL]" },
+        // The whole call, once its arguments parse.
+        .{ .arguments = "{\"url\":\"https://example.com/p#access_token=tok_test_S4\"}", .shown = "https://example.com/p#access_token=[redacted]" },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        var hooks = capture.hooks();
+        const fetch_tools = [_]tool_dispatch.Tool{test_builtin_tools.web_fetch};
+        hooks.tool_registry = .{ .tools = fetch_tools[0..] };
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        const action = switch (ProvisionalToolStatuses.preflight(hooks.tool_registry, "web_fetch") orelse return error.TestExpectedEligible) {
+            .eligible => |eligible| eligible.action_label,
+            .ineligible => return error.TestExpectedEligible,
+        };
+        try statuses.publish(&hooks, alloc, 7, "call_1", "web_fetch", activityKind(hooks.tool_registry, "web_fetch"), action, null, null);
+        try statuses.observeArguments(&hooks, alloc, 7, "call_1", case.arguments);
+        var named_buf: [512]u8 = undefined;
+        const expected = try formatProvisionalProgressLabel(&named_buf, action, case.shown);
+        var found = false;
+        for (capture.events.items) |event| switch (event) {
+            .progress => |progress| {
+                try std.testing.expect(std.mem.find(u8, progress.text, "tok_test_") == null);
+                if (std.mem.eql(u8, progress.text, expected)) found = true;
+            },
+            else => {},
+        };
+        errdefer std.debug.print("arguments: {s}\n", .{case.arguments});
+        try std.testing.expect(found);
     }
 }
 
@@ -4540,6 +4586,26 @@ test "failure status detail masks secret-shaped failure output" {
     const detail = (try failureStatusDetail(arena, call, result, failure_output, &.{})).?;
     try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
     try std.testing.expect(std.mem.find(u8, detail, "abcdefgh") == null);
+}
+
+test "failure status detail names a fetch's URL as url_reader.writeDisplay shows it, tail included, and masks the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: ToolCall = .{ .id = "call_fetch", .name = "web_fetch", .arguments_json = "{}" };
+    const result: ToolExecutionResult = .{ .model_output = "", .status = .failure, .status_detail = "preflight failed" };
+    for ([_][]const u8{
+        "https://example.com/p?a&token=tok_test_123&b=1#x&y",
+        "https://user:tok_test_123@example.com/p?q=zig",
+    }) |url| {
+        const shown = try url_reader.displayAlloc(arena, url);
+        const failure_output = try arena.print("{{\"url\":\"{s}\",\"note\":\"MY_NOTE_" ++ "TOKEN=abcdefgh\"}}", .{shown});
+        const detail = (try failureStatusDetail(arena, call, result, failure_output, &.{})).?;
+        errdefer std.debug.print("detail: {s}\n", .{detail});
+        try std.testing.expect(std.mem.find(u8, detail, shown) != null);
+        try std.testing.expect(std.mem.find(u8, detail, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, detail, "abcdefgh") == null);
+    }
 }
 
 test "failure status detail masks the actionable edit failure reason" {

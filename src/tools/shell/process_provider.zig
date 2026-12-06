@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const host = @import("../../core/hosts/host.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -106,7 +107,7 @@ fn captureLinuxToken(
     }
     if (boot_len != boot_id.len) return error.ProcessIdentityUnavailable;
 
-    const stat_path = try alloc.print("/proc/{d}/stat", .{pid});
+    const stat_path = try fmt_rt.allocPrint(alloc, "/proc/{d}/stat", .{pid});
     defer alloc.free(stat_path);
     var stat_file = std.Io.Dir.openFileAbsolute(
         zio,
@@ -135,7 +136,7 @@ fn captureLinuxToken(
     _ = std.fmt.parseUnsigned(u64, ticks, 10) catch
         return error.ProcessIdentityUnavailable;
     var token_buf: [128]u8 = undefined;
-    const text = try std.mem.print(
+    const text = try fmt_rt.bufPrint(
         &token_buf,
         "linux:{s}:{s}",
         .{ boot_id[0..], ticks },
@@ -216,7 +217,7 @@ fn captureMacOSTokenWith(
     }
     if (normalized_len != uuid.len) return error.ProcessIdentityUnavailable;
     var token_buf: [128]u8 = undefined;
-    const text = try std.mem.print(
+    const text = try fmt_rt.bufPrint(
         &token_buf,
         "macos:{s}:{d}:{d}",
         .{ uuid[0..], info.pbi_start_tvsec, info.pbi_start_tvusec },

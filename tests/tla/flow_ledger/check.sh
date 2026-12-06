@@ -61,6 +61,7 @@ FlowLedger mutant-scroll-after-deferral ScrollbackOrdered
 OwedQueue owed-design -
 OwedQueue owed-mutant-replace OwedInOrder
 OwedQueue owed-mutant-progress-appends ProgressBounded
+OwedQueue owed-mutant-title-appends TitleBounded
 OwedQueue owed-mutant-drain-needs-frame temporal
 FlowLedger simulate-ideal simulate $sim
 FlowLedger simulate-nonideal simulate $sim

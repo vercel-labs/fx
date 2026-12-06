@@ -487,17 +487,24 @@ pub fn Runtime(comptime App: type) type {
             switch (selection) {
                 .selected => app.model_cache.reset(),
                 .unchanged => {},
-                .missing => try app.writeDomainNotice(.{
-                    .topic = "auth",
-                    .tone = .warning,
-                    .body = switch (provider) {
-                        .gateway => credentials.missing_interactive_credential_message,
-                        .codex => credentials.missing_chatgpt_interactive_credential_message,
-                        .grok => credentials.missing_grok_interactive_credential_message,
-                        .google => "Google authentication is unavailable.",
-                        .configured => "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.",
-                    },
-                }, true),
+                .missing => {
+                    var configured_body: ?[]u8 = null;
+                    defer if (configured_body) |body| app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .warning,
+                        .body = switch (provider) {
+                            .gateway => credentials.missing_interactive_credential_message,
+                            .codex => credentials.missing_chatgpt_interactive_credential_message,
+                            .grok => credentials.missing_grok_interactive_credential_message,
+                            .google => "Google authentication is unavailable.",
+                            .configured => blk: {
+                                configured_body = try configuredMissingText(app, provider);
+                                break :blk configured_body.?;
+                            },
+                        },
+                    }, true);
+                },
                 .failed => |failure| {
                     debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
                     const body = try credentialFailureText(app.alloc, failure);
@@ -508,14 +515,25 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// The notice for a custom connection whose credential is missing: its
+        /// auth is set in the mod it came from, or in settings.json. Caller owns the text.
+        fn configuredMissingText(app: *App, provider: model_provider.ProviderId) ![]u8 {
+            const where = try config_runtime.connectionAuthHome(app.alloc, provider_runtime.configuredDefinition(app, provider));
+            defer app.alloc.free(where);
+            return app.alloc.print("Configured provider authentication is unavailable. Check the connection's auth in {s}.", .{where});
+        }
+
         fn missingPromptCredential(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) !bool {
             if (provider != .gateway) {
                 if (compactionOwnsCredentialFeedback(app, agent)) return false;
+                var configured_body: ?[]u8 = null;
+                defer if (configured_body) |body| app.alloc.free(body);
+                if (provider == .configured) configured_body = try configuredMissingText(app, provider);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .warning,
-                    .body = if (provider == .configured)
-                        "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json."
+                    .body = if (configured_body) |body|
+                        body
                     else if (provider == .google)
                         "Google authentication is unavailable."
                     else if (provider == .grok)
@@ -644,7 +662,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 };
                 var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .google = token } else null;
-                defer if (revocation) |pending| releaseRemoteRevocation(pending);
+                defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
                 var key_delete_failed = false;
                 const key_deleted = gemini_api_key.delete(app.alloc) catch blk: {
                     key_delete_failed = true;
@@ -750,7 +768,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .codex = token } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             const outcome = local.result;
             const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterChatGptLogout"))
                 try app.auth.reconcileAfterChatGptLogout(app.alloc)
@@ -781,7 +799,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.refresh_token) |token| .{ .grok = token } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             const outcome = local.result;
             const changed = if (comptime @hasDecl(@TypeOf(app.auth), "reconcileAfterGrokLogout"))
                 try app.auth.reconcileAfterGrokLogout(app.alloc)
@@ -814,7 +832,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.session) |session| .{ .fx_login = session } else null;
-            defer if (revocation) |pending| releaseRemoteRevocation(pending);
+            defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
             try applyLogoutResult(app, local.result);
             try startRemoteRevocation(app, &revocation, local.kept);
         }
@@ -829,7 +847,7 @@ pub fn Runtime(comptime App: type) type {
             var revocation = pending.* orelse return;
             pending.* = null;
             if (comptime !@hasDecl(@TypeOf(app.auth), "beginRemoteRevocation")) {
-                revocation.deinit();
+                revocation.abandon(kept);
                 return;
             }
             const source = revocation.source();
@@ -839,11 +857,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Frees a revocation that /logout prepared but could not start
-        /// because a later step failed.
-        fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation) void {
+        /// because a later step failed, and gives back `kept`, this fx's
+        /// lease on its kept tokens, so a retry sends them while the TUI
+        /// stays open.
+        fn releaseRemoteRevocation(revocation: auth_runtime.RemoteRevocation, kept: ?pending_revocation.Lease) void {
             debug_trace.logf("auth", "remote revocation dropped reason=logout_error source={t}", .{revocation.source()});
             var owned = revocation;
-            owned.deinit();
+            owned.abandon(kept);
         }
 
         /// Reports a remote revocation that finished with a failure, or confirms
@@ -2035,7 +2055,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     null,
                 .primary_model = if (intent == .post_oauth and provider_runtime.providerOf(app, agent).eql(target)) provider_runtime.modelOf(app, agent) else null,
-                .preferred_model = if (intent == .post_oauth) settings.models.get(target) else io_mod.getenv("FX_MODEL") orelse settings.models.get(target),
+                .preferred_model = if (intent == .post_oauth) settings.models.get(target) else config_runtime.modelEnvOverride() orelse settings.models.get(target),
             });
         }
 
@@ -2134,9 +2154,11 @@ pub fn Runtime(comptime App: type) type {
             switch (selection) {
                 .selected, .unchanged => {},
                 .missing => {
+                    const where = try config_runtime.connectionAuthHome(app.alloc, definition);
+                    defer app.alloc.free(where);
                     const body = try app.alloc.print(
                         "Configured provider authentication is unavailable. Check the connection's auth in {s}. The current provider is unchanged.",
-                        .{profile_paths.displayText("~/.fx/settings.json")},
+                        .{where},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
@@ -2706,7 +2728,7 @@ pub fn Runtime(comptime App: type) type {
                 defer settings.deinit(app.alloc);
                 try beginPreparation(app, .{
                     .intent = .{ .team = .{ .index = index, .activate_gateway = provider_runtime.providerOf(app, agent) != .gateway } },
-                    .preferred_model = io_mod.getenv("FX_MODEL") orelse settings.models.get(.gateway),
+                    .preferred_model = config_runtime.modelEnvOverride() orelse settings.models.get(.gateway),
                     .catalog_provider = catalog_provider,
                     .credits_provider = if (comptime @hasDecl(App, "providerCredits"))
                         app.providerCredits(.gateway)
@@ -3855,6 +3877,7 @@ const TestAuth = struct {
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
     logout_changed: bool = false,
+    logout_reconcile_error: ?anyerror = null,
     refresh_change: auth_transition.CredentialChange = .none,
     refresh_error: ?anyerror = null,
     selected_source: ?credentials.Source = null,
@@ -4095,6 +4118,7 @@ const TestAuth = struct {
 
     fn reconcileAfterFxLoginLogout(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.logout_reconcile_count += 1;
+        if (self.logout_reconcile_error) |err| return err;
         return self.logout_changed;
     }
 
@@ -5127,6 +5151,45 @@ test "logout durability failure still reconciles live auth" {
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not confirm durable fx logout.") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, login_flow.remote_revocation_warning) != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "current source is unchanged") == null);
+}
+
+test "a logout that fails before its revocation starts gives the lease back, so a retry while the TUI stays open sends it" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("access-secret", "team-id", stored_login_testing.far_future_ms);
+
+    // `/logout` keeps the fx login, leased to this fx, then fails before it
+    // starts the revocation.
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.logout_reconcile_error = error.TestLogoutStepFailed;
+    try std.testing.expectError(error.TestLogoutStepFailed, Runtime(TestApp).logoutFxLogin(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.auth.remote_revocation_count);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"refresh"});
+
+    // The TUI stays open. A retry, as another fx's `fx login` runs, finds no
+    // live lease on it and sends it.
+    const Issuer = struct {
+        revocations: usize = 0,
+        fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, request.url, "/.well-known/") != null) return .{ .disposition = .accepted, .body = try a.dupe(u8,
+                \\{"issuer":"https://vercel.com","device_authorization_endpoint":"https://vercel.com/device","token_endpoint":"https://vercel.com/token","revocation_endpoint":"https://vercel.com/revoke"}
+            ) };
+            self.revocations += 1;
+            return .{ .disposition = .accepted, .body = try a.dupe(u8, "{}") };
+        }
+    };
+    var issuer: Issuer = .{};
+    const retried = login_flow.retryKeptSignOuts(alloc, .{ .context = &issuer, .execute_fn = Issuer.execute }, null);
+    try std.testing.expectEqual(@as(usize, 1), retried.revoked);
+    // The refresh token and the access token.
+    try std.testing.expectEqual(@as(usize, 2), issuer.revocations);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{});
 }
 
 test "prompt credential refresh failure is recoverable and detail-free" {
@@ -6193,13 +6256,49 @@ test "a configured connection whose bearer variable is unset is refused and chan
     const vault = try bindConfiguredTest(&app, "vault");
     try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = vault });
 
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Configured provider authentication is unavailable.") != null);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json. The current provider is unchanged.") != null);
     try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
     try std.testing.expectEqual(@as(?credentials.Source, .ai_gateway_api_key), app.auth.credentialSource());
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+const mod_vault_providers_json =
+    "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_MOD_VAULT_UNSET\"},\"model_metadata\":{\"vault-model\":{}}}}";
+
+/// Replaces the registry's connections with `vault`, as if it came from the mod `demo-kit`.
+fn useModVault(alloc: std.mem.Allocator, app: *ConfiguredSwitchApp) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, mod_vault_providers_json, .{});
+    defer parsed.deinit();
+    app.provider_selection.definitions.deinit(alloc);
+    app.provider_selection.definitions = try configured_provider.Registry.parse_located_for_mod(alloc, parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+}
+
+test "the configured missing-credential text names the mod, or settings.json, by where the connection came from" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+
+    const from_settings = try bindConfiguredTest(&app, "vault");
+    const settings_text = try Runtime(ConfiguredSwitchApp).configuredMissingText(&app, from_settings);
+    defer alloc.free(settings_text);
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable. Check the connection's auth in ~/.fx/settings.json.", settings_text);
+
+    try useModVault(alloc, &app);
+    const from_mod = try bindConfiguredTest(&app, "vault");
+    const mod_text = try Runtime(ConfiguredSwitchApp).configuredMissingText(&app, from_mod);
+    defer alloc.free(mod_text);
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable. Check the connection's auth in mod demo-kit.", mod_text);
 }
 
 const configured_switch_settings_local_moved =

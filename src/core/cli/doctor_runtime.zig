@@ -168,7 +168,7 @@ pub fn collect(
     try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
     try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
     try appendUnknownSettingChecks(&checks, alloc, paths);
-    try appendEnvChecks(&checks, alloc, detailed.settings.permission_mode, detailed.settings.max_agent_steps, default_agent_step_limit);
+    try appendEnvChecks(&checks, alloc, detailed.settings.max_agent_steps, default_agent_step_limit);
     try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
     try appendMcpIssueChecks(&checks, alloc, mcp_issues);
     try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
@@ -211,6 +211,12 @@ fn appendConfigDiagnosticChecks(
         if (diagnostic.cause == .refused_gateway_base_url) {
             const detail = try alloc.dupe(u8, diagnostic.message orelse "FX_GATEWAY_BASE_URL is ignored");
             try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set FX_GATEWAY_BASE_URL to a loopback http:// address with a port, or unset it");
+            continue;
+        }
+        // fx refuses to start with such a value, so it fails the check.
+        if (diagnostic.refusedEnvOverride()) |override| {
+            const detail = try alloc.dupe(u8, override.rule());
+            try appendCheckPrintedFix(checks, alloc, "env", .fail, detail, "fix or unset {s}, then run fx doctor again", .{override.variable()});
             continue;
         }
         const file = switch (diagnostic.layer) {
@@ -348,7 +354,6 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .retired_skill_match_fuzzy,
             .invalid_context_limits,
             .invalid_tool_placement,
-            .invalid_ultrafast_mode_override,
             .invalid_skill_symlink_authorities,
             => return true,
             .invalid_additional_directories,
@@ -361,6 +366,11 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .invalid_ultrafast_mode_override,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
+            .invalid_permission_mode_override,
             => return false,
         }
     }
@@ -425,10 +435,11 @@ fn appendConfiguredAuthCheck(
             try appendCheckOwned(checks, alloc, "auth", .ok, detail);
         },
         .bearer => |env| {
-            if (auth.missingHelp(.cli)) |help| {
+            if (try auth.missingHelpFor(alloc, .cli, definition)) |help| {
+                errdefer alloc.free(help);
                 const fix = try connectionAuthFix(alloc, definition);
                 errdefer alloc.free(fix);
-                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = fix, .owned_fix = fix });
+                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .owned_detail = help, .fix = fix, .owned_fix = fix });
                 return;
             }
             const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type bearer ({s})", .{ definition.id, env });
@@ -500,7 +511,7 @@ fn appendResolvedStartupCheck(
     settings: config_runtime.StartupStatusSettings,
     default_agent_step_limit: usize,
 ) !void {
-    snapshot.permission_mode = try resolvePermissionMode(settings.permission_mode);
+    snapshot.permission_mode = config_runtime.resolvePermissionMode(settings.permission_mode);
     snapshot.agent_step_limit = try resolveAgentStepLimit(default_agent_step_limit, settings.max_agent_steps);
     if (snapshot.owned_model) |model| alloc.free(model);
     snapshot.owned_model = null;
@@ -547,6 +558,7 @@ pub const StateOptions = struct {
     /// every blob.
     blobs: @FieldType(session_adapter.DoctorOptions, "blobs") = .hash,
     stop: @FieldType(session_adapter.DoctorOptions, "stop") = null,
+    halt: @FieldType(session_adapter.DoctorOptions, "halt") = null,
     progress: @FieldType(session_adapter.DoctorOptions, "progress") = null,
     /// The limit `stop` enforces, in milliseconds, for the report; null when
     /// there is none.
@@ -570,6 +582,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         .orphans = options.orphans,
         .blobs = options.blobs,
         .stop = options.stop,
+        .halt = options.halt,
         .progress = options.progress,
     }) catch |err| {
         try appendStateFailure(checks, alloc, .fail, err);
@@ -794,18 +807,15 @@ fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate
     );
 }
 
-/// FX_ values that startup cannot read and replaces silently.
+/// FX_ values that startup cannot read and replaces silently. A value that
+/// startup refuses, such as an `FX_PERMISSION_MODE` that names no mode, fails
+/// its own check (`appendConfigDiagnosticChecks`).
 fn appendEnvChecks(
     checks: *std.ArrayList(Check),
     alloc: Allocator,
-    configured_mode: ?types.PermissionMode,
     configured_steps: ?usize,
     default_steps: usize,
 ) !void {
-    if (io_mod.getenv("FX_PERMISSION_MODE")) |raw| if (config_runtime.parsePermissionMode(raw) == null) {
-        const used = permissionModeLabel(configured_mode orelse config_runtime.default_permission_mode);
-        try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, try fmt_rt.allocPrint(alloc, "FX_PERMISSION_MODE={s} is not a mode; fx uses {s}", .{ raw, used }), "set it to ask, auto, or full-access, or unset it");
-    };
     if (io_mod.getenv("FX_MAX_AGENT_STEPS")) |raw| if (agent_steps.parseMaxAgentSteps(raw) == null) {
         const used = agent_steps.resolveMaxAgentSteps(configured_steps, default_steps);
         const detail = if (used == 0)
@@ -930,12 +940,6 @@ fn joinNames(alloc: Allocator, items: []const []const u8) ![]u8 {
         try out.writer.writeAll(item);
     }
     return try out.toOwnedSlice();
-}
-
-fn resolvePermissionMode(configured: ?types.PermissionMode) !types.PermissionMode {
-    const fallback = configured orelse config_runtime.default_permission_mode;
-    const raw = io_mod.getenv("FX_PERMISSION_MODE") orelse return fallback;
-    return config_runtime.parsePermissionMode(raw) orelse fallback;
 }
 
 fn resolveAgentStepLimit(fallback: usize, configured: ?usize) !usize {
@@ -1230,6 +1234,34 @@ fn connectionFix(alloc: Allocator, registry: *const configured_provider.Registry
     const provider = try model_provider.parse(id).?.bind(registry.*);
     try appendAuthCheck(&checks, alloc, auth, provider, registry);
     return alloc.dupe(u8, checks.items[0].fix.?);
+}
+
+test "a connection's missing credential detail names its mod, or settings.json, by where the connection came from" {
+    const alloc = std.testing.allocator;
+    const auth: auth_runtime.StatusSnapshot = .{ .required_source = .configured };
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault_mod\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v2\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault_settings\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try appendAuthCheck(&checks, alloc, auth, try model_provider.parse("vault_mod").?.bind(mod_registry), &mod_registry);
+    try appendAuthCheck(&checks, alloc, auth, try model_provider.parse("vault_settings").?.bind(settings_registry), &settings_registry);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in mod demo-kit; no other provider was selected.", checks.items[0].detail);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.", checks.items[1].detail);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try appendAuthCheck(&checks, alloc, auth, try model_provider.parse("vault_settings").?.bind(settings_registry), &settings_registry);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json; no other provider was selected.", checks.items[2].detail);
 }
 
 test "format config presence names existing layers" {
@@ -1572,6 +1604,28 @@ test "an ignored gateway base URL names the variable in doctor, not a settings f
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
 }
 
+test "a refused FX_ value fails doctor's env check and names the variable, not a settings file" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    for ([_]struct { cause: @FieldType(config_runtime.ConfigDiagnostic, "cause"), fix: []const u8 }{
+        .{ .cause = .invalid_provider_order_override, .fix = "fix or unset FX_PROVIDER_ORDER, then run fx doctor again" },
+        .{ .cause = .invalid_ultrafast_mode_override, .fix = "fix or unset FX_ULTRAFAST, then run fx doctor again" },
+        .{ .cause = .invalid_permission_mode_override, .fix = "fix or unset FX_PERMISSION_MODE, then run fx doctor again" },
+    }) |case| {
+        const diagnostic: config_runtime.ConfigDiagnostic = .{ .layer = .user, .cause = case.cause };
+        try appendConfigDiagnosticChecks(&checks, alloc, &.{diagnostic});
+        const check = checks.items[checks.items.len - 1];
+        try std.testing.expectEqualStrings("env", check.name);
+        try std.testing.expectEqual(CheckStatus.fail, check.status);
+        try std.testing.expectEqualStrings(diagnostic.refusedEnvOverride().?.rule(), check.detail);
+        try std.testing.expectEqualStrings(case.fix, check.fix.?);
+        // The settings file still applies.
+        try std.testing.expect(!configLayerRejected(&.{diagnostic}, .user));
+    }
+    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+}
+
 fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
@@ -1769,17 +1823,15 @@ test "the MCP issue checks that run out of memory at any allocation leak nothing
 fn checkBadEnv(alloc: Allocator, default_steps: usize) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
-    try appendEnvChecks(&checks, alloc, null, null, default_steps);
-    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
-    try std.testing.expectEqualStrings("set it to ask, auto, or full-access, or unset it", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("set it to a whole number, or unset it", checks.items[1].fix.?);
+    try appendEnvChecks(&checks, alloc, null, default_steps);
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("set it to a whole number, or unset it", checks.items[0].fix.?);
 }
 
 test "the env checks that run out of memory at any allocation leak nothing" {
     const alloc = std.testing.allocator;
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
-    try env.put("FX_PERMISSION_MODE", "nonsense");
     try env.put("FX_MAX_AGENT_STEPS", "many");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();

@@ -136,6 +136,20 @@ pub fn QuestionRuntime(comptime App: type) type {
         }
 
         fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, cancelled: bool) !void {
+            // A turn whose session keeps the cancel's mark says "Cancelling…"
+            // until the mark is synced; the worker's tick then says
+            // "Cancelled" (D108, `tests/tla/recovery/Resume.tla`
+            // ShownCancelKept).
+            if (cancelled and comptime @hasField(AppAgent, "cancel_notice")) {
+                if (interrupt.cancelMarkDue(agent)) {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
+                    defer app.alloc.free(text);
+                    _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                    agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question };
+                    app.shell.render_requests.request(.modal);
+                    return;
+                }
+            }
             if (cancelled) {
                 const text = try question_ui.composeQuestionResolutions(
                     app.alloc,

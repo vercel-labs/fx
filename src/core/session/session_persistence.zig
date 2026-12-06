@@ -1813,9 +1813,6 @@ pub const Persistence = struct {
     process_provider_override: ?model_provider.ProviderId = null,
     process_model_override: ?[]u8 = null,
     process_effort_override: ?types.ReasoningEffort = null,
-    /// Whether `process_effort_override` was checked against the model's
-    /// levels before the session's first prompt (`launch_effort_runtime`).
-    process_effort_checked: bool = false,
     process_fast_override: ?bool = null,
     process_ultrafast_override: ?bool = null,
     session_picker: SessionPicker = .{},
@@ -1879,7 +1876,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 47) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 46) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1900,7 +1897,6 @@ pub const Persistence = struct {
         storage.process_provider_override = null;
         storage.process_model_override = null;
         storage.process_effort_override = null;
-        storage.process_effort_checked = false;
         storage.process_fast_override = null;
         storage.process_ultrafast_override = null;
         storage.session_picker = .{};

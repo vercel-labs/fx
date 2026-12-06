@@ -1,6 +1,7 @@
 //! Saves each auto-mode safety review request and the reviewer's answer on this machine when FX_DEBUG_REVIEW_RECORD=1, so real reviews can be replayed. WebAssembly builds never record, so this code is compiled out there. fx never reads or uploads these files. They hold the exact request, which can include the action's full text and the tool results the reviewer saw.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
@@ -130,7 +131,7 @@ fn fileNameFor(alloc: std.mem.Allocator, at_ms: i64, pid: i64) ![]u8 {
     const epoch = std.time.epoch.EpochSeconds{ .secs = secs };
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}-{d}.jsonl", .{
+    return fmt_rt.allocPrint(alloc, "{d:0>4}-{d:0>2}-{d:0>2}-{d}.jsonl", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,

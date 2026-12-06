@@ -958,8 +958,8 @@ pub fn Runtime(comptime App: type) type {
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and std.mem.eql(u8, pendingPickerSpeed(model_query, app.input_runtime.picker.model_picker_fast_index), "ultrafast")
-            else if (comptime @hasField(@TypeOf(agent.worker), "agent_turn_settings"))
-                agent.worker.agent_turn_settings.ultrafast_mode
+            else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
+                agent.worker.ultrafastMode()
             else
                 false;
 

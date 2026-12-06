@@ -5,9 +5,11 @@ const auth_transition = @import("../auth/auth_transition.zig");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
@@ -124,6 +126,9 @@ pub const Request = struct {
     /// after a 401 sends once more only with a stored token that replaced the
     /// rejected one. It never refreshes the sign-in itself.
     shared_sign_in: ?auth_runtime.SharedSignIn = null,
+    /// The session's AI Gateway routing; the title request sends what a side
+    /// request sends.
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 /// Why a title generation attempt did not install a generated title. Static
@@ -290,7 +295,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
             .messages = &messages,
             .tools = .{},
             .tool_choice = .none,
-            .provider_options = .{},
+            .provider_options = request.gateway_routing.apply(.{}, .side),
             .max_output_tokens = max_output_tokens,
             .budget = .{ .cancel_flag = request.cancel_flag, .deadline = deadline },
             .deadline = deadline,
@@ -363,6 +368,9 @@ pub const Task = struct {
     /// Sends with the stored token of a shared sign-in (`Request.shared_sign_in`).
     reads_shared_sign_in: bool = false,
     stream_provider: stream_provider.Provider,
+    /// An owned copy of the session's provider list, and its strict flag.
+    gateway_order: []const []const u8 = &.{},
+    gateway_strict: bool = false,
     title: ?[]u8 = null,
     failure: ?anyerror = null,
     started_at_ms: i64 = 0,
@@ -383,6 +391,7 @@ pub const Task = struct {
         credential_source: ?types.CredentialSource = null,
         reads_shared_sign_in: bool = false,
         stream_provider: stream_provider.Provider,
+        gateway_routing: model_capabilities.GatewayRouting = .{},
     };
 
     /// Copies every input; the task owns its copies. Uses c_allocator because
@@ -401,6 +410,8 @@ pub const Task = struct {
         errdefer if (gateway_team) |value| alloc.free(value);
         const account_id: ?[]u8 = if (init.account_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (account_id) |value| alloc.free(value);
+        const gateway_order = try copyOrder(alloc, init.gateway_routing.order);
+        errdefer provider_order.free(alloc, gateway_order);
 
         const task = try alloc.create(Task);
         task.* = .{
@@ -414,8 +425,19 @@ pub const Task = struct {
             .credential_source = init.credential_source,
             .reads_shared_sign_in = init.reads_shared_sign_in,
             .stream_provider = init.stream_provider,
+            .gateway_order = gateway_order,
+            .gateway_strict = init.gateway_routing.strict,
         };
         return task;
+    }
+
+    fn copyOrder(alloc: Allocator, order: []const []const u8) ![]const []const u8 {
+        if (order.len == 0) return &.{};
+        const slugs = try alloc.alloc([]const u8, order.len);
+        @memset(slugs, "");
+        errdefer provider_order.free(alloc, slugs);
+        for (order, slugs) |slug, *slot| slot.* = try alloc.dupe(u8, slug);
+        return slugs;
     }
 
     pub fn spawn(self: *Task) !void {
@@ -491,6 +513,7 @@ pub const Task = struct {
         }
         if (self.gateway_team) |team| alloc.free(team);
         if (self.account_id) |id| alloc.free(id);
+        provider_order.free(alloc, self.gateway_order);
         if (self.title) |title| alloc.free(title);
         alloc.destroy(self);
     }
@@ -521,6 +544,7 @@ pub const Task = struct {
                 auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team)
             else
                 null,
+            .gateway_routing = .{ .order = self.gateway_order, .strict = self.gateway_strict },
         }) catch |err| {
             self.failure = err;
             self.status = .unavailable;

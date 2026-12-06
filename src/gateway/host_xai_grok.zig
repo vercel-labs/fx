@@ -8,7 +8,6 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const responses_protocol = @import("responses_protocol.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const xai_grok = @import("xai_grok.zig");
@@ -118,14 +117,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0 .. extra.len + 1], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
@@ -208,6 +200,55 @@ test "host Grok stream returns the error body of a rejected request" {
     try std.testing.expectEqualStrings("{\"error\":\"token expired\"}", result.failed.detail.?);
     try std.testing.expectEqual(@as(usize, 0), fake.consumed);
     try std.testing.expectEqual(fake.calls, fake.closed);
+}
+
+test "host Grok stream masks the token a refusal quotes, plain and JSON-escaped" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription } };
+    for ([_][]const u8{
+        "{\"error\":\"token SECRET_MARK was refused\"}",
+        "{\"error\":\"token \\u0053ECRET_MARK was refused\"}",
+    }) |body| {
+        var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 401, .body = body }} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(alloc, fake.request(lease));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        const detail = result.failed.detail.?;
+        // The host shows the detail as the recovery diagnostic, which decodes JSON escapes.
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "SECRET_MARK") == null);
+            try std.testing.expect(std.mem.find(u8, text, "u0053ECRET_MARK") == null);
+            try std.testing.expect(std.mem.find(u8, text, "was refused") != null);
+        }
+    }
+}
+
+test "host Grok stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token, so only wipes keep it out of freed blocks.
+    const leases = [_]stream_provider.CredentialLease{
+        .host_managed,
+        .{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .grok_subscription } },
+    };
+    for (leases) |lease| {
+        for (FakeTransport.quoting_refusals) |refusal| {
+            var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{refusal} };
+            defer fake.deinit();
+            var context = Context{ .transport = fake.transport() };
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var result = try provider(&context).stream(alloc, fake.request(lease));
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+            // The detail keeps the body's own text; every other block went back wiped.
+            try scan.expectWiped();
+        }
+    }
 }
 
 test "host Grok stream refuses a Gateway credential and a header-unsafe model without sending" {

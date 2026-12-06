@@ -9,6 +9,7 @@ import shutil
 import sys
 from collections.abc import Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.model import BuildIdentity, PgsoError, profile_evidence, sha256_file
 from scripts.pgso.pipeline import (
@@ -18,6 +19,7 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
     link_candidate,
@@ -35,7 +37,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.pgso.runner import cancellation_guard, display_text, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -93,7 +95,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     parser.add_argument("--samples", type=int, default=50)
-    parser.add_argument("--timeout-seconds", type=float, default=1800)
+    parser.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--bun", default="bun")
     parser.add_argument("--hyperfine", default="hyperfine")
@@ -147,8 +149,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         return arguments
     if arguments.command == "report":
         return arguments
-    if arguments.timeout_seconds <= 0:
-        parser.error("--timeout-seconds must be positive")
     if arguments.command == "all" and arguments.samples < 50:
         parser.error("--samples must be at least 50 for qualification")
     return arguments
@@ -453,10 +453,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             expected_sha256=bitcode_sha256,
         )
         startup_exemption = None
+        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+        if any(profile is None for profile in benchmark_profiles):
+            raise PgsoError("benchmark training profile is incomplete")
         if startup_scenarios:
-            benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-            if any(profile is None for profile in benchmark_profiles):
-                raise PgsoError("benchmark training profile is incomplete")
             startup_exemption = exempt_cold_startup_functions(
                 toolchain,
                 paths,
@@ -464,12 +464,19 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        no_merge_functions = collect_no_merge_functions(
+            toolchain,
+            paths,
+            benchmark_profiles=benchmark_profiles,
+            startup_scenarios=startup_scenarios,
+        )
         apply_profile(
             toolchain,
             paths,
             bitcode_sha256,
             opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
         )
         link_candidate(toolchain, paths)
         linked_benchmarks = relink_profile_linked_benchmarks(
@@ -605,7 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = parse_args(argv)
             if arguments.command == "report":
                 payload = load_read_only_manifest(arguments.output_dir)
-                print(json.dumps(payload, indent=2, sort_keys=True))
+                show_result(json.dumps(payload, indent=2, sort_keys=True) + "\n")
                 return 0
             if arguments.command == "unit-tests":
                 output_dir = ensure_fresh_output(arguments.output_dir)
@@ -617,13 +624,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     update_channel=arguments.update_channel,
                     shard=arguments.shard,
                 )
-                print(json.dumps(summary, indent=2, sort_keys=True))
+                show_result(json.dumps(summary, indent=2, sort_keys=True) + "\n")
                 return 0
             manifest_path = run_command(arguments)
-            print(manifest_path)
+            show_result(f"{manifest_path}\n")
             return 0
     except PgsoError as error:
-        print(f"PGSO failed: {error}", file=sys.stderr)
+        show(sys.stderr, f"PGSO failed: {display_text(str(error))}\n")
         return 1
 
 

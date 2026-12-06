@@ -8,6 +8,8 @@ const open_job = @import("../../core/shared/open_job.zig");
 const tls_roots = @import("../../core/shared/tls_roots.zig");
 const http_decompress = @import("../../core/shared/http_decompress.zig");
 const test_markers = @import("../../core/shared/test_markers.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const url_policy = @import("url_policy.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1014,13 +1016,13 @@ fn applyHeadField(
     field: FieldLine,
 ) !void {
     if (std.ascii.eqlIgnoreCase(field.name, "Location")) {
-        try replaceOwned(alloc, &parsed.location, field.value);
+        try text_utils.replaceOwned(alloc, &parsed.location, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Encoding")) {
         if (parsed.content_encoding == null)
-            try replaceOwned(alloc, &parsed.content_encoding, field.value);
+            try text_utils.replaceOwned(alloc, &parsed.content_encoding, field.value);
         parsed.content_encoding_count += 1;
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Type")) {
-        try replaceOwned(alloc, &parsed.content_type, field.value);
+        try text_utils.replaceOwned(alloc, &parsed.content_type, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Length")) {
         framing.content_length_present = true;
         try parseContentLengthValue(field.value, &framing.content_length);
@@ -1028,6 +1030,17 @@ fn applyHeadField(
         framing.transfer_coding.present = true;
         try parseTransferEncodingValue(field.value, &framing.transfer_coding);
     }
+}
+
+fn parseRepeatedFieldsForAllocationFailures(alloc: Allocator) !void {
+    var parsed = try parseHead(alloc, "HTTP/1.1 301 Moved Permanently\r\nLocation: /a\r\nContent-Type: text/plain\r\nLocation: /b\r\nContent-Type: text/html");
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualStrings("/b", parsed.location.?);
+    try std.testing.expectEqualStrings("text/html", parsed.content_type.?);
+}
+
+test "a response head with a repeated field frees each value once when a copy fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, parseRepeatedFieldsForAllocationFailures, .{});
 }
 
 fn responseBodyFraming(status: StatusLine, framing: ResponseFramingState) !BodyFraming {
@@ -3003,10 +3016,10 @@ const FakeConnector = struct {
             self.last_deadline_ms = deadline.deadline_ms;
             if (call_index < self.deadlines.len) self.deadlines[call_index] = deadline.deadline_ms;
         }
-        try replaceOwned(alloc, &self.last_canonical_host, target.url.canonical_host);
-        try replaceOwned(alloc, &self.last_tls_server_name, target.tls_server_name);
-        try replaceOwned(alloc, &self.last_host_header, target.host_header);
-        try replaceOwned(alloc, &self.last_path_query, target.url.path_query);
+        try text_utils.replaceOwned(alloc, &self.last_canonical_host, target.url.canonical_host);
+        try text_utils.replaceOwned(alloc, &self.last_tls_server_name, target.tls_server_name);
+        try text_utils.replaceOwned(alloc, &self.last_host_header, target.host_header);
+        try text_utils.replaceOwned(alloc, &self.last_path_query, target.url.path_query);
         if (self.err) |err| return err;
         if (call_index == 0 and self.sleep_after_first_call_ms > 0) {
             io_mod.sleep(self.sleep_after_first_call_ms * std.time.ns_per_ms);
@@ -3204,11 +3217,6 @@ test "web_fetch leaves redirects ahead of content encoding and rejects encoded e
         try std.testing.expect(result == .failure);
         try std.testing.expectEqual(.unexpected_content_encoding, result.failure.kind);
     }
-}
-
-fn replaceOwned(alloc: Allocator, slot: *?[]u8, value: []const u8) !void {
-    if (slot.*) |old| alloc.free(old);
-    slot.* = try alloc.dupe(u8, value);
 }
 
 fn ip(text: []const u8, port: u16) !IpAddress {

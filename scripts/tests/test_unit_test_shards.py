@@ -68,7 +68,7 @@ SESSION_BUILD_ZIG = "\n".join(
     (
         'root_source_file = b.path("src/core/session_manager/api.zig")',
         "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
-        "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
+        "const run_session_manager_tests = runTests(b, session_manager_tests);",
         "test_step.dependOn(&run_session_manager_tests.step);",
     )
 )
@@ -78,7 +78,7 @@ HOOK_BUILD_ZIG = "\n".join(
         "const session_manager_hook_tests = b.addTest(.{",
         "    .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),",
         "});",
-        "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
+        "const run_session_manager_hook_tests = runTests(b, session_manager_hook_tests);",
         "test_step.dependOn(&run_session_manager_hook_tests.step);",
     )
 )
@@ -607,7 +607,7 @@ class UnitTestShardTests(unittest.TestCase):
                 [
                     'root_source_file = b.path("src/core/session_manager/api.zig")',
                     "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
-                    "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
+                    "const run_session_manager_tests = runTests(b, session_manager_tests);",
                     "test_step.dependOn(&run_session_manager_tests.step);",
                 ]
             )

@@ -22,6 +22,9 @@
 #   take-ignored    the forwarder takes an ignored signal       IgnoredStaysIgnored
 #   restore-any     the last run to leave puts a default back   ForeignKept
 #                   over another part of fx's handler
+#   hangup-skips-door  the window's hang-up while no turn runs    NoGroupAfterEnd
+#                   stops without closing the door, so a run
+#                   starts before SIGHUP's default comes back
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -45,4 +48,5 @@ ProcessGroup mutant-no-wait NoGroupAfterEnd
 ProcessGroup mutant-no-stop-all NoGroupAfterEnd
 ProcessGroup mutant-take-ignored IgnoredStaysIgnored
 ProcessGroup mutant-restore-any ForeignKept
+ProcessGroup mutant-hangup-skips-door NoGroupAfterEnd
 VERDICTS
