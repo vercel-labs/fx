@@ -350,12 +350,12 @@ pub fn streamPrepared(
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
-        const bounded_body = reader.allocRemaining(alloc, .limited(max_error_body_bytes + 1)) catch |err| switch (err) {
+        const bounded_body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes + 1)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "xAI Grok error response exceeded the local limit"),
             else => return err,
         };
         const body = if (bounded_body.len > max_error_body_bytes) body: {
-            alloc.free(bounded_body);
+            secret.zeroAndFree(alloc, bounded_body);
             break :body try alloc.dupe(u8, "xAI Grok error response exceeded the local limit");
         } else bounded_body;
         const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(response.head.status), body);
@@ -980,6 +980,41 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
                 result.failed.detail.?,
             );
         }
+    }
+}
+
+test "xAI Grok wipes the error body it reads and parses, one past the bound and over the limit too" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const bare = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", 0);
+    const one_past_bound = max_error_body_bytes + 1 - bare.len;
+    alloc.free(bare);
+    for ([_]usize{ 16 * 1024, one_past_bound, max_error_body_bytes }) |pad| {
+        // The mark stands for what a body can quote. It is not the token: the
+        // token's Bearer header is built elsewhere.
+        const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
+        defer alloc.free(body);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "429 Too Many Requests", body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var cancelled = std.atomic.Value(bool).init(false);
+        var callback_context: u8 = 0;
+        const streamed = agent_stream_provider.stream(scan.allocator(), testModelRequest("grok-test-token", .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context));
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
+        // The detail is the caller's, past this adapter, so it goes back
+        // around the scan.
+        result.deinit(std.testing.allocator);
+        try scan.expectWiped();
     }
 }
 

@@ -892,17 +892,7 @@ fn callRun(
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
-    // While its command runs, it can reach the session's MCP tools with
-    // `fx mcp call`, as this agent at the moment of each call
-    // (`mcp_call_bridge.zig`), whether or not a shell call follows it. While
-    // this call or a later `interact` follows it, their rows show here.
-    const bridge_registration: ?*mcp_call_bridge.Registration = if (comptime mcp_call_bridge.supported) registration: {
-        const agent = ctx.mcp_call_agent orelse break :registration null;
-        break :registration mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context) catch |err| {
-            debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
-            break :registration null;
-        };
-    } else null;
+    const bridge_registration = registerWithBridge(ctx);
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
@@ -1041,6 +1031,62 @@ fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[
 /// token ends with it rather than with the shell call that started it.
 fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
     return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
+}
+
+/// Registers the command this `run` is about to start, captured or in a
+/// terminal: while it runs, it can reach the session's MCP tools with
+/// `fx mcp call`, as this agent at the moment of each call
+/// (`mcp_call_bridge.zig`), whether or not a shell call follows it. While
+/// this call or a later `interact` follows it, their rows show here. Null
+/// where the bridge does not exist, for an agent with none, or when the
+/// bridge refuses; the command then runs without it. The caller must
+/// `unfollow` the registration when it returns.
+fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
+    if (comptime !mcp_call_bridge.supported) return null;
+    const agent = ctx.mcp_call_agent orelse return null;
+    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context) catch |err| {
+        debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// The bridge's variables for a terminal's shell (`StartRequest.environment`),
+/// written into `buffer`. Valid while `registration` is.
+fn terminalBridgeVariables(
+    registration: *const mcp_call_bridge.Registration,
+    buffer: *[2]terminal_contracts.EnvironmentVariable,
+) []const terminal_contracts.EnvironmentVariable {
+    const variables = registration.environment();
+    std.debug.assert(variables.len == buffer.len);
+    for (variables, buffer) |variable, *target| target.* = .{ .name = variable.name, .value = variable.value };
+    return buffer;
+}
+
+fn terminalEndNotice(registration: *const mcp_call_bridge.Registration) terminal_contracts.EndNotice {
+    return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
+}
+
+/// Ends the `fx mcp call` access of terminal `session_id`'s command at once, as
+/// a stop of it asks, also when the stop cannot signal the terminal, such as
+/// when its shell is already gone. Only a caller that holds the terminal's
+/// authority revokes it.
+fn revokeTerminalBridgeAccess(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
+    var claim = reloadTerminalAuthority(ctx, session_id) catch |err| {
+        // The stop's own terminal call reports the refusal; nothing is revoked.
+        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={s}", .{ session_id, @errorName(err) });
+        return;
+    };
+    claim.deinit();
+    if (ctx.terminal_client) |client| client.sendEndNoticeNow(session_id);
+}
+
+/// Makes this shell call follow the command `id` names, when it has one, so
+/// the rows of the command's `fx mcp call` requests show in its group while
+/// it waits. The caller must `unfollow` what this returns.
+fn followCommand(ctx: tool_dispatch.DispatchContext, id: ?u64) ?*mcp_call_bridge.Registration {
+    if (comptime !mcp_call_bridge.supported) return null;
+    const agent = ctx.mcp_call_agent orelse return null;
+    return mcp_call_bridge.follow(id orelse return null, agent.id, ctx.mcp_call_row);
 }
 
 /// Returns a copy of the JSON object `body` with the string field `name`,
@@ -1652,11 +1698,7 @@ fn callInteract(
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
-    const follower: ?*mcp_call_bridge.Registration = if (comptime mcp_call_bridge.supported) follow: {
-        const agent = ctx.mcp_call_agent orelse break :follow null;
-        const id = runtime.endNoticeId(session_id) orelse break :follow null;
-        break :follow mcp_call_bridge.follow(id, agent.id, ctx.mcp_call_row);
-    } else null;
+    const follower = followCommand(ctx, runtime.endNoticeId(session_id));
     defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.waitOrYield(
         ctx.allocator,
@@ -1965,6 +2007,13 @@ fn callTtyRun(
     // and a separate wait, which steering can end, waits for its exit.
     // Cancelling the start itself would end the command.
     const split_wait = ctx.tool_yield_flag != null and input.yield_time_ms != 0;
+    // The terminal's command reaches the bridge as a captured one does; the
+    // terminal, not this call, tells the bridge when it ends.
+    const bridge_registration = registerWithBridge(ctx);
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
+    var end_notice_attached = false;
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
+    var bridge_variables: [2]terminal_contracts.EnvironmentVariable = undefined;
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -1975,6 +2024,7 @@ fn callTtyRun(
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
         .identity = ctx.program_identity,
+        .environment = if (bridge_registration) |registration| terminalBridgeVariables(registration, &bridge_variables) else &.{},
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -1986,6 +2036,9 @@ fn callTtyRun(
             .start => |value| value,
             else => return runtimeFailure(ctx, error.InvalidTerminalResult),
         },
+    };
+    if (bridge_registration) |registration| if (ctx.terminal_client) |client| {
+        end_notice_attached = client.attachEndNotice(started.session.session_id, terminalEndNotice(registration));
     };
     // The terminal stays hidden from the other calls of this process until
     // this call has indexed it, or has closed it on a failure, so a sync
@@ -2050,6 +2103,10 @@ fn callTtyInteract(
     if (runtime.isTombstone(session_id)) {
         return runtimeFailure(ctx, error.ExecutionTerminal);
     }
+    // While this call waits, the rows of the terminal command's `fx mcp call`
+    // requests show in its group, as a captured command's do.
+    const follower = followCommand(ctx, if (ctx.terminal_client) |client| client.endNoticeId(session_id) else null);
+    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
     var state: managed_execution.SnapshotState = .running;
     var accepted_bytes: ?u32 = null;
     const chars = input.chars orelse "";
@@ -2174,6 +2231,7 @@ fn callTtyStop(
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
     runtime.preemptWait(session_id);
+    revokeTerminalBridgeAccess(ctx, session_id);
     var signaled = executeAuthorizedTerminal(ctx, session_id, .{ .signal = .{
         .session_id = session_id,
         .signal = if (input.force) .kill else .terminate,

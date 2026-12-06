@@ -1,6 +1,7 @@
 const std = @import("std");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
@@ -19,6 +20,7 @@ const permission_request = @import("../permissions/permission_request.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
@@ -642,13 +644,14 @@ pub fn Runtime(comptime App: type) type {
         /// Shows the effort a turn settled for a launch `--effort`
         /// (`WorkerRuntime.settleLaunchEffort`) as the session's, unless the
         /// person chose an effort since. A launch effort that the model did
-        /// not list is not tried again in the sessions this launch opens.
-        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+        /// not list is not tried again in the sessions this launch opens,
+        /// also when it equals the effort the turn runs at.
+        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, settled: model_capabilities.SettledLaunchEffort) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
             const launch = agent.session_persistence.process_effort_override orelse return;
-            if (!launch.eql(effort)) agent.session_persistence.process_effort_override = null;
+            if (settled.refused) agent.session_persistence.process_effort_override = null;
             if (!agent.effort.eql(launch)) return;
-            agent.effort = effort;
+            agent.effort = settled.effort;
             app.shell.render_requests.request(.footer);
         }
 
@@ -1089,6 +1092,7 @@ pub fn Runtime(comptime App: type) type {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             try drainEvents(app, agent, event_handlers, budget_ns);
             syncState(app, agent, event_handlers.tool_lifecycle);
+            try finishCancelNotice(app, agent);
 
             const now_ms = io_mod.milliTimestamp();
             const advanced = advanceVisibleAnimation(
@@ -1098,6 +1102,42 @@ pub fn Runtime(comptime App: type) type {
                 now_ms,
             );
             if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
+        }
+
+        /// Says "Cancelled" for a cancel whose transcript says "Cancelling…",
+        /// once the turn's cancel mark is synced or the worker is done with
+        /// the turn, whose own end is saved by then (D108,
+        /// `tests/tla/recovery/Resume.tla` ShownCancelKept). A turn's tools'
+        /// rows that its end already finished keep what the end showed.
+        fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
+            if (comptime !@hasField(AppAgent, "cancel_notice") or
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
+            const notice = agent.cancel_notice orelse return;
+            const turn_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
+            if (!agent.worker.cancelMarkSynced() and !turn_done) return;
+            agent.cancel_notice = null;
+            // The line belongs to the screen that showed it; a view that
+            // moved on to another agent rebuilds this one's when it comes back.
+            if (agents.screenAgentOf(app) != agent) return;
+            const Shell = @TypeOf(app.shell);
+            switch (notice.shown_on) {
+                .tool_rows => if (comptime @hasDecl(Shell, "presentActiveToolCancellation")) {
+                    _ = try app.shell.presentActiveToolCancellation(app.alloc);
+                },
+                .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
+                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics);
+                },
+                .question => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "replaceTrailingTranscriptLine") and
+                    @hasDecl(App, "appendReplaceableTranscriptLineClassified"))
+                {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelled");
+                    defer app.alloc.free(text);
+                    if (!try app.shell.replaceTrailingTranscriptLine(app.alloc, &app.metrics, text)) {
+                        _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                    }
+                },
+            }
+            app.shell.render_requests.request(.footer);
         }
 
         /// Keeps frames coming while the footer shows a loading marker, such
@@ -1513,7 +1553,7 @@ pub fn Runtime(comptime App: type) type {
                         observeTokenPassDenial(app, notice);
                         try handlers.semantic_notice(handlers.ctx, notice);
                     },
-                    .launch_effort_settled => |effort| applySettledLaunchEffort(app, agent, effort),
+                    .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled),
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
@@ -3241,6 +3281,51 @@ test "core.app_worker_runtime fatal linearization blocks the next frame admissio
     );
     try std.testing.expectEqual(@as(usize, 1), app.frame_commits);
     try std.testing.expect(app.should_exit);
+}
+
+test "core.app_worker_runtime drops a refused launch effort for later sessions, also one equal to the effort its turn runs at" {
+    const EffortApp = struct {
+        main_agent: struct {
+            session_persistence: struct { process_effort_override: ?types.ReasoningEffort = null } = .{},
+            effort: types.ReasoningEffort = .auto,
+        } = .{},
+        shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
+    };
+    const apply = Runtime(EffortApp).applySettledLaunchEffort;
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    const low = types.ReasoningEffort.literal("low");
+    var app = EffortApp{};
+    const agent = &app.main_agent;
+
+    // The model refused the launch effort, and the turn runs at the session's
+    // own, which is the same effort: the launch does not try it again.
+    agent.session_persistence.process_effort_override = xhigh;
+    agent.effort = xhigh;
+    apply(&app, agent, .{ .effort = xhigh, .refused = true });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(xhigh, agent.effort);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+
+    // A refused launch effort with another session effort: the footer shows it.
+    agent.session_persistence.process_effort_override = xhigh;
+    apply(&app, agent, .{ .effort = low, .refused = true });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(low, agent.effort);
+
+    // A listed launch effort, or one no catalog could check, stays for the
+    // sessions the launch opens later.
+    agent.session_persistence.process_effort_override = xhigh;
+    agent.effort = xhigh;
+    apply(&app, agent, .{ .effort = xhigh, .refused = false });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(xhigh, agent.effort);
+
+    // An effort the person chose since stays on screen; the refused launch
+    // effort is still dropped.
+    agent.effort = .literal("medium");
+    apply(&app, agent, .{ .effort = low, .refused = true });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), agent.effort);
 }
 
 test "core.app_worker_runtime pushes worker events" {

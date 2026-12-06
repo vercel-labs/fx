@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import socket
 import tempfile
 import unittest
@@ -111,8 +112,10 @@ VERIFICATION_E2E_TESTS = (
     "mcp-shared.test.ts",
     "google-provider.test.ts",
     "google-sign-in.test.ts",
+    "agent-profile-escalation.test.ts",
     "control-files.test.ts",
     "tui-control-files.test.ts",
+    "control-files-startup.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -310,9 +313,10 @@ class PgsoCorpusTests(unittest.TestCase):
             load_corpus(self.write_manifest(payload), repo_root=self.root)
 
     def test_load_rejects_an_empty_command_or_nonpositive_timeout(self) -> None:
-        cases = (("argv", []), ("timeout_seconds", 0))
+        # The deep review of #4559 (follow-up 1): JSON's NaN and Infinity passed.
+        cases = (("argv", []), ("timeout_seconds", 0), ("timeout_seconds", float("nan")), ("timeout_seconds", float("inf")))
         for field, value in cases:
-            with self.subTest(field=field):
+            with self.subTest(field=field, value=value):
                 payload = self.manifest()
                 scenarios = payload["scenarios"]
                 assert isinstance(scenarios, list)
@@ -447,7 +451,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(93, len(corpus.candidate_scenarios))
+        self.assertEqual(95, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -847,6 +851,42 @@ class PgsoCorpusTests(unittest.TestCase):
         )
         self.assertFalse(tmux_dir.exists())
 
+    def test_cleanup_never_stops_a_server_that_a_link_leads_to(self) -> None:
+        # The deep review of #4557: a linked tmux-* folder led the cleanup to
+        # the sockets of a server outside the folder.
+        log = self.root / "tmux-calls"
+        fake_bin = self.root / "fake-bin-links"
+        fake_bin.mkdir()
+        tmux = fake_bin / "tmux"
+        tmux.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        tmux.chmod(0o755)
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="fxp-out-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        outside_socket = outside / "default"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(outside_socket))
+        listener.close()
+        tmux_dir = corpus_module._new_tmux_dir()
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        own = servers / "default"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(own))
+        listener.close()
+        (servers / "link").symlink_to(outside_socket)
+        (tmux_dir / "tmux-linked").symlink_to(outside, target_is_directory=True)
+        environment = {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PGSO_TMUX_LOG": str(log),
+            "TMUX_TMPDIR": str(tmux_dir),
+        }
+
+        corpus_module._cleanup_tmux(environment, tmux_dir)
+
+        self.assertEqual([f"-S {own} kill-server", "kill-server"], log.read_text().splitlines())
+        self.assertFalse(tmux_dir.exists())
+        self.assertTrue(outside_socket.is_socket())
+
     def test_tmux_e2e_retries_once_with_fresh_state_and_profiles(self) -> None:
         scenario = dataclasses_replace_test_file(
             self.make_scenario("tui-retry", requires_tmux=True),
@@ -1071,7 +1111,12 @@ class PgsoCorpusTests(unittest.TestCase):
             raise KeyboardInterrupt()
 
         with (
-            mock.patch("scripts.pgso.corpus._cleanup_tmux") as cleanup,
+            # It removes the folder as the real cleanup does, so the test
+            # leaves no /tmp/fxp-tmux-* behind.
+            mock.patch(
+                "scripts.pgso.corpus._cleanup_tmux",
+                side_effect=lambda _environment, tmux_dir: shutil.rmtree(tmux_dir, ignore_errors=True),
+            ) as cleanup,
             self.assertRaises(KeyboardInterrupt),
         ):
             run_behavior_corpus(
@@ -1208,6 +1253,43 @@ class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
                 job = text.split("\n  behavior:\n", 1)[1].split("\n  startup:\n", 1)[0]
                 minutes = int(job.split("timeout-minutes: ", 1)[1].split("\n", 1)[0])
                 self.assertGreaterEqual(minutes, needed_minutes)
+
+
+class PgsoTmuxCleanupTests(unittest.TestCase):
+    def test_a_tmux_that_cannot_start_still_has_its_folder_removed(self) -> None:
+        # The deep review of #4536: a tmux that failed with an OSError other
+        # than FileNotFoundError, such as EACCES, escaped before the folder
+        # was removed, and /tmp/fxp-tmux-* was left behind.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(lambda: tmux_dir.exists() and tmux_dir.rmdir())
+        with mock.patch.object(corpus.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(PgsoError) as raised:
+                corpus._cleanup_tmux({}, tmux_dir)
+        self.assertEqual("cannot run tmux: Permission denied", str(raised.exception))
+        self.assertFalse(tmux_dir.exists())
+
+
+class PgsoCorpusListErrorTests(unittest.TestCase):
+    def test_a_missing_manifest_is_an_escaped_error_not_a_traceback(self) -> None:
+        # The gate of #4639: load_corpus ran outside the error handling, so
+        # a missing manifest ended in a traceback that printed its path raw.
+        import contextlib
+        import io
+
+        from scripts.pgso import corpus as corpus_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "no\x1b[2Jsuch\u202e.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        shown = stderr.getvalue()
+        self.assertIn("corpus manifest does not exist: ", shown)
+        self.assertIn("no\\x1b[2Jsuch\\u202e.json", shown)
+        self.assertNotIn("\x1b", shown)
+        self.assertNotIn("\u202e", shown)
 
 
 if __name__ == "__main__":

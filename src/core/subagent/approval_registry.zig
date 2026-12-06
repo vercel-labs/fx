@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -138,6 +139,9 @@ pub const Registry = struct {
     pending_revision: u64 = 0,
     /// Signaled under `mutex` with each move of `pending_revision`.
     pending_changed: std.Io.Condition = .init,
+    /// Test builds only: set under `mutex` as `waitForPendingChange` begins
+    /// to wait, so a test's change finds the wait already waiting.
+    test_waiting: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     closed: bool = false,
 
     pub fn pendingRevision(self: *Registry) u64 {
@@ -148,11 +152,17 @@ pub const Registry = struct {
 
     /// Waits until the pending requests change after `seen`, a
     /// `pendingRevision` read before the caller looked at them, or until
-    /// `deadline` passes.
-    pub fn waitForPendingChange(self: *Registry, seen: u64, deadline: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        while (self.pending_revision == seen) try self.pending_changed.waitTimeout(io_mod.getIo(), &self.mutex, deadline);
+    /// `timeout` passes. A duration counts from this call, not from each
+    /// wake.
+    pub fn waitForPendingChange(self: *Registry, seen: u64, timeout: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        const io = io_mod.getIo();
+        const deadline = timeout.toDeadline(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.pending_revision == seen) {
+            if (comptime builtin.is_test) self.test_waiting.set(io);
+            try self.pending_changed.waitTimeout(io, &self.mutex, deadline);
+        }
     }
 
     fn notePendingChangeLocked(self: *Registry) void {
@@ -821,4 +831,144 @@ test "a request counts as noted only after its note, and the fallback refuses on
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), second.decision);
     try std.testing.expectEqualStrings("again", second.feedbackText());
     try std.testing.expect(!registry.allPendingNoted("root"));
+}
+
+/// How long a test here waits for another thread to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
+/// A worker for the tests of `waitForPendingChange`: it takes every answer,
+/// and its `pin` gives `pinned`.
+const TestWorker = struct {
+    pinned: bool = true,
+
+    fn submit(
+        _: *anyopaque,
+        _: u64,
+        response: permission_request.OwnedPermissionResponse,
+        _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+    ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+        var owned = response;
+        owned.deinit();
+        return .accepted;
+    }
+
+    fn cancel(_: *anyopaque) void {}
+
+    fn pin(raw: *anyopaque) bool {
+        const self: *TestWorker = @ptrCast(@alignCast(raw));
+        return self.pinned;
+    }
+
+    fn release(_: *anyopaque) void {}
+
+    fn route(self: *TestWorker) WorkerRoute {
+        return .{ .context = self, .submit_fn = submit, .cancel_fn = cancel, .pin_fn = pin, .release_fn = release };
+    }
+
+    fn register(self: *TestWorker, registry: *Registry) !void {
+        try registry.registerTool("request", "child", "root", "work", .{ .id = 1, .label = "run" }, .{ .id = "call", .name = "shell", .arguments_json = "{}" }, &.{}, self.route(), 1);
+    }
+};
+
+/// Each call that changes the pending requests.
+const PendingChange = enum { register, resolve, resolve_unpinned, withdraw, withdraw_child, invalidate_child };
+
+/// Makes `change` once a wait on another thread waits for it, and checks
+/// that the change ends that wait, with one move of the revision.
+fn expectChangeEndsWait(registry: *Registry, change: PendingChange, worker: *TestWorker) !void {
+    const Waiter = struct {
+        registry: *Registry,
+        seen: u64,
+        ran_out: bool = false,
+
+        fn run(self: *@This()) void {
+            self.registry.waitForPendingChange(self.seen, test_wait_limit) catch {
+                self.ran_out = true;
+            };
+        }
+    };
+    var waiter = Waiter{ .registry = registry, .seen = registry.pendingRevision() };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    var joined = false;
+    // A check that fails leaves the wait to its own limit.
+    defer if (!joined) thread.join();
+    // The wait holds the registry's lock until it waits, so the change,
+    // which takes that lock, finds it waiting.
+    try registry.test_waiting.waitTimeout(io_mod.getIo(), test_wait_limit);
+    switch (change) {
+        .register => try worker.register(registry),
+        .resolve, .resolve_unpinned => _ = try registry.resolve("request", "child", .deny, null, 0),
+        .withdraw => registry.withdraw("request"),
+        .withdraw_child => try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child")),
+        .invalidate_child => try std.testing.expectEqual(@as(usize, 1), try registry.invalidateChild("child")),
+    }
+    thread.join();
+    joined = true;
+    try std.testing.expect(!waiter.ran_out);
+    try std.testing.expectEqual(waiter.seen + 1, registry.pendingRevision());
+}
+
+test "a wait for a pending change ends on each call that changes the pending requests" {
+    for (std.enums.values(PendingChange)) |change| {
+        var registry = Registry{ .alloc = std.testing.allocator };
+        defer registry.deinit();
+        var worker = TestWorker{ .pinned = change != .resolve_unpinned };
+        if (change != .register) try worker.register(&registry);
+        try expectChangeEndsWait(&registry, change, &worker);
+        var pending = try registry.firstPendingForChild(std.testing.allocator, "child");
+        defer if (pending) |*request| request.deinit(std.testing.allocator);
+        try std.testing.expectEqual(change == .register, pending != null);
+    }
+}
+
+test "a wait for a pending change returns at once when the requests changed after what it saw" {
+    var registry = Registry{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    var worker = TestWorker{};
+    const seen = registry.pendingRevision();
+    try worker.register(&registry);
+    // A limit already spent: a wait that waited would run out.
+    try registry.waitForPendingChange(seen, .{ .duration = .{ .clock = .awake, .raw = .zero } });
+}
+
+test "a wait for a pending change runs out at its limit when nothing changes" {
+    var registry = Registry{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }));
+}
+
+test "a wait for a pending change counts its limit from the call, not from each wake" {
+    // Wakes that change nothing come one after another, each once the wait
+    // waits again. A limit counted from each wake would not run out while
+    // they come, so the wait would last until the waker gives up.
+    const max_wakes = 100_000;
+    const Waker = struct {
+        registry: *Registry,
+        stop: std.atomic.Value(bool) = .init(false),
+        wakes: std.atomic.Value(usize) = .init(0),
+
+        fn run(self: *@This()) void {
+            const io = io_mod.getIo();
+            while (!self.stop.load(.seq_cst) and self.wakes.load(.seq_cst) < max_wakes) {
+                self.registry.test_waiting.waitTimeout(io, test_wait_limit) catch return;
+                self.registry.test_waiting.reset();
+                // Under the lock, so the wait is waiting, not about to.
+                self.registry.mutex.lockUncancelable(io);
+                self.registry.pending_changed.broadcast(io);
+                self.registry.mutex.unlock(io);
+                _ = self.wakes.fetchAdd(1, .seq_cst);
+            }
+        }
+    };
+    var registry = Registry{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    var waker = Waker{ .registry = &registry };
+    const thread = try std.Thread.spawn(.{}, Waker.run, .{&waker});
+    defer {
+        waker.stop.store(true, .seq_cst);
+        registry.test_waiting.set(io_mod.getIo());
+        thread.join();
+    }
+    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(50) } }));
+    try std.testing.expect(waker.wakes.load(.seq_cst) < max_wakes);
 }

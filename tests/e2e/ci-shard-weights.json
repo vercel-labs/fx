@@ -99,6 +99,8 @@
   { "file": "yolo-permission-mode.test.ts", "weight": 20 },
   { "file": "sandbox-provider.test.ts", "weight": 2 },
   { "file": "runner.test.ts", "weight": 134 },
-  { "file": "control-files.test.ts", "weight": 60 },
-  { "file": "tui-control-files.test.ts", "weight": 60 }
+  { "file": "agent-profile-escalation.test.ts", "weight": 1 },
+  { "file": "control-files.test.ts", "weight": 65 },
+  { "file": "tui-control-files.test.ts", "weight": 60 },
+  { "file": "control-files-startup.test.ts", "weight": 12 }
 ]

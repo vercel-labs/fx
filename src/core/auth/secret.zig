@@ -16,6 +16,16 @@ pub fn allocPrint(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anyt
     return wiping.allocator().print(fmt, args);
 }
 
+/// `reader.allocRemaining` for a body that may quote a secret, such as a
+/// provider's error body that echoes the key it refused. The body grows as it
+/// is read, so it is read through `Wiping`: each block the growth gives back,
+/// and the partial body on any error, is wiped first. The caller frees the
+/// result with `zeroAndFree`.
+pub fn allocRemaining(alloc: std.mem.Allocator, reader: *std.Io.Reader, limit: std.Io.Limit) std.Io.Reader.LimitedAllocError![]u8 {
+    var wiping: Wiping = .init(alloc);
+    return reader.allocRemaining(wiping.allocator(), limit);
+}
+
 /// An allocator for memory that may hold a secret: a std.json parse of a
 /// token reply or an auth file, the writer of a request body or a saved
 /// session, or a buffer that reads one. Every block it gives back to `child`
@@ -114,4 +124,23 @@ test "allocPrint wipes the blocks its growing text gives back, long and JSON-esc
     zeroAndFree(scan.allocator(), escaped);
     try std.testing.expect(scan.released >= 2);
     try scan.expectWiped();
+}
+
+test "allocRemaining wipes the blocks a growing body gives back, and the partial body over the limit" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const text = "refused SECRET_MARK " ++ @as([8192]u8, @splat('x'));
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reader: std.Io.Reader = .fixed(text);
+        const body = try allocRemaining(scan.allocator(), &reader, .limited(text.len));
+        try std.testing.expectEqualStrings(text, body);
+        zeroAndFree(scan.allocator(), body);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reader: std.Io.Reader = .fixed(text);
+        try std.testing.expectError(error.StreamTooLong, allocRemaining(scan.allocator(), &reader, .limited(text.len - 1)));
+        try scan.expectWiped();
+    }
 }

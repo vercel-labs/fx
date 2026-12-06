@@ -44,10 +44,12 @@ pub const Summary = struct {
     parent: ?[]const u8 = null,
     created_ms: u64,
     updated_ms: u64,
-    /// Turns that ended, committed or interrupted.
+    /// Turns that ended, committed or interrupted, but a turn that continues
+    /// an earlier one (D111).
     turns: u64,
-    /// For each host, the session's activity time when that host last
-    /// worked in it (D104); older indexes hold the open time. 0 means never.
+    /// For each host, the session's message time when that host last
+    /// worked in it (D104, D110); older indexes hold the open time. 0 means
+    /// never.
     opened_ms: [host_count]u64 = @splat(0),
     /// The log these facts were read from. A reader re-reads the log only
     /// when its own stamp differs, so an entry that a crash, an older build,
@@ -95,10 +97,11 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
                 try payload.print(gpa, "{d}", .{ts});
             }
             try payload.append(gpa, ']');
-            // The log the entry was made from, and the rule its time
-            // follows. An entry without them, such as one an older fx
-            // wrote, is repaired by the next list (D107, D110).
-            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key });
+            // The log the entry was made from, and the rules its time and
+            // turn count follow. An entry without them, such as one an
+            // older fx wrote, is repaired by the next list (D107, D110,
+            // D111).
+            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\",\"turns_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key, turns_key });
         },
         .opened => |o| {
             try payload.appendSlice(gpa, "{\"op\":\"opened\",\"id\":");
@@ -118,6 +121,11 @@ fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record)
 /// that names no rule, or another one, is re-read from its log by the next
 /// list.
 const updated_key = "message";
+
+/// The rule a `put`'s `turns` follows: each turn that ended, with a turn a
+/// later turn continues counted once (D111). An entry that names no rule, or
+/// another one, is re-read from its log by the next list.
+const turns_key = "ended";
 
 /// Parses one index line, newline included. Null for a line that fails
 /// its checksum or does not parse.
@@ -154,7 +162,11 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
         // line, not of its newest message, so its stamp proves nothing
         // about its time: the next list repairs it, once (D110).
         const key = f.opt([]const u8, "updated_key") catch |err| return unreadable(err);
-        const current_key = if (key) |name| std.mem.eql(u8, name, updated_key) else false;
+        // An entry an older fx wrote may count a continued turn twice, so it
+        // is re-read once too (D111).
+        const turns_rule = f.opt([]const u8, "turns_key") catch |err| return unreadable(err);
+        const current_key = (if (key) |name| std.mem.eql(u8, name, updated_key) else false) and
+            (if (turns_rule) |name| std.mem.eql(u8, name, turns_key) else false);
         if (log_len) |len| {
             if (current_key) summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
         }
@@ -866,7 +878,7 @@ fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) er
         .parent = if (identity.parent) |p| try arena.dupe(u8, p) else null,
         .created_ms = summary.created_ms,
         .updated_ms = summary.updated_ms,
-        .turns = state.committed + state.interrupted,
+        .turns = state.listedTurns(),
         .log = summary.log,
     };
 }
@@ -926,6 +938,26 @@ test "a put names the rule of its time, and one that names no rule or another is
         try testing.expectEqual(@as(u64, 7), put.updated_ms);
         try testing.expect(!put.log.same(.{ .len = 40, .mtime_ms = 9 }));
     }
+}
+
+test "a put names the rule of its turn count, and one that names none is re-read (D111)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var summary = sample("abc", 7);
+    summary.log = .{ .len = 40, .mtime_ms = 9 };
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = summary });
+    try testing.expect(std.mem.find(u8, out.items, "\"turns_key\":\"ended\"") != null);
+    try testing.expect((try decodeRecord(a, out.items)).?.put.log.same(summary.log));
+
+    // As the first fx with the newest-message key wrote it: its turn count
+    // may count a continued turn twice.
+    var older: std.ArrayList(u8) = .empty;
+    try log_mod.appendFramed(a, &older, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":7,\"turns\":3,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9,\"updated_key\":\"message\"");
+    const put = (try decodeRecord(a, older.items)).?.put;
+    try testing.expectEqual(@as(u64, 3), put.turns);
+    try testing.expect(!put.log.same(summary.log));
 }
 
 test "the fold keeps the newest put, merges open times, and a tombstone is final" {
@@ -1124,7 +1156,7 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
     // A whole stamp still decodes, so the rule costs no valid entry.
     var good: std.ArrayList(u8) = .empty;
     defer good.deinit(a);
-    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\"");
+    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\",\"turns_key\":\"ended\"");
     const parsed = (try decodeRecord(a, good.items)).?;
     try testing.expectEqual(@as(u64, 7), parsed.put.log.len);
     try testing.expectEqual(@as(u64, 9), parsed.put.log.mtime_ms);

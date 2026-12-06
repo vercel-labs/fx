@@ -59,6 +59,9 @@ const crashedResumes = new Map();
 // whose end record is still landing when its engine stops.
 const brittle = "brittle";
 const shattered = "shattered";
+// An input whose engine stops under its turn the first time it runs it.
+const stall = "stall";
+const stallsOnce = new Set([stall]);
 const endsLate = new Set(["late"]);
 // An input whose turn ends with an error whose message is not ASCII.
 const faulting = "faulty";
@@ -122,6 +125,7 @@ function scriptedHarness({ steps = 3 } = {}) {
           await append({ turnId, end: true }, [{ end: true }]);
           throw Object.assign(new Error("This turn crashed fx three times, so fx stopped it. Send a message to go on."), { code: "crash_loop" });
         }
+        if (input === stall && stallsOnce.delete(input)) throw harnessStopped("the engine exited mid-turn");
         if (input === brittle || input === shattered) {
           // The engine dies at its next model request, which a cancel that
           // arrives first avoids, as fx's kernel does.
@@ -181,10 +185,18 @@ function scriptedHarness({ steps = 3 } = {}) {
           const started = append({ turnId, start: true, input }, [{ start: turnId }]);
           return chain(started, () => run(turnId, input, yieldAt));
         },
-        resume({ yieldAt, afterCutoff, rerun } = {}) {
+        resume({ yieldAt, afterCutoff, rerun, cancelled } = {}) {
           resumes.count += 1;
           const open = openTurn();
-          resumes.calls.push({ turnId: open.id, afterCutoff: afterCutoff === true });
+          resumes.calls.push({ turnId: open.id, afterCutoff: afterCutoff === true, cancelled: cancelled === true });
+          // A resume of a turn its host cancelled ends it with no step, as
+          // fx's engine does (`fx-harness.js` resume).
+          if (cancelled === true) {
+            return scriptedTurn(async () => {
+              await append({ turnId: open.id, end: true }, [{ end: true }]);
+              return { stopReason: "cancelled" };
+            }, () => {});
+          }
           if (open.input === cutting && afterCutoff !== true) crashedResumes.set(open.id, (crashedResumes.get(open.id) ?? 0) + 1);
           if ((crashedResumes.get(open.id) ?? 0) >= 3) return crashLoopTurn(open.id, append);
           // Cut off three times in a row, the turn's step is not run again: it ends cancelled.
@@ -1133,6 +1145,28 @@ test("an outage while a cancel waits does not halt the session", async () => {
   outage.end();
   assert.equal((await session.prompt("mu2").result).stopReason, "end_turn");
   assert.equal((await session.prompt("nu2").result).stopReason, "end_turn");
+  await agent.close();
+});
+
+// `tests/tla/sdk/CancelMark.tla` `Resume` with the log's cancel: planted bug
+// resume_then_cancel, where the worker resumed the turn and only then
+// cancelled it, so one model request could go out first.
+test("a cancel the log holds for the open turn ends it at its resume, and no step of it runs", async () => {
+  // The first engine stops under the turn; the next ones cannot open until
+  // the test ends the outage, so the cancel lands while no engine runs.
+  const outage = outageAfter(1);
+  const { agent } = agentWhoseEnginesFailAfter(outage.opens, await durabilityFor());
+  const session = agent.session();
+  const ended = await session.prompt(stall, { messageId: "turn-stall" }).result;
+  assert.equal(ended.stopReason, "error");
+  await session.cancel();
+  const resumesBefore = resumes.calls.length;
+  const ranBefore = ran.length;
+  outage.end();
+  assert.equal((await session.prompt("xi2").result).stopReason, "end_turn");
+  const resumed = resumes.calls.slice(resumesBefore).filter((call) => call.turnId === "turn-stall");
+  assert.deepEqual(resumed.map((call) => call.cancelled), [true], "the open turn was resumed once, as cancelled");
+  assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith("turn-stall:")), [], "no step of the cancelled turn ran");
   await agent.close();
 });
 

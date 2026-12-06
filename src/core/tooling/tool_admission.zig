@@ -1304,6 +1304,7 @@ fn unavailableReviewExplanation(
         .turn_review_budget_exhausted => arena.print("Safety review unavailable: this turn used all of its reviews. {s}", .{ask}),
         .reviewer_unconfigured, .transport_unconfigured => arena.print("Safety review unavailable: no reviewer is set up. {s}", .{ask}),
         .stored_answers_unread => arena.print("Safety review unavailable: the reviewer could not read all of your earlier answers. {s}", .{ask}),
+        .routing_restricted => arena.print("Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them. {s}", .{ask}),
         else => if (failure.is_malformed_completion())
             arena.print("Safety review unavailable: the reviewer did not return a valid decision. {s}", .{ask})
         else
@@ -1420,7 +1421,7 @@ fn automaticReviewOutcome(
         // Input cannot reach a session that has ended, so nothing would run
         // and there is nothing to review. Only fx's own shell input tool ends that way.
         if (builtin_tools_built and err == error.ShellInputSessionEnded) return .{ .tool_failure = try shellInputSessionEndedText(arena, call) };
-        return err;
+        return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     request.attempt_log = &attempt_log;
@@ -1522,7 +1523,7 @@ fn resolveOrdinaryPermissionOutcome(
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     if (command_call) {
-        const default_outcome = defaultRunCommandPermissionOutcome(
+        const default_outcome = try defaultRunCommandPermissionOutcome(
             input,
             arena,
             call,
@@ -1875,7 +1876,7 @@ fn requestPermissionOutcomeResolved(
     if (shell_grant_call) shell_snapshot.processOwner().checkStartupFiles();
     // A reload changes what the command means, so earlier approvals do not
     // cover it.
-    const grants_apply = !(shell_grant_call and shellCallRequestsReload(arena, call));
+    const grants_apply = !(shell_grant_call and try shellCallRequestsReload(arena, call));
     var configured_ask = false;
     var all_targets_authorized_by_rule = true;
     var used_session_grant = false;
@@ -1899,7 +1900,12 @@ fn requestPermissionOutcomeResolved(
     }
 
     if (input.session_permission_state) |state| {
-        const key = permissionStateKeyForCall(input, arena, call) catch null;
+        // A call with no key goes on without its saved rule, so a key lost to
+        // out of memory, which a failed write into memory also is, would skip a saved deny.
+        const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => null,
+        };
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .{
                 .decision = .policy_denied,
@@ -2756,19 +2762,22 @@ fn permissionOutcomeForDecision(
     if (!builtin_tools_built or !try isRunCommandCall(input, arena, call)) {
         return ordinaryPermissionOutcome(decision);
     }
-    const command_ctx = runCommandContext(input, arena, call) catch {
+    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
         return .{ .decision = .permission_required };
-    };
     return shellPermissionOutcome(command_ctx, decision, source);
 }
 
 /// Reports whether a shell call asks to reload the user's startup files.
 /// Admission sees the top-level arguments the orchestrator stores, and also
 /// reads an exact `request` wrapper so the check never depends on intake.
-fn shellCallRequestsReload(arena: Allocator, call: ToolCall) bool {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch return false;
+/// Out of memory is returned: a reload read as no reload would let an earlier approval cover it.
+fn shellCallRequestsReload(arena: Allocator, call: ToolCall) Allocator.Error!bool {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     if (value != .object) return false;
-    const args = (tool_args.unwrapRequest(arena, value.object) catch return false) orelse return false;
+    const args = (try tool_args.unwrapRequest(arena, value.object)) orelse return false;
     const reload = args.get("reload") orelse return false;
     return reload == .bool and reload.bool;
 }
@@ -2791,7 +2800,7 @@ test "shell reload detection reads top-level and wrapped arguments" {
         .{ .arguments_json = "not json", .reload = false },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.reload, shellCallRequestsReload(arena, .{
+        try std.testing.expectEqual(case.reload, try shellCallRequestsReload(arena, .{
             .id = "reload",
             .name = "shell",
             .arguments_json = case.arguments_json,
@@ -2926,7 +2935,7 @@ fn promptPermissionOutcome(
             },
         };
         // A reload call starts its own startup files, so no earlier epoch binds it.
-        if (!shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
+        if (!try shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
         hooked.auto_review_result = auto_review_result;
         return hooked;
     }
@@ -2950,7 +2959,7 @@ fn promptPermissionOutcome(
         shell_epoch,
     );
     // A reload call starts its own startup files, so no earlier epoch binds it.
-    if (!shellCallRequestsReload(arena, call)) {
+    if (!try shellCallRequestsReload(arena, call)) {
         outcome = withShellGrantEpoch(outcome, shell_epoch);
     }
     outcome.auto_review_result = auto_review_result;
@@ -2991,10 +3000,9 @@ fn defaultRunCommandPermissionOutcome(
     arena: Allocator,
     call: ToolCall,
     permission_mode: PermissionMode,
-) command_admission.PermissionOutcome {
-    const command_ctx = runCommandContext(input, arena, call) catch {
+) Allocator.Error!command_admission.PermissionOutcome {
+    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
         return .{ .decision = .permission_required };
-    };
     return switch (command_admission.defaultForRunCommand(
         arena,
         command_ctx,
@@ -3026,11 +3034,21 @@ pub fn runCommandPlacement(
     arena: Allocator,
     call: ToolCall,
 ) Allocator.Error!?types.CommandPlacement {
-    const context = runCommandContext(input, arena, call) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    const context = (try runCommandContextOrNull(input, arena, call)) orelse return null;
     return context.placement;
+}
+
+/// The call's command context, or null when it is not a shell run that
+/// admission can read. Out of memory is returned, never read as no context.
+fn runCommandContextOrNull(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+) Allocator.Error!?command_admission.CommandContext {
+    return runCommandContext(input, arena, call) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
 }
 
 pub fn runCommandContext(
@@ -3691,6 +3709,24 @@ fn shellResolutionFailureMessageTexts(
 /// and a direct caller of admission may not run the decoder at all. Such a
 /// call is refused, never approved, and the turn goes on.
 const invalid_tool_arguments_failure = "The tool arguments are not valid for this call.";
+
+/// Whether `err` means admission could not read the call's arguments: text
+/// that is not one JSON object (std.json's errors from
+/// `tool_args.parseToolArgsObject`), a missing or wrong field, an object
+/// argument written as text that holds no object, or a shell profile fx does not have.
+fn isInvalidToolArgumentsError(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidToolArguments,
+        error.SyntaxError,
+        error.UnexpectedEndOfInput,
+        error.DuplicateField,
+        error.InvalidCompositeArgument,
+        error.InvalidCommandProfile,
+        => true,
+        else => false,
+    };
+}
+
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
 
 test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
@@ -3712,7 +3748,7 @@ pub fn permissionTargetResolutionFailureMessageTexts(
     // text, such as `logo.png` and `./logo.png`, are found only when the
     // permission check resolves them to the same file.
     if (err == error.DuplicateVisionPath) return .{ .model = try arena.dupe(u8, duplicate_vision_path_failure) };
-    if (err == error.InvalidToolArguments) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
+    if (isInvalidToolArgumentsError(err)) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
         error.NotDir => "Path is not a directory",
@@ -4560,14 +4596,16 @@ test "admission refuses arguments the permission check cannot judge, in every mo
 
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.tool_registry = .{ .tools = &.{ test_builtin_tools.web_fetch, test_builtin_tools.vision, test_builtin_tools.shell } };
 
     // The decoders refuse every call here, but `requestPermissionOutcome` is
     // public, so admission must refuse them on its own. A shell run's
     // arguments are read before any permission step, and its `command` too
-    // when a sandbox policy is set.
-    const Case = struct { call: ToolCall, sandboxed: bool = false };
+    // when a sandbox policy is set. Shell input names its session only for
+    // the review in auto mode, which needs a terminal and a reviewer.
+    const Case = struct { call: ToolCall, sandboxed: bool = false, reviewed_input: bool = false };
     const cases = [_]Case{
         .{ .call = .{ .id = "fetch-ftp", .name = "web_fetch", .arguments_json = "{\"url\":\"ftp://example.com/x\"}" } },
         .{ .call = .{ .id = "vision-no-paths", .name = "vision", .arguments_json = "{\"paths\":[],\"focus\":\"inspect\"}" } },
@@ -4575,11 +4613,22 @@ test "admission refuses arguments the permission check cannot judge, in every mo
         .{ .call = .{ .id = "shell-run-no-command", .name = "shell", .arguments_json = "{\"action\":\"run\"}" } },
         .{ .call = .{ .id = "shell-array-sandboxed", .name = "shell", .arguments_json = "[]" }, .sandboxed = true },
         .{ .call = .{ .id = "shell-run-no-command-sandboxed", .name = "shell", .arguments_json = "{\"action\":\"run\"}" }, .sandboxed = true },
+        .{ .call = .{ .id = "shell-not-json", .name = "shell", .arguments_json = "{\"action\":" } },
+        .{ .call = .{ .id = "shell-duplicate-key", .name = "shell", .arguments_json = "{\"action\":\"run\",\"action\":\"run\",\"command\":\"ls\"}" } },
+        .{ .call = .{ .id = "shell-run-unknown-profile", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"profile\":\"guest\"}" } },
+        .{ .call = .{ .id = "shell-run-tty-shell-list", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"tty\":true,\"shell\":\"[]\"}" } },
+        .{ .call = .{ .id = "shell-input-no-session", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"chars\":\"ls\\n\"}" }, .reviewed_input = true },
     };
     for (cases) |case| {
         const call = case.call;
         input.sandbox_policy = if (case.sandboxed) policy else null;
-        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+        input.terminal_review_context = if (case.reviewed_input) unusedTerminalReviewContext(input.workspace_root) else null;
+        input.auto_classifier = if (case.reviewed_input)
+            permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify)
+        else
+            permission_auto_classifier.Classifier.disabled();
+        const modes: []const PermissionMode = if (case.reviewed_input) &.{.auto} else &.{ .ask, .auto, .yolo };
+        for (modes) |mode| {
             const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
             try std.testing.expect(outcome.decision.isDenied());
             try std.testing.expect(outcome.execution_authority == null);
@@ -4594,15 +4643,118 @@ test "admission refuses arguments the permission check cannot judge, in every mo
             return error.TestExpectedToolFailure;
         try std.testing.expectEqualStrings("The tool arguments are not valid for this call.", failure.model);
     }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
-    // Every shell refusal, in each of the three modes, leaves the same trace line.
+    // Every shell refusal, in each mode it ran in, leaves the same trace line.
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
     const trace_text = try io_mod.readFileToEnd(arena, &file, 64 * 1024);
     try std.testing.expectEqual(
-        @as(usize, 4 * 3),
+        @as(usize, 8 * 3 + 1),
+        std.mem.count(u8, trace_text, "event=permission_target_refused tool_name=shell err="),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 4 * 3 + 1),
         std.mem.count(u8, trace_text, "event=permission_target_refused tool_name=shell err=InvalidToolArguments"),
     );
+}
+
+/// A terminal review context whose runtimes are never reached: admission
+/// refuses shell input that names no session before it reads one.
+fn unusedTerminalReviewContext(workspace_root: []const u8) terminal_managed_observer.Context {
+    return .{
+        .alloc = std.testing.allocator,
+        .lifecycle_allocator = std.testing.allocator,
+        .terminal_client = undefined,
+        .managed_runtime = undefined,
+        .owner = undefined,
+        .durable_session_id = "review-session",
+        .workspace_root = workspace_root,
+        .transport_role = .headless,
+        .max_output_bytes = 0,
+    };
+}
+
+fn checkShellAdmissionAllocationFailures(alloc: Allocator, input: Input, call: ToolCall, mode: PermissionMode) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    _ = try requestPermissionOutcome(input, arena_state.allocator(), call, mode, &.{});
+}
+
+/// Fails each of the call's allocations in turn, one at a time, so an out of
+/// memory that admission drops shows even when a later allocation succeeds.
+fn expectEveryAllocationFailureReturned(input: Input, call: ToolCall, mode: PermissionMode) !void {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (requestPermissionOutcome(input, once.allocator(), call, mode, &.{})) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            return;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
+test "admission returns out of memory for a shell call in every mode and never approves through it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, config);
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var recording = RecordingPrompter{};
+    var empty_state: session_permission_state.State = .{};
+    const bare = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    // A prompter, a reviewer and saved rules take the run through the
+    // prompt, the review and the saved-rule key.
+    var answered = bare;
+    answered.permission_prompter = recording.parentPrompter();
+    answered.auto_classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify);
+    answered.session_permission_state = &empty_state;
+
+    const calls = [_]ToolCall{
+        .{ .id = "shell-run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\"}" },
+        .{ .id = "shell-run-reviewed", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}" },
+        .{ .id = "shell-array", .name = "shell", .arguments_json = "[]" },
+        .{ .id = "shell-run-no-command", .name = "shell", .arguments_json = "{\"action\":\"run\"}" },
+    };
+    for (calls) |call| {
+        for ([_]?*const sandbox_policy.Policy{ null, policy }) |sandbox| {
+            for ([_]Input{ bare, answered }) |template| {
+                var input = template;
+                input.sandbox_policy = sandbox;
+                for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+                    try std.testing.checkAllAllocationFailures(
+                        testing_allocator.no_resize,
+                        checkShellAdmissionAllocationFailures,
+                        .{ input, call, mode },
+                    );
+                    try expectEveryAllocationFailureReturned(input, call, mode);
+                }
+            }
+        }
+    }
+
+    // Shell input that names no session is refused in the review step.
+    var input = answered;
+    input.terminal_review_context = unusedTerminalReviewContext(input.workspace_root);
+    const reviewed_calls = fake.calls;
+    const input_call: ToolCall = .{ .id = "shell-input-no-session", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"chars\":\"ls\\n\"}" };
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkShellAdmissionAllocationFailures,
+        .{ input, input_call, PermissionMode.auto },
+    );
+    try expectEveryAllocationFailureReturned(input, input_call, .auto);
+    try std.testing.expectEqual(reviewed_calls, fake.calls);
 }
 
 test "a web_fetch URL padded with whitespace is judged by its domain's deny and allow rules" {
@@ -6767,14 +6919,15 @@ test "automatic terminal admission reviews only sensitive typed input" {
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, configured_ask.decision);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
-    try std.testing.expectError(
-        error.UnexpectedEndOfInput,
-        requestPermissionOutcome(input, arena, .{
-            .id = "malformed-terminal-observe",
-            .name = "shell",
-            .arguments_json = "{",
-        }, .auto, &.{}),
-    );
+    // Arguments that are not JSON are refused before any review.
+    const malformed = try requestPermissionOutcome(input, arena, .{
+        .id = "malformed-terminal-observe",
+        .name = "shell",
+        .arguments_json = "{",
+    }, .auto, &.{});
+    try std.testing.expect(malformed.decision.isDenied());
+    try std.testing.expect(malformed.execution_authority == null);
+    try std.testing.expectEqualStrings(invalid_tool_arguments_failure, malformed.tool_failure orelse return error.TestExpectedEqual);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
@@ -6869,20 +7022,23 @@ test "yolo admission bypasses policy prompts and review after structural validat
     try std.testing.expectEqual(@as(usize, 0), classifier.calls);
     try std.testing.expectEqual(@as(usize, 0), prompter.calls);
 
-    try std.testing.expectError(
-        error.UnexpectedEndOfInput,
-        requestPermissionOutcome(
-            input,
-            arena_state.allocator(),
-            .{
-                .id = "malformed-yolo-command",
-                .name = "shell",
-                .arguments_json = "{",
-            },
-            .yolo,
-            &.{},
-        ),
+    // Full access refuses arguments that are not JSON instead of approving them.
+    const malformed = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{
+            .id = "malformed-yolo-command",
+            .name = "shell",
+            .arguments_json = "{",
+        },
+        .yolo,
+        &.{},
     );
+    try std.testing.expect(malformed.decision.isDenied());
+    try std.testing.expect(malformed.execution_authority == null);
+    try std.testing.expectEqualStrings(invalid_tool_arguments_failure, malformed.tool_failure orelse return error.TestExpectedEqual);
+    try std.testing.expectEqual(@as(usize, 0), classifier.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
 }
 
 test "yolo file admission preserves canonical mutation authority" {

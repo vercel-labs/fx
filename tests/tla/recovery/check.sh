@@ -59,6 +59,8 @@
 #   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
 #   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
+#   shows-cancelled-at-esc  Esc shows "Cancelled" before the mark is
+#                       synced                                             ShownCancelKept
 #   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
 #   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
 #                       tools
@@ -167,6 +169,8 @@
 #   mark-not-synced     the mark is a plain line that is never synced     CancelKept
 #   late-cancel-marks   the marker marks a turn whose cancel came after
 #                       the close's save                                   LateCancelLoses
+#   late-cancel-acked   a session/cancel request after the close was taken
+#                       gets a success answer, though fx took no cancel    CancelKept
 # headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
 # after a cancel saves the turn as closed (CloseKeepsCancel).
 #   close-kills-launcher  the close's stop kills a terminal's launcher
@@ -262,6 +266,7 @@ Resume resume-mutation-tools-run-unsaved ToolsRunSaved
 Resume resume-mutation-tools-run-unsaved-later ToolsRunSaved
 Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
+Resume resume-mutation-shows-cancelled-at-esc ShownCancelKept
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -326,6 +331,7 @@ HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
 HeadlessClose headless-close-mutation-ack-before-durable CancelKept
 HeadlessClose headless-close-mutation-mark-not-synced CancelKept
 HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
+HeadlessClose headless-close-mutation-late-cancel-acked CancelKept
 HeadlessClose headless-close-mutation-close-kills-launcher StopsByKind
 HeadlessClose headless-close-mutation-cancel-stops-process-entry CancelScope
 HeadlessClose headless-close-mutation-reserve-then-check NoStepAfterClose

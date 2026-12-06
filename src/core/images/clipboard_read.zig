@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 
 const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;
@@ -96,6 +97,8 @@ pub const Runtime = struct {
     timeout: std.Io.Clock.Duration = default_timeout,
     mutex: std.Io.Mutex = .init,
     phase: Phase = .idle,
+    /// Signaled under `mutex` when the read's task finishes (`waitFinished`).
+    finished: std.Io.Condition = .init,
     outcome: ?Outcome = null,
     cancel: std.atomic.Value(bool) = .init(false),
     /// The running read's task, which `take` and `deinit` await. Loop
@@ -161,6 +164,23 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io);
         self.outcome = outcome;
         self.phase = .done;
+        self.finished.broadcast(io);
+    }
+
+    /// Waits until no read runs, a started one having finished, or until
+    /// `limit` passes, counted from this call. For a test that takes the
+    /// read once it is done.
+    pub fn waitFinished(self: *Runtime, limit: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const NotReading = struct {
+            runtime: *const Runtime,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.phase != .reading;
+            }
+        };
+        if (!try cond_wait.waitUntil(io, &self.finished, &self.mutex, limit, NotReading{ .runtime = self })) return error.Timeout;
     }
 
     /// The finished read, once; null while one runs or none was started.
@@ -224,6 +244,8 @@ pub const Runtime = struct {
 /// Blocks until released or cancelled, then ends as `verdict` says.
 const ScriptedLoader = struct {
     entered: std.atomic.Value(u32) = .init(0),
+    /// Set as the read first enters the loader (`waitEntered`).
+    entered_once: std.Io.Event = .unset,
     release: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(u32) = .init(0),
     verdict: std.atomic.Value(u8) = .init(@backingInt(Verdict.no_image)),
@@ -244,6 +266,7 @@ const ScriptedLoader = struct {
     fn load(ctx: ?*anyopaque, _: Allocator, budget: CaptureBudget) anyerror!ClipboardImageAttachment {
         const self: *ScriptedLoader = @ptrCast(@alignCast(ctx.?));
         _ = self.entered.fetchAdd(1, .seq_cst);
+        self.entered_once.set(io_mod.getIo());
         var waited_ms: u32 = 0;
         while (!self.release.load(.seq_cst)) : (waited_ms += 1) {
             budget.check() catch |err| {
@@ -262,25 +285,35 @@ const ScriptedLoader = struct {
     }
 };
 
+/// How long a test here waits for the read or its loader to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+
 fn waitEntered(loader: *ScriptedLoader) !void {
-    var waited_ms: usize = 0;
-    while (loader.entered.load(.seq_cst) == 0) : (waited_ms += 1) {
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    loader.entered_once.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.ReadNeverEnteredTheLoader;
 }
 
+/// Waits on the runtime's own signal for the read to finish, then takes it.
 fn waitTake(runtime: *Runtime) !Finished {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        if (runtime.take()) |finished| return finished;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
+    return runtime.take() orelse error.ReadNeverStarted;
 }
 
 const agent_a: u8 = 'a';
 const agent_b: u8 = 'b';
+
+test "a wait for the read to finish counts its limit from the call, not from each wake" {
+    // A read that never finishes, and a waker that wakes the wait each time
+    // it waits again without finishing it. A limit counted from each wake
+    // would not run out while the wakes come.
+    var runtime: Runtime = .{ .phase = .reading };
+    defer runtime.phase = .idle;
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.finished, .mutex = &runtime.mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectError(error.Timeout, runtime.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
+}
 
 test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once with what it was started for" {
     var scripted: ScriptedLoader = .{};
@@ -350,15 +383,7 @@ test "a finished clipboard image nobody took is freed at shutdown" {
     };
     var runtime: Runtime = .{ .loader = .{ .load = ImageLoader.load } };
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        runtime.mutex.lockUncancelable(std.testing.io);
-        const done = runtime.phase == .done;
-        runtime.mutex.unlock(std.testing.io);
-        if (done) break;
-        try std.testing.expect(waited_ms < 10_000);
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
     const dir = try std.testing.allocator.dupe(u8, runtime.outcome.?.image.source_dir);
     defer std.testing.allocator.free(dir);
 

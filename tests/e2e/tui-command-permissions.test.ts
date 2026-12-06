@@ -43,6 +43,7 @@ import {
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
+const GATEWAY_KEY = "fake-command-permission-key";
 const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
 const MANAGE_SUBAGENT_PROGRESS = "Managing subagent\n";
 
@@ -647,7 +648,7 @@ function gatewayEnv(
 ) {
   return {
     HOME: root.home,
-    AI_GATEWAY_API_KEY: "fake-command-permission-key",
+    AI_GATEWAY_API_KEY: GATEWAY_KEY,
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -3068,6 +3069,69 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps no key from a Gateway 400 that quotes it in its schema fields",
+    async () => {
+      const root = createIsolatedRoot();
+      const key = GATEWAY_KEY;
+      const gateway = startFakeGateway([
+        new Response(
+          JSON.stringify({
+            error: {
+              message: `Invalid input: expected string, received ${key}`,
+              param: ["prompt", 0, key],
+              received: key,
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      ]);
+      const stderrPath = join(root.root, "stderr.log");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Trigger the gateway schema diagnostic.");
+      await activeSession.waitForText("The provider rejected this request", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin"
+          ? "Clipboard copy failed"
+          : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readTraceReport(latestTraceReportPath(root.root));
+
+      expect(gateway.requests).toHaveLength(1);
+      const refused = report.all("network_call").filter((call) => call.status === 400);
+      expect(refused).toHaveLength(1);
+      // The schema is made from the masked body, so the key reads as `_`.
+      expect(refused[0]!.gateway_schema).toBe("path=prompt.0._ expected=string received=_");
+      const strings = (value: unknown): string[] =>
+        typeof value === "string" ? [value] : value !== null && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
+      expect(report.records.flatMap(strings).filter((text) => text.includes(key))).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps a failed network call and catalog load after later calls fill the window",
     async () => {
       const root = createIsolatedRoot();
@@ -4355,6 +4419,60 @@ describe("effect-aware command permissions", () => {
         expect(gateway.requests.map((request) => only(request.body))).toEqual([strict, strict]);
         expect(gateway.titleRequests.map((request) => only(request.body))).toEqual([strict]);
         expect(gateway.classifierRequests.map((request) => only(request.body))).toEqual([strict]);
+
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd()).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  // AI Gateway's evaluation endpoint takes no provider list, so under
+  // provider_strict the typesafeai/jev review is unavailable, and the
+  // terminal asks the person and says why.
+  test.skipIf(!tmuxAvailable())(
+    "TUI asks the person when provider_strict leaves the typesafeai/jev review unavailable on AI Gateway",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "jev-strict.txt");
+      const gateway = startFakeGateway([
+        toolCall(`printf jev > ${JSON.stringify(marker)}`, {}, "strict_jev_1"),
+        finalText("TUI strict jev rejected."),
+      ]);
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, {
+            FX_PERMISSION_MODE: "auto",
+            FX_REVIEW_MODEL: "typesafeai/jev",
+            TYPESAFE_API_KEY: undefined,
+            TYPESAFE_BASE_URL: undefined,
+            FX_PROVIDER_ORDER: "azure",
+            FX_PROVIDER_STRICT: "true",
+          }),
+          width: 200,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText("Run the strict jev fixture.");
+        await activeSession.waitForText(
+          "Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order",
+          TIMEOUT,
+        );
+        expect(existsSync(marker)).toBe(false);
+        // "3. No" rejects the action, and the turn goes on.
+        await activeSession.sendKeys("3");
+        await activeSession.waitForText("TUI strict jev rejected.", TIMEOUT);
+        expect(existsSync(marker)).toBe(false);
+        // No review went out: this fake takes a Jev review as one more request.
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests.some((request) => request.body.includes("review_policy"))).toBe(false);
+        expect(gateway.classifierRequests).toHaveLength(0);
 
         await activeSession.sendText("/quit");
         expect(await activeSession.waitForSessionEnd()).toBe(true);

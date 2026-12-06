@@ -261,10 +261,11 @@ pub const CallStatus = enum {
     }
 };
 
-test "MCP hook statuses normalize tool and protocol failures" {
+test "MCP hook statuses normalize tool, protocol, and too-large failures" {
     try std.testing.expectEqual(observation.McpStatus.success, CallStatus.success.observed());
     try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.tool_failure.observed());
     try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.protocol_failure.observed());
+    try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.too_large.observed());
 }
 
 pub const CallResult = struct {
