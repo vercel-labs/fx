@@ -975,8 +975,8 @@ export interface FxSession {
    * join a turn: the running one ends at its next safe point and the steer runs next.
    */
   steer(input: FxSessionPromptInput, options?: FxSteerOptions): Promise<FxSteered>;
-  /** Cancels the running turn. */
-  cancel(): Promise<void>;
+  /** Cancels the running turn, or the stored prompt with this message ID, even before it starts. */
+  cancel(options?: { messageId?: string }): Promise<void>;
   /** The session's history as opaque bytes, read without changing the session. */
   checkpoint(): Promise<Uint8Array>;
 }

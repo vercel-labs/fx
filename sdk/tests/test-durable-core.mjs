@@ -868,6 +868,32 @@ test("a prompt's signal cancels its own turn, whether it runs or waits, and neve
 });
 
 if (durabilityKind === "memory") {
+  test("a reopened session can cancel a stored prompt by id before it starts", async () => {
+    const durability = memory();
+    const backend = durability.create();
+    const sessionId = backend.newSessionId();
+    const log = await backend.session(sessionId);
+    const messageId = "turn-stored-before-crash";
+    await log.append({ k: "input", key: `prompt:${messageId}`, type: "prompt", messageId, input: "discard me" });
+
+    const agent = createAgent({ durability });
+    try {
+      const session = agent.session(sessionId);
+      const before = prompted.length;
+      await session.cancel({ messageId });
+      await session.resume().result;
+      const result = await session.prompt("discard me", { messageId }).result;
+      assert.equal(result.stopReason, "cancelled");
+      assert.deepEqual(prompted.slice(before), []);
+
+      const next = session.prompt("keep me", { messageId: "turn-after-stored-cancel" });
+      assert.equal((await next.result).stopReason, "end_turn");
+      assert.deepEqual(prompted.slice(before), [next.messageId]);
+    } finally {
+      await agent.close();
+    }
+  });
+
   test("a write that fails for a reason other than a takeover is retried", async () => {
     const durability = memory({ maxDurationMs: 1, reserveMs: 0 });
     // The backend the agent shares, with the first release it writes refused.
