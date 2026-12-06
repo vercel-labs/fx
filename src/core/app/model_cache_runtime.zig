@@ -54,6 +54,14 @@ const failure_backoff_cap_ms: i64 = 5 * std.time.ms_per_min;
 /// should wait for its first request.
 const catalog_fetch_wait_ms: i64 = 2_000;
 
+/// How long a turn that starts with a launch `--effort` waits for the model
+/// catalog, so the effort is checked against the model's levels before the
+/// turn's first request. It waits for a load that is due, too, such as one
+/// that starts after the first frame or once the credential is there. A
+/// catalog that does not load in this time cannot name the levels, and the
+/// effort stands.
+pub const launch_effort_catalog_wait_ms: i64 = 10_000;
+
 fn failureBackoffMs(failure_streak: u32) i64 {
     var delay = failure_backoff_base_ms;
     var step: u32 = 1;
@@ -1012,6 +1020,42 @@ pub const Runtime = struct {
         };
     }
 
+    /// Waits up to `launch_effort_catalog_wait_ms` for the catalog, for a
+    /// turn that checks a launch effort, and says whether it is ready. It
+    /// waits while a load is due or running; a failed load that is not
+    /// fetching again ends the wait at once.
+    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool)) model_capabilities.ResolveError!bool {
+        const started_ms = model_catalog.clockMs();
+        var began = false;
+        // It polls, as `resolveForRequest` does: the wait also ends on the
+        // turn's cancel flag, which nothing signals.
+        while (true) {
+            self.finishThreadIfDone();
+            self.mutex.lockUncancelable(io_mod.getIo());
+            const state = self.state;
+            const fetching = self.fetch_in_flight;
+            self.mutex.unlock(io_mod.getIo());
+            const waited_ms = model_catalog.clockMs() - started_ms;
+            const settled: ?[]const u8 = switch (state) {
+                .ready => "ready",
+                .failed => if (fetching) null else "failed",
+                .idle, .loading => null,
+            };
+            const too_slow: ?[]const u8 = if (waited_ms >= launch_effort_catalog_wait_ms) "too_slow" else null;
+            const outcome = settled orelse too_slow;
+            if (outcome) |name| {
+                debug_trace.logf("catalog", "launch effort catalog wait outcome={s} waited_ms={d}", .{ name, waited_ms });
+                return state == .ready;
+            }
+            if (!began) {
+                began = true;
+                debug_trace.logf("catalog", "launch effort catalog wait begin state={t}", .{state});
+            }
+            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+    }
+
     pub fn resolveForRequest(
         self: *Self,
         model: []const u8,
@@ -1152,6 +1196,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         self.fetch_in_flight = false;
         self.completion_pending = true;
+        debug_trace.logf("catalog", "model catalog load end outcome={t} elapsed_ms={d}", .{ std.meta.activeTag(result), model_catalog.clockMs() - self.last_attempt_ms });
         switch (result) {
             .loaded => {
                 self.failure_streak = 0;

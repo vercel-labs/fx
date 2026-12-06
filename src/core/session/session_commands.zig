@@ -1153,6 +1153,11 @@ pub fn Commands(comptime App: type) type {
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
             agent.effort = effort;
+            // The person's latest choice wins over a launch --effort, also
+            // in the sessions this launch opens later.
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                agent.session_persistence.process_effort_override = null;
+            }
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {

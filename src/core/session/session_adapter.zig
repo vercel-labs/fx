@@ -263,6 +263,7 @@ pub const Store = struct {
         defer alloc.free(root);
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
             .root = root,
+            .message_types = &message_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
         const pid = processId();
@@ -2274,6 +2275,8 @@ pub const Session = struct {
     /// turn. Atomic, because the cancel marker reads it before it takes this
     /// session's lock.
     cancel_intent: std.atomic.Value(?*const std.atomic.Value(bool)) = .init(null),
+    /// This session holds the cancel marker (`watchCancel`) until it ends.
+    watches_cancel: bool = false,
     /// The open turn carries its `turn_cancelling` mark, or the mark's
     /// write failed and was traced; either way nothing writes it again
     /// (D108).
@@ -2772,6 +2775,11 @@ pub const Session = struct {
         // A no-op after `close` or `dropImport`; it covers an adapter freed
         // on an error path before either ran.
         unregisterOpenTurn(self);
+        // Out of the registry, so no scan of the marker reaches it.
+        if (self.watches_cancel) {
+            self.watches_cancel = false;
+            cancel_marker.release();
+        }
         const alloc = self.alloc;
         if (self.capability) |*capability| capability.deinit();
         BlobHost.release(self.host);
@@ -3208,6 +3216,7 @@ pub const Session = struct {
         running: Running,
         record: types.RecoveryRecordWrite,
     ) !void {
+        if (running.calls.len > 0 and write_test_controls.toolCallsWriteFails()) return error.NoSpaceLeft;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -3544,6 +3553,12 @@ pub const Session = struct {
     /// clears it before it opens the next turn. `flag` outlives the session.
     pub fn watchCancel(self: *Session, flag: *const std.atomic.Value(bool)) void {
         self.cancel_intent.store(flag, .release);
+        // The sessions that watch a cancel own the marker: the end of the
+        // last one stops it (`destroyInner`, `RULES.md` R3.9).
+        if (!self.watches_cancel) {
+            self.watches_cancel = true;
+            cancel_marker.hold();
+        }
         if (!cancel_marker.start(markCancelledTurns)) {
             debug_trace.logf("session", "event=sessions_v2_cancel_marker_unavailable session={s} marks=at_close", .{self.id()});
         }
@@ -4459,6 +4474,9 @@ pub const Session = struct {
         self.turn_closing_marked = false;
         self.turn_cancel_marked = false;
         registerOpenTurn(self);
+        // A cancel that came while the turn's first write ran found no open
+        // turn to mark, and the marker went back to its wait: wake it now.
+        if (self.cancelNeedsMarkLocked()) cancel_marker.wake();
         self.turn_token = opener;
         // The marker was written with this turn when it continues a yielded one.
         const marked = self.markedContinuation();
@@ -9219,6 +9237,13 @@ fn compactedData(page: *const sm.Page) ?[]const u8 {
 // ---------------------------------------------------------------------------
 // Encodings (pure)
 
+/// The item types that are messages: what the person sent, what fx answered,
+/// and a steering note. A subagent's report reaches its parent as one of
+/// them, a `user` or a `steering` item. A session's time in `fx -r`, `/resume`, `fx sessions` and ACP
+/// `session/list` is its newest one, so tool calls, recovery notes and the
+/// turn a resume sends again move nothing (D110).
+pub const message_item_types = [_][]const u8{ "user", "assistant", "steering" };
+
 /// The item `type` of each v1 piece kind.
 fn itemType(kind: PieceKind) ?[]const u8 {
     return switch (kind) {
@@ -11324,6 +11349,32 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     // The turn stays open for its own end.
     try testing.expect(s.turn_open);
+}
+
+test "a cancel that came before its turn registered gets its mark when the turn opens (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var cancelled = std.atomic.Value(bool).init(false);
+    s.watchCancel(&cancelled);
+    // The cancel came while the turn's first write ran: its wake found no
+    // open turn, and nothing wakes the marker again.
+    cancelled.store(true, .seq_cst);
+    const scans_before = cancel_marker.scansDoneForTest();
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // Only the turn's registration wakes the marker. The end of its scan
+    // with no mark missing is the sign this waits for.
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    while (cancel_marker.scansDoneForTest() == scans_before or cancel_marker.missingForTest() != 0) {
+        if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestUnexpectedResult;
+        // A failed yield only makes this look again sooner.
+        std.Thread.yield() catch {};
+    }
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
 }
 
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {
@@ -20460,10 +20511,13 @@ test "the picker's listing tells v2's sessions first, before v1's folders, and t
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const v1_id = (try v1.fixture("plain", 1))[0];
+    const user_piece = try encodePiece(alloc, .{ .user = .{ .text = "go" } });
+    defer alloc.free(user_piece);
     for ([_][]const u8{ "v2-old", "v2-new" }, [_]u64{ 5000, 6000 }) |id, at| {
         const s = try t.store.manager.openImport(.{ .id = id, .workspace = v1.workspace, .host = .ask, .created_ms = 1000 });
         defer s.release();
-        _ = try s.appendAt(&.{ .turn_started, .turn_committed }, at);
+        // A session's time is its newest message (D110).
+        _ = try s.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = user_piece } }, .turn_committed }, at);
         try s.publishImport();
     }
     const First = struct {

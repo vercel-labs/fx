@@ -361,6 +361,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_SESSION_TOOL_CALLS_FAIL": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_WRITE_HELD": {
       "job": "test",
       "stability": "internal"

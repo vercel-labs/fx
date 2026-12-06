@@ -4204,12 +4204,13 @@ test "a session list leaves updatedAt out for a time past 9999 and keeps a norma
 
     const normal = try state.sessions_v2.?.manager.openImport(.{ .id = "list-normal", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
     defer normal.release();
-    _ = try normal.appendAt(&.{ .turn_started, .turn_committed }, 5000);
+    // A session's time is its newest message (D110).
+    _ = try normal.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = "{\"text\":\"list\"}" } }, .turn_committed }, 5000);
     try normal.publishImport();
 
     const late = try state.sessions_v2.?.manager.openImport(.{ .id = "list-late", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
     defer late.release();
-    _ = try late.appendAt(&.{ .turn_started, .turn_committed }, @as(u64, std.math.maxInt(i64)));
+    _ = try late.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = "{\"text\":\"list\"}" } }, .turn_committed }, @as(u64, std.math.maxInt(i64)));
     try late.publishImport();
 
     var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/list", .params_raw = null };

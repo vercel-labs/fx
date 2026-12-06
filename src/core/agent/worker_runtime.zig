@@ -65,6 +65,11 @@ pub const AgentTurnSettings = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
+    /// Set while `effort` is a launch `--effort` that no turn has checked
+    /// against the model's levels: the effort a turn uses instead when the
+    /// model does not list it (`model_capabilities.effortVerdict`). It rides
+    /// with `effort`, so a later choice of effort clears both at once.
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Gateway provider slugs in preference order; empty leaves routing to
     /// the gateway.
     provider_order: []const []const u8 = &.{},
@@ -123,6 +128,7 @@ pub const AgentTurnSettings = struct {
     pub fn forChild(alloc: std.mem.Allocator, parent: AgentTurnSettings, child: Child) std.mem.Allocator.Error!AgentTurnSettings {
         var settings = try parent.clone(alloc);
         settings.effort = child.effort;
+        settings.effort_if_unlisted = null;
         settings.fast_mode = child.fast_mode;
         settings.ultrafast_mode = parent.ultrafast_mode and child.ultrafast_allowed;
         return settings;
@@ -795,6 +801,9 @@ pub const WorkerEvent = union(enum) {
     open_model_picker,
     open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
+    /// A turn checked the launch `--effort` against the model's levels and
+    /// runs at this effort, so the screen shows it as the session's.
+    launch_effort_settled: types.ReasoningEffort,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
@@ -3773,11 +3782,48 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |*prompt| prompt.agent_settings.ultrafast_mode = enabled;
     }
 
+    /// Gives the next turns an effort the person chose, which was checked
+    /// against the model when it was chosen, so it replaces an unchecked
+    /// launch effort with its mark.
     pub fn syncQueuedPromptEffort(self: *WorkerRuntime, effort: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, null);
+    }
+
+    /// Gives the next turns a launch `--effort` that no turn checked yet:
+    /// the turn that starts with it checks it against the model, and runs at
+    /// `if_unlisted` when the model does not list it, even when the two are
+    /// the same effort.
+    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, if_unlisted);
+    }
+
+    /// A turn checked the launch effort and runs at `effort`, so the turns
+    /// after it run at it too, unless the person chose an effort since,
+    /// which cleared the mark.
+    pub fn settleLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        settleIn(&self.agent_turn_settings, effort);
+        if (self.active_agent_turn_settings) |*active| settleIn(active, effort);
+        for (self.queued_prompts.items) |*prompt| settleIn(&prompt.agent_settings, effort);
+        if (self.active_turn_selection) |*selection| selection.effort = effort;
+    }
+
+    fn settleIn(settings: *AgentTurnSettings, effort: types.ReasoningEffort) void {
+        if (settings.effort_if_unlisted == null) return;
+        settings.effort = effort;
+        settings.effort_if_unlisted = null;
+    }
+
+    fn setQueuedPromptEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: ?types.ReasoningEffort) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.effort = effort;
-        for (self.queued_prompts.items) |*prompt| prompt.agent_settings.effort = effort;
+        self.agent_turn_settings.effort_if_unlisted = if_unlisted;
+        for (self.queued_prompts.items) |*prompt| {
+            prompt.agent_settings.effort = effort;
+            prompt.agent_settings.effort_if_unlisted = if_unlisted;
+        }
     }
 
     pub fn setActiveAgentTurnSettings(self: *WorkerRuntime, settings: AgentTurnSettings) void {
@@ -6157,6 +6203,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
+        .launch_effort_settled => |effort| .{ .launch_effort_settled = effort },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
         .clear_route_recovery_status => .clear_route_recovery_status,
@@ -6253,6 +6300,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .notification => {},
         .open_model_picker, .open_google_api_key_picker => {},
         .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
+        .launch_effort_settled => {},
         .model_call => |record| types.freeModelCallRecordStrings(alloc, record),
         .route_recovery_status => {},
         .clear_route_recovery_status => {},
@@ -9627,6 +9675,42 @@ test "sync queued prompt fast mode and effort updates queued prompts and future 
 
     try std.testing.expect(runtime.queued_prompts.items[1].agent_settings.fast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), runtime.queued_prompts.items[1].agent_settings.effort);
+}
+
+test "a launch effort rides with its mark until a turn settles it or the person chooses an effort" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    const low = types.ReasoningEffort.literal("low");
+
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "model"));
+    runtime.syncQueuedPromptLaunchEffort(xhigh, low);
+    try std.testing.expectEqual(xhigh, runtime.queued_prompts.items[0].agent_settings.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), runtime.queued_prompts.items[0].agent_settings.effort_if_unlisted);
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "later", "model"));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), runtime.queued_prompts.items[1].agent_settings.effort_if_unlisted);
+
+    // A turn found the launch effort unlisted: every marked turn after it runs at the session's effort.
+    runtime.settleLaunchEffort(low);
+    for (runtime.queued_prompts.items) |prompt| {
+        try std.testing.expectEqual(low, prompt.agent_settings.effort);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), prompt.agent_settings.effort_if_unlisted);
+    }
+    try std.testing.expectEqual(low, runtime.agent_turn_settings.effort);
+
+    // The person's choice clears the mark, so a later settle changes nothing.
+    runtime.syncQueuedPromptLaunchEffort(xhigh, low);
+    runtime.syncQueuedPromptEffort(.literal("medium"));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.agent_turn_settings.effort_if_unlisted);
+    runtime.settleLaunchEffort(low);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), runtime.agent_turn_settings.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), runtime.queued_prompts.items[0].agent_settings.effort);
+
+    // A launch effort equal to the session's is checked too: the model may
+    // not list it.
+    runtime.syncQueuedPromptLaunchEffort(xhigh, xhigh);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), runtime.agent_turn_settings.effort_if_unlisted);
 }
 
 const EnqueueThreadState = struct {

@@ -1,7 +1,8 @@
 //! The hook process groups fx has started and not yet reaped. They are in the
 //! one list of the children fx started (`process_group`), each with the
 //! runtime that started it, so a runtime's end stops only its own hooks and a
-//! signal handler stops every child. Nothing here allocates, locks, or traces.
+//! cancel stops the hooks of every runtime, never a child of fx's own.
+//! Nothing here allocates, locks, or traces.
 
 const std = @import("std");
 const process_group = @import("../shared/process_group.zig");
@@ -9,8 +10,7 @@ const process_group = @import("../shared/process_group.zig");
 /// The runtime that started a group. `newOwner` gives each runtime its own, and 0 belongs to none.
 pub const Owner = process_group.Owner;
 
-/// Owners fit the list's entries, which keep 29 bits for them.
-const owner_limit: u32 = 1 << 29;
+const owner_limit = process_group.owner_limit;
 
 /// The counter `newOwner` takes from. It starts at 1, so no runtime gets 0.
 var owner_counter: std.atomic.Value(u32) = .init(1);
@@ -23,11 +23,11 @@ pub fn newOwner() Owner {
     }
 }
 
-/// Stops every child fx started, hooks and all, whatever its owner: for a
-/// handler that ends fx. Signal-safe: it only loads atomics and calls
-/// `kill(2)`.
+/// Stops every hook group, whatever runtime started it, and no child of fx's
+/// own: for `fx ask`'s Ctrl+C, a cancel (`tests/tla/recovery/HeadlessClose.tla`
+/// CancelScope). Signal-safe: it only loads atomics and calls `kill(2)`.
 pub fn killAll() void {
-    process_group.killLive();
+    process_group.killTurnChildren();
 }
 
 /// Stops the hook groups that `owner` started, and no other child. It has

@@ -598,7 +598,7 @@ fn buildFooterSurfaceProjection(
         shell.layout.rows,
         geometry.input_extra,
         banner_rows,
-        mcp_host_menu_presentation.max_inline_rows,
+        mcp_host_menu_presentation.maxInlineRows(ctx.mcp_host_menu),
     );
     const fork_picker_row_budget = picker_presentation.inlinePickerRowBudgetCapped(
         shell.layout.rows,

@@ -134,11 +134,14 @@ BUILD_OPTIONS = ("-O", "ReleaseSafe", "-mcpu=baseline")
 
 
 def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
-    """`command` run to its end, or FactsError when it takes more than `seconds`."""
+    """`command` run to its end, or FactsError when it takes more than `seconds`
+    or cannot start, such as a zig whose interpreter is missing."""
     try:
         return child_process.run(command, timeout_s=seconds, **options)
     except subprocess.TimeoutExpired:
         raise FactsError(f"{' '.join(command[:2])} did not finish in {seconds} s") from None
+    except OSError as error:
+        raise FactsError(f"cannot run {' '.join(command[:2])}: {error.strerror or error}") from None
 
 
 def reason(stderr: bytes) -> str:
@@ -146,7 +149,7 @@ def reason(stderr: bytes) -> str:
 
 
 def tool() -> Path:
-    """The built tool, built once for this source and Zig version."""
+    """The built tool, built once for this source, Zig version and build options."""
     global _tool
     if _tool is not None:
         return _tool
@@ -218,6 +221,11 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             result = child_process.run(command, timeout_s=READ_SECONDS)
         except subprocess.TimeoutExpired:
             raise FactsError(f"{SOURCE.name} did not finish in {READ_SECONDS} s") from None
+        except OSError as error:
+            # A tool in the cache that cannot start, such as one without its
+            # exec bit or built for another system, fails the check with the
+            # reason, not a traceback.
+            raise FactsError(f"cannot run {SOURCE.name} from {program}: {error.strerror or error}") from None
         if result.returncode != 0:
             raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
         lines = output.read_bytes().splitlines()

@@ -474,6 +474,14 @@ pub const AgentRuntimeDeps = struct {
     stored_sign_in_resumed: ?*const fn (ctx: *anyopaque) void = null,
     available_model_capabilities: *const fn (ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities = localAvailableModelCapabilities,
     resolve_model_capabilities: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities = localModelCapabilities,
+    /// Reads `model`'s capabilities for a turn that starts with a launch
+    /// effort no turn checked yet (`Config.effort_if_unlisted`), waiting a
+    /// bounded time for a catalog load that is due or running, and says
+    /// whether the catalog was read. Null: the host sets no launch effort.
+    read_capabilities_for_launch_effort: ?*const fn (ctx: *anyopaque, model: []const u8) anyerror!model_capabilities.CatalogRead = null,
+    /// Tells the host the effort the turn that checked the launch effort
+    /// runs at, so its later turns run at it too.
+    settle_launch_effort: ?*const fn (ctx: *anyopaque, effort: types.ReasoningEffort) void = null,
     /// The failure that keeps the model catalog down, so capability drops are
     /// provenance-attributed instead of silent and the notice can name the
     /// cause. Returns null while the catalog loads, after it loaded, or when a

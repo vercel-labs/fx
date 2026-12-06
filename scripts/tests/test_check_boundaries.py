@@ -53,10 +53,14 @@ NAMED_FILES = (
     "src/core/session/session_adapter.zig",
     # The session log's owner, a folder the session-log-writer rule allows.
     "src/core/session_manager/api.zig",
+    # The tmux door.
+    "src/ui/tmux_command.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
     ),
+    # The files whose raw thread starts the thread-start rule lists.
+    *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -129,7 +133,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -799,6 +803,46 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"api.zig", result.stderr)
 
 
+class ThreadStartTests(unittest.TestCase):
+    def test_a_raw_thread_start_or_detach_outside_the_list_is_found(self) -> None:
+        listed_path, listed_function = check_boundaries.THREAD_STARTS_BEFORE[1]
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/worker.zig": (
+                    'const std = @import("std");\n'
+                    "const Thread = std.Thread;\n"
+                    "fn start() !void {\n"
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                    "fn startAgain() !void {\n"
+                    "    const t = try Thread.spawn(.{}, run, .{});\n"
+                    "    t.join();\n"
+                    "}\n"
+                    "fn owned(io: std.Io) !void {\n"
+                    "    var task = try io.concurrent(run, .{});\n"
+                    "    task.await(io);\n"
+                    "}\n"
+                    'test "x" {\n'
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                ),
+                # A function the rule lists keeps its start until it moves.
+                listed_path: f'const std = @import("std");\nfn {listed_function}() !void {{\n    _ = try std.Thread.spawn(.{{}}, run, .{{}});\n}}\n',
+            }
+        )
+        result = repo.check("thread-start")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/worker.zig:4:     const thread = try std.Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertIn(b"src/core/worker.zig:5:     thread.detach();", result.stderr)
+        self.assertIn(b"src/core/worker.zig:8:     const t = try Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertNotIn(b"worker.zig:12:", result.stderr)
+        self.assertNotIn(b"worker.zig:16:", result.stderr)
+        self.assertNotIn(listed_path.encode(), result.stderr)
+
+
 class StartDoorTests(unittest.TestCase):
     def test_a_process_started_past_the_door_is_found(self) -> None:
         repo = Repo(self)
@@ -846,6 +890,136 @@ class StartDoorTests(unittest.TestCase):
         # and the function the rule names are not production starts.
         for line in (b"run.zig:12:", b"run.zig:15:", b"run.zig:18:", b"process_group.zig:", b"app_entry_runtime.zig:3:"):
             self.assertNotIn(line, result.stderr)
+
+
+class TmuxDoorTests(unittest.TestCase):
+    """Only src/ui/tmux_command.zig runs tmux (FXC-3256): a unit test that ran
+    tmux itself cleared a live pane's history on the developer's server."""
+
+    def test_a_tmux_call_past_the_door_is_found_in_code_and_tests(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/pane.zig": (
+                    'const std = @import("std");\n'
+                    "fn check(gpa: std.mem.Allocator, io: std.Io) !void {\n"
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" } });\n'
+                    "    const argv = [_][]const u8{\n"
+                    '        "tmux",\n'
+                    '        "clear-history",\n'
+                    "    };\n"
+                    "    _ = argv;\n"
+                    '    const exe = "tmux";\n'
+                    "    _ = exe;\n"
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "tmux kill-server" } });\n'
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/tmux", "ls" } });\n'
+                    "}\n"
+                    'test "the pane clears" {\n'
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });\n'
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });\n'
+                    "}\n"
+                ),
+                # Names that are not a tmux command: a TERM value, a message,
+                # and a test's name.
+                "src/ui/term.zig": (
+                    'const std = @import("std");\n'
+                    'fn inTmux(term: []const u8) bool {\n'
+                    '    return std.mem.startsWith(u8, term, "tmux");\n'
+                    "}\n"
+                    'const note = "tmux can\'t pass clipboard images to fx";\n'
+                    'test "tmux history clear keeps pane modes" {\n'
+                    '    try std.testing.expect(inTmux("tmux"));\n'
+                    "}\n"
+                ),
+                # The door itself.
+                "src/ui/tmux_command.zig": 'const argv = .{ "tmux", "-S", "s" };\n',
+            }
+        )
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (
+            b'src/ui/pane.zig:3:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" } });',
+            b'src/ui/pane.zig:5:         "tmux",',
+            b'src/ui/pane.zig:9:     const exe = "tmux";',
+            b'src/ui/pane.zig:11:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "tmux kill-server" } });',
+            b'src/ui/pane.zig:12:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/tmux", "ls" } });',
+            # In a test too.
+            b'src/ui/pane.zig:15:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });',
+            b'src/ui/pane.zig:16:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });',
+        ):
+            self.assertIn(line, result.stderr)
+        for line in (b"src/ui/term.zig:", b"src/ui/tmux_command.zig:", b"pane.zig:6:"):
+            self.assertNotIn(line, result.stderr)
+
+
+    def test_more_forms_of_a_tmux_call_are_found_and_names_that_run_nothing_are_not(self) -> None:
+        # The forms the test-review of #4482 found missed, and the names it
+        # found flagged that run nothing.
+        found = (
+            'try argv.append(gpa, "tmux");',
+            'argv.appendAssumeCapacity("tmux");',
+            '_ = try runProgram("tmux", &.{"kill-server"});',
+            'const exe = io_mod.getenv("FX_TMUX") orelse "tmux";',
+            'if (ok) return "tmux";',
+            'const exe = "tmux";',
+            '_ = .{ "env", "-u", "TMUX", "tmux", "ls" };',
+            '_ = .{ "sh", "-c", "tmux clearhist -t %0" };',
+            '_ = .{ "sh", "-c", "tmux capturep -p -t %0" };',
+            '_ = .{ "sh", "-c", "tmux ls" };',
+            '_ = .{ "sh", "-c", "tmux attach" };',
+            "_ = .{ \"sh\", \"-c\", \"tmux run 'clear-history'\" };",
+            '_ = .{ "sh", "-c", "exec tmux kill-server" };',
+            '_ = .{ "sh", "-c", "cd /tmp && tmux kill-server" };',
+            '_ = .{ "sh", "-c", "TMUX= tmux kill-server" };',
+            '_ = .{ "sh", "-c", "tmux -2 kill-server" };',
+            '_ = .{ "sh", "-c", "/usr/bin/tmux kill-server" };',
+            # The forms its second round found missed.
+            '_ = .{ .argv = &.{ "/usr/bin/env", "tmux", "kill-server" } };',
+            '_ = .{ .argv = &.{ "nice", "tmux", "kill-server" } };',
+            'try runProgram(gpa, "tmux", &.{"kill-server"});',
+            'try runCmd(.{ .program = "tmux", .args = &.{"kill-server"} });',
+            'argv[0] = "tmux";',
+            'exe = "tmux";',
+            'const fallback = if (custom) |name| name else "tmux";',
+            'const caught = getName() catch "tmux";',
+            'try argv.insert(gpa, 0, "tmux");',
+            # Shell operators right after the command, and a command in a
+            # shell variable, from its third round.
+            '_ = .{ "sh", "-c", "tmux kill-server; true" };',
+            '_ = .{ "sh", "-c", "tmux kill-server>/dev/null 2>&1" };',
+            '_ = .{ "sh", "-c", "tmux kill-server||true" };',
+            '_ = .{ "sh", "-c", "(tmux kill-server)" };',
+            '_ = .{ "sh", "-c", "echo $(tmux ls)" };',
+            '_ = .{ "sh", "-c", "tmux ls|grep fx" };',
+            '_ = .{ "sh", "-c", "tmux \\"$@\\"" };',
+            '_ = .{ "sh", "-c", "tmux $cmd" };',
+            "    \\\\tmux kill-server",
+        )
+        clean = (
+            'const supported = std.mem.startsWith(u8, term, "tmux");',
+            'const note = "tmux can\'t pass clipboard images to fx";',
+            '_ = supportedFor(.{ .term = "tmux", .term_program = "ghostty" });',
+            '_ = restore(.{ .tmux = "tmux" });',
+            'const hint = "tmux allow-passthrough is off, so images do not show";',
+            '_ = normalExitRestoreSequenceWithProgress("tmux", true);',
+            # Prose that names tmux before an English word.
+            'const has = "tmux has no clipboard here";',
+            'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
+            'const narrow = "the tmux display is narrower than fx needs";',
+            'const files = "tmux ls-files is not a tmux command";',
+        )
+        lines = ['const std = @import("std");', "fn found() !void {"]
+        lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]
+        repo = Repo(self)
+        repo.write({"src/ui/forms.zig": "\n".join(lines) + "\n"})
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        reported = {int(line.split(":")[1]) for line in stderr.splitlines() if line.startswith("src/ui/forms.zig:")}
+        found_lines = set(range(3, 3 + len(found) - 1)) | {3 + len(found)}
+        clean_start = 3 + len(found) + 4
+        self.assertEqual(found_lines, reported, stderr)
+        self.assertFalse(reported & set(range(clean_start, clean_start + len(clean))), stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):

@@ -6285,7 +6285,7 @@ test "a symlink above FX_HOME is followed, and the profile store makes its folde
     sessions.close(io);
 }
 
-test "a link at FX_HOME's own folder is refused, and a missing folder above FX_HOME is still FileNotFound" {
+test "a link at FX_HOME's own folder is refused, a link to nothing above FX_HOME is NotDir, and a missing folder above it is FileNotFound" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = io_mod.getIo();
@@ -6307,6 +6307,15 @@ test "a link at FX_HOME's own folder is refused, and a missing folder above FX_H
         try profile_paths.useFxHome(fx_home, root);
         defer profile_paths.resetFxHomeForTest();
         try std.testing.expectError(error.FileNotFound, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+    }
+    {
+        try tmp.dir.symLink(io, "nonexistent", "dangling", .{ .is_directory = true });
+        const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "dangling", "home" });
+        defer std.testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expectError(error.NotDir, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "nonexistent", .{}));
     }
 }
 

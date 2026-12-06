@@ -6,6 +6,8 @@ another way."""
 from __future__ import annotations
 
 import ast
+import contextlib
+import gc
 import os
 import pathlib
 import select
@@ -14,8 +16,10 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+import warnings
 from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
@@ -232,86 +236,269 @@ class ChildProcessTests(Scratch):
         self.assertEqual((0, "pipeline cancelled by SIGTERM\n"), (script.returncode, output))
         self.assertTrue(gone(pid), "the child still runs")
 
-    def test_ctrl_c_is_not_held_by_a_pipe_that_a_process_outside_the_group_holds(self) -> None:
-        # The gate of #4410: leaving the block closed the pipes, and a close
-        # waits for a read that another thread is in, which a process that
-        # left the group can hold open for as long as it runs.
-        fifo = self.fifo()
-        script = self.script(
-            """
-            import subprocess, sys, threading
-            from scripts import child_process
-            outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)"
-            # The outside process keeps only the child's stdout, the pipe
-            # under test, and none of the test's own.
-            child = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
-            with child_process.started([sys.executable, "-c", child, sys.argv[1]], stdout=subprocess.PIPE) as process:
-                process.wait()
-                reader = threading.Thread(target=process.stdout.read, daemon=True)
-                reader.start()
-                print("reading", flush=True)
-                reader.join()
-            """,
-            str(fifo),
-        )
-        self.watch(read_pid(fifo))
-        self.assertEqual("reading\n", script.stdout.readline())
-        time.sleep(0.3)
-        script.send_signal(signal.SIGINT)
-        sent = time.monotonic()
-        try:
-            output, _ = script.communicate(timeout=END_SECONDS)
-        except subprocess.TimeoutExpired:
-            self.fail(f"the script still runs {END_SECONDS} s after Ctrl-C")
-        self.assertLess(time.monotonic() - sent, child_process.STOP_GRACE_SECONDS)
-        self.assertIn("KeyboardInterrupt", output)
+    def test_run_refuses_a_time_limit_that_is_not_some_seconds(self) -> None:
+        for limit in (None, 0, -1, float("nan"), float("inf")):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                child_process.run(["true"], timeout_s=limit)
 
     def test_leaving_the_block_stops_what_is_left_of_the_group(self) -> None:
         pid_file = self.folder / "pid"
         # The grandchild ignores SIGTERM, and its parent ends at once.
         left = "(trap '' TERM; exec sleep 20) & echo $! > \"$1\""
-        with child_process.started(["sh", "-c", left, "sh", str(pid_file)]) as process:
-            process.wait()
+        with child_process.started(["sh", "-c", left, "sh", str(pid_file)]) as child:
+            self.assertTrue(child.wait(10))
             pid = self.watch(int(pid_file.read_text()))
             self.assertTrue(alive(pid))
         self.assertTrue(gone(pid), "the grandchild still runs")
 
-    def test_ctrl_c_while_the_child_starts_stops_it_once_the_wait_begins(self) -> None:
-        start = child_process.start
-        pids = []
+    def test_leaving_the_block_never_waits_for_threads_whose_work_ended(self) -> None:
+        # A reader is still alive for a moment after its wake. The wait for
+        # the readers looked at whether they were alive, so 2 to 5 children
+        # in 100 waited out THREAD_GRACE_SECONDS.
+        slowest = 0.0
+        for _ in range(300):
+            began = time.monotonic()
+            child_process.run(["true"], timeout_s=10)
+            slowest = max(slowest, time.monotonic() - began)
+        self.assertLess(slowest, 1, f"the slowest of 300 children took {slowest:.2f} s")
 
-        def start_then_ctrl_c(*args: object, **options: object) -> subprocess.Popen:
-            process = start(*args, **options)
-            pids.append(self.watch(process.pid))
-            signal.raise_signal(signal.SIGINT)
-            return process
+    def test_a_watcher_that_cannot_start_ends_the_child_at_once(self) -> None:
+        start = threading.Thread.start
+        start_child = child_process.Child._start
+        processes: list[subprocess.Popen] = []
 
-        with mock.patch.object(child_process, "start", start_then_ctrl_c):
+        def refuse_the_watcher(thread: threading.Thread) -> None:
+            if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        def kept(child: child_process.Child, argv, options) -> None:
+            try:
+                start_child(child, argv, options)
+            finally:
+                processes.append(child.process)
+
+        began = time.monotonic()
+        with (
+            mock.patch.object(threading.Thread, "start", refuse_the_watcher),
+            mock.patch.object(child_process.Child, "_start", kept),
+            self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+        ):
+            with child_process.started(["sleep", "20"]):
+                self.fail("the block ran with no watcher")
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
+        # Stopped and reaped: SIGTERM, then SIGKILL at once.
+        self.assertIn(processes[0].returncode, (-signal.SIGTERM, -signal.SIGKILL))
+
+    def test_the_group_is_never_signalled_once_the_child_is_reaped(self) -> None:
+        # A reaped child's group id can name another group, so a signal to it
+        # could stop processes that are not the script's.
+        late = []
+        killpg = os.killpg
+
+        def checked(pgid: int, signum: int) -> None:
+            try:
+                os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                late.append(signal.Signals(signum).name)
+            killpg(pgid, signum)
+
+        with mock.patch.object(child_process.os, "killpg", checked):
+            child_process.run(["true"], timeout_s=10)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child_process.run(["sleep", "20"], timeout_s=0.2)
+            with child_process.started(["true"]) as child:
+                child.stop()
+                child.stop()
+        self.assertEqual([], late)
+
+
+class SignalTests(Scratch):
+    """A signal at each step of a child's life, sent by `_step_hook` at that
+    exact step: it is acted on once, by the handler the script had, and the
+    child's group, its pipes, its threads, and the handlers are all as they
+    were before, in a bounded time."""
+
+    STEPS = ("installing", "starting", "started", "waiting", "stopping", "joining", "restoring")
+    # How long a block waits for a child that only a signal ends.
+    WAIT_SECONDS = 0.5
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, seconds in (("STOP_GRACE_SECONDS", 1), ("THREAD_GRACE_SECONDS", 1)):
+            patch = mock.patch.object(child_process, name, seconds)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in self.originals.items()])
+
+    @contextlib.contextmanager
+    def signals_at(self, *plan: tuple[str, int]):
+        """Sends each signal of `plan` to this process at its step, in order,
+        and fails unless each one was sent."""
+        pending = list(plan)
+
+        def hook(step: str) -> None:
+            while pending and pending[0][0] == step:
+                os.kill(os.getpid(), pending.pop(0)[1])
+
+        with mock.patch.object(child_process, "_step_hook", hook):
+            yield
+        self.assertEqual([], pending, "a step never came")
+
+    def block(self, pid_file: pathlib.Path) -> None:
+        """A child that only a signal ends, with every pipe, as a script
+        uses one: its output read on a thread, and its input on this one.
+        A pipe the `Child` leaves open fails it, though the garbage
+        collector would close it."""
+        child = None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            try:
+                with child_process.started(["sh", "-c", GRANDCHILD, "sh", str(pid_file)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                    child.collect("stdout")
+                    child.wait(self.WAIT_SECONDS)
+            finally:
+                child = None
+                gc.collect()
+                self.assertEqual([], [str(warning.message) for warning in caught if issubclass(warning.category, ResourceWarning)])
+
+    def assert_nothing_left(self, pid_file: pathlib.Path, fds: set[str]) -> None:
+        if pid_file.exists() and pid_file.read_text().strip():
+            self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+        self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_a_signal_at_each_step_is_acted_on_once_and_leaves_nothing(self) -> None:
+        class Stopped(Exception):
+            pass
+
+        def stop(signum: int, _frame: object) -> None:
+            raise Stopped(signum)
+
+        for step in self.STEPS:
+            for kind, signum in (("ctrl-c", signal.SIGINT), ("raising", signal.SIGTERM), ("non-raising", signal.SIGHUP)):
+                with self.subTest(step=step, kind=kind):
+                    calls: list[int] = []
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGTERM, stop)
+                    signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+                    self.originals = {number: signal.getsignal(number) for number in self.originals}
+                    pid_file = self.folder / f"{step}-{kind}"
+                    fds = set(os.listdir("/dev/fd"))
+                    began = time.monotonic()
+                    raised = None
+                    try:
+                        with self.signals_at((step, signum)):
+                            self.block(pid_file)
+                    except (KeyboardInterrupt, Stopped) as error:
+                        raised = type(error)
+                    expected = {"ctrl-c": KeyboardInterrupt, "raising": Stopped, "non-raising": None}[kind]
+                    self.assertIs(expected, raised)
+                    self.assertEqual([signal.SIGHUP] if kind == "non-raising" else [], calls)
+                    self.assertLess(time.monotonic() - began, self.WAIT_SECONDS + 3)
+                    self.assert_nothing_left(pid_file, fds)
+
+    def test_a_signal_with_its_default_action_at_each_step_ends_the_script_and_its_group(self) -> None:
+        for step in self.STEPS:
+            with self.subTest(step=step):
+                pid_file = self.folder / step
+                script = self.script(
+                    """
+                    import os, signal, subprocess, sys
+                    from scripts import child_process
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    sent = []
+                    def hook(step):
+                        if step == sys.argv[1] and not sent:
+                            sent.append(step)
+                            os.kill(os.getpid(), signal.SIGTERM)
+                    child_process._step_hook = hook
+                    with child_process.started(["sh", "-c", sys.argv[2], "sh", sys.argv[3]], stdout=subprocess.PIPE) as child:
+                        child.collect("stdout")
+                        child.wait(0.5)
+                    print("the script went on")
+                    """,
+                    step,
+                    GRANDCHILD,
+                    str(pid_file),
+                )
+                output, _ = script.communicate(timeout=END_SECONDS)
+                self.assertEqual(-signal.SIGTERM, script.returncode, output)
+                if pid_file.exists() and pid_file.read_text().strip():
+                    self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+
+    def test_a_handler_that_does_not_raise_drops_no_later_signal(self) -> None:
+        # The deep review of #4410: a second signal while the first one's
+        # handler ran stayed kept, and every signal after it was dropped.
+        calls: list[int] = []
+        signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        began = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            with self.signals_at(("waiting", signal.SIGHUP), ("stopping", signal.SIGINT)):
+                self.block(pid_file)
+        self.assertEqual([signal.SIGHUP], calls)
+        self.assertLess(time.monotonic() - began, 3)
+        self.assert_nothing_left(pid_file, fds)
+
+    def test_a_second_signal_while_the_group_stops_kills_it_at_once(self) -> None:
+        stubborn = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        ready = threading.Event()
+        with mock.patch.object(child_process, "STOP_GRACE_SECONDS", 10):
             with self.assertRaises(KeyboardInterrupt):
-                child_process.run(["sleep", "20"], timeout_s=60)
-        self.assertTrue(gone(pids[0]), "the child still runs")
-        self.assertIs(signal.default_int_handler, signal.getsignal(signal.SIGINT))
+                with child_process.started([sys.executable, "-c", stubborn], stdout=subprocess.PIPE, text=True) as child:
+                    child.read("stdout", lambda text: "ready" in text and ready.set())
+                    # The child ignores SIGTERM before the first signal comes.
+                    self.assertTrue(ready.wait(PID_SECONDS))
+                    began = time.monotonic()
+                    with self.signals_at(("waiting", signal.SIGINT), ("stopping", signal.SIGINT)):
+                        child.wait(30)
+        self.assertLess(time.monotonic() - began, 2, "the stop waited for its grace")
+        self.assertTrue(gone(child.process.pid))
 
-    def test_a_signal_is_kept_while_the_child_starts_or_stops(self) -> None:
-        calls = []
-        handlers = {signal.SIGINT: lambda signum, _frame: calls.append(signum), signal.SIGTERM: signal.SIG_DFL}
-        signals = child_process._Signals(handlers)
-        signals.receive(signal.SIGINT, None)
-        self.assertEqual([], calls)
-        signals.arm()
-        self.assertEqual([signal.SIGINT], calls)
-        # A handler that does not raise leaves the wait armed.
-        signals.receive(signal.SIGINT, None)
-        self.assertEqual([signal.SIGINT, signal.SIGINT], calls)
-        signals.disarm()
-        signals.receive(signal.SIGTERM, None)
-        self.assertEqual((signal.SIGTERM, None), (signals.kept, signals.ended))
-        armed = child_process._Signals(handlers)
-        armed.arm()
-        with self.assertRaises(child_process._Ended):
-            armed.receive(signal.SIGTERM, None)
-        armed.receive(signal.SIGINT, None)
-        self.assertEqual((None, signal.SIGTERM, 2), (armed.kept, armed.ended, len(calls)))
+    def test_a_pipe_that_a_process_outside_the_group_holds_waits_a_bounded_time_and_a_signal_ends_the_wait(self) -> None:
+        # The deep review of #4410: a second Ctrl-C while the script waited
+        # for a reader that such a pipe held was swallowed.
+        outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); print('ready', flush=True); time.sleep(20)"
+        # The child's own stdout is the pipe under test, and the outside
+        # process holds it; the child ends at once, or waits for a signal.
+        holder = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sys.argv[2] == 'wait' and time.sleep(20)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        for mode, plan in (("end", ()), ("wait", (("waiting", signal.SIGINT), ("joining", signal.SIGINT)))):
+            # A long bound, so that a wait that a signal does not end shows.
+            grace = 1 if mode == "end" else 10
+            with self.subTest(mode=mode), mock.patch.object(child_process, "THREAD_GRACE_SECONDS", grace):
+                pid_file = self.folder / f"outside-{mode}"
+                ready = threading.Event()
+                began = time.monotonic()
+                with contextlib.ExitStack() as raised:
+                    if plan:
+                        raised.enter_context(self.assertRaises(KeyboardInterrupt))
+                    with child_process.started([sys.executable, "-c", holder, str(pid_file), mode], stdout=subprocess.PIPE, text=True) as child:
+                        child.read("stdout", lambda text: "ready" in text and ready.set())
+                        # The outside process left the group before any
+                        # signal comes.
+                        self.assertTrue(ready.wait(PID_SECONDS))
+                        began = time.monotonic()
+                        with self.signals_at(*plan):
+                            child.wait(END_SECONDS)
+                            child.finish()
+                waited = time.monotonic() - began
+                outside_pid = self.watch(int(pid_file.read_text()))
+                # With no signal, the wait for the reader ends at its bound;
+                # with one, at once.
+                self.assertLess(waited, grace + 2 if mode == "end" else 2)
+                self.assertTrue(alive(outside_pid))
+                os.kill(outside_pid, signal.SIGKILL)
+                self.assertTrue(gone(outside_pid))
+                self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
 
 
 class TimeLimitTests(Scratch):

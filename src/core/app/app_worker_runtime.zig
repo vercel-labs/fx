@@ -451,6 +451,8 @@ pub fn Runtime(comptime App: type) type {
                 .route_recovery_status => .drop,
                 // A stopped turn's calls still show where they happened.
                 .model_call => .admit,
+                // The check stands for the turns after a stopped one.
+                .launch_effort_settled => .admit,
                 .command_output_complete => |lifecycle_id| if (cancelledCommandCompletionMatches(presenter, lifecycle_id))
                     .admit
                 else
@@ -635,6 +637,19 @@ pub fn Runtime(comptime App: type) type {
             }
             try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path, shell_epoch);
             try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path, shell_epoch);
+        }
+
+        /// Shows the effort a turn settled for a launch `--effort`
+        /// (`WorkerRuntime.settleLaunchEffort`) as the session's, unless the
+        /// person chose an effort since. A launch effort that the model did
+        /// not list is not tried again in the sessions this launch opens.
+        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
+            const launch = agent.session_persistence.process_effort_override orelse return;
+            if (!launch.eql(effort)) agent.session_persistence.process_effort_override = null;
+            if (!agent.effort.eql(launch)) return;
+            agent.effort = effort;
+            app.shell.render_requests.request(.footer);
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
@@ -1498,6 +1513,7 @@ pub fn Runtime(comptime App: type) type {
                         observeTokenPassDenial(app, notice);
                         try handlers.semantic_notice(handlers.ctx, notice);
                     },
+                    .launch_effort_settled => |effort| applySettledLaunchEffort(app, agent, effort),
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {

@@ -59,6 +59,9 @@
 #   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
 #   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
+#   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
+#   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
+#                       tools
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel, with
@@ -166,6 +169,15 @@
 #                       the close's save                                   LateCancelLoses
 # headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
 # after a cancel saves the turn as closed (CloseKeepsCancel).
+#   close-kills-launcher  the close's stop kills a terminal's launcher
+#                       before the terminal's own stop, so its command can
+#                       run on after fx ended                              StopsByKind
+#   cancel-stops-process-entry  fx ask's Ctrl+C stops fx's own children,
+#                       a terminal's launcher among them                   CancelScope
+#   reserve-then-check  a start checks, then takes its slot later, so a
+#                       child starts after the close's save                NoStepAfterClose
+#   wait-skips-reserved  the close's wait skips a start that took its slot,
+#                       so fx ends while it spawns                         ChildrenStopped
 #
 # SessionHold.tla splits two of those steps into the steps the session's
 # code takes, with the closer's begin and its scan of the open sessions
@@ -246,6 +258,8 @@ Resume resume-mutation-guard-late CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1
+Resume resume-mutation-tools-run-unsaved ToolsRunSaved
+Resume resume-mutation-tools-run-unsaved-later ToolsRunSaved
 Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
 RestartWait restart-wait -
@@ -312,6 +326,10 @@ HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
 HeadlessClose headless-close-mutation-ack-before-durable CancelKept
 HeadlessClose headless-close-mutation-mark-not-synced CancelKept
 HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
+HeadlessClose headless-close-mutation-close-kills-launcher StopsByKind
+HeadlessClose headless-close-mutation-cancel-stops-process-entry CancelScope
+HeadlessClose headless-close-mutation-reserve-then-check NoStepAfterClose
+HeadlessClose headless-close-mutation-wait-skips-reserved ChildrenStopped
 SessionHold session-hold-close -
 SessionHold session-hold-write -
 SessionHold session-hold-close-current NoEndAfterMark

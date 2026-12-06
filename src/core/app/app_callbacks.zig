@@ -466,6 +466,14 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .available_model_capabilities = agentAvailableModelCapabilities,
                 .resolve_model_capabilities = agentResolveModelCapabilities,
+                .read_capabilities_for_launch_effort = if (comptime @hasDecl(App, "resolveModelCapabilitiesForLaunchEffort"))
+                    agentReadCapabilitiesForLaunchEffort
+                else
+                    null,
+                .settle_launch_effort = if (comptime @hasDecl(@TypeOf(agent.worker), "settleLaunchEffort"))
+                    agentSettleLaunchEffort
+                else
+                    null,
                 .model_catalog_failure = agentModelCatalogFailure,
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
@@ -942,6 +950,20 @@ pub fn Bindings(comptime App: type) type {
                 return subagent_model_contract.matchCatalogModel(alloc, ids.items, raw_model);
             }
             return .no_catalog;
+        }
+
+        fn agentReadCapabilitiesForLaunchEffort(ctx: *anyopaque, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return appOf(agent).resolveModelCapabilitiesForLaunchEffort(agent, model);
+        }
+
+        /// The worker's next turns run at the settled effort at once; the
+        /// screen learns it from the event, on its own thread.
+        fn agentSettleLaunchEffort(ctx: *anyopaque, effort: types.ReasoningEffort) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.settleLaunchEffort(effort);
+            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = effort }) catch |err|
+                debug_trace.logf("effort", "launch effort settle event dropped effort={s} err={s}", .{ effort.label(), @errorName(err) });
         }
 
         fn agentResolveModelCapabilities(ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
