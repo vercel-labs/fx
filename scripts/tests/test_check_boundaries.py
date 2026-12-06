@@ -931,6 +931,16 @@ class TmuxDoorTests(unittest.TestCase):
             '_ = .{ "sh", "-c", "TMUX= tmux kill-server" };',
             '_ = .{ "sh", "-c", "tmux -2 kill-server" };',
             '_ = .{ "sh", "-c", "/usr/bin/tmux kill-server" };',
+            # The forms its second round found missed.
+            '_ = .{ .argv = &.{ "/usr/bin/env", "tmux", "kill-server" } };',
+            '_ = .{ .argv = &.{ "nice", "tmux", "kill-server" } };',
+            'try runProgram(gpa, "tmux", &.{"kill-server"});',
+            'try runCmd(.{ .program = "tmux", .args = &.{"kill-server"} });',
+            'argv[0] = "tmux";',
+            'exe = "tmux";',
+            'const fallback = if (custom) |name| name else "tmux";',
+            'const caught = getName() catch "tmux";',
+            'try argv.insert(gpa, 0, "tmux");',
             "    \\\\tmux kill-server",
         )
         clean = (
@@ -940,6 +950,10 @@ class TmuxDoorTests(unittest.TestCase):
             '_ = restore(.{ .tmux = "tmux" });',
             'const hint = "tmux allow-passthrough is off, so images do not show";',
             '_ = normalExitRestoreSequenceWithProgress("tmux", true);',
+            # Prose that names tmux before an English word.
+            'const has = "tmux has no clipboard here";',
+            'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
+            'const narrow = "the tmux display is narrower than fx needs";',
         )
         lines = ['const std = @import("std");', "fn found() !void {"]
         lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]

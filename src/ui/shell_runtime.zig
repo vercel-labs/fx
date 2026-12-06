@@ -1242,6 +1242,8 @@ test {
 test "the tmux pane checks hold at the process door once a close saved" {
     // The checks reach only a server of the test's own, which never runs, so
     // the call after the hold fails and touches no tmux of the developer's.
+    // The pane, %-1, can be no pane on any server, so the checks would find
+    // none even on a server they should not reach.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const folder = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -1254,13 +1256,13 @@ test "the tmux pane checks hold at the process door once a close saved" {
     const Capture = struct {
         fn run() void {
             // Only whether the start held counts; tmux may be missing.
-            _ = tmuxScreenIsClear(std.testing.allocator, "%0") catch return;
+            _ = tmuxScreenIsClear(std.testing.allocator, "%-1") catch return;
         }
     };
     const Clear = struct {
         fn run() void {
             // Only whether the start held counts; tmux may be missing.
-            runTmuxHistoryClear(std.testing.allocator, "%0") catch return;
+            runTmuxHistoryClear(std.testing.allocator, "%-1") catch return;
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Capture.run, .{}));

@@ -104,6 +104,9 @@ test "a tmux call names a private socket only in a test build" {
     // server's or the one TMUX names, is refused, also by a path that leads
     // out of the folder.
     try std.testing.expectError(error.TmuxServerNotPrivate, socketFor(true, null));
+    // Each of the last four paths breaks one rule only: `.`, `..`, an empty
+    // part, and a third part from the end that is not `.zig-cache`, as the
+    // default socket on macOS is once /tmp resolves.
     for ([_][]const u8{
         "/tmp/tmux-1000/default",
         "/x/.zig-cache/tmp/a/../../../tmp/tmux-1000/default",
@@ -112,8 +115,11 @@ test "a tmux call names a private socket only in a test build" {
         "/x/.zig-cache/tmp/a/b/s",
         "/x/.zig-cache/tmp/a/",
         "/x/.zig-cache/tmp/s",
-        "/x/.zig-cache/tmp//s",
         "",
+        "/x/.zig-cache/tmp/./s",
+        "/x/.zig-cache/tmp/a/../../../../y/.zig-cache/tmp/b/s",
+        "/x/.zig-cache/tmp//s",
+        "/private/tmp/tmux-501/default",
     }) |path| {
         try std.testing.expectError(error.TmuxServerNotPrivate, socketFor(true, path));
     }
@@ -149,24 +155,38 @@ test "a tmux call in a test reaches the test's own server" {
     test_socket = socket;
     defer test_socket = null;
 
+    // The session's name is the test folder's random one, so a door that
+    // dropped the socket would add and stop only this session elsewhere.
+    const session = try std.mem.concat(std.testing.allocator, u8, &.{ "fx-door-", std.Io.Dir.path.basename(folder) });
+    defer std.testing.allocator.free(session);
+
     // Starts a server of the test's own on the socket; with no tmux, or a
     // folder whose path is past the socket length limit, the test skips.
-    const started = run(std.testing.allocator, &.{ "-f", "/dev/null", "new-session", "-d", "-s", "own", "sleep 30" }) catch |err| switch (err) {
+    const started = run(std.testing.allocator, &.{ "-f", "/dev/null", "new-session", "-d", "-s", session, "sleep 30" }) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
     std.testing.allocator.free(started.stdout);
     std.testing.allocator.free(started.stderr);
     if (started.term != .exited or started.term.exited != 0) return error.SkipZigTest;
-    defer if (run(std.testing.allocator, &.{"kill-server"})) |stopped| {
-        std.testing.allocator.free(stopped.stdout);
-        std.testing.allocator.free(stopped.stderr);
-    } else |_| {};
+    // Stops the whole server only once it answered as the test's own, and
+    // else only the test's session, so even a broken door never stops a
+    // server that the test did not start.
+    var reached_own = false;
+    defer {
+        const stop: []const []const u8 = if (reached_own) &.{"kill-server"} else &.{ "kill-session", "-t", session };
+        if (run(std.testing.allocator, stop)) |stopped| {
+            std.testing.allocator.free(stopped.stdout);
+            std.testing.allocator.free(stopped.stderr);
+        } else |_| {}
+    }
 
     // The server that answers is the one on the test's socket, so the command
     // run started named it.
-    const answered = try run(std.testing.allocator, &.{ "display-message", "-p", "#{socket_path}" });
+    const answered = try run(std.testing.allocator, &.{ "display-message", "-p", "-t", session, "#{socket_path}" });
     defer std.testing.allocator.free(answered.stdout);
     defer std.testing.allocator.free(answered.stderr);
-    try std.testing.expectEqualStrings(socket, std.mem.trim(u8, answered.stdout, " \t\r\n"));
+    const reached = std.mem.trim(u8, answered.stdout, " \t\r\n");
+    reached_own = std.mem.eql(u8, reached, socket);
+    try std.testing.expectEqualStrings(socket, reached);
 }
