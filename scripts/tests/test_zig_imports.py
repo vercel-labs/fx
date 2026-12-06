@@ -658,6 +658,17 @@ class ToolBuildTests(unittest.TestCase):
         self.assertEqual(first, self.tool())
         self.assertEqual(1, len(self.builds()))
 
+    def test_a_zig_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4512: a zig on PATH whose interpreter is missing
+        # ended the check with an OSError traceback and exit 1.
+        zig = self.cache.parent / "zig"
+        zig.write_text("#!/no/such/interpreter/for/zig\n")
+        zig.chmod(0o755)
+        with mock.patch.object(zig_facts.shutil, "which", return_value=str(zig)):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertIn(f"cannot run {zig} env: ", str(raised.exception))
+
     def test_a_tool_that_cannot_start_fails_with_the_reason(self) -> None:
         # The gate of #4490: a file at the key without its exec bit ended the
         # check with a PermissionError traceback and exit 1.
