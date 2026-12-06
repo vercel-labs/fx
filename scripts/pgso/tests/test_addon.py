@@ -22,6 +22,22 @@ from scripts.pgso import addon, qualify
 from scripts.pgso.model import PgsoError
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.toolchain import require_llvm_version
+from scripts.tests.git_env import PlainGitModule
+
+# RepositoryCopyTests and the commit helpers run git in repositories of their
+# own; a GIT_DIR, GIT_INDEX_FILE or other repository variable from the
+# developer's shell or a git hook would point git elsewhere (the deep review
+# of #4576).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
+
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[2]
 
