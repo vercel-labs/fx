@@ -6,12 +6,15 @@ import io
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr
+from unittest import mock
 
 from scripts import check_unused_imports
+from scripts.tests.git_env import plain_git
 
 
 def unused(source: str) -> list[str]:
@@ -134,12 +137,46 @@ class CheckUnusedImportsTests(unittest.TestCase):
     def test_a_git_listing_that_fails_gives_its_status_and_reason(self) -> None:
         # The gate of #4536: outside a repository, git ls-files exits 128 and
         # the check ended with a CalledProcessError traceback.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, plain_git():
             with self.assertRaises(SystemExit) as raised:
                 check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
         message = str(raised.exception.code)
         self.assertTrue(message.startswith("git ls-files failed with status 128: "), message)
         self.assertIn("not a git repository", message)
+
+    def test_a_git_that_cannot_start_is_named_safely(self) -> None:
+        # The review of #4560: the OSError text was the one message in the
+        # check that did not go through display.
+        failure = OSError(13, "Permission denied\x1b]52;c;aGk=\x07")
+        with mock.patch.object(check_unused_imports.child_process, "run", side_effect=failure):
+            with self.assertRaises(SystemExit) as raised:
+                check_unused_imports.tracked_zig_files(pathlib.Path("."))
+        self.assertEqual("cannot run git ls-files: Permission denied\\x1b]52;c;aGk=\\x07", raised.exception.code)
+
+    def test_git_s_message_cannot_drive_the_terminal(self) -> None:
+        # The deep review of #4540: git's message, such as a value from its
+        # config or a path in .git, was printed raw, so its control bytes and
+        # its bytes that are not UTF-8 reached the terminal.
+        cases = {
+            "an OSC 52 sequence": (b"\x1b]52;c;aGk=\x07boom\n", "\\x1b]52;c;aGk=\\x07boom", ("\x1b", "\x07")),
+            "a C1 control": ("fatal: bad value '\u009b2J'\n".encode("utf-8"), "fatal: bad value '\\x9b2J'", ("\x9b",)),
+            "bytes that are not UTF-8": (b"gitdir: /tmp/\xff\xfe\n", "gitdir: /tmp/\\xff\\xfe", ("\udcff", "\udcfe")),
+            "no message": (b"", "", ()),
+        }
+        for case, (stderr, shown, raw) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                git = pathlib.Path(tmp) / "git"
+                git.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.buffer.write({stderr!r})\nsys.exit(128)\n")
+                git.chmod(0o755)
+                with plain_git(PATH=tmp), self.assertRaises(SystemExit) as raised:
+                    check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
+                message = str(raised.exception.code)
+                # The deep review of #4577: an empty message left ": " at
+                # the end.
+                self.assertEqual("git ls-files failed with status 128" + (f": {shown}" if shown else ""), message)
+                for char in raw:
+                    self.assertNotIn(char, message)
+                message.encode("utf-8")
 
     def test_files_are_read_from_the_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,7 +353,9 @@ class CheckUnusedImportsTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def run_main(self, files: dict[str, bytes], delete: tuple[str, ...] = ()) -> tuple[int, str]:
-        with tempfile.TemporaryDirectory() as tmp:
+        # A GIT_DIR from the developer's shell would point git at another
+        # repository (the review of #4560).
+        with tempfile.TemporaryDirectory() as tmp, plain_git():
             root = pathlib.Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             for path, data in files.items():
@@ -334,6 +373,16 @@ class MainTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
             return code, stderr.getvalue()
+
+    def test_a_git_index_file_from_the_shell_is_never_written(self) -> None:
+        # The gate of #4560: git sets GIT_INDEX_FILE in a hook, and run_main's
+        # `git add` wrote the developer's index through it.
+        with tempfile.TemporaryDirectory() as outside:
+            index = pathlib.Path(outside) / "index"
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(index)}):
+                code, _err = self.run_main({"src/a.zig": b"const x = 1;\n"})
+            self.assertEqual(code, 0)
+            self.assertFalse(index.exists())
 
     def test_a_clean_tree_passes_quietly(self) -> None:
         self.assertEqual(self.run_main({"src/a.zig": b'const io = @import("io.zig");\nconst r = io.read;\n'}), (0, ""))

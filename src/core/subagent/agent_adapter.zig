@@ -87,6 +87,10 @@ pub const Config = struct {
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
     /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
+    /// Set by a libfx host that adds provider credentials at its fetch edge
+    /// (`provider_auth_mode == .host_managed`): a child on a route the host
+    /// manages sends no credential of fx's, as the main agent does.
+    host_manages_provider_routes: bool = false,
 };
 
 const Context = struct {
@@ -259,7 +263,13 @@ pub fn run(
     routed_config.tool_context.agent_stream_provider = provider.agent_stream_or_unavailable();
     routed_config.tool_context.permission_reviewer_provider = provider.permission_reviewer;
     routed_config.tool_context.auto_classifier = auto_classifier.Classifier.disabled();
-    if (admission.provider == .configured or !model_provider.authorizesCredential(
+    if (model_provider.hostManagesRoute(admission.provider, config.host_manages_provider_routes)) {
+        // The host adds the credential at its fetch edge, so the child reads no login of its own.
+        routed_config.tool_context.api_key = &.{};
+        routed_config.tool_context.gateway_team = null;
+        routed_config.tool_context.credential_source = .host_managed;
+        routed_config.tool_context.account_id = null;
+    } else if (admission.provider == .configured or !model_provider.authorizesCredential(
         admission.provider,
         config.tool_context.credential_source,
     )) {
@@ -373,8 +383,8 @@ pub fn run(
             .fast_mode = config.tool_context.fast_mode,
             .ultrafast_mode = ultrafast_mode,
             .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
+            .provider_order = config.tool_context.provider_order,
+            .provider_strict = config.tool_context.provider_strict,
         },
     };
     // The profile the child started in, cached when its admission resolved.
@@ -470,8 +480,8 @@ pub fn run(
             .fast_mode = config.tool_context.fast_mode,
             .ultrafast_mode = ultrafast_mode,
             .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
+            // The child's own provider decides, not its parent's.
+            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
             .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
@@ -661,7 +671,19 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .cancel_intent = watchChildCancel(context),
     };
+}
+
+/// A stop or a cancel of the child's work sets the flag of the worker that
+/// runs its turn (`WorkerRuntime.noteDurableCancel`), and the child's own
+/// session writes the cancel's durable mark by it, in the child's log
+/// (D108). A hosted run's child agent saves its turns, and wires its own.
+fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
+    const child = context.turn.child orelse return null;
+    const worker = context.turn.workerRuntime();
+    child.watchCancel(&worker.cancel_intent);
+    return &worker.cancel_intent;
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -1717,4 +1739,213 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
         .subagent_id = 0,
     };
     try std.testing.expectError(error.Cancelled, refreshGatewayCredential(&context, alloc, .chatgpt_subscription, .force, null, null));
+}
+
+/// What a child's model request carried, and how often its run reached the
+/// OAuth transport or the secret store.
+const RoutedChildForTest = struct {
+    source: ?types.CredentialSource = null,
+    secret_buf: [64]u8 = undefined,
+    secret_len: usize = 0,
+    requests: usize = 0,
+    transport_calls: usize = 0,
+    store_calls: usize = 0,
+
+    fn secret(self: *const RoutedChildForTest) []const u8 {
+        return self.secret_buf[0..self.secret_len];
+    }
+
+    fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        try request.admission.admit();
+        self.requests += 1;
+        self.source = request.credential.credentialSource();
+        const bytes = request.credential.secret() orelse "";
+        self.secret_len = @min(bytes.len, self.secret_buf.len);
+        @memcpy(self.secret_buf[0..self.secret_len], bytes[0..self.secret_len]);
+        return .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    }
+
+    fn execute(raw: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.transport_calls += 1;
+        return error.TestUnexpectedResult;
+    }
+
+    fn storeDisabled(raw: ?*anyopaque) bool {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return .missing;
+    }
+
+    fn storeLoad(raw: ?*anyopaque, _: Allocator) @import("../hosts/host.zig").SecretStoreLoadError!?[]u8 {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return null;
+    }
+
+    fn storeWrite(raw: ?*anyopaque, _: Allocator, _: []const u8) @import("../hosts/host.zig").SecretStoreWriteError!void {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+    }
+
+    fn storeInteractive(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStoreWriteError!bool {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) @import("authority.zig").HostResolveError!@import("authority.zig").HostAuthority {
+        return @import("authority.zig").HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+};
+
+/// Runs one child turn on `provider` whose parent holds a Gateway key, with a
+/// stored Grok and Codex login in HOME that `prepareCredential` would read.
+fn runRoutedChildForTest(provider: model_provider.ProviderId, model: []const u8, host_manages_provider_routes: bool) !RoutedChildForTest {
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const login = "{\"version\":1,\"access_token\":\"stored-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_fixture\"}";
+    for ([_][]const u8{ profile_paths.grok_auth_file_name, profile_paths.chatgpt_auth_file_name }) |file_name| {
+        var path_buf: [128]u8 = undefined;
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
+            .data = login,
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+    }
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = RoutedChildForTest.resolve }, .{});
+    defer host.deinit();
+    const session_adapter = @import("../session/session_adapter.zig");
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "routed-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.active_work_id = "routed-work";
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "routed-work"),
+        .message = try alloc.dupe(u8, "hello"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "routed-child", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = @import("authority.zig").Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = RoutedChildForTest.resolve },
+    };
+    turn.live_authority = &resolver;
+    turn.child_id = "routed-child";
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = model,
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = provider,
+    });
+    defer admission.deinit(alloc);
+    var observed: RoutedChildForTest = .{};
+    const fake_stream: @import("../gateway/provider_set.zig").Bundle = .{
+        .agent_stream = .{ .context = &observed, .stream_fn = RoutedChildForTest.stream },
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "gateway-key",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = RoutedChildForTest.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &observed, .execute_fn = RoutedChildForTest.execute },
+            .secret_store = .{
+                .context = &observed,
+                .backend_label = "counting store",
+                .is_disabled_fn = RoutedChildForTest.storeDisabled,
+                .presence_fn = RoutedChildForTest.storePresence,
+                .load_fn = RoutedChildForTest.storeLoad,
+                .store_fn = RoutedChildForTest.storeWrite,
+                .store_interactive_fn = RoutedChildForTest.storeInteractive,
+            },
+        },
+        .provider_set = .{ .gateway = fake_stream, .codex = fake_stream, .grok = fake_stream, .google = fake_stream },
+        .system_prompt = "",
+        .context_registry = registry,
+        .context_enabled = false,
+        .host_manages_provider_routes = host_manages_provider_routes,
+    };
+    const message: domain.QueuedMessage = .{
+        .id = @constCast("routed-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("hello"),
+        .created_at_ms = 0,
+    };
+    const outcome = try run(config, &turn, message, admission, &cancel);
+    try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
+    return observed;
+}
+
+test "a child on a Grok or Codex route the host manages sends the host-managed credential and reads no login" {
+    for ([_]struct { provider: model_provider.ProviderId, model: []const u8 }{
+        .{ .provider = .grok, .model = "grok-4.5" },
+        .{ .provider = .codex, .model = "gpt-5.4-mini" },
+    }) |case| {
+        const observed = try runRoutedChildForTest(case.provider, case.model, true);
+        try std.testing.expectEqual(@as(usize, 1), observed.requests);
+        try std.testing.expectEqual(types.CredentialSource.host_managed, observed.source.?);
+        try std.testing.expectEqualStrings("", observed.secret());
+        try std.testing.expectEqual(@as(usize, 0), observed.transport_calls);
+        try std.testing.expectEqual(@as(usize, 0), observed.store_calls);
+    }
+}
+
+test "a child's Gateway route in a host-managed host and its Grok route elsewhere keep their own credentials" {
+    const gateway = try runRoutedChildForTest(.gateway, "parent-model", true);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
+    try std.testing.expectEqualStrings("gateway-key", gateway.secret());
+    try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
+
+    const grok = try runRoutedChildForTest(.grok, "grok-4.5", false);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
+    try std.testing.expectEqualStrings("stored-access", grok.secret());
 }

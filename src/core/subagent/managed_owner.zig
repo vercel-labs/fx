@@ -1229,6 +1229,9 @@ fn waitRanOut(comptime err: anytype, state: []const u8) @TypeOf(err) {
 
 /// Waits until `slot`'s work is cancelled, on the owner's count of start
 /// changes, which every stop moves once it has set `cancel` (`stopTurn`).
+/// The count moves before the stop asks the worker to stop, so this says
+/// only that `cancel` is set; a test that needs the worker to know waits for
+/// that (`waitForStopRequest`).
 fn waitForCancel(slot: *Slot) !void {
     const owner = slot.owner;
     const io = io_mod.getIo();
@@ -1238,6 +1241,19 @@ fn waitForCancel(slot: *Slot) !void {
         if (slot.cancel.load(.seq_cst)) return;
         if (deadline.deadline.durationFromNow(io).raw.nanoseconds <= 0) return waitRanOut(error.CancelNeverSignalled, "the slot's work was cancelled");
         owner.awaitStartChange(seen, deadline);
+    }
+}
+
+/// Waits until `worker` was asked to stop, on its own signal:
+/// `WorkerRuntime.requestStop` sets `worker_stop_requested` under the
+/// worker's lock and broadcasts `worker_cond`.
+fn waitForStopRequest(worker: *worker_runtime.WorkerRuntime) !void {
+    const io = io_mod.getIo();
+    const deadline = test_wait_limit.toDeadline(io);
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (!worker.worker_stop_requested) {
+        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch return waitRanOut(error.StopNeverRequested, "the slot's worker was asked to stop");
     }
 }
 
@@ -1328,6 +1344,28 @@ test "a cancelled work's cause is the user's stop, else fx's quit, else unknown"
     try std.testing.expectEqual(@as(?child_state.Cause, .user_stop), owner.cancelCause(.cancelled, true));
     // A crash or a lost child is its own outcome.
     try std.testing.expectEqual(none, owner.cancelCause(.interrupted, false));
+}
+
+test "a stop or cancel of a child's work keeps its cancel in the child's log, and a shutdown does not (D108)" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    for ([_]bool{ false, true }) |hosted| {
+        var cancelled = worker_runtime.WorkerRuntime{};
+        defer cancelled.deinit(alloc);
+        var child_id = "child".*;
+        var slot: Slot = .{ .owner = &owner, .child_id = &child_id, .worker = &cancelled, .work_id = "work", .hosted = hosted };
+        stopTurn(&slot, .cancel);
+        try std.testing.expect(cancelled.cancel_intent.load(.seq_cst));
+        try std.testing.expect(cancelled.isTurnCancelRequested());
+
+        var shut = worker_runtime.WorkerRuntime{};
+        defer shut.deinit(alloc);
+        slot.worker = &shut;
+        stopTurn(&slot, .shutdown);
+        try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
+        try std.testing.expect(shut.isCancelRequested());
+    }
 }
 
 test "child feedback deduplicates operations and bounds queued receipts" {
@@ -2192,6 +2230,9 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
     // a work with no worker yet too.
     slot.owner.noteStartChange();
     const worker = slot.worker orelse return;
+    // A stop or a cancel of the child's work is one the child's own log
+    // keeps, so no later start continues the turn; a shutdown is not (D108).
+    if (how == .cancel) worker.noteDurableCancel();
     if (slot.hosted) return worker.requestTurnCancel();
     switch (how) {
         .cancel => worker.requestCancel(),
@@ -2421,6 +2462,9 @@ const CancellationJoinTest = struct {
     /// of the turns that wait on an approval.
     end: JoinEnd = .cancel,
     interrupted: usize = 0,
+    /// Whether the worker was asked to stop when the turn went on to ask
+    /// for its permission.
+    stopped_at_permission: ?bool = null,
 
     fn childMain(self: *@This()) void {
         self.start.waitUncancelable(io_mod.getIo());
@@ -2456,6 +2500,9 @@ const CancellationJoinTest = struct {
         worker.worker_mutex.unlock(io_mod.getIo());
         self.entered.set(io_mod.getIo());
         self.permission.waitUncancelable(io_mod.getIo());
+        worker.worker_mutex.lockUncancelable(io_mod.getIo());
+        self.stopped_at_permission = worker.worker_stop_requested;
+        worker.worker_mutex.unlock(io_mod.getIo());
         var response = worker.requestPermissionBlockingObserved(
             turn.alloc,
             .{ .label = "review child action" },
@@ -2560,9 +2607,11 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
             fixture.finish.set(io_mod.getIo());
             if (route_pinned) route.release_fn(route.context);
         }
-        // The stop sets the cancel under the owner lock, then moves the
-        // count this wait reads.
-        try waitForCancel(slot);
+        // The stop sets the cancel and moves the owner's count of start
+        // changes before it asks the worker to stop, so a wait on that count
+        // could let the permission go first. Before its attachment the work
+        // has no worker: it reads the cancel as it attaches.
+        if (timing == .before_attachment) try waitForCancel(slot) else try waitForStopRequest(fixture.turn.?.workerRuntime());
         fixture.start.set(io_mod.getIo());
         try CancellationJoinTest.wait(&fixture.entered);
         route_pinned = route.pin_fn(route.context);
@@ -2575,6 +2624,10 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
             break :blk true;
         };
         try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), fixture.decision);
+        // In `.pending` the turn asked before the stop. In the other timings
+        // the test lets the permission go only after the stop, so the turn
+        // must meet the stop's request when it asks.
+        if (timing != .pending) try std.testing.expectEqual(@as(?bool, true), fixture.stopped_at_permission);
         for ([_]types.ToolPermissionDecision{ .once, .deny }) |decision| {
             try std.testing.expectEqual(worker_runtime.PermissionSubmissionResult.no_pending, try route.submit_fn(
                 route.context,

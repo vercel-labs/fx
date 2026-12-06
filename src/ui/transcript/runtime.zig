@@ -1043,13 +1043,24 @@ fn lifecycleTerminalLine(
     kind: types.ToolOutcomeKind,
     summary: []const u8,
 ) ![]u8 {
+    return lifecycleTerminalLineAsking(alloc, kind, summary, kind == .cancelled);
+}
+
+/// `lifecycleTerminalLine`, with the cancel's follow-up question only when
+/// `asks`. The caller owns the returned line.
+fn lifecycleTerminalLineAsking(
+    alloc: Allocator,
+    kind: types.ToolOutcomeKind,
+    summary: []const u8,
+    asks: bool,
+) ![]u8 {
     const marker = lifecycleMarker(kind);
     const prefix_end = leadingSgrPrefixEnd(summary);
     const has_marker = std.mem.startsWith(u8, summary[prefix_end..], "●");
     const cancelled = kind == .cancelled;
     const text_style = if (cancelled) ui_render.hint_style else "";
     const text_reset = if (cancelled) ui_render.reset_style else "";
-    const follow_up = if (cancelled) " · What can fx do differently?" else "";
+    const follow_up = if (asks) " · What can fx do differently?" else "";
     const normalized = if (has_marker)
         try alloc.print(
             "{s}{s}{s}{s}{s}{s}{s}{s}",
@@ -9420,7 +9431,7 @@ pub const TranscriptRuntime = struct {
         );
         const min_body_rows = self.min_visible_viewport_rows;
         self.reflow_clear_guard_rows = 0;
-        self.forgetScreenPaintCut();
+        self.forgetScreenPaintCut(.terminal_reset);
         self.resize_history_row_delta = null;
         self.viewport_clear_pending = false;
         // Job-control resume (and other full resets) reanchor at row 1. Drop
@@ -12913,6 +12924,51 @@ pub const TranscriptRuntime = struct {
         );
     }
 
+    /// Writes "Cancelling…" as the transcript's replaceable last line, for
+    /// a turn whose cancel's durable mark is not synced yet;
+    /// `finishTurnCancelling` then says "Cancelled"
+    /// (`tests/tla/recovery/Resume.tla` ShownCancelKept).
+    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
+        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+        defer alloc.free(line);
+        _ = try transcript_store.appendReplaceableTranscriptLineClassified(self, alloc, metrics, line, .turn_cancellation);
+    }
+
+    /// Changes `writeTurnCancelling`'s line to "Cancelled" in place while it
+    /// is still the last line, and writes "Cancelled" below otherwise. One
+    /// cancel asks what fx can do differently once: below a later line, the
+    /// "Cancelling…" line above already asked.
+    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
+        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
+        defer alloc.free(line);
+        if (try transcript_store.replaceTrailingTranscriptLine(self, alloc, metrics, line)) {
+            try self.syncTranscriptWindow(alloc);
+            return;
+        }
+        const below = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", false);
+        defer alloc.free(below);
+        try transcript_writer.writeTranscriptClassified(self, alloc, metrics, below, true, .turn_cancellation);
+    }
+
+    /// Shows "Cancelling…" on the running tools' rows while the cancel's
+    /// mark is not synced yet. It marks nothing presented, so
+    /// `presentActiveToolCancellation` still shows "Cancelled" on them.
+    pub fn presentActiveToolCancelling(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        const focused = self.notebook.lifecycle_state.focusedRecord() orelse return false;
+        const active = try self.notebook.lifecycle_state.collectFallbackRecords(alloc, focused.id.turn_id);
+        defer alloc.free(active);
+        if (active.len == 0) return false;
+        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+        defer alloc.free(line);
+        const updates = try alloc.alloc(transcript_store.LifecycleEntryUpdate, active.len);
+        defer alloc.free(updates);
+        for (active, updates) |entry, *update| update.* = .{ .entry_id = entry.record.entry_id, .bytes = line };
+        try transcript_store.replacePinnedToolStatusesAtomic(self, alloc, updates, 0, null);
+        return true;
+    }
+
+    pub const cancelling_label = "Cancelling\u{2026}";
+
     pub fn writeTurnCancellation(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -13151,12 +13207,16 @@ pub const TranscriptRuntime = struct {
     /// returned.
     pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
         const resume_at = screenPaintResumeOffset(self.screen_paint_cut.items, bytes);
+        // A paint that does not start with the kept bytes is of a changed
+        // screen: the kept start of the old one is dropped here, however
+        // this paint ends.
+        if (resume_at == 0) self.forgetScreenPaintCut(.screen_changed);
         const resumed: ?[]u8 = if (resume_at == 0) null else try std.mem.concat(alloc, u8, &.{ screen_paint_resume_prefix, bytes[resume_at..] });
         defer if (resumed) |wire| alloc.free(wire);
         const wire = resumed orelse bytes;
         const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
             .complete => {
-                self.forgetScreenPaintCut();
+                self.forgetScreenPaintCut(.painted);
                 return .complete;
             },
             .partial => |partial| partial,
@@ -13171,9 +13231,8 @@ pub const TranscriptRuntime = struct {
         const prefix_len = if (resume_at > 0) screen_paint_resume_prefix.len else 0;
         const reached = @min(bytes.len, resume_at + (partial.accepted_bytes -| prefix_len));
         const held = lastScreenPaintRowStart(bytes, resume_at, reached);
-        if (held == 0) {
-            self.forgetScreenPaintCut();
-        } else if (held > resume_at) {
+        // Only rows of this same paint replace what is kept.
+        if (held > resume_at) {
             self.screen_paint_cut.clearRetainingCapacity();
             try self.screen_paint_cut.appendSlice(alloc, bytes[0..held]);
         }
@@ -13181,10 +13240,23 @@ pub const TranscriptRuntime = struct {
         return .cut;
     }
 
-    /// Drops the kept start of a cut screen paint, when the screen it was
-    /// painted on is gone: the alternate screen opened or closed, or the
-    /// terminal was reset.
-    pub fn forgetScreenPaintCut(self: *TranscriptRuntime) void {
+    /// Why the kept start of a cut screen paint ends (`forgetScreenPaintCut`).
+    pub const ScreenPaintCutEnd = enum {
+        /// The paint reached the terminal whole: nothing is dropped.
+        painted,
+        /// A paint of a changed screen replaced it (`writeScreenFrame`).
+        screen_changed,
+        /// The alternate screen opened, closed, or changed hands.
+        alternate_screen_owner_change,
+        /// The terminal was reset.
+        terminal_reset,
+    };
+
+    /// Ends the kept start of a cut screen paint. Every end but a whole paint
+    /// drops bytes the terminal was owed, so it is traced with its reason.
+    pub fn forgetScreenPaintCut(self: *TranscriptRuntime, why: ScreenPaintCutEnd) void {
+        const kept = self.screen_paint_cut.items.len;
+        if (kept > 0 and why != .painted) debug_trace.logf("terminal", "screen paint cut dropped bytes={d} reason={t}", .{ kept, why });
         self.screen_paint_cut.clearRetainingCapacity();
     }
 
@@ -13243,7 +13315,7 @@ pub const TranscriptRuntime = struct {
         };
         switch (result) {
             .written => {},
-            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress) }),
+            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d} owed_titles={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress), self.terminal_owed.count(.terminal_title) }),
             .dropped => debug_trace.logf(scope, label ++ " dropped bytes={d} owed_total={d}: the queue is full", .{ report.len, self.terminal_owed.len }),
         }
     }
@@ -13264,6 +13336,16 @@ pub const TranscriptRuntime = struct {
         report: []const u8,
     ) void {
         self.writeControlReport(metrics, .terminal_progress, report, "terminal", "progress");
+    }
+
+    /// Writes the terminal title (OSC 0) between frames; a newer title takes
+    /// the place of one still waiting whole on a busy terminal.
+    pub fn writeTerminalTitle(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        sequence: []const u8,
+    ) void {
+        self.writeControlReport(metrics, .terminal_title, sequence, "terminal", "title");
     }
 
     /// Writes an OSC 7577 report between frames, like the notification bell.
@@ -17741,4 +17823,85 @@ test "a screen paint a busy terminal cuts goes on after the rows it took, and st
     defer alloc.free(after);
     try std.testing.expect(std.mem.endsWith(u8, after, changed));
     try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+}
+
+test "a terminal reset that drops a kept screen paint traces what it dropped and why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "reset.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var metrics: Metrics = .{};
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    // Nothing kept: the reset drops nothing and says nothing.
+    try shell.requestTerminalReset(&metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, "\x1b[?25l\x1b[1;1Hrow one");
+    try shell.requestTerminalReset(&metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
+    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=terminal_reset") != null);
+}
+
+test "a paint of a changed screen traces the kept start it drops, however the paint ends" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    var file = try tmp.dir.createFile(std.testing.io, "screen-paint.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+    const first = try testScreenPaint(alloc, "first ");
+    defer alloc.free(first);
+    const second = try testScreenPaint(alloc, "second ");
+    defer alloc.free(second);
+    const third = try testScreenPaint(alloc, "third ");
+    defer alloc.free(third);
+
+    // A cut keeps the first screen's start; the changed screen goes out whole.
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, first));
+    const kept_first = shell.screen_paint_cut.items.len;
+    try std.testing.expect(kept_first > 0);
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.complete, try shell.writeScreenFrame(alloc, &metrics, second));
+
+    // A cut keeps the second screen's start; the changed screen is cut after
+    // some whole rows of its own, which it keeps instead.
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, second));
+    const kept_second = shell.screen_paint_cut.items.len;
+    try std.testing.expect(kept_second > 0);
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, third));
+    try std.testing.expect(std.mem.startsWith(u8, third, shell.screen_paint_cut.items));
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "screen paint cut dropped"));
+    var want: [96]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=screen_changed", .{kept_first})) != null);
+    try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=screen_changed", .{kept_second})) != null);
 }

@@ -20,8 +20,16 @@ const MODEL: Record<string, Value> = { ObsTools: ["a", "b", "c"], ObsOwnRules: [
 type Mode = "full" | "auto" | "ask";
 const MODE_NAME: Record<Mode, string> = { full: "full", auto: "auto", ask: "ask" };
 
-/** `childMode` is the mode a subagent runs in: its profile's, else `mode`. */
+/** `childMode` is the mode a subagent's profile asks for; it runs in `childModeOf(run)`. */
 interface Run { mode: Mode; childMode?: Mode; agent: "main" | "child"; rules: Record<string, unknown>; denied: string[]; view: string[]; childServers?: string[]; readOnly?: boolean }
+
+const MODE_RANK: Record<Mode, number> = { ask: 0, auto: 1, full: 2 };
+
+/** The mode a subagent runs in: its profile's, never above its session's (`src/core/subagent/authority.zig` capChildMode). */
+function childModeOf(run: Run): Mode {
+  const asked = run.childMode ?? run.mode;
+  return MODE_RANK[asked] > MODE_RANK[run.mode] ? run.mode : asked;
+}
 
 async function trace(label: string, runs: Run[]): Promise<TraceRecord[]> {
   const records: TraceRecord[] = [];
@@ -30,14 +38,14 @@ async function trace(label: string, runs: Run[]): Promise<TraceRecord[]> {
   for (const run of runs) {
     const result = await runPaths({ bin: binary, mode: run.mode, childMode: run.childMode, agent: run.agent, rules: run.rules, childServers: run.childServers, readOnly: run.readOnly, label });
     expect([run.mode, run.agent, result.code, result.stderr.slice(-200)]).toEqual([run.mode, run.agent, 0, result.stderr.slice(-200)]);
-    if (previous === null) records.push({ event: "init", data: { mode: MODE_NAME[run.mode], childMode: MODE_NAME[run.childMode ?? run.mode], denied: run.denied, view: run.view } });
+    const childMode = childModeOf(run);
+    if (previous === null) records.push({ event: "init", data: { mode: MODE_NAME[run.mode], childMode: MODE_NAME[childMode], denied: run.denied, view: run.view } });
     else if (previous !== run.mode) records.push({ event: "mode", data: { mode: MODE_NAME[run.mode] } });
     // A new subagent in another mode than the last one.
-    const childMode = run.childMode ?? run.mode;
     if (run.agent === "child" && previousChild !== null && previousChild !== childMode) records.push({ event: "child", data: { mode: MODE_NAME[childMode] } });
     previous = run.mode;
     if (run.agent === "child") previousChild = childMode;
-    else if (previousChild === null) previousChild = run.childMode ?? run.mode;
+    else if (previousChild === null) previousChild = childMode;
     for (const o of result.observations as Array<{ path: string; tool: string; shown: boolean }>) {
       records.push({ event: "ask", data: { path: o.path, agent: run.agent, tool: LETTER[o.tool]!, answer: o.shown ? "shown" : "hidden" } });
     }
@@ -82,8 +90,9 @@ test("a subagent limited to the large server, in full access: its access holds a
   expect([verdict.verdict, verdict.broken, verdict.firstBad]).toEqual(["ACCEPTED", undefined, undefined]);
 }, 900_000);
 
-test("a subagent whose profile sets its own mode: the host's list follows the mode the child runs in (trace ACCEPTED with the fix)", async () => {
-  // The host in auto and the child in full access, then the host in full access and the child in auto.
+test("a subagent whose profile sets its own mode: the host's list follows the mode the child runs in, never above its session's (trace ACCEPTED with the fix)", async () => {
+  // The host in auto with a full-access profile, so the child runs capped in auto; then the host in full access
+  // and the child in auto.
   const records = await trace("mixed", [
     { mode: "auto", childMode: "full", agent: "child", rules: DENY_AB, denied: ["a", "b"], view: ALL },
   ]);

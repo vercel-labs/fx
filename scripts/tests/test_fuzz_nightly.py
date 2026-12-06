@@ -5,6 +5,7 @@ import io
 import json
 import pathlib
 import posixpath
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -490,6 +491,153 @@ class DebugFuzzCheckTests(unittest.TestCase):
             self.assertEqual(2, rc_usage)
             self.assertEqual("", stdout.getvalue())
             self.assertIn("error:", stderr.getvalue())
+
+
+class ToolStartTests(unittest.TestCase):
+    """A tool that cannot start fails the run with FuzzNightlyError, which
+    main turns into exit 2, never an OSError traceback (the deep review of
+    #4536)."""
+
+    def test_a_fuzzer_command_that_cannot_start_fails_with_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = pathlib.Path(tmp) / "tool"
+            tool.write_text("#!/no/such/interpreter/for/tool\n")
+            tool.chmod(0o755)
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
+        self.assertIn(f"cannot run {tool}: ", str(raised.exception))
+
+    def test_a_gh_that_cannot_start_fails_with_the_reason(self) -> None:
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("cannot run gh issue: Permission denied", str(raised.exception))
+
+
+class ReportWithoutResultTests(unittest.TestCase):
+    """The Fuzz workflow's "Report failure" step runs after any failed run,
+    also one that stopped before it wrote result.json (the gate of #4545)."""
+
+    def test_a_run_that_wrote_no_result_is_reported_as_failed_before_fuzzing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        body = issue_body(result, "https://example.invalid/run/1", "abc123")
+        self.assertIn("failed before it started fuzzing", body)
+        calls: list[list[str]] = []
+
+        def gh(args, stdin):
+            calls.append(list(args))
+            return "[]" if args[:2] == ["issue", "list"] else ""
+
+        report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh)
+        self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_gh_that_fails_gives_its_status_and_reason(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh", "issue", "list"], output="", stderr="HTTP 401: Bad credentials\n")
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=failed):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 1: HTTP 401: Bad credentials", str(raised.exception))
+
+    def test_a_gh_that_fails_without_a_reason_gives_its_status_alone(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh", "issue", "list"], output="", stderr=" \n")
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=failed):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 1", str(raised.exception))
+
+
+def opened_issue(result: dict) -> tuple[str, list[list[str]]]:
+    """What `report` does with `result` when no issue is open: its action and
+    the gh calls it made."""
+    calls: list[list[str]] = []
+
+    def gh(args, stdin):
+        calls.append(list(args))
+        return "[]" if args[:2] == ["issue", "list"] else ""
+
+    return report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh), calls
+
+
+class SetupBodyTests(unittest.TestCase):
+    def test_a_run_that_wrote_no_result_points_at_the_workflow_log(self) -> None:
+        # The review of #4567: such a run stopped before it wrote fuzz.log.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        body = issue_body(result, "https://example.invalid/run/1", "abc123")
+        self.assertNotIn("`fuzz.log` in the artifact", body)
+        self.assertTrue(body.endswith("the workflow run's log has the output.\n"), body)
+
+
+class UnreadableResultTests(unittest.TestCase):
+    """A result.json that `issue_body` cannot read is reported as a run that
+    did not start, as a missing one is, never a traceback that opens no issue
+    (the gate of #4567)."""
+
+    def test_an_unreadable_result_opens_an_issue_that_says_so(self) -> None:
+        cases = {
+            "not JSON": b'{"target": "sse_framing", "sta',
+            "not UTF-8": b'{"target": "\xff"}',
+            "not an object": b'["sse_framing"]',
+            "no target": json.dumps({"test": "t", "status": "failure", "rounds": 1}).encode(),
+            "rounds as text": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": "1"}).encode(),
+            "timeout as text": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": "600"}
+            ).encode(),
+            "timeout NaN": b'{"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": NaN}',
+            "timeout Infinity": b'{"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": Infinity}',
+            "reproducer as a number": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
+            ).encode(),
+            # The deep review of #4577: JSON's true and false load as bool,
+            # which isinstance counts as int.
+            "rounds as true": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": True}).encode(),
+            "timeout as false": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": False}
+            ).encode(),
+        }
+        for case, data in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / "result.json").write_bytes(data)
+                result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+                self.assertEqual(("sse_framing", "setup"), (result["target"], result["status"]))
+                body = issue_body(result, "https://example.invalid/run/1", "abc123")
+                self.assertIn("Nightly fuzzing of `sse_framing` failed before it started fuzzing.", body)
+                self.assertIn("`result.json` in the artifact could not be read", body)
+                action, calls = opened_issue(result)
+                self.assertEqual("opened an issue", action)
+                self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_result_that_cannot_be_read_from_disk_opens_an_issue_that_says_so(self) -> None:
+        # The deep review of #4577: an OSError from the read, such as a
+        # permission error, ended the report with a traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "result.json").write_text("{}")
+            denied = PermissionError(13, "Permission denied")
+            with mock.patch.object(pathlib.Path, "read_bytes", side_effect=denied):
+                result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        self.assertEqual(("sse_framing", "setup", True), (result["target"], result["status"], result.get("unreadable")))
+
+    def test_a_missing_result_does_not_say_it_could_not_be_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        self.assertNotIn("could not be read", issue_body(result, "u", "c"))
+
+
+class StatusBodyTests(unittest.TestCase):
+    """Each status `run` and `check` give has its own words in the issue (the
+    gate of #4567)."""
+
+    RESULT = {"target": "url_policy", "test": "url policy fuzz", "rounds": 0, "round_timeout_seconds": 600, "reproducer": None}
+
+    def test_zero_coverage_says_the_fuzzer_had_no_coverage(self) -> None:
+        body = issue_body({**self.RESULT, "status": "zero-coverage"}, "u", "c")
+        self.assertIn("Nightly fuzzing of `url_policy` ran `url policy fuzz` with no coverage, so the fuzzer had nothing to guide its search.", body)
+        self.assertNotIn("failed before it started fuzzing", body)
+
+    def test_a_run_that_passed_touches_no_issue(self) -> None:
+        action, calls = opened_issue({**self.RESULT, "status": "ok"})
+        self.assertEqual(("nothing to report: the run passed", []), (action, calls))
 
 
 if __name__ == "__main__":

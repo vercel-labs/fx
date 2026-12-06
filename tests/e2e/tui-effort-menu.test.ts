@@ -469,6 +469,43 @@ test.skipIf(!tmuxAvailable())("a launch --effort stands when the catalog cannot 
   await quit(current);
 }, TIMEOUT);
 
+// Every model takes the default effort, so `--effort default` needs no
+// catalog: the first prompt goes out while the catalog is still loading.
+test.skipIf(!tmuxAvailable())("a launch --effort default sends the first prompt without waiting for a catalog that is still loading", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let asked = false;
+  const current = await launch({
+    args: "--effort default",
+    settings: { effort: "high" },
+    width: 220,
+    awaitCatalog: false,
+    traceScopes: "input,effort,catalog",
+    models: async () => {
+      asked = true;
+      await held;
+      return threeLevels();
+    },
+  });
+  const { session } = current;
+  try {
+    await session.waitForPane(() => asked, 10_000);
+    await session.sendText("first question");
+    // The catalog is still held. A turn that waited for it would hold the
+    // request for the whole 10 s bound, past this wait.
+    await session.waitForReplyAndTurnEnd("ANSWER", 5_000);
+    expect(requestEffort(current, "first question")).toEqual(["default"]);
+    const trace = readFileSync(current.trace, "utf8");
+    expect(trace).not.toContain("launch effort catalog wait");
+    expect(trace).not.toContain("launch effort checked");
+  } finally {
+    release();
+  }
+  await session.waitForComposer(10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
 // The person's latest choice wins: an /effort before the first prompt
 // replaces a launch --effort, so the launch's is not checked or used.
 test.skipIf(!tmuxAvailable())("an /effort before the first prompt replaces an unlisted launch --effort, and the prompt goes out with it", async () => {

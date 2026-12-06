@@ -2338,7 +2338,11 @@ class SessionWorker {
           try {
             // A previous worker cut this turn off at its deadline: a close, not a crash.
             const cutOff = state.previousCutoff === messageId;
-            turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}), ...(cutOff ? { afterCutoff: true } : {}) });
+            // A cancel the log holds ends the turn as cancelled, with no
+            // model request: a resume and then a cancel would let one go out
+            // (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
+            const cancelled = state.cancelOpen && state.openTurn?.id === messageId;
+            turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}), ...(cutOff ? { afterCutoff: true } : {}), ...(cancelled ? { cancelled: true } : {}) });
           } catch (error) {
             await log.append({ k: "stopped", messageId });
             return unusable(error);
@@ -2880,8 +2884,9 @@ function turnView({ messageId, resumeRequest = null, start }) {
  *   before it stores anything, so a prompt it refuses is never stored.
  *
  * A harness session has `prompt(input, { turnId, yieldAt })` and
- * `resume({ yieldAt, rerun })`, each returning a turn, where `rerun: false`
- * runs no call left running again; `openTurn`, the turn its records left
+ * `resume({ yieldAt, rerun, cancelled })`, each returning a turn, where
+ * `rerun: false` runs no call left running again and `cancelled: true` ends
+ * the open turn as cancelled with no model request; `openTurn`, the turn its records left
  * open as `{ id, calls? }`, with the calls it left running, or null;
  * `settled()`, which resolves once
  * every record it started is stored; `saveCheckpoint()`;

@@ -1,39 +1,38 @@
 // Finds tmux commands that a file runs itself, for the check in
 // tmux-helpers.test.ts: every tmux command in tests/ and benchmarks/ goes
-// through tmux-helpers.ts (`tmux`, `tmuxArgv`, `tmuxShell`, `tmuxStatus`, or
-// `TmuxSession`), which names a server of the caller's own, so nothing
-// reaches the default server or the one TMUX names. It reads the source as
-// text: a call whose program is a variable, or a command split across
-// strings, is left to review. A line that starts a comment is skipped, so
-// prose about tmux commands can name them.
+// through tmux-helpers.ts (`tmux`, `tmuxArgv`, `tmuxShellCommand`,
+// `tmuxStatus`, or `TmuxSession`), which names a server of the caller's own,
+// so nothing reaches the default server or the one TMUX names. It reads the
+// source as text: a call whose program is a variable, or a command split
+// across strings, is left to review. A line that starts a comment is
+// skipped, so prose about tmux commands can name them.
 
-// tmux's commands and their aliases, longest first, as
-// scripts/check_boundaries.py lists them. Aliases that are plain English
-// words, such as has, display, new, or set, are left out, so a message such
-// as "tmux has no clipboard here" is not a command; ls, attach, and run stay.
-const TMUX_COMMANDS = [
-  "show-window-options", "set-window-option", "show-environment", "display-message", "set-environment",
-  "attach-session", "refresh-client", "rename-session", "respawn-window", "clear-history", "delete-buffer",
-  "detach-client", "display-panes", "list-commands", "list-sessions", "rename-window", "resize-window",
-  "rotate-window", "select-layout", "select-window", "show-messages", "switch-client", "unlink-window",
-  "capture-pane", "kill-session", "list-buffers", "list-clients", "list-windows", "paste-buffer", "respawn-pane",
-  "show-options", "split-window", "start-server", "choose-tree", "find-window", "has-session", "kill-server",
-  "kill-window", "last-window", "link-window", "load-buffer", "lock-server", "move-window", "new-session",
-  "resize-pane", "save-buffer", "select-pane", "show-buffer", "source-file", "break-pane", "list-panes",
-  "new-window", "set-buffer", "set-option", "unbind-key", "clearhist", "copy-mode", "join-pane", "kill-pane",
-  "last-pane", "list-keys", "move-pane", "pipe-pane", "run-shell", "send-keys", "bind-key", "capturep", "displayp",
-  "respawnp", "respawnw", "set-hook", "showmsgs", "wait-for", "deleteb", "renamew", "resizep", "resizew", "rotatew",
-  "selectl", "selectp", "selectw", "showenv", "switchc", "unlinkw", "attach", "breakp", "pasteb", "setenv", "splitw",
-  "findw", "joinp", "killp", "killw", "lastp", "linkw", "loadb", "movep", "movew", "pipep", "saveb", "showb",
-  "showw", "lscm", "neww", "setb", "setw", "lsb", "lsc", "lsk", "lsp", "lsw", "run", "ls",
-];
+import { readFileSync } from "node:fs";
 
-// The first words of the commands with a dash: tmux also takes a unique
-// prefix of such a name, such as kill-ser.
-const COMMAND_HEADS = [...new Set(TMUX_COMMANDS.filter((name) => name.includes("-")).map((name) => name.split("-")[0]))];
+// tmux's commands and their aliases, longest first, and the parts of the
+// shell-text and argv patterns, from the file scripts/check_boundaries.py
+// reads too (scripts/tmux_commands.json), so the two scans catch the same
+// text (scripts/tmux_scan_cases.json, which both test suites run).
+const TMUX = JSON.parse(readFileSync(new URL("../../scripts/tmux_commands.json", import.meta.url), "utf8")) as {
+  commands: string[];
+  shell_text: { tmux: string; after: string; argv_next: string; command: string };
+};
+// Each name and alias, and each prefix tmux takes of a name with a dash that
+// keeps its first word and the dash, such as kill-ser, longest first.
+function prefixesAfterDash(name: string): string[] {
+  const dash = name.indexOf("-");
+  const prefixes: string[] = [];
+  if (dash < 0) return prefixes;
+  for (let end = dash + 1; end < name.length; end++) prefixes.push(name.slice(0, end));
+  return prefixes;
+}
+const TMUX_NAMES: string[] = [...new Set(TMUX.commands.flatMap((name) => [name, ...prefixesAfterDash(name)]))].toSorted(
+  (a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0),
+);
 
 // A command's whole name, or a prefix of one with a dash.
-const COMMAND = String.raw`(?:${TMUX_COMMANDS.join("|")}|(?:${COMMAND_HEADS.join("|")})-[a-z]*)(?=[^\w-]|$)`;
+// A function replacement keeps a "$" in the text as it is.
+const COMMAND = TMUX.shell_text.command.replace("{commands}", () => TMUX_NAMES.join("|"));
 
 // tmux as a quoted program, by name or by path, such as "/usr/bin/tmux".
 const PROGRAM = String.raw`["'\x60](?:[\w.-]*\/)*tmux["'\x60]`;
@@ -42,19 +41,26 @@ const PROGRAM = String.raw`["'\x60](?:[\w.-]*\/)*tmux["'\x60]`;
 const NOT_VERSION_ARGV = String.raw`(?!\s*["'\x60]-V["'\x60]\s*\])`;
 const NOT_VERSION_ARGS = String.raw`(?!\s*,\s*\[\s*["'\x60]-V["'\x60]\s*\])`;
 
+// After a quoted tmux in an argv, a quoted tmux option other than -V or one
+// of its commands.
+const ARGV_NEXT = TMUX.shell_text.argv_next.replace("{command}", () => COMMAND).replaceAll("{quote}", () => String.raw`["'\x60]`);
+
+// The scan finds tmux wherever it starts as a word, whatever comes before it,
+// so a wrapper such as env, nohup, timeout, or a VAR=value prefix needs no
+// pattern of its own.
 const PATTERNS = [
   // tmux as the program a call starts, such as execFileSync("tmux", ...).
   new RegExp(String.raw`\b(?:execFileSync|execFile|execSync|exec|spawnSync|spawn)\s*\(\s*${PROGRAM}${NOT_VERSION_ARGS}`, "g"),
   // tmux as the first word of an argv, such as Bun.spawn(["tmux", ...]).
   new RegExp(String.raw`\[\s*${PROGRAM}\s*(?:\]|,${NOT_VERSION_ARGV})`, "g"),
-  // tmux at the start of a shell command, before a flag other than -V or one
-  // of its commands: on a line of its own, in a string, or after a shell
-  // operator, exec, command, or env, such as `tmux capture-pane ...`,
-  // "tmux -L x ls", "a && tmux wait-for x", or "env A=1 /usr/bin/tmux ls".
-  new RegExp(
-    String.raw`(?:^|["'\x60]|&&|\|\|?|;|\$\()[ \t]*(?:(?:exec|command)[ \t]+|env(?:[ \t]+[A-Za-z_]\w*=\S*)*[ \t]+)?(?:[\w.-]*\/)*tmux[ \t]+(?:-(?!V\b)[A-Za-z]\b|${COMMAND})`,
-    "gm",
-  ),
+  // tmux as any word of an argv before a tmux command or option, such as
+  // ["env", "-u", "TMUX", "tmux", "kill-server"].
+  new RegExp(`${PROGRAM}${ARGV_NEXT}`, "g"),
+  // tmux in a shell command's text, by name or path, before an option other
+  // than -V, alone or in a cluster, one of its commands, or a shell
+  // variable, such as "tmux -2 ls", "tmux -Ldefault ls", "env -u TMUX tmux
+  // kill-server", or "TMUX_TMPDIR=/tmp/x tmux kill-server".
+  new RegExp(TMUX.shell_text.tmux + TMUX.shell_text.after.replace("{command}", () => COMMAND), "gm"),
 ];
 
 // A line that starts a comment, in TypeScript or in a shell script.

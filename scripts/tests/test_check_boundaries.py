@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
@@ -11,8 +12,10 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import check_boundaries
+from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
@@ -55,6 +58,10 @@ NAMED_FILES = (
     "src/core/session_manager/api.zig",
     # The tmux door.
     "src/ui/tmux_command.zig",
+    # GatewayRouting's own file, which the gateway-routing rule allows.
+    "src/core/config/model_capabilities.zig",
+    # The turn settings' owner, a file the turn-settings rule allows.
+    "src/core/agent/worker_runtime.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
@@ -73,6 +80,20 @@ ODD_NAMES = (
 )
 
 
+# Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the review and the gate of #4560).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
+
+
 def git(cwd: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -88,7 +109,7 @@ class Repo:
         self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
-        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py"):
+        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
             shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
         for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
             shutil.copy(check, self.path / "scripts" / check.name)
@@ -133,7 +154,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -259,6 +280,17 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertNotIn(b"Traceback", result.stderr)
         self.assertIn(b"boundary check: cannot run git ls-files: ", result.stderr)
+
+    def test_a_git_failure_with_no_message_gives_its_status_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        cases = {"no message": (b"", "git ls-files failed with status 128"), "a message": (b"fatal: x\n", "git ls-files failed with status 128: fatal: x")}
+        for case, (stderr, message) in cases.items():
+            with self.subTest(case):
+                done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+                with mock.patch.object(check_boundaries.child_process, "run", return_value=done):
+                    with self.assertRaises(check_boundaries.CheckError) as raised:
+                        check_boundaries.Tree(self.repo.path).files("src")
+                self.assertEqual(message, str(raised.exception))
 
     def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
         # The gate of #4220: with the module folders gone too, the check named
@@ -701,6 +733,38 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
 
 
+    def test_only_the_worker_reads_or_writes_its_turn_settings_outside_tests(self) -> None:
+        # The deep review of #4531: hosts changed agent_turn_settings with no
+        # lock while the worker thread read them, also in code below a test.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": "fn fastMode(self: *W) bool {\n    return self.agent_turn_settings.fast_mode;\n}\n",
+                "src/core/session/speed.zig": (
+                    "fn set(agent: *Agent) void {\n"
+                    "    agent.worker.agent_turn_settings.ultrafast_mode = false;\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    agent.worker.agent_turn_settings.fast_mode = true;\n"
+                    "}\n"
+                    "fn later(agent: *Agent) bool {\n"
+                    "    return agent.worker.agent_turn_settings.fast_mode;\n"
+                    "}\n"
+                    'const note = "agent.worker.agent_turn_settings";\n'
+                    "// .agent_turn_settings in a note\n"
+                    "const Fake = struct {\n"
+                    "    agent_turn_settings: u8 = 0,\n"
+                    "};\n"
+                ),
+            }
+        )
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:2:     agent.worker.agent_turn_settings.ultrafast_mode = false;\n", result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"worker_runtime.zig"):
+            self.assertNotIn(line, result.stderr)
+
     def test_a_request_opened_past_net_proxy_open_is_found(self) -> None:
         repo = Repo(self)
         repo.write(
@@ -820,6 +884,38 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"session_adapter.zig:3:", result.stderr)
         self.assertNotIn(b"session_adapter.zig:16:", result.stderr)
         self.assertNotIn(b"api.zig", result.stderr)
+
+
+class GatewayRoutingTests(unittest.TestCase):
+    def test_routing_set_by_hand_is_found_in_code_and_tests_and_not_in_its_own_file(self) -> None:
+        text = (
+            "fn config(provider: ProviderId, settings: Settings) Config {\n"
+            "    return .{\n"
+            "        .provider_order = if (provider == .gateway) settings.provider_order else &.{},\n"
+            "        .provider_strict = provider == .gateway and settings.provider_strict,\n"
+            "        .gateway_routing = .on(provider, settings.provider_order, settings.provider_strict),\n"
+            "    };\n"
+            "}\n"
+            "fn summary(provider_options: *Options, settings: Settings) void {\n"
+            "    provider_options.provider_order = settings.provider_order;\n"
+            "    if (provider_options.provider_strict == settings.provider_strict) return;\n"
+            "}\n"
+            "// provider_options.provider_order = settings.provider_order;\n"
+            'test "x" {\n'
+            "    if (job.provider == .gateway) options.provider_strict = true;\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/app/agent.zig": text, "src/core/config/model_capabilities.zig": "fn apply(routed: *Options) void {\n    routed.provider_order = order;\n    options.provider_strict = strict;\n}\n"})
+        result = repo.check("gateway-routing")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (3, 4, 9, 14):
+            self.assertIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
+        # GatewayRouting.on, a comparison, and a comment are not hand routing,
+        # and GatewayRouting's own file may route.
+        for line in (5, 10, 12):
+            self.assertNotIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"model_capabilities.zig:", result.stderr)
 
 
 class ThreadStartTests(unittest.TestCase):
@@ -1026,6 +1122,11 @@ class TmuxDoorTests(unittest.TestCase):
             'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
             'const narrow = "the tmux display is narrower than fx needs";',
             'const files = "tmux ls-files is not a tmux command";',
+            # A comment after a string runs nothing (#4482 deep review F4),
+            # nor does one on its own line.
+            'const x = "ok"; // never runs tmux kill-server',
+            '_ = .{ "a", "b" }; // "tmux", "ls"',
+            '// _ = .{ "sh", "-c", "tmux kill-server" };',
         )
         lines = ['const std = @import("std");', "fn found() !void {"]
         lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]
@@ -1039,6 +1140,33 @@ class TmuxDoorTests(unittest.TestCase):
         clean_start = 3 + len(found) + 4
         self.assertEqual(found_lines, reported, stderr)
         self.assertFalse(reported & set(range(clean_start, clean_start + len(clean))), stderr)
+
+    def test_the_rule_catches_the_cases_the_test_call_scan_catches(self) -> None:
+        # tests/e2e/tmux-helpers.test.ts runs the same cases through
+        # tests/e2e/tmux-call-scan.ts; the #4557 deep review found the rule
+        # missed "tmux -Ldefault" and "tmux -uS" that the scan caught.
+        cases = json.loads((ROOT / "scripts" / "tmux_scan_cases.json").read_text(encoding="utf-8"))
+
+        def zig_string(text: str) -> str:
+            return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+        lines = ['const std = @import("std");']
+        expected: dict[int, str] = {}
+        for kind in ("shell", "argv"):
+            for verdict in ("catch", "pass"):
+                for case in cases[kind][verdict]:
+                    value = zig_string(case) if kind == "shell" else ".{ " + ", ".join(zig_string(word) for word in case) + " }"
+                    lines.append(f"pub const {kind}_{len(lines)} = {value};")
+                    expected[len(lines)] = verdict
+        repo = Repo(self)
+        repo.write({"src/ui/cases.zig": "\n".join(lines) + "\n"})
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        reported = {int(line.split(":")[1]) for line in stderr.splitlines() if line.startswith("src/ui/cases.zig:")}
+        for number, verdict in expected.items():
+            with self.subTest(line=lines[number - 1]):
+                self.assertEqual(verdict == "catch", number in reported, stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):

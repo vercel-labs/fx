@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import pathlib
 import subprocess
@@ -52,6 +54,12 @@ class PgsoCliTests(unittest.TestCase):
         self.assertTrue(str(arguments.corpus).endswith("scripts/pgso/corpus.json"))
         self.assertEqual("bun", arguments.bun)
         self.assertEqual("hyperfine", arguments.hyperfine)
+
+    def test_the_time_limit_is_some_seconds(self) -> None:
+        # The deep review of #4503 (follow-up 2): NaN and infinity passed.
+        for limit in ("0", "-1", "nan", "inf"):
+            with self.subTest(limit=limit), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args([*self.required_arguments(), "--timeout-seconds", limit])
 
     def test_every_mutating_command_requires_toolchain_and_output(self) -> None:
         for command in ("build", "train", "all"):

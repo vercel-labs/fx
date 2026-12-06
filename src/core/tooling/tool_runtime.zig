@@ -185,10 +185,14 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing. Subagent turns inherit it; the
-    /// safety review and the tools' own gateway requests (vision, web search)
-    /// send what `GatewayRouting.apply` gives a side request, which is the
-    /// list only when `provider_strict` is set.
+    /// The session's borrowed AI Gateway routing settings, whatever the
+    /// provider: each request decides on its own provider with
+    /// `GatewayRouting.on`, a subagent's on the child's. The safety review,
+    /// the vision tool, and fx's own web search worker send what
+    /// `GatewayRouting.apply` gives a side request (`gatewayRouting`), which
+    /// is the list only when `provider_strict` is set. The search backends
+    /// (Exa, Parallel, Perplexity) are search engines, not model providers,
+    /// so the list does not cover them.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -2359,6 +2363,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
         .tool_capabilities = capabilities,
         .web_search_backend = ctx.web_search_backend,
+        .gateway_routing = ctx.gatewayRouting(),
         .web_search_progress_ctx = ctx.web_search_progress_ctx,
         .on_web_search_progress = ctx.on_web_search_progress,
         .web_fetch_progress_ctx = ctx.web_fetch_progress_ctx,

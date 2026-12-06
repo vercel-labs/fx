@@ -38,9 +38,10 @@ def _capture(argv: tuple[str, ...], stage: str) -> str:
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not query {stage}: {error}") from error
     if result.returncode != 0:
+        reason = result.stderr.strip()
         raise PgsoError(
-            f"could not query {stage}: exit code {result.returncode}: "
-            f"{result.stderr.strip()}"
+            f"could not query {stage}: exit code {result.returncode}"
+            + (f": {reason}" if reason else "")
         )
     return result.stdout.strip()
 

@@ -1,7 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
-const host = @import("../core/hosts/host.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const types = @import("../core/shared/types.zig");
@@ -11,7 +10,6 @@ const theme_protocol = @import("terminal/theme_protocol.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
-const record_tape = @import("../core/workspace/record_tape.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
 
 pub const TerminalRgb = user_message_card.Rgb;
@@ -810,22 +808,6 @@ test "render width zero emits no row bytes and first cursor column" {
     try std.testing.expectEqual(@as(u16, 1), view.cursor_col);
 }
 
-/// Writes the title to the same file the transcript renders to, so a host
-/// that redirects its output keeps the escape sequence out of the real
-/// stdout. `out` must outlive every call.
-pub fn terminalTitleFor(out: *const std.Io.File) host.TerminalTitle {
-    return .{
-        .context = @constCast(out),
-        .set_fn = setTerminalTitleLabel,
-        .clear_fn = clearTerminalTitleProvider,
-    };
-}
-
-fn titleOutput(raw: ?*anyopaque) std.Io.File {
-    const out: *const std.Io.File = @ptrCast(@alignCast(raw.?));
-    return out.*;
-}
-
 // OSC 0 sets both icon/tab title and window title (OSC 2 only sets the window
 // title and is ignored by iTerm2 tabs and some tab strips). Terminating with
 // ST (`ESC \`) matches fx's other OSC sequences and avoids emitting stray BEL
@@ -865,57 +847,30 @@ fn sanitizedTerminalTitleLabel(raw: []const u8, buffer: *[terminal_title_max_lab
     return buffer[0..written];
 }
 
-fn setTerminalTitleLabel(raw: ?*anyopaque, label: []const u8) void {
-    const out = titleOutput(raw);
+pub const TerminalTitleBuffer = [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len]u8;
+
+/// The OSC 0 sequence that sets the title to `label`, sanitized and bounded.
+pub fn terminalTitleSequence(buffer: *TerminalTitleBuffer, label: []const u8) []const u8 {
     var label_buffer: [terminal_title_max_label_bytes]u8 = undefined;
     const sanitized = sanitizedTerminalTitleLabel(label, &label_buffer);
-    var sequence_buffer: [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len]u8 = undefined;
-    var sequence: std.Io.Writer = .fixed(&sequence_buffer);
-    sequence.writeAll(terminal_title_osc_prefix) catch return;
-    sequence.writeAll(sanitized) catch return;
-    sequence.writeAll(terminal_title_osc_suffix) catch return;
-    const bytes = sequence.buffered();
-    out.writeStreamingAll(io_mod.getIo(), bytes) catch return;
-    record_tape.recordStdout(bytes);
+    var sequence: std.Io.Writer = .fixed(buffer);
+    sequence.writeAll(terminal_title_osc_prefix) catch unreachable;
+    sequence.writeAll(sanitized) catch unreachable;
+    sequence.writeAll(terminal_title_osc_suffix) catch unreachable;
+    return sequence.buffered();
 }
 
-fn clearTerminalTitleProvider(raw: ?*anyopaque) void {
-    const out = titleOutput(raw);
-    out.writeStreamingAll(io_mod.getIo(), terminal_title_clear_sequence) catch return;
-    record_tape.recordStdout(terminal_title_clear_sequence);
-}
-
-test "terminal title writes the label to the caller's output file" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "terminal-title.log", .{});
-    defer sink.close(io_mod.getIo());
-
-    // A host that redirects its output keeps the escape sequence off the
-    // real stdout, which the Zig test runner owns as its protocol channel.
-    terminalTitleFor(&sink).set("fx v" ++ build_options.app_version ++ " | fx");
-
-    var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title.log", .{});
-    defer written_file.close(io_mod.getIo());
-    const written = try io_mod.readFileToEnd(alloc, &written_file, 128);
-    defer alloc.free(written);
-    try std.testing.expectEqualStrings("\x1b]0;fx v" ++ build_options.app_version ++ " | fx\x1b\\", written);
+test "terminal title sets the label with OSC 0 and ST" {
+    var buffer: TerminalTitleBuffer = undefined;
+    try std.testing.expectEqualStrings(
+        "\x1b]0;fx v" ++ build_options.app_version ++ " | fx\x1b\\",
+        terminalTitleSequence(&buffer, "fx v" ++ build_options.app_version ++ " | fx"),
+    );
 }
 
 test "terminal title sanitizes and bounds untrusted labels" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "terminal-title-hostile.log", .{});
-    defer sink.close(io_mod.getIo());
-
-    terminalTitleFor(&sink).set("safe\x07\x1b]2;owned\xc2\x9b" ++ text_utils.repeat("é", 80));
-
-    var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title-hostile.log", .{});
-    defer written_file.close(io_mod.getIo());
-    const written = try io_mod.readFileToEnd(alloc, &written_file, 512);
-    defer alloc.free(written);
+    var buffer: TerminalTitleBuffer = undefined;
+    const written = terminalTitleSequence(&buffer, "safe\x07\x1b]2;owned\xc2\x9b" ++ text_utils.repeat("é", 80));
     try std.testing.expect(written.len <= terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len);
     try std.testing.expect(std.mem.startsWith(u8, written, "\x1b]0;safe]2;owned"));
     try std.testing.expect(std.mem.endsWith(u8, written, "...\x1b\\"));
@@ -926,19 +881,7 @@ test "terminal title sanitizes and bounds untrusted labels" {
 }
 
 test "terminal title clear restores a predictable empty state" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "terminal-title-clear.log", .{});
-    defer sink.close(io_mod.getIo());
-
-    terminalTitleFor(&sink).clear();
-
-    var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title-clear.log", .{});
-    defer written_file.close(io_mod.getIo());
-    const written = try io_mod.readFileToEnd(alloc, &written_file, 32);
-    defer alloc.free(written);
-    try std.testing.expectEqualStrings("\x1b]0;\x1b\\", written);
+    try std.testing.expectEqualStrings("\x1b]0;\x1b\\", terminal_title_clear_sequence);
 }
 
 /// The command gets a line to itself, so selecting that line copies only the

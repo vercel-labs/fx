@@ -5,8 +5,8 @@ reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
 variables, std.mem.eql calls, the calls that start a process, top-level
 declarations and the references to their names, and, when asked, every
-call and the file with its comments and strings blanked (see that file
-for the exact facts). The first use builds the tool
+call, the file with its comments and strings blanked, and the file with all
+but its strings blanked (see that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
 global cache, keyed by its source, the Zig version and its build options, so
 every checkout shares the build; later uses run that binary.
@@ -103,6 +103,7 @@ class Facts:
     starts: tuple[StartCall, ...] = ()
     calls: tuple[Call, ...] | None = None
     code: str | None = None
+    strings: str | None = None
 
 
 def text(hex_bytes: str) -> str:
@@ -145,8 +146,11 @@ def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.C
         raise FactsError(f"cannot run {' '.join(command[:2])}: {error.strerror or error}") from None
 
 
-def reason(stderr: bytes) -> str:
-    return stderr.decode("utf-8", "surrogateescape").strip()
+def failed(what: str, returncode: int, stderr: bytes) -> str:
+    """The message for `what` that ended with `returncode`, with the reason
+    from its stderr when it gave one."""
+    reason = stderr.decode("utf-8", "surrogateescape").strip()
+    return f"{what} failed with status {returncode}" + (f": {reason}" if reason else "")
 
 
 def tool() -> Path:
@@ -159,7 +163,7 @@ def tool() -> Path:
         raise FactsError("zig is not on PATH; the check reads Zig files with Zig's own parser")
     env = zig_run([zig, "env"], ZIG_ENV_SECONDS)
     if env.returncode != 0:
-        raise FactsError(f"zig env failed with status {env.returncode}: {reason(env.stderr)}")
+        raise FactsError(failed("zig env", env.returncode, env.stderr))
     output = env.stdout.decode("utf-8", "surrogateescape")
     named, version = zon_string(output, "global_cache_dir"), zon_string(output, "version")
     if named is None or version is None:
@@ -197,7 +201,7 @@ def tool() -> Path:
                 ]
                 result = zig_run(command, BUILD_SECONDS, cwd=scratch)
                 if result.returncode != 0:
-                    raise FactsError(f"zig build-exe {SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
+                    raise FactsError(failed(f"zig build-exe {SOURCE.name}", result.returncode, result.stderr))
                 os.replace(built, binary)
         except OSError as error:
             raise FactsError(f"cannot build {SOURCE.name} into {binary.parent}: {error.strerror or error}") from None
@@ -205,10 +209,10 @@ def tool() -> Path:
     return binary
 
 
-def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = False) -> dict[str, Facts]:
+def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = False, strings: bool = False) -> dict[str, Facts]:
     """The facts of each file of `paths`, relative to `root` or absolute,
-    read in one run of the tool; with `code`, each file's code view too, and
-    with `calls`, its calls."""
+    read in one run of the tool; with `code`, each file's code view too, with
+    `calls`, its calls, and with `strings`, its strings view."""
     names = list(dict.fromkeys(paths))
     if not names:
         return {}
@@ -217,7 +221,12 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
         listing = Path(scratch) / "paths"
         output = Path(scratch) / "facts"
         listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in names))
-        command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else []) + (["--calls"] if calls else [])
+        command = (
+            [str(program), str(root), str(listing), str(output)]
+            + (["--code"] if code else [])
+            + (["--calls"] if calls else [])
+            + (["--strings"] if strings else [])
+        )
         try:
             result = child_process.run(command, timeout_s=READ_SECONDS)
         except subprocess.TimeoutExpired:
@@ -228,7 +237,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             # reason, not a traceback.
             raise FactsError(f"cannot run {SOURCE.name} from {program}: {error.strerror or error}") from None
         if result.returncode != 0:
-            raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
+            raise FactsError(failed(SOURCE.name, result.returncode, result.stderr))
         lines = output.read_bytes().splitlines()
     found = {}
     for line in lines:
@@ -261,15 +270,16 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             if "calls" in entry
             else None,
             code=text(entry["code"]) if "code" in entry else None,
+            strings=text(entry["strings"]) if "strings" in entry else None,
         )
     if set(found) != set(names):
         raise FactsError(f"{SOURCE.name} reported {len(found)} of {len(names)} files")
     return found
 
 
-def read_text(source: str | bytes, code: bool = False, calls: bool = False) -> Facts:
+def read_text(source: str | bytes, code: bool = False, calls: bool = False, strings: bool = False) -> Facts:
     """The facts of Zig source given as text or bytes, as one file."""
     data = source if isinstance(source, bytes) else source.encode("utf-8", "surrogateescape")
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / "source.zig").write_bytes(data)
-        return read(Path(scratch), ["source.zig"], code, calls)["source.zig"]
+        return read(Path(scratch), ["source.zig"], code, calls, strings)["source.zig"]

@@ -461,4 +461,71 @@ describe("review model override", () => {
     },
     TIMEOUT,
   );
+
+  // AI Gateway's evaluation endpoint takes no provider list, so under
+  // provider_strict the Jev review cannot stay with the listed providers.
+  test(
+    "under provider_strict the Jev review through AI Gateway is unavailable, and fx ask holds the action",
+    async () => {
+      const root = createIsolatedRoot({ provider_order: ["azure"], provider_strict: true });
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Review unavailable, holding."),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
+        {
+          cwd: root.workspace,
+          env: overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: undefined,
+            TYPESAFE_BASE_URL: undefined,
+          }),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(gateway.evaluationRequests).toHaveLength(0);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(gateway.requests).toHaveLength(2);
+      // fx ask holds the action and names why the review gave no decision.
+      expect(gateway.requests[1].body).toContain('\\"review_cause\\":\\"routing_restricted\\"');
+    },
+    TIMEOUT,
+  );
+
+  // A direct TypeSafe key is the person's own choice of service, outside the
+  // AI Gateway setting.
+  test(
+    "under provider_strict a direct TypeSafe key still reviews and runs a cleared action",
+    async () => {
+      const root = createIsolatedRoot({ provider_order: ["azure"], provider_strict: true });
+      const jev = startJevStub("clear");
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Ran the command."),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
+        {
+          cwd: root.workspace,
+          env: overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: "e2e-typesafe-key",
+            TYPESAFE_BASE_URL: jev.url,
+          }),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain(EXECUTED_MARKER);
+      expect(jev.requests).toHaveLength(1);
+      expect(gateway.evaluationRequests).toHaveLength(0);
+      expect(gateway.classifierRequests).toHaveLength(0);
+    },
+    TIMEOUT,
+  );
 });
