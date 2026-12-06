@@ -2800,6 +2800,57 @@ test("a converted session that never had a turn keeps its old time and place (D1
   }
 }, TIMEOUT * 2);
 
+test("a session's time is its newest message: a later turn with no message moves nothing, and an answer does (D110)", async () => {
+  const fixture = createFixture("fx-v2-message-key-");
+  const gateway = replyToLatest([["Older ask.", "Older answer."], ["Newer ask.", "Newer answer."]]);
+  try {
+    for (const prompt of ["Older ask.", "Newer ask."]) expect((await ask(fixture, gateway, [prompt])).code).toBe(0);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before).toHaveLength(2);
+    const [newer, older] = before;
+    const newestMessage = (id: string) => logLines(fixture.home, id).findLast((line: any) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type))!.ts;
+    expect(older.updated).toBe(newestMessage(older.id));
+    expect(newer.updated).toBe(newestMessage(newer.id));
+
+    // Lines that are no message, written a minute after everything else: a
+    // turn of a tool call and a recovery note, as a retrying model leaves.
+    const appendTurn = (id: string, ts: number, items: [string, unknown][]) => {
+      const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+      const last = kept.at(-1)!.seq;
+      const turn = Math.max(...kept.map((line: any) => line.turn ?? 0)) + 1;
+      rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+        line,
+        { v: 1, seq: 0, ts, kind: "turn_started", turn },
+        ...items.map(([type, data]) => ({ v: 1, seq: 0, ts, kind: "item", turn, type, data })),
+        { v: 1, seq: 0, ts, kind: "turn_committed", turn },
+      ]);
+    };
+    // A log fx cannot read keeps its old entry (D107), which would pass the
+    // first check for the wrong reason: the edited log must read whole.
+    const undamaged = async () => {
+      const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+      expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    };
+    const later = Math.max(older.updated, newer.updated) + 60_000;
+    appendTurn(older.id, later, [["tool_call", { id: "call_1", name: "read" }], ["recovery", {}]]);
+    await undamaged();
+    expect(await listed()).toEqual(before);
+
+    // An answer is a message: the older session leads, at the answer's time.
+    appendTurn(older.id, later + 1_000, [["user", { text: "Again." }], ["assistant", { text: "Again, answered." }]]);
+    await undamaged();
+    expect(await listed()).toEqual([{ id: older.id, updated: later + 1_000 }, newer]);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
   const fixture = createFixture("fx-v2-continue-worked-");
   const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);
@@ -6808,12 +6859,43 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
         return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
       });
       expect(frames).toHaveLength(0);
+      // An ACP client hears it when it loads the session: as agent text after
+      // the history, or as a Session Notice when it shows notices. One that
+      // resumes without the history and shows no notices gets none, which
+      // would be a stray message. No open asks a model.
+      const text = notice.slice("fx ask: ".length, -1);
+      const clients: { capabilities: object; method: string; kind: string | null }[] = [
+        { capabilities: {}, method: "session/load", kind: "agent_message_chunk" },
+        { capabilities: { session: { notices: {} } }, method: "session/load", kind: "notice" },
+        { capabilities: {}, method: "session/resume", kind: null },
+      ];
+      for (const { capabilities, method, kind } of clients) {
+        const requests = gateway.requests.length;
+        const client = new AcpRpc(fixture, gateway);
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities });
+          expect(initialized.error).toBeUndefined();
+          await client.ok(method, { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+          const told = client.updates.filter((update) => JSON.stringify(update.update ?? {}).includes("can't read what this session's log saved"));
+          expect(told.map((update) => update.update.sessionUpdate)).toEqual(kept || kind === null ? [] : [kind]);
+          if (!kept && kind === "agent_message_chunk") {
+            expect(told[0].update.content.text.trim()).toBe(text);
+            const before = client.updates.slice(0, client.updates.indexOf(told[0]));
+            expect(before.some((update) => update.update?.sessionUpdate === "user_message_chunk")).toBe(true);
+          }
+          if (!kept && kind === "notice") expect(told[0].update.title).toBe(text);
+          expect(gateway.requests.length).toBe(requests);
+          expect(await client.close()).toBe(0);
+        } finally {
+          await client.kill();
+        }
+      }
     } finally {
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-}, TIMEOUT * 15);
+}, TIMEOUT * 20);
 
 test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its workspace, title and model each as

@@ -102,6 +102,8 @@ Key rules:
 
 * `src/ui/` owns terminal rendering, event loop, input, transcript. It must not own product state.
 
+* Every tmux command fx runs goes through `src/ui/tmux_command.zig`. In a test build it reaches only a server of the test's own, by a socket in the test's tmp folder, and never the default server or the one `TMUX` names, so a test never touches the developer's tmux. `scripts/check-tmux-door-boundary.sh` enforces in CI that no other file under `src/`, tests included, names tmux as a command.
+
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.
 
 * Every request fx sends opens through `net_proxy.open` in `src/core/shared/net_proxy.zig`: each model request of every agent and provider, the safety reviewer's, and the requests around them. web_fetch resolves and connects on its own in `src/tools/web/http_fetch.zig`, so that it can pin the addresses it checked. Once a close saved the turns, both hold every request until the closer ends fx, as the hooks host holds every hook (`tests/tla/recovery/HeadlessClose.tla` `NoStepAfterClose`). `scripts/check-request-door-boundary.sh` enforces in CI, with calls read by Zig's own parser, that no other production code opens a request or a connection with `std.http.Client`, opens a raw socket or calls `connect(2)`, or looks up a host name. It reads each call's name and arguments, not their types, so a review still checks a call it cannot tell apart, such as `client.request(method, target, .{})`.

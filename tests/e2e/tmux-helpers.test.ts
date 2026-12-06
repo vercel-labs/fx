@@ -554,6 +554,33 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   }
 });
 
+// A pane starts from its tmux server's environment, so a server that a
+// TmuxSession starts must hold FX_SOUND=0 even when the tests run with sound.
+// Every tmux call here names the test's own socket, and TMUX and TMUX_PANE
+// are cleared while it runs, so it never reaches a developer's tmux server.
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = { FX_SOUND: process.env.FX_SOUND, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.FX_SOUND = "max";
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
   const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
   const settings = new Set<string>();
@@ -2364,16 +2391,20 @@ test("heldReplyProblems reads a regex literal as one token, also with quotes, ba
   }
   // A slash after a value is a division, not a regex.
   expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
-  // A regex after `else` or `do`, and a division after a non-null
-  // assertion, an increment, or a property named like a keyword.
+  // A regex after `else` or `do`.
   for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
     expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
       "a.ts:2: the server that holds replies in pending never ends them after a stop",
     ]);
   }
-  expect(heldReplyProblems("a.ts", heldSource("const half = count! / 2; i++ / 2; const x = a.of / 2; // endPending(pending)", serverWith("pending"))).problems).toEqual([
-    "a.ts:2: the server that holds replies in pending never ends them after a stop",
-  ]);
+  // A division after a non-null assertion, an increment or a decrement, or a
+  // property named like a keyword, one form to a line: a slash read as a
+  // regex would end at the comment and leave its endPending as code.
+  for (const division of ["count! / 2", "fn()! / 2", "arr[0]! / 2", "i++ / 2", "i-- / 2", "a.of / 2"]) {
+    expect(heldReplyProblems("a.ts", heldSource(`const x = ${division}; // endPending(pending)`, serverWith("pending"))).problems, division).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
 });
 
 test("heldReplyProblems gives each stop to one endPending, also across lines", () => {

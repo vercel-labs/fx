@@ -2000,7 +2000,9 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
     const codex = startFakeSubscription("codex", "unused-refreshed-access-token", async () => {});
     try {
       writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "fresh"), String(Date.now() + 3_600_000));
-      const first = Bun.spawn([FX_BIN, "ask", "--json", "hello"], {
+      // The session keeps the flags; the fake's FX_PROVIDER and FX_MODEL
+      // apply to this run alone.
+      const first = Bun.spawn([FX_BIN, "ask", "--json", "--provider", "codex", "--model", "gpt-5.4-mini", "hello"], {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -2319,16 +2321,20 @@ test("the shared-login world's stop ends an fx login model reply its hold still 
   }
 });
 
-test("the cleanup after each test runs every step, newest first, also when one throws", () => {
+test("the cleanup after each test runs every step, newest first, also when steps throw, and throws the first error", () => {
   const ran: string[] = [];
   afterTest.push(() => ran.push("first"));
   afterTest.push(() => {
-    ran.push("throws");
-    throw new Error("cleanup failed");
+    ran.push("throws second");
+    throw new Error("the second cleanup to fail");
+  });
+  afterTest.push(() => {
+    ran.push("throws first");
+    throw new Error("the first cleanup to fail");
   });
   afterTest.push(() => ran.push("last"));
-  expect(() => runAfterTest()).toThrow("cleanup failed");
-  expect(ran).toEqual(["last", "throws", "first"]);
+  expect(() => runAfterTest()).toThrow("the first cleanup to fail");
+  expect(ran).toEqual(["last", "throws first", "throws second", "first"]);
   expect(afterTest).toEqual([]);
 });
 

@@ -39,6 +39,7 @@ import {
   fakeShellRun,
   startDynamicFakeGateway,
   startFakeGateway,
+  TITLE_GENERATION_MARKER,
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
@@ -529,13 +530,13 @@ Options:
   --auto                         Automatically review unresolved permission requests
   --full-access                  Disable fx permission checks
   --yolo                         Alias for --full-access
-  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name)
-  --model <id>                   Override the model for this request
-  --effort <level>               Override the reasoning effort for this request
-  --fast                         Enable Fast mode for this request when the model supports it
-  --no-fast                      Disable Fast mode for this request
-  --ultrafast                    Request Ultrafast mode for this request when the model supports it
-  --no-ultrafast                 Disable Ultrafast mode for this request
+  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session's later runs
+  --model <id>                   Override the model for this request, and keep it for the session's later runs
+  --effort <level>               Override the reasoning effort for this request, and keep it for the session's later runs
+  --fast                         Enable Fast mode for this request when the model supports it, and keep it for the session's later runs
+  --no-fast                      Disable Fast mode for this request, and keep it for the session's later runs
+  --ultrafast                    Request Ultrafast mode for this request when the model supports it, and keep it for the session's later runs
+  --no-ultrafast                 Disable Ultrafast mode for this request, and keep it for the session's later runs
   --provider-order <a,b,...>     Prefer these gateway providers in order for this request
   --provider-strict              Restrict this request to only the providers in --provider-order
   --no-provider-strict           Clear the provider restriction for this request
@@ -8151,6 +8152,43 @@ describe("cli: ask input validation", () => {
     }
   }, 60_000);
 
+  // G-008 design fact 3: a tool runs only after its intent is saved. `fx ask`
+  // used to trace a failed tool-call write and run the tool anyway.
+  test("fx ask: a refused tool-call write runs no tool and ends the turn with the error", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const target = join(home, "never-written.txt");
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Refused write");
+      if (body.includes("refused_write_1")) return fakeGatewayFinalText("AFTER_TOOLS\n");
+      return fakeGatewayToolCall("refused_write_1", "write_file", { path: target, content: "written\n" });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "refused-write-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+        // Every write of the turn's running tool calls fails as a full disk fails it.
+        FX_TEST_SESSION_TOOL_CALLS_FAIL: "1",
+      });
+      const result = await runFx(["ask", "--json", "Write the file."], { cwd: home, env, timeoutMs: 60_000 });
+      expect(existsSync(target)).toBe(false);
+      expect(gateway.requests.filter((request) => request.body.includes("refused_write_1"))).toHaveLength(0);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ exit_code: 1, error: "NoSpaceLeft", tool_calls: [] });
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
   // A profile's model is held to the saved model rule when the profile loads, before any child exists. A profile with
   // a CR LF model used to start a child that failed only on its resume.
   test("a subagent started from a profile with a control byte in its model is refused and starts no child", async () => {
@@ -8344,6 +8382,52 @@ describe("cli: ask input validation", () => {
         const bodies = gateway.requests.map((request) => request.body).join("\n");
         expect({ name, found: bodies.includes("PARENT=unset") }).toEqual({ name, found: true });
         expect(bodies).not.toContain("stale-parent");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 180_000);
+
+  test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+    const version = spawnSync(FX_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    expect(version.length).toBeGreaterThan(0);
+    for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
+      const home = realpathSync(createIsolatedTestHome());
+      const report = join(home, "fx-bin-report");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("fx_bin", "shell", {
+          request: {
+            action: "run",
+            command: `{ printf 'BIN=%s\\n' "\${FX_BIN-unset}"; printf 'VERSION=%s\\n' "$("$FX_BIN" --version)"; } > '${report}'`,
+            ...options,
+          },
+        }),
+        fakeGatewayFinalText("FX_BIN_DONE\n"),
+      ]);
+      try {
+        const env = fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "fx-bin-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          // The outer fx's, which no command may see.
+          FX_BIN: "/outer/fx",
+        });
+        const result = await runFx(["ask", "--json", "Report the fx binary."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
+        const output = readFileSync(report, "utf8");
+        const bin = /^BIN=(.*)$/m.exec(output)?.[1] ?? "";
+        expect({ options, absolute: bin.startsWith("/") }).toEqual({ options, absolute: true });
+        expect({ options, same: existsSync(bin) && realpathSync(bin) === realpathSync(FX_BIN) }).toEqual({ options, same: true });
+        expect({ options, output }).toEqual({ options, output: `BIN=${bin}\nVERSION=${version}\n` });
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -9145,6 +9229,136 @@ describe("cli: ask success", () => {
       }
     },
     120_000,
+  );
+
+  test(
+    "fx ask keeps a --provider flag with that provider's settings model or default, never with FX_MODEL, and with a --model flag beside it",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-provider-choice-"));
+      const envModel = "openai/env-model";
+      const settingsModel = "openai/settings-model";
+      const flagModel = "openai/flag-model";
+      const gateway = startFakeGateway(
+        Array.from({ length: 8 }, (_, index) => fakeGatewayFinalText(`reply ${index}`)),
+        { models: [envModel, settingsModel, flagModel].map((id) => ({ id, type: "language", tags: ["tool-use"] })) },
+      );
+      try {
+        // One profile per case: a settings model, and none.
+        const profile = (name: string, settings: Record<string, unknown>) => {
+          const home = join(root, name, "home");
+          const workspace = join(root, name, "workspace");
+          mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify(settings)}\n`);
+          return (args: string[], extraEnv: Record<string, string> = {}) =>
+            runFx(["ask", "--auto", ...args], {
+              cwd: realpathSync(workspace),
+              env: {
+                HOME: home,
+                AI_GATEWAY_API_KEY: "fake-provider-choice-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                FX_SOUND: "0",
+                ...extraEnv,
+              },
+              timeoutMs: 60_000,
+            });
+        };
+        const sentModel = () => gateway.requests.at(-1)!.headers.get("ai-language-model-id");
+
+        const withSettings = profile("settings", { model: settingsModel });
+        expect((await withSettings(["--provider", "gateway", "first"], { FX_MODEL: envModel })).code).toBe(0);
+        expect(sentModel()).toBe(envModel);
+        expect((await withSettings(["--resume", "last", "second"])).code).toBe(0);
+        expect(sentModel()).toBe(settingsModel);
+        expect((await withSettings(["--resume", "last", "--provider", "gateway", "--model", flagModel, "third"], { FX_MODEL: envModel })).code).toBe(0);
+        expect(sentModel()).toBe(flagModel);
+        expect((await withSettings(["--resume", "last", "fourth"])).code).toBe(0);
+        expect(sentModel()).toBe(flagModel);
+
+        // With no settings model, the provider's default: the model a new
+        // session of the same profile starts on.
+        const withDefault = profile("default", {});
+        expect((await withDefault(["fresh"])).code).toBe(0);
+        const defaultModel = sentModel();
+        expect(defaultModel).not.toBe(envModel);
+        expect((await withDefault(["--provider", "gateway", "first"], { FX_MODEL: envModel })).code).toBe(0);
+        expect(sentModel()).toBe(envModel);
+        expect((await withDefault(["--resume", "last", "second"])).code).toBe(0);
+        expect(sentModel()).toBe(defaultModel);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "fx ask checks --effort against a catalog that answers only a signed-in request, after it signs in",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-signed-in-catalog-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/signed-in-levels";
+      const catalogAuth: (string | null)[] = [];
+      const gateway = startFakeGateway(
+        [fakeGatewayFinalText("high ran")],
+        {
+          // Like Codex, Grok and a Gateway team catalog: no credential, no list.
+          models: (request) => {
+            const auth = request.headers.get("authorization");
+            catalogAuth.push(auth);
+            if (!auth) return new Response("sign in", { status: 401 });
+            return [{
+              id: model,
+              type: "language",
+              owned_by: "openai",
+              tags: ["reasoning", "tool-use"],
+              context_window: 400_000,
+              max_tokens: 64_000,
+              reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+            }];
+          },
+        },
+      );
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model })}\n`);
+        const ask = (args: string[]) =>
+          runFx(["ask", "--auto", "--no-save", ...args], {
+            cwd: realpathSync(workspace),
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-signed-in-catalog-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_SOUND: "0",
+            },
+            timeoutMs: 60_000,
+          });
+
+        const unlisted = await ask(["--effort", "xhigh", "first"]);
+        expect(unlisted.code).toBe(2);
+        expect(unlisted.stderr).toContain(`Reasoning effort "xhigh" is not available for model "${model}" (available: low, medium, high)`);
+        expect(gateway.requests).toHaveLength(0);
+
+        const listed = await ask(["--effort", "high", "second"]);
+        expect(listed.code).toBe(0);
+        expect(gateway.requests).toHaveLength(1);
+        expect(JSON.parse(gateway.requests[0]!.body).reasoning).toBe("high");
+        expect(catalogAuth.some((auth) => auth !== null)).toBe(true);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test(

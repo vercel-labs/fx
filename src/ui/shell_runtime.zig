@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const process_group = @import("../core/shared/process_group.zig");
 const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
@@ -17,15 +16,13 @@ const cursor_probe = @import("terminal/cursor_probe.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const tmux_command = @import("tmux_command.zig");
 const wasm_terminal = if (builtin.target.os.tag == .wasi) @import("terminal/wasm_terminal.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
 const Metrics = types.Metrics;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
-
-const TmuxHistoryClearRunner = *const fn (Allocator, []const []const u8) anyerror!void;
-var tmux_history_clear_test_runner: if (builtin.is_test) ?TmuxHistoryClearRunner else void = if (builtin.is_test) null else {};
 
 pub const supports_resize_signal = resize_runtime.supports_resize_signal;
 pub const ResizeHandler = if (builtin.target.os.tag == .wasi)
@@ -94,6 +91,8 @@ fn pollResultFromRevents(revents: i16) PollResult {
 
 pub const PollResult = struct {
     readable: bool = false,
+    /// The terminal has room again (`pollInputOrWritable`).
+    writable: bool = false,
     hung_up: bool = false,
     has_error: bool = false,
 
@@ -420,6 +419,29 @@ pub const TerminalState = struct {
         return pollResultFromRevents(fds[0].revents);
     }
 
+    /// Waits as `pollInput` does, and also wakes when `output`, a terminal
+    /// that held back owed bytes, has room again. The loop asks only while
+    /// bytes are owed, so it never spins on a terminal that is always
+    /// writable, and a terminal that stays full leaves it asleep.
+    pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        const wake_fd = self.resize_wake_pipe[0];
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            // poll skips a negative descriptor.
+            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+        };
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        if (wake_fd >= 0 and (fds[1].revents & std.posix.POLL.IN) != 0) {
+            drainNonblockingPipe(wake_fd);
+        }
+        // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
+        var result = pollResultFromRevents(fds[0].revents);
+        result.writable = fds[2].revents != 0;
+        return result;
+    }
+
     fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
         var fds = [_]std.posix.pollfd{.{
             .fd = self.stdin_fd,
@@ -464,9 +486,7 @@ fn waitForTmuxScreenClear(alloc: Allocator, pane: []const u8) void {
 }
 
 fn tmuxScreenIsClear(alloc: Allocator, pane: []const u8) !bool {
-    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
-        .argv = &.{ "tmux", "capture-pane", "-p", "-t", pane },
-    });
+    const result = try tmux_command.run(alloc, &.{ "capture-pane", "-p", "-t", pane });
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) return error.TmuxCapturePaneFailed;
@@ -479,16 +499,11 @@ fn runTmuxHistoryClear(alloc: Allocator, pane: []const u8) !void {
     // Decide inside tmux, not with a separate client-side mode query. -C runs
     // tmux commands, not a shell; only tmux's own pane_id enters command text.
     // Keep the explicit target: nested commands need not inherit run-shell's -t.
-    const argv = [_][]const u8{
-        "tmux",                                          "run-shell", "-C", "-t", pane,
+    const args = [_][]const u8{
+        "run-shell",                                     "-C", "-t", pane,
         "#{?pane_in_mode,,clear-history -t #{pane_id}}",
     };
-    if (comptime builtin.is_test) {
-        if (tmux_history_clear_test_runner) |runner| return runner(alloc, &argv);
-    }
-    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
-        .argv = &argv,
-    });
+    const result = try tmux_command.run(alloc, &args);
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) return error.TmuxClearHistoryFailed;
@@ -503,30 +518,31 @@ fn failTmuxHistoryClearForTest(_: Allocator, _: []const []const u8) !void {
 
 test "tmux history clear failure does not escape the reset boundary" {
     tmux_history_clear_test_calls = 0;
-    tmux_history_clear_test_runner = failTmuxHistoryClearForTest;
-    defer tmux_history_clear_test_runner = null;
+    tmux_command.test_runner = failTmuxHistoryClearForTest;
+    defer tmux_command.test_runner = null;
 
     clearTmuxHistoryForPane(std.testing.allocator, "%1");
 
     try std.testing.expectEqual(@as(usize, 1), tmux_history_clear_test_calls);
 }
 
-fn expectModeSafeTmuxHistoryClearForTest(_: Allocator, argv: []const []const u8) !void {
+// tmux_command.run puts `tmux` before these arguments.
+fn expectModeSafeTmuxHistoryClearForTest(_: Allocator, args: []const []const u8) !void {
     tmux_history_clear_test_calls += 1;
     const expected = [_][]const u8{
-        "tmux",                                          "run-shell", "-C", "-t", "%42",
+        "run-shell",                                     "-C", "-t", "%42",
         "#{?pane_in_mode,,clear-history -t #{pane_id}}",
     };
-    try std.testing.expectEqual(expected.len, argv.len);
-    for (expected, argv) |want, actual| {
+    try std.testing.expectEqual(expected.len, args.len);
+    for (expected, args) |want, actual| {
         try std.testing.expectEqualStrings(want, actual);
     }
 }
 
 test "tmux history clear preserves pane modes with a server-owned target" {
     tmux_history_clear_test_calls = 0;
-    tmux_history_clear_test_runner = expectModeSafeTmuxHistoryClearForTest;
-    defer tmux_history_clear_test_runner = null;
+    tmux_command.test_runner = expectModeSafeTmuxHistoryClearForTest;
+    defer tmux_command.test_runner = null;
 
     try runTmuxHistoryClear(std.testing.allocator, "%42");
 
@@ -1249,18 +1265,33 @@ test {
 }
 
 test "the tmux pane checks hold at the process door once a close saved" {
+    // The checks reach only a server of the test's own, which never runs, so
+    // the call after the hold fails and touches no tmux of the developer's.
+    // The pane, %-1, can be no pane on any server, so the checks would find
+    // none even on a server they should not reach.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(folder);
+    const socket = try std.Io.Dir.path.join(std.testing.allocator, &.{ folder, "tmux.sock" });
+    defer std.testing.allocator.free(socket);
+    tmux_command.test_socket = socket;
+    defer tmux_command.test_socket = null;
+
     const Capture = struct {
         fn run() void {
             // Only whether the start held counts; tmux may be missing.
-            _ = tmuxScreenIsClear(std.testing.allocator, "%0") catch return;
+            _ = tmuxScreenIsClear(std.testing.allocator, "%-1") catch return;
         }
     };
     const Clear = struct {
         fn run() void {
             // Only whether the start held counts; tmux may be missing.
-            runTmuxHistoryClear(std.testing.allocator, "%0") catch return;
+            runTmuxHistoryClear(std.testing.allocator, "%-1") catch return;
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Capture.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(Clear.run, .{}));
+    // Neither call started a server of its own.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "tmux.sock", .{}));
 }

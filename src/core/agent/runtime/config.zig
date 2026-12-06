@@ -71,6 +71,10 @@ pub const Config = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: ReasoningEffort = .auto,
+    /// Set when `effort` is a launch `--effort` that no turn has checked:
+    /// the turn checks it against the model's levels when it starts, and
+    /// runs at this effort when the model does not list it.
+    effort_if_unlisted: ?ReasoningEffort = null,
     /// Borrowed gateway provider slugs in preference order; empty leaves
     /// routing to the gateway. Backing memory is owned by the caller and must
     /// outlive every request built from this config.
@@ -102,9 +106,8 @@ pub const Config = struct {
     pub fn requestProviderOptions(self: *const Config, resolved: model_capabilities.ResolvedProviderOptions) model_capabilities.ResolvedProviderOptions {
         var options = resolved;
         options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
-        options.provider_order = self.provider_order;
-        options.provider_strict = self.provider_strict;
-        return options;
+        const routing: model_capabilities.GatewayRouting = .{ .order = self.provider_order, .strict = self.provider_strict };
+        return routing.apply(options, .agent);
     }
 };
 
