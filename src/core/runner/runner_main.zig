@@ -5,6 +5,7 @@
 //! only `runner.zig`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const io_mod = @import("../shared/io.zig");
@@ -350,7 +351,7 @@ pub fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decis
 fn refusalLine(arena: Allocator, refusal: Refusal) Allocator.Error![]const u8 {
     return switch (refusal) {
         .contract => "fx: did not run: fx was updated while this session ran. Run the command again.\n",
-        .bad_arguments => |detail| try arena.print("fx: did not run: the runner arguments are wrong: {s}\n", .{detail}),
+        .bad_arguments => |detail| try fmt_rt.allocPrint(arena, "fx: did not run: the runner arguments are wrong: {s}\n", .{detail}),
         .login_changed => "fx: did not run: the Vercel login changed during the call\n",
     };
 }
@@ -406,7 +407,7 @@ fn bringBack(arena: Allocator, context: *vercel.SandboxContext, session_id: []co
     const input: vercel.BringBackInput = .{ .run_id = run_id, .roots = command.bring_back, .own_baseline = baseline };
     switch (vercel.bringBack(arena, context, session_id, input)) {
         .failed => |detail| {
-            const line = arena.print("fx: did not bring back the files: {s}\n", .{detail}) catch return true;
+            const line = fmt_rt.allocPrint(arena, "fx: did not bring back the files: {s}\n", .{detail}) catch return true;
             writeNote(stderr, line);
             return true;
         },
@@ -427,7 +428,7 @@ fn noteSize(arena: Allocator, stderr: *std.Io.Writer, note: vercel.SizeNote) voi
 fn sizeNoteLine(arena: Allocator, note: vercel.SizeNote) Allocator.Error!?[]const u8 {
     return switch (note) {
         .none => null,
-        .applies_next_session => |size| try arena.print("fx: vcpus {d} applies from the next session of this repository's sandbox; it now has {d}\n", .{ size.wanted, size.now }),
+        .applies_next_session => |size| try fmt_rt.allocPrint(arena, "fx: vcpus {d} applies from the next session of this repository's sandbox; it now has {d}\n", .{ size.wanted, size.now }),
         .failed => |rejected| try arena.print("fx: could not change the sandbox size to {d}: {f}\n", .{ rejected.wanted, text_utils.terminalSafe(rejected.detail) }),
     };
 }
