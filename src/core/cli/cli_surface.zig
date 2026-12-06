@@ -1905,8 +1905,10 @@ fn activateProviderSelectionFallible(
     });
     // The terminal hung up while the list loaded: whatever the list returned,
     // also one fx would refuse or an empty one, the login stays saved, the
-    // provider stays unchanged, and fx exits quietly.
-    if (hangup_watch.hung_up.load(.seq_cst)) {
+    // provider stays unchanged, and fx exits quietly. The watch polls every
+    // `check_interval_ms`, so fx also looks at stdout itself here: a list that
+    // returns right after the hang-up must not reach the error path.
+    if (hangup_watch.hung_up.load(.seq_cst) or hangup_watch.sawHangUp()) {
         switch (fetch_result) {
             .loaded => |loaded| {
                 var catalog = loaded.catalog;

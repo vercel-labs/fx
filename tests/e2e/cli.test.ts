@@ -1032,8 +1032,10 @@ describe("cli: closed terminal", () => {
     "    while time.monotonic() < deadline:",
     "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
     "        if close_on_stdin and 0 in r:",
-    "            # The test asked to close the terminal now.",
+    "            # The test asked to close the terminal now; it hears when it is closed.",
     "            os.close(master)",
+    "            sys.stdout.write('PTY_CLOSED\\n')",
+    "            sys.stdout.flush()",
     "            break",
     "        if r:",
     "            try: chunk = os.read(watch_fd, 4096)",
@@ -2393,6 +2395,67 @@ describe("cli: closed terminal", () => {
         const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
         expect(settings.provider).not.toBe("codex");
       } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx provider codex whose terminal closes just before its model list returns exits 129 quietly",
+    async () => {
+      // The gate of #4566: the watch polls stdout every 50 ms, so a list that
+      // returned in that window after the hang-up printed an activation error
+      // and exited 1. The list here returns the moment the terminal is closed.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-pty-list-race-")));
+      const asked = settleable();
+      const held = settleable();
+      const claims = Buffer.from(JSON.stringify({
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_race" },
+      })).toString("base64url");
+      const fake = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (new URL(request.url).pathname === "/models") {
+            asked.settle();
+            await held.promise;
+            // A list fx cannot read: on main this reaches the error path.
+            return Response.json({ models: [{ slug: "gpt-race", visibility: "list" }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${fake.port}`;
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "chatgpt-auth.json"), JSON.stringify({
+          version: 1,
+          access_token: `header.${claims}.signature`,
+          refresh_token: "codex-refresh",
+          expires_at_ms: Date.now() + 3_600_000,
+          account_id: "acct_codex_race",
+        }), { mode: 0o600 });
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["provider", "codex"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: asked.promise,
+          onPtyClosed: () => held.settle(),
+          env: localSubscriptionEnv(home, base),
+        });
+        const first = await Promise.race([asked.promise.then(() => "models"), run.then(() => "exit")]);
+        expect(first).toBe("models");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
+        expect(settings.provider).not.toBe("codex");
+      } finally {
+        held.settle();
+        fake.stop(true);
         rmSync(home, { recursive: true, force: true });
       }
     },
