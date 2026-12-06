@@ -30,11 +30,15 @@ pub const Need = union(enum) {
     /// `listed`, and its `sh.fx/steerInput` is `steer_input`.
     steer_chunk: struct { listed: bool, steer_input: bool },
     /// A context notice's text: a member that does not show notices takes `with` when its listing of
-    /// `sh.fx/contextNotice` is `listed`.
-    context_text: struct { listed: bool },
+    /// `sh.fx/contextNotice` is `listed` and its listing of `sh.fx/fxText` is `fx_text`.
+    context_text: struct { listed: bool, fx_text: bool },
     /// fx's own text that a member shows as a notice or reads as a message: a member takes `with`
     /// when it shows notices as `notices` says and its listing of `sh.fx/fxText` is `listed`.
     fx_text_notice: struct { notices: bool, listed: bool },
+    /// A tool card: a member takes `with` when its listing of `sh.fx/toolCall` is `tool_call` and
+    /// it takes the card's presentation as `presentation` says. Only a member that lists
+    /// `sh.fx/toolCall` takes the presentation, and only when it also lists `sh.fx/toolPresentation`.
+    tool_card: struct { tool_call: bool, presentation: bool },
     /// A member takes `with` unless it is `sender`, the connection that sent the
     /// prompt, which sees its own prompt in its own client.
     except_sender: ConnectionId,

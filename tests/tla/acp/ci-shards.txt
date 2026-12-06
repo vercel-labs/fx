@@ -1,0 +1,64 @@
+# The shards of `check.sh --ci --shard K/2`, which CI runs as two jobs side by
+# side. Each line names a spec, whose TLC configs all run in that shard, or a
+# driver in ../drivers/acp/: a folder's driver.ts, or a path without .ts. A spec or driver that no line names runs in the
+# default shard, so a new one always runs. A name on two lines, or a name that
+# `--ci` does not run, makes check.sh refuse the shards.
+#
+# The split balances the seconds that each entry took in CI's unsplit job on
+# group I's head (Dec 5, 2026), shown after each name: about 1181 seconds in
+# each shard. Rebalance from a new run when a shard grows well past the other.
+shards 2
+default 1
+
+1 spec AcpTakeover            # 341
+1 spec MCAcpSessions          # 176
+1 spec MCAcpSubagents         # 164
+1 spec MCAcpSharedInput       # 119
+1 spec AcpCommandOutput       # 66
+1 spec MCAcpSessionReaders    # 48
+1 spec AcpNotices             # 30
+1 spec MCAcpTurnEvents        # 16
+1 spec MCAcpLeader            # 7
+1 spec MCAcpToolDiffs         # 7
+1 spec AcpStopReasons         # 6
+1 spec MCAcpSystemPrompt      # 3
+1 spec MCAcpForkRewind        # 3
+1 spec AcpConfigCategories    # 2
+1 driver notices              # 36
+1 driver permission_modes     # 34
+1 driver shared_input         # 29
+1 driver turn_events          # 25
+1 driver system_prompt        # 20
+1 driver conformance          # 19
+1 driver compaction_audience  # 11
+1 driver approvals            # 11
+1 driver disconnect           # 7
+1 driver config_turn          # 2
+
+2 spec AcpSessionStaysOpen    # 335
+2 spec MCAcpTuiLeader         # 273
+2 spec MCAcpSessionState      # 153
+2 spec AcpApprovals           # 55
+2 spec MCAcpSharedSession     # 41
+2 spec MCAcpPromptDelivery    # 30
+2 spec MCAcpCompactionAudience # 21
+2 spec MCAcpJoin              # 15
+2 spec MCAcpSessionTarget     # 7
+2 spec MCAcpFollow            # 7
+2 spec MCAcpPermissionModes   # 4
+2 spec MCAcpDisconnect        # 3
+2 spec MCAcpConfigTurn        # 2
+2 spec MCAcpSpeed             # 1
+2 driver shared_session       # 69
+2 driver speed                # 35
+2 driver session_target       # 30
+2 driver takeover             # 25
+2 driver prompt_delivery      # 20
+2 driver sessions             # 18
+2 driver join                 # 17
+2 driver session_state        # 8
+2 driver tool_diffs           # 7
+2 driver leader               # 4
+2 driver follow               # 3
+2 driver tui_leader/join      # with publish, 14 in the light tla-tui-leader job
+2 driver tui_leader/publish

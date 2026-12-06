@@ -1,0 +1,54 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mls\u001b[39m\u001b[38;5;245m desktop\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mls\u001b[39m\u001b[38;5;245m desktop\u001b[0m"
+    ],
+    "story_call_+1": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcat\u001b[39m\u001b[38;5;245m desktop/src/main.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcat\u001b[39m\u001b[38;5;245m desktop/src/main.ts\u001b[0m"
+    ],
+    "story_call_+10": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m check.sh remote\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m check.sh remote\u001b[0m"
+    ],
+    "story_call_+11": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m wait.sh\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m wait.sh\u001b[0m"
+    ],
+    "story_call_+2": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mwc\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-l\u001b[39m\u001b[38;5;245m desktop/src/main.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mwc\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-l\u001b[39m\u001b[38;5;245m desktop/src/main.ts\u001b[0m"
+    ],
+    "story_call_+3": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-c\u001b[39m\u001b[38;5;245m export desktop/src/window.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-c\u001b[39m\u001b[38;5;245m export desktop/src/window.ts\u001b[0m"
+    ],
+    "story_call_+4": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mls\u001b[39m\u001b[38;5;245m desktop/src\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mls\u001b[39m\u001b[38;5;245m desktop/src\u001b[0m"
+    ],
+    "story_call_+5": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msed\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-n\u001b[39m\u001b[38;5;245m 1p desktop/src/main.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msed\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-n\u001b[39m\u001b[38;5;245m 1p desktop/src/main.ts\u001b[0m"
+    ],
+    "story_call_+6": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mhead\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-1\u001b[39m\u001b[38;5;245m desktop/src/window.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mhead\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-1\u001b[39m\u001b[38;5;245m desktop/src/window.ts\u001b[0m"
+    ],
+    "story_call_+7": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m check.sh status\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m check.sh status\u001b[0m"
+    ],
+    "story_call_+8": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcat\u001b[39m\u001b[38;5;245m desktop/src/window.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcat\u001b[39m\u001b[38;5;245m desktop/src/window.ts\u001b[0m"
+    ],
+    "story_call_+9": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mtail\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-1\u001b[39m\u001b[38;5;245m desktop/src/main.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mtail\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-1\u001b[39m\u001b[38;5;245m desktop/src/main.ts\u001b[0m"
+    ]
+  },
+  {},
+  {}
+]

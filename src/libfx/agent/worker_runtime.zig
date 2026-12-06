@@ -5851,6 +5851,18 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (tool_name) |name| alloc.free(name);
             const arguments_json = if (started.arguments_json) |value| try alloc.dupe(u8, value) else null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| alloc.free(value);
+            const local_target = if (started.local_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_target) |value| alloc.free(value);
+            const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_arguments_json) |value| alloc.free(value);
+            const invoked_tool = if (started.invoked_tool) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (invoked_tool) |value| alloc.free(value);
+            const label_value = if (started.label_value) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (label_value) |value| alloc.free(value);
+            const local_label_value = if (started.local_label_value) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_label_value) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5858,6 +5870,12 @@ pub fn dupeToolLifecycleEvent(
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
+                .target = target,
+                .local_target = local_target,
+                .local_arguments_json = local_arguments_json,
+                .invoked_tool = invoked_tool,
+                .label_value = label_value,
+                .local_label_value = local_label_value,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -5875,6 +5893,16 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| alloc.free(value);
+            const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_arguments_json) |value| alloc.free(value);
+            const display_target = if (started.display_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (display_target) |value| alloc.free(value);
+            const local_display_target = if (started.local_display_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_display_target) |value| alloc.free(value);
+            const resolved_display_target = if (started.resolved_display_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (resolved_display_target) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5885,15 +5913,29 @@ pub fn dupeToolLifecycleEvent(
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
+                .target = target,
+                .local_arguments_json = local_arguments_json,
+                .mcp_tool_available = started.mcp_tool_available,
+                .display_target = display_target,
+                .local_display_target = local_display_target,
+                .resolved_display_target = resolved_display_target,
+                .argument_integrity = started.argument_integrity,
             } };
         },
         .progress => |progress| blk: {
             const call_id = try alloc.dupe(u8, progress.id.call_id);
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
+            errdefer alloc.free(text);
+            const preview: ?types.SubagentPreview = if (progress.subagent_preview) |source| copy: {
+                const error_code = if (source.error_code) |code| try alloc.dupe(u8, code) else null;
+                errdefer if (error_code) |code| alloc.free(code);
+                break :copy .{ .kind = source.kind, .error_code = error_code, .subagent = try dupeSubagentFacts(alloc, source.subagent) };
+            } else null;
             break :blk .{ .progress = .{
                 .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
                 .text = text,
+                .subagent_preview = preview,
             } };
         },
         .terminal => |terminal| blk: {
@@ -5915,6 +5957,10 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (command_artifact_handle) |handle| alloc.free(handle);
             const resolved_path = if (terminal.resolved_path) |path| try alloc.dupe(u8, path) else null;
             errdefer if (resolved_path) |path| alloc.free(path);
+            var facts = terminal.facts;
+            facts.message = if (terminal.facts.message) |message| try alloc.dupe(u8, message) else null;
+            errdefer if (facts.message) |message| alloc.free(@constCast(message));
+            facts.subagent = try dupeSubagentFacts(alloc, terminal.facts.subagent);
             break :blk .{ .terminal = .{
                 .id = .{ .turn_id = terminal.id.turn_id, .call_id = call_id },
                 .outcome = .{
@@ -5926,6 +5972,7 @@ pub fn dupeToolLifecycleEvent(
                 .command_artifact_handle = command_artifact_handle,
                 .check_found_command_ended = terminal.check_found_command_ended,
                 .resolved_path = resolved_path,
+                .facts = facts,
             } };
         },
         .turn_finished => |finished| .{ .turn_finished = finished },
@@ -5942,6 +5989,12 @@ pub fn freeToolLifecycleEvent(
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
             freeMcpToolName(alloc, started.mcp_tool);
+            if (started.target) |target| alloc.free(@constCast(target));
+            if (started.local_target) |target| alloc.free(@constCast(target));
+            if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
+            if (started.invoked_tool) |name| alloc.free(@constCast(name));
+            if (started.label_value) |label| alloc.free(@constCast(label));
+            if (started.local_label_value) |label| alloc.free(@constCast(label));
         },
         .authoritative_started => |started| {
             alloc.free(@constCast(started.id.call_id));
@@ -5953,10 +6006,19 @@ pub fn freeToolLifecycleEvent(
                 alloc.free(@constCast(arguments_json));
             }
             freeMcpToolName(alloc, started.mcp_tool);
+            if (started.target) |target| alloc.free(@constCast(target));
+            if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
+            if (started.display_target) |target| alloc.free(@constCast(target));
+            if (started.local_display_target) |target| alloc.free(@constCast(target));
+            if (started.resolved_display_target) |target| alloc.free(@constCast(target));
         },
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
             alloc.free(@constCast(progress.text));
+            if (progress.subagent_preview) |preview| {
+                if (preview.error_code) |code| alloc.free(@constCast(code));
+                freeSubagentFacts(alloc, preview.subagent);
+            }
         },
         .terminal => |terminal| {
             alloc.free(@constCast(terminal.id.call_id));
@@ -5965,9 +6027,54 @@ pub fn freeToolLifecycleEvent(
             freeToolResultMemory(alloc, terminal.result_memory);
             if (terminal.command_artifact_handle) |handle| alloc.free(@constCast(handle));
             if (terminal.resolved_path) |path| alloc.free(@constCast(path));
+            if (terminal.facts.message) |message| alloc.free(@constCast(message));
+            freeSubagentFacts(alloc, terminal.facts.subagent);
         },
         .turn_finished => {},
     }
+}
+
+fn dupeSubagentFacts(alloc: std.mem.Allocator, source: ?types.SubagentOutcomeFacts) !?types.SubagentOutcomeFacts {
+    const original = source orelse return null;
+    var facts = original;
+    if (original.roster) |names| {
+        const copy = try alloc.alloc([]const u8, names.len);
+        var copied: usize = 0;
+        errdefer {
+            for (copy[0..copied]) |name| alloc.free(@constCast(name));
+            alloc.free(copy);
+        }
+        for (names, copy) |name, *slot| {
+            slot.* = try alloc.dupe(u8, name);
+            copied += 1;
+        }
+        facts.roster = copy;
+    }
+    errdefer freeSubagentRoster(alloc, facts.roster);
+    if (original.status) |status| {
+        const model = try alloc.dupe(u8, status.model);
+        errdefer alloc.free(model);
+        var copy = status;
+        copy.model = model;
+        copy.session_title = if (status.session_title) |title| try alloc.dupe(u8, title) else null;
+        facts.status = copy;
+    }
+    return facts;
+}
+
+fn freeSubagentFacts(alloc: std.mem.Allocator, facts: ?types.SubagentOutcomeFacts) void {
+    const value = facts orelse return;
+    freeSubagentRoster(alloc, value.roster);
+    if (value.status) |status| {
+        alloc.free(@constCast(status.model));
+        if (status.session_title) |title| alloc.free(@constCast(title));
+    }
+}
+
+fn freeSubagentRoster(alloc: std.mem.Allocator, roster: ?[]const []const u8) void {
+    const names = roster orelse return;
+    for (names) |name| alloc.free(@constCast(name));
+    alloc.free(names);
 }
 
 fn dupeMcpToolName(alloc: std.mem.Allocator, source: ?types.McpToolName) !?types.McpToolName {
@@ -5996,6 +6103,42 @@ test "a copied terminal event keeps the notice of its shell result, and a failed
     try std.testing.expectEqualStrings("fx: ran on local because of your rule for uname -s*", copy.terminal.result_memory.?.notice.?);
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), copy.terminal.result_memory.?.command_placement);
     try std.testing.checkAllAllocationFailures(@import("shared").testing_allocator.no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
+test "a copied terminal event owns what a subagent call's result says, and a failed copy frees it" {
+    const alloc = std.testing.allocator;
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const event: types.ToolLifecycleEvent = .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "wait-1" },
+        .outcome = .{ .kind = .completed, .summary = "waited for reviewer, builder" },
+        .facts = .{ .subagent = .{
+            .ok = true,
+            .roster = &roster,
+            .delivery = .queued,
+            .pending = true,
+            .status = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+        } },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const subagent = copy.terminal.facts.subagent.?;
+    try std.testing.expectEqual(@as(?bool, true), subagent.ok);
+    try std.testing.expectEqual(@as(?types.SteeringDelivery, .queued), subagent.delivery);
+    try std.testing.expect(subagent.pending);
+    try std.testing.expectEqual(@as(usize, 2), subagent.roster.?.len);
+    try std.testing.expectEqualStrings("builder", subagent.roster.?[1]);
+    try std.testing.expectEqualStrings("reviewer", subagent.status.?.session_title.?);
+    try std.testing.expectEqualStrings("openai/gpt-5.5", subagent.status.?.model);
+    try std.testing.expectEqualStrings("high", subagent.status.?.effort.label());
+    // A copy, so the push may free the event's own bytes.
+    try std.testing.expect(subagent.roster.?.ptr != &roster);
+    try std.testing.expect(subagent.roster.?[0].ptr != roster[0].ptr);
+    try std.testing.expect(subagent.status.?.model.ptr != event.terminal.facts.subagent.?.status.?.model.ptr);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
         }
@@ -6038,6 +6181,100 @@ test "a copied start event keeps the MCP tool core named for the call" {
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, event));
         }
     }.run, .{events[1]});
+}
+
+test "a copied start event keeps the leader's unmasked arguments, and a failed copy frees them" {
+    const alloc = std.testing.allocator;
+    var server = "my_srv".*;
+    var tool = "echo".*;
+    const arguments = "{\"command\":\"echo sk-abcdefghijklmnopqrstuvwxyz123456\"}";
+    const events = [_]types.ToolLifecycleEvent{
+        .{ .provisional = .{ .id = .{ .turn_id = 1, .call_id = "a" }, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_target = "echo", .local_arguments_json = arguments } },
+        .{ .authoritative_started = .{ .id = .{ .turn_id = 1, .call_id = "b" }, .reconciles_provisional_call_id = null, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_arguments_json = arguments, .display_target = "deploy --token [redacted]", .local_display_target = "deploy --token sk-abcdefghijklmnopqrstuvwxyz123456" } },
+    };
+    for (events) |event| {
+        const copy = try dupeToolLifecycleEvent(alloc, event);
+        defer freeToolLifecycleEvent(alloc, copy);
+        const copied = switch (copy) {
+            .provisional => |started| started.local_arguments_json.?,
+            .authoritative_started => |started| started.local_arguments_json.?,
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(arguments, copied);
+        try std.testing.expect(copied.ptr != arguments.ptr);
+        if (copy == .authoritative_started) {
+            const local_display_target = copy.authoritative_started.local_display_target orelse return error.TestExpectedLocalDisplayTarget;
+            try std.testing.expectEqualStrings("deploy --token sk-abcdefghijklmnopqrstuvwxyz123456", local_display_target);
+            try std.testing.expect(local_display_target.ptr != event.authoritative_started.local_display_target.?.ptr);
+            try std.testing.expectEqualStrings("deploy --token [redacted]", copy.authoritative_started.display_target.?);
+            try std.testing.expect(copy.authoritative_started.display_target.?.ptr != event.authoritative_started.display_target.?.ptr);
+        }
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+            fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+                freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+            }
+        }.run, .{event});
+    }
+}
+
+test "a copied preview row keeps what the subagent call's result says" {
+    const alloc = std.testing.allocator;
+    var roster = [_][]const u8{"reviewer"};
+    const event: types.ToolLifecycleEvent = .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "child" },
+        .text = "Busy subagent",
+        .subagent_preview = .{
+            .kind = .failed,
+            .error_code = "child_busy",
+            .subagent = .{
+                .ok = false,
+                .roster = &roster,
+                .status = .{ .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+            },
+        },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const preview = copy.progress.subagent_preview orelse return error.TestExpectedPreview;
+    try std.testing.expectEqual(types.ToolOutcomeKind.failed, preview.kind);
+    try std.testing.expectEqualStrings("child_busy", preview.error_code orelse "");
+    const subagent = preview.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqualStrings("reviewer", subagent.roster.?[0]);
+    try std.testing.expectEqualStrings("openai/gpt-5.5", subagent.status.?.model);
+    // A copy, so the push may free the event's own bytes.
+    try std.testing.expect(preview.error_code.?.ptr != event.progress.subagent_preview.?.error_code.?.ptr);
+    try std.testing.expect(subagent.roster.?[0].ptr != roster[0].ptr);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
+test "a copied streamed row keeps the tool the model invoked and the provider's label, masked and the leader's own" {
+    const alloc = std.testing.allocator;
+    const event: types.ToolLifecycleEvent = .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "a" },
+        .tool_name = "glob_files",
+        .activity_kind = .list,
+        .invoked_tool = "toolbox",
+        .label_value = "keys/[redacted]",
+        .local_label_value = "keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt",
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const copied = copy.provisional;
+    inline for (.{ "invoked_tool", "label_value", "local_label_value" }) |field| {
+        const value = @field(copied, field) orelse return error.TestExpectedCopy;
+        try std.testing.expectEqualStrings(@field(event.provisional, field).?, value);
+        // A copy, so the push may free the event's own bytes.
+        try std.testing.expect(value.ptr != @field(event.provisional, field).?.ptr);
+    }
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
 }
 
 fn dupeToolResultMemory(
