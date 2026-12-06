@@ -26,9 +26,11 @@ QUERY_SECONDS = 30
 
 def run(argv: list[str], timeout_s: float, **options: object) -> subprocess.CompletedProcess:
     """`argv` run to its end, or ValueError with the reason when it cannot
-    start or exits with a status that is not 0."""
+    start, runs past `timeout_s`, or exits with a status that is not 0."""
     try:
         return child_process.run(argv, timeout_s=timeout_s, check=True, **options)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{argv[0]} did not finish in {timeout_s} s") from None
     except OSError as error:
         raise ValueError(f"cannot run {argv[0]}: {error.strerror or error}") from None
     except subprocess.CalledProcessError as error:

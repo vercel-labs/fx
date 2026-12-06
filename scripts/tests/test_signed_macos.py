@@ -119,6 +119,12 @@ class ToolFailureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"^cannot run codesign: No such file or directory$"):
                 run(["codesign", "--verify"], 60)
 
+    def test_a_tool_that_runs_past_its_limit_gives_the_limit(self) -> None:
+        late = subprocess.TimeoutExpired(["hyperfine", "--version"], 30)
+        with mock.patch("scripts.compare_signed_macos.child_process.run", side_effect=late):
+            with self.assertRaisesRegex(ValueError, r"^hyperfine did not finish in 30 s$"):
+                run(["hyperfine", "--version"], 30, text=True)
+
     def test_the_script_prints_a_failure_without_a_traceback(self) -> None:
         repo = pathlib.Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as tmp:
