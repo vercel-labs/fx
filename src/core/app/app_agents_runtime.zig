@@ -4757,12 +4757,11 @@ pub fn Runtime(comptime App: type) type {
         /// unchanged and the caller still owns `run`.
         pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            const settings = try worker_runtime.AgentTurnSettings.forChild(
+            const settings = try (firstInstance(app) orelse &app.main_agent).worker.childTurnSettings(
                 std.heap.c_allocator,
-                (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings,
                 .{
                     .effort = run.admission.effort,
-                    .fast_mode = child.agent.worker.agent_turn_settings.fast_mode,
+                    .fast_mode = child.agent.worker.fastMode(),
                     .ultrafast_allowed = run.admission.ultrafast_mode,
                 },
             );

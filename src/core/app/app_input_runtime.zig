@@ -4435,7 +4435,7 @@ const RoutingWorker = struct {
     queued_steer_text: ?[]const u8 = null,
     synced_permission_mode: ?types.PermissionMode = null,
     permission_mode_sync_count: usize = 0,
-    agent_turn_settings: worker_runtime.AgentTurnSettings = .{},
+    ultrafast_mode: bool = false,
 
     pub fn compactionActivitySnapshot(self: *RoutingWorker) @import("../output/compaction_activity.zig").Snapshot {
         return self.compaction.snapshot;
@@ -4549,7 +4549,11 @@ const RoutingWorker = struct {
     pub fn syncQueuedPromptFastMode(_: *RoutingWorker, _: bool) void {}
 
     pub fn syncQueuedPromptUltrafastMode(self: *RoutingWorker, enabled: bool) void {
-        self.agent_turn_settings.ultrafast_mode = enabled;
+        self.ultrafast_mode = enabled;
+    }
+
+    pub fn ultrafastMode(self: *const RoutingWorker) bool {
+        return self.ultrafast_mode;
     }
 
     pub fn syncQueuedPromptEffort(_: *RoutingWorker, _: types.ReasoningEffort) void {}
