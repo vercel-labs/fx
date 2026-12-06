@@ -2171,7 +2171,9 @@ pub fn closeOpenTurns() usize {
     var marked: usize = 0;
     var node = open_registry.first;
     while (node) |current| : (node = current.next) {
-        const session: *Session = @fieldParentPtr("open_node", current);
+        // The node is a `Session` field, so the session's alignment holds;
+        // on wasm32 the node alone has less.
+        const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
         if (session.markClosing()) marked += 1;
     }
     return marked;
@@ -2202,7 +2204,9 @@ fn markCancelledTurns() usize {
     var missing: usize = 0;
     var node = open_registry.first;
     while (node) |current| : (node = current.next) {
-        const session: *Session = @fieldParentPtr("open_node", current);
+        // The node is a `Session` field, so the session's alignment holds;
+        // on wasm32 the node alone has less.
+        const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
         if (session.markCancelled() == .busy) missing += 1;
     }
     return missing;
