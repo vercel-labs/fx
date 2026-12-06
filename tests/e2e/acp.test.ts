@@ -8035,6 +8035,63 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // Two models that both offer Fast and Ultrafast, so a switch between them keeps every lane in the catalog.
+  function twoSpeedModels() {
+    const [model] = changeModels().models;
+    return { models: [model, { ...model, id: "openai/gpt-5-mini" }] };
+  }
+
+  // A real model change turns the lane off, as the TUI's typed /model does.
+  async function modelChangeTurnsLaneOff(lane: "fast" | "ultrafast") {
+    const root = createIsolatedRoot(`fx-acp-model-${lane}-`);
+    const gateway = startFakeGateway([finalText("plain after switch")], twoSpeedModels());
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+        args: ["acp"],
+      });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+      const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+      expect(created.error).toBeUndefined();
+      const sessionId = created.result.sessionId;
+      const setOption = async (id: number, configId: string, value: string) =>
+        (await client!.request("session/set_config_option", { sessionId, configId, value }, id)) as any;
+      const valueOf = (response: any, optionId: string) =>
+        response.result.configOptions.find((option: any) => option.id === optionId).currentValue;
+      expect(valueOf(await setOption(3, lane, "true"), lane)).toBe("true");
+      // Choosing the model it already has keeps the lane.
+      expect(valueOf(await setOption(4, "model", FAKE_GATEWAY_MODEL), lane)).toBe("true");
+      const switched = await setOption(5, "model", "openai/gpt-5-mini");
+      expect(switched.error).toBeUndefined();
+      expect(valueOf(switched, lane)).toBe("false");
+      const prompted = (await client.request(
+        "session/prompt",
+        { sessionId, prompt: [{ type: "text", text: "Run on the new model." }] },
+        6,
+      )) as any;
+      expect(prompted.error).toBeUndefined();
+      const request = JSON.parse(gateway.requests[0]!.body);
+      expect(request.providerOptions?.gateway?.speed).toBeUndefined();
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "a model change turns fast mode off over ACP, as the TUI's typed /model does",
+    () => modelChangeTurnsLaneOff("fast"),
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a model change turns ultrafast mode off over ACP, as the TUI's typed /model does",
+    () => modelChangeTurnsLaneOff("ultrafast"),
+    LIVE_TIMEOUT,
+  );
+
   test(
     "a ConfigChange hook refuses ultrafast mode over ACP, and the session keeps it off",
     async () => {
@@ -27474,6 +27531,467 @@ test("ACP leaves the project context out of a session in another folder when tha
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45000);
+
+// The TUI and `fx ask` read these settings from the folder they run in: the
+// profile's entry for it (`workspaces[path]`), over the profile's own values;
+// a `.fx.json` cannot set them. A session of `fx acp` reads them from its own
+// folder, not the launch folder, and each keeps its precedence: an `FX_*`
+// variable, a command line flag and the client's own choice still win.
+type FolderRoot = ReturnType<typeof createIsolatedRoot>;
+
+/// Writes a profile whose entry for the launch folder sets `launch` and whose
+/// entry for the session's folder sets `folder`, over `top`.
+function writeFolderEntries(root: FolderRoot, launch: object, folder: object, top: object = {}) {
+  writeFileSync(
+    join(root.home, ".fx", "settings.json"),
+    JSON.stringify({ ...top, workspaces: { [root.workspace]: launch, [root.external]: folder } }),
+    { mode: 0o600 },
+  );
+}
+
+/// On a client launched in the launch folder, opens a session in the other
+/// folder and sends it `text`. Returns the session/new answer, the turn's
+/// messages and stop reason, the client, which stays open, and the session id.
+async function promptInOtherFolder(
+  root: FolderRoot,
+  gateway: ReturnType<typeof startFakeGateway>,
+  text: string,
+  options: { env?: Record<string, string | undefined>; args?: string[]; mode?: string } = {},
+) {
+  const client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), ...options.env }, args: options.args });
+  await client.request("initialize", { protocolVersion: 1 }, 1);
+  const created = await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2) as any;
+  if (created.error) throw new Error(JSON.stringify(created));
+  if (options.mode) await client.request("session/set_mode", { sessionId: created.result.sessionId, modeId: options.mode }, 3);
+  sendPrompt(client, 10, text);
+  const { responses, messages } = await readUntilResponses(client, [10]);
+  return { client, created, sessionId: created.result.sessionId as string, stopReason: responses.get(10)!.result?.stopReason, messages };
+}
+
+/// The current value of the session/new answer's option `id`, or undefined when it lists none.
+function currentOption(created: any, id: string): unknown {
+  return created.result.configOptions.find((option: any) => option.id === id)?.currentValue;
+}
+
+test("ACP puts a tool where the profile's entry for a session's folder places it", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-placement-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { tool_placement: { glob_files: "direct" } }, { tool_placement: { glob_files: "toolbox" } });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    const tools = (JSON.parse(gateway.requests[0]!.body).tools ?? []).map((tool: any) => tool.name);
+    expect(tools).toContain("toolbox");
+    expect(tools).not.toContain("glob_files");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP cuts a session's project instructions to the limit the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-context-limits-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFileSync(join(root.external, "AGENTS.md"), "FOLDER_RULE_PREFIX\nFOLDER_RULE_SECOND\nFOLDER_RULE_TAIL_SENTINEL\n");
+    writeFolderEntries(
+      root,
+      { context_limits: { project_instruction_file_bytes: 96 } },
+      { context_limits: { project_instruction_file_bytes: 24 } },
+    );
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    const prompt = gateway.requests[0]!.body;
+    expect(prompt).toContain("FOLDER_RULE_PREFIX");
+    expect(prompt).not.toContain("FOLDER_RULE_TAIL_SENTINEL");
+    expect(JSON.stringify(run.messages)).toContain("effective=24 bytes");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP asks for no title for a session whose folder's profile entry turns session_titles off", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-titles-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { session_titles: true }, { session_titles: false });
+    const run = await promptInOtherFolder(root, gateway, "Name this session for me.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(gateway.titleRequests).toHaveLength(0);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP sends no cache pings for a Claude session whose folder's profile entry turns cache_warming off", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-warming-");
+  const isPing = (body: string) => JSON.parse(body).maxOutputTokens === 1;
+  const gateway = startDynamicFakeGateway((body) => fakeGatewaySse([
+    ...(isPing(body) ? [] : [{ type: "text-delta", id: "answer_1", delta: "WARM_REPLY_DONE" }]),
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: 1_000, cacheWrite: 0 }, outputTokens: { total: 1 } },
+    },
+  ]), {
+    models: [{
+      id: "anthropic/claude-opus-5.5",
+      type: "language",
+      tags: ["explicit-caching", "reasoning", "tool-use"],
+      context_window: 1_000_000,
+      max_tokens: 64_000,
+    }],
+  });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { cache_warming: true }, { cache_warming: false });
+    const run = await promptInOtherFolder(root, gateway, "warm this up", {
+      mode: "full-access",
+      env: { FX_MODEL: "anthropic/claude-opus-5.5", FX_TEST_CACHE_WARMING_TTL_MS: "2000" },
+    });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    // A warmed session pings within its two-second lifetime.
+    await Bun.sleep(4_000);
+    expect(gateway.requests.filter((request) => isPing(request.body))).toHaveLength(0);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP compacts a session at the auto_compact_percent the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-compact-");
+  const tracePath = join(root.root, "trace.log");
+  // Each reply reports the input it took, as a provider does, so fx sizes the
+  // next request from it. A provider that writes the summary itself gets the
+  // compaction request, so the compactor's trace shows the compaction.
+  const gateway = startDynamicFakeGateway(() => fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: "FOLDER_COMPACT_REPLY" },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 105_000, noCache: 105_000, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 4 } },
+    },
+  ]), { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 8_192 }] });
+  let client: AcpClient | undefined;
+  try {
+    // One-letter words count as a token each, so the turn's requests hold about
+    // 105k of the 400k window: past the folder's 10%, under the launch folder's 80%.
+    writeFolderEntries(root, { auto_compact_percent: 80 }, { auto_compact_percent: 10 });
+    const run = await promptInOtherFolder(root, gateway, "a ".repeat(100_000), {
+      mode: "full-access",
+      env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+    });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    sendPrompt(client, 11, "Hello again.");
+    const second = await readUntilResponses(client, [11]);
+    expect(second.responses.get(11)!.result.stopReason).toBe("end_turn");
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("compact_at_percent=10");
+    expect(trace).toContain("room after compaction");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP records a session's workspace when the profile's entry for its folder turns workspace_capture on", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-capture-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    const git = (...args: string[]) => execFileSync("git", ["-C", root.external, ...args], { stdio: "pipe" });
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(root.external, "a.txt"), "one\n");
+    git("add", "a.txt");
+    git("-c", "user.email=e@example.com", "-c", "user.name=E", "commit", "-q", "-m", "first");
+    writeFolderEntries(root, { experimental: { workspace_capture: false } }, { experimental: { workspace_capture: true } });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    await client.close();
+    client = undefined;
+    const captures = logLines(root.home, run.sessionId).filter((line: any) => line.type === "workspace_capture");
+    expect(captures.length).toBeGreaterThan(0);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP gives a session the effort the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-effort-");
+  const gateway = startFakeGateway([finalText("Done.")], {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] }],
+  });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { effort: "low" }, { effort: "high" });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "effort")).toBe("high");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP sends a session's first request with the tool choice the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-tool-choice-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { first_call_tool_choice: "auto" }, { first_call_tool_choice: "none" });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(JSON.parse(gateway.requests[0]!.body).toolChoice?.type).toBe("none");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP denies a session's command by the rule the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-rules-");
+  const gateway = startFakeGateway([fakeShellRun("folder_rule_call", "printf '%s%s\\n' FOLDER RULE_OUT"), finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(
+      root,
+      { permission_mode: "ask", permission: { bash: { "printf *": "allow" } } },
+      { permission_mode: "ask", permission: { bash: { "printf *": "deny" } } },
+    );
+    const run = await promptInOtherFolder(root, gateway, "Run the command.");
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(run.messages.filter((message: any) => message.method === "session/request_permission")).toHaveLength(0);
+    expect(gateway.requests).toHaveLength(2);
+    // The command's output joins its two words; its arguments keep them apart.
+    expect(gateway.requests[1]!.body).not.toContain("FOLDERRULE_OUT");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP runs a session's hooks when the profile's entry for its folder turns experimental.hooks on", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-hooks-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  const marker = join(root.root, "folder-hook-ran");
+  let client: AcpClient | undefined;
+  try {
+    mkdirSync(join(root.external, ".fx"), { recursive: true });
+    writeFileSync(
+      join(root.external, ".fx", "hooks.json"),
+      JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `touch '${marker}'` }] }] } }),
+    );
+    writeFolderEntries(root, { experimental: { hooks: false } }, { experimental: { hooks: true } });
+    const trusted = await runFx(["hook", "trust", "--all"], {
+      cwd: root.external,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trusted.code).toBe(0);
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(existsSync(marker)).toBe(true);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+const FOLDER_LAUNCH_MODEL = "spacexai/grok-4.7";
+const FOLDER_SESSION_MODEL = "zai/glm-5.3";
+
+/// A catalog with the launch folder's model, which has a fast lane, and the session folder's model, which has one only when `sessionFast`.
+function folderModelCatalog(sessionFast: boolean) {
+  return [
+    { id: FOLDER_LAUNCH_MODEL, type: "language", tags: ["tool-use"], pricing: { fast: { input: "0.1", output: "0.2" } } },
+    { id: FOLDER_SESSION_MODEL, type: "language", tags: ["tool-use"], ...(sessionFast ? { pricing: { fast: { input: "0.1", output: "0.2" } } } : {}) },
+  ];
+}
+
+test("ACP gives a session the model the profile's entry for its folder saves for the connection's provider", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-model-");
+  const gateway = startFakeGateway([finalText("Done.")], { models: folderModelCatalog(false) });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { models: { gateway: FOLDER_LAUNCH_MODEL } }, { models: { gateway: FOLDER_SESSION_MODEL } });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access", env: { FX_MODEL: undefined } });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "model")).toBe(FOLDER_SESSION_MODEL);
+    expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe(FOLDER_SESSION_MODEL);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP turns fast mode on for a session whose folder's profile entry turns it on for that folder's model", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-fast-");
+  const gateway = startFakeGateway([finalText("Done.")], { models: folderModelCatalog(true) });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(
+      root,
+      { models: { gateway: FOLDER_LAUNCH_MODEL }, fast_mode: false },
+      { models: { gateway: FOLDER_SESSION_MODEL }, fast_mode: true },
+    );
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access", env: { FX_MODEL: undefined } });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "model")).toBe(FOLDER_SESSION_MODEL);
+    expect(currentOption(run.created, "fast")).toBe("true");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+// A known limit: `--fast` is checked at `initialize` against the launch
+// folder's model only. A session whose folder's model has no fast lane keeps
+// fast mode set, and the model's capabilities hide it, as they do for any
+// model that lacks the lane.
+test("ACP hides fast mode for a session whose folder's model has no fast lane when fx acp starts with --fast", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-fast-flag-");
+  const gateway = startFakeGateway([finalText("Done.")], { models: folderModelCatalog(false) });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { models: { gateway: FOLDER_LAUNCH_MODEL } }, { models: { gateway: FOLDER_SESSION_MODEL } });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access", env: { FX_MODEL: undefined }, args: ["acp", "--fast"] });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "model")).toBe(FOLDER_SESSION_MODEL);
+    expect(currentOption(run.created, "fast")).toBeUndefined();
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+const TOKEN_PASS_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash";
+const BUILTIN_DEFAULT_MODEL = "spacexai/grok-4.7";
+
+/// A catalog without Token Pass marks, so only the credits check answers for
+/// the team, in which both start models have a fast lane.
+function folderTokenPassCatalog() {
+  const lanes = { pricing: { fast: { input: "0.1", output: "0.2" } } };
+  return [
+    { id: BUILTIN_DEFAULT_MODEL, type: "language", tags: ["tool-use"], ...lanes },
+    { id: FOLDER_SESSION_MODEL, type: "language", tags: ["tool-use"] },
+    { id: "zai/glm-5.3-flash", type: "language", tags: ["tool-use"] },
+    { id: TOKEN_PASS_DEFAULT_MODEL, type: "language", tags: ["tool-use"], ...lanes },
+  ];
+}
+
+// The launch folder chose the connection's model, so `initialize` keeps it
+// and records no Token Pass start. A session in a folder where nothing chose
+// the model starts as the TUI starts there: it waits for the team's Token
+// Pass answer, then runs the Token Pass default at standard speed for a team
+// with Token Pass, and the built-in default with the folder's speeds otherwise.
+for (const hasPass of [true, false]) {
+  test(`ACP starts a session in a folder that chose no model on the start model for a team ${hasPass ? "with" : "without"} Token Pass`, async () => {
+    const root = createIsolatedRoot("fx-acp-folder-token-pass-");
+    const gateway = startFakeGateway([finalText("Done.")], {
+      models: folderTokenPassCatalog(),
+      // The answer comes late, so a session/new that does not wait for it
+      // starts on the built-in default.
+      usage: (url) => url.pathname === "/coding-agent/v1/credits"
+        ? Bun.sleep(700).then(() => Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null }))
+        : null,
+    });
+    let client: AcpClient | undefined;
+    try {
+      writeFolderEntries(root, { models: { gateway: FOLDER_SESSION_MODEL } }, { fast_mode: true });
+      const run = await promptInOtherFolder(root, gateway, "Hello.", {
+        mode: "full-access",
+        env: { FX_MODEL: undefined },
+      });
+      client = run.client;
+      expect(run.stopReason).toBe("end_turn");
+      const model = hasPass ? TOKEN_PASS_DEFAULT_MODEL : BUILTIN_DEFAULT_MODEL;
+      expect(currentOption(run.created, "model")).toBe(model);
+      // Token Pass credit pays only for standard speed.
+      expect(currentOption(run.created, "fast")).toBe(hasPass ? "false" : "true");
+      expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe(model);
+      // fx acp has no notice like the TUI's "Token Pass is not active".
+      expect(JSON.stringify(run.messages)).not.toContain("Token Pass");
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45000);
+}
+
+// A client that joins a session works with the session's own settings, from
+// the session's folder, not with those of the folder its own connection
+// started in.
+test("ACP gives a joined client the model and tool placement of the session's folder", async () => {
+  const root = createShortIsolatedRoot("fxfj-");
+  const gateway = startFakeGateway([finalText("TURN_ONE_DONE"), finalText("JOINED_TURN_DONE")], { models: folderModelCatalog(false) });
+  let owner: AcpClient | undefined;
+  let follower: LeaderSocketClient | undefined;
+  try {
+    writeFolderEntries(
+      root,
+      { models: { gateway: FOLDER_LAUNCH_MODEL }, tool_placement: { glob_files: "direct" } },
+      { models: { gateway: FOLDER_SESSION_MODEL }, tool_placement: { glob_files: "toolbox" } },
+    );
+    owner = await AcpClient.create({ cwd: root.workspace, env: { ...leaderEnv(root, gateway), FX_MODEL: undefined } });
+    const { sessionId } = await publishLedSession(owner, "TURN_ONE_PROMPT", { cwd: root.external });
+    const record = JSON.parse(sessionLock(root.home, sessionId)) as { socket: string };
+    follower = await LeaderSocketClient.connect(record.socket);
+    await follower.request("initialize", { protocolVersion: 1, clientCapabilities: fxClientCapabilities });
+    const loaded = await follower.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] });
+    expect(loaded.answer.error).toBeUndefined();
+    expect(currentOption(loaded.answer, "model")).toBe(FOLDER_SESSION_MODEL);
+    const prompted = await follower.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "JOINED_PROMPT" }] });
+    expect(prompted.answer.result?.stopReason).toBe("end_turn");
+    expect(gateway.requests).toHaveLength(2);
+    for (const request of gateway.requests) {
+      expect(request.headers.get("ai-language-model-id")).toBe(FOLDER_SESSION_MODEL);
+      const tools = (JSON.parse(request.body).tools ?? []).map((tool: any) => tool.name);
+      expect(tools).not.toContain("glob_files");
+    }
+  } finally {
+    follower?.close();
+    await owner?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
 
 /// Every file under `dir` and its bytes, by path relative to `dir`.
 function folderFiles(dir: string): Map<string, string> {

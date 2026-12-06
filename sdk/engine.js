@@ -1897,6 +1897,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         const params = {
           sessionId,
           ...(options.inputsDurable === true ? { inputsDurable: true } : {}),
+          ...(options.hostRunsWithdrawnInputs === true ? { hostRunsWithdrawnInputs: true } : {}),
           ...(imageStore ? { imageStore: true } : {}),
           ...(imageStore && options[imageWindowLimits] ? { imageWindow: options[imageWindowLimits] } : {}),
         };
@@ -2295,18 +2296,24 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return Promise.reject(new Error("no prompt is running"));
       }
       if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
-      const local = { sent: false, withdrawn: false };
+      const local = { sent: false, withdrawn: false, text };
       steers.set(id, local);
       const apply = () => {
         if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
-        if (finished || cancelled || activeTurn !== turn) {
+        // A steer the app sent before cancel() is still sent: the core keeps it for the next turn. Only a turn that
+        // has already ended refuses it here.
+        if (activeTurn !== turn) {
           return Promise.reject(new Error("no prompt is running"));
         }
         if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
         try {
           local.sent = true;
           const accepted = () => (journal ? waitForInput(`accepted:${id}`) : Promise.resolve());
-          if (typeof runtime.steer === "function") {
+          // A journal the host doesn't run takes its steers through the core's steer request, as on native: the
+          // core records each as accepted when it queues it, so its promise settles without waiting for a later turn.
+          // A steer applied while its turn is live goes to the runtime's queue, where the turn's boundary takes it, as a
+          // plain session's steer does. One applied after the turn stopped goes to the core's steer request, which keeps it.
+          if (typeof runtime.steer === "function" && (!journal || options.hostRunsWithdrawnInputs === true || !cancelled)) {
             runtime.steer(text, id);
             // The web core accepts it when it takes it at the next boundary,
             // and shows where it joined the turn then.
@@ -2480,8 +2487,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       return turn;
     }
     activeTurn = turn;
-    // Without a journal the runtime keeps the steers this turn never takes, for the next turn.
-    runtime.openSteering?.({ keepUntaken: !journal });
+    // The runtime keeps the steers this turn never takes, for the next turn, unless the host runs them itself.
+    runtime.openSteering?.({ keepUntaken: !(journal && options.hostRunsWithdrawnInputs === true) });
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const imagePrepCancelled = asyncImages ? new Promise((resolve, reject) => {
@@ -2552,11 +2559,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumeOutput = null;
         signal?.removeEventListener("abort", abort);
         if (activeTurn === turn) activeTurn = null;
-        // A steer still queued when the turn ends never reached the model. Only a journal withdraws it: a
-        // plain turn's runtime keeps it for the next turn.
-        if (journal && typeof runtime.withdrawSteering === "function") {
+        // A steer still queued when the turn ends never reached the model. Only a host that runs withdrawn
+        // inputs withdraws it; otherwise the runtime keeps it for the next turn.
+        if (journal && options.hostRunsWithdrawnInputs === true && typeof runtime.withdrawSteering === "function") {
           const untaken = [...steers.keys()].filter((id) => runtime.withdrawSteering(id));
           rejectInputWaiters(untaken.map((id) => `accepted:${id}`), new Error("the turn ended before it took the steer"));
+        }
+        // Without a host that runs withdrawn steers, each steer still queued in the runtime goes back to the core, in call
+        // order. The core keeps it and journals its acceptance, so the steer's promise settles now, not at the next turn.
+        if (journal && options.hostRunsWithdrawnInputs !== true && typeof runtime.withdrawSteering === "function") {
+          for (const [id, local] of steers) {
+            if (!runtime.withdrawSteering(id)) continue;
+            request("_sh.fx/session/steer", { sessionId, text: local.text, id }).catch((error) => rejectInputWaiters([`accepted:${id}`], error));
+          }
         }
         for (const id of steers.keys()) {
           durableInputs.delete(`accepted:${id}`);
