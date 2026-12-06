@@ -172,8 +172,8 @@ function agentOptions(dir, spec, { fetch, token, asked, lookupRuns, lookupStarte
       execute: async ({ key }, { sessionId }) => {
         lookupRuns?.push(sessionId);
         if (lookupStarted) {
-          // A call starts only after its intent is stored, so the crash
-          // comes the moment the tool runs.
+          // An idempotent call starts before its intent is stored, so the
+          // child waits for the intent before it reports this crash point.
           lookupStarted();
           await new Promise(() => {}); // the process dies here
         }
@@ -198,6 +198,9 @@ if (childAt !== -1) {
   const turn = agent.session().prompt(phase === "tool" ? "use lookup for order-7" : "say hello");
   const { sessionId } = await turn.accepted;
   await crashPoint;
+  // The crash comes once the log holds the call, so the next process runs
+  // it again from its intent.
+  if (phase === "tool") await agent[Symbol.for("libfx.durableInternals")].settled(sessionId);
   process.stdout.write(`${JSON.stringify({ sessionId })}\n`);
   await new Promise(() => {});
 }
@@ -283,6 +286,7 @@ async function crashAndResume(provider, phase) {
     } else {
       assert.match(history, /use lookup for order-7/);
       assert.deepEqual(lookupRuns, [sessionId], "the idempotent lookup ran again, once, in the resuming process");
+      assert.equal(replies.length, 1, "the resume ran the stored call again and asked the model once, for its answer");
       assert.match(history, /order-7 shipped/, "the model received the rerun lookup's result");
       assert.equal(text, "found order-7");
     }

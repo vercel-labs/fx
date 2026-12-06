@@ -120,4 +120,75 @@ async function goneWithin(pid, limitMs) {
   }
 }
 
+// Starts `source` as a test process of its own, which prints its child's pid
+// and then waits, and returns it with that pid.
+async function startTestProcess(dir, name, source) {
+  const script = join(dir, `${name}.mjs`);
+  writeFileSync(script, `
+    import { startNodeChild } from ${JSON.stringify(helperUrl)};
+    ${source}
+  `);
+  const test = startNodeChild([script], { stderr: "ignore", label: name });
+  const { pid } = await test.jsonLine((message) => message.pid, "its child's pid");
+  return { test, pid };
+}
+
+// A signal that ends a test process kills its children first, and the test
+// process still ends by that signal.
+{
+  const dir = mkdtempSync(join(tmpdir(), "libfx-node-child-"));
+  try {
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+      const { test, pid } = await startTestProcess(dir, `the ${signal} test`, `
+        const child = startNodeChild(["-e", "setInterval(() => {}, 1000)"]);
+        console.log(JSON.stringify({ pid: child.pid }));
+      `);
+      test.proc.kill(signal);
+      assert.deepEqual(await test.exited, { code: null, signal }, `the test process ended by ${signal}`);
+      assert.ok(await goneWithin(pid, 5_000), `its child did not outlive ${signal}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// A test that listens for the signal itself keeps its own answer to it, and
+// its children are still killed.
+{
+  const dir = mkdtempSync(join(tmpdir(), "libfx-node-child-"));
+  try {
+    const { test, pid } = await startTestProcess(dir, "the listening test", `
+      const child = startNodeChild(["-e", "setInterval(() => {}, 1000)"]);
+      process.on("SIGTERM", () => process.exit(7));
+      console.log(JSON.stringify({ pid: child.pid }));
+    `);
+    test.proc.kill("SIGTERM");
+    assert.deepEqual(await test.exited, { code: 7, signal: null }, "the test's own listener decided how it ended");
+    assert.ok(await goneWithin(pid, 5_000), "its child did not outlive the signal");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// A child that exited while a process it started keeps its output open: the
+// wait runs to its limit, since that process may still print, and its error
+// says the child exited. The stop returns at the child's exit.
+{
+  const holder = `
+    const { spawn } = require("node:child_process");
+    const held = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "ignore"] });
+    process.stdout.write(JSON.stringify({ holder: held.pid }) + "\\n", () => process.exit(0));
+  `;
+  const child = startNodeChild(["-e", holder], { label: "the parent of a holder", waitMs: 300 });
+  const { holder: holderPid } = await child.jsonLine((message) => message.holder, "its holder's pid");
+  try {
+    await assert.rejects(child.line("never"), /the parent of a holder exited with code 0 without printing the line it waits for, but a process it started kept its output open for 300 ms/);
+    assert.deepEqual(await child.stop(), { code: 0, signal: null });
+  } finally {
+    process.kill(holderPid, "SIGKILL");
+  }
+  assert.ok(await goneWithin(holderPid, 5_000));
+  assert.deepEqual(await child.exited, { code: 0, signal: null }, "its output ended with the holder");
+}
+
 console.log("node child passed: a gone child fails its wait at once, and no child outlives its test");
