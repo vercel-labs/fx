@@ -1660,9 +1660,11 @@ const StdoutHangupWatch = struct {
 
     /// Starts the watch on its own task. Without a thread to spare, such as in
     /// a single-threaded build, nothing watches and the request waits as it
-    /// did before.
+    /// did before. A terminal that hung up before the start counts at once,
+    /// so the caller sees it before its first request or change.
     fn start(self: *StdoutHangupWatch) void {
         if (comptime builtin.single_threaded) return;
+        if (self.sawHangUp()) return;
         self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
             debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
             return;
@@ -1687,14 +1689,21 @@ const StdoutHangupWatch = struct {
         }
     }
 
+    /// Looks at stdout once. A terminal that hung up is recorded and cancels
+    /// the request; the caller then exits quietly.
+    fn sawHangUp(self: *StdoutHangupWatch) bool {
+        login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
+            self.hung_up.store(true, .seq_cst);
+            self.cancel.store(true, .seq_cst);
+            return true;
+        };
+        return false;
+    }
+
     fn watchStdout(self: *StdoutHangupWatch) void {
         const io = io_mod.getIo();
         while (true) {
-            login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
-                self.hung_up.store(true, .seq_cst);
-                self.cancel.store(true, .seq_cst);
-                return;
-            };
+            if (self.sawHangUp()) return;
             self.done.waitTimeout(io, .{ .duration = .{
                 .clock = .awake,
                 .raw = .fromMilliseconds(check_interval_ms),
@@ -6263,12 +6272,14 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         .orphans = if (opts.fix) .remove else .count,
         .blobs = if (opts.deep) .hash else .exists,
         .stop = .{ .context = &stop, .requested = DoctorSessionStop.requested },
+        .halt = .{ .context = &stop, .requested = DoctorSessionStop.halted },
         .progress = .{ .context = &progress, .report = DoctorProgress.sessions },
         .limit_ms = if (opts.deep) null else deadline_ms,
     };
     // Plain doctor checks the sessions while the network checks run, within
-    // their deadline. `--deep` has no limit, so it checks them after.
-    const state_result: anyerror!void = if (opts.deep) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
+    // their deadline. `--deep` has no limit, so it checks them after. After
+    // a hang-up or a signal, doctor checks and removes nothing.
+    const state_result: anyerror!void = if (opts.deep or DoctorSessionStop.halted(&stop)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     // Runs on every path, so nothing doctor started outlives it.
     if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
     // The terminal hung up: every check has stopped, and doctor exits
@@ -6330,9 +6341,16 @@ const DoctorSessionStop = struct {
     fn requested(context: *anyopaque) bool {
         const self: *DoctorSessionStop = @ptrCast(@alignCast(context));
         if (self.probes) |probes| probes.servers.startMore(&probes.waiters, probes.deadline);
-        if (doctor_probes.stopRequested() or self.hung_up.load(.seq_cst)) return true;
+        if (halted(context)) return true;
         const deadline = self.deadline orelse return false;
         return io_mod.milliTimestamp() >= deadline;
+    }
+
+    /// An ending signal or a hang-up, but not the deadline: after one,
+    /// doctor removes nothing (`--fix`), since it writes no report.
+    fn halted(context: *anyopaque) bool {
+        const self: *DoctorSessionStop = @ptrCast(@alignCast(context));
+        return doctor_probes.stopRequested() or self.hung_up.load(.seq_cst);
     }
 };
 

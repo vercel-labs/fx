@@ -48,6 +48,9 @@ pub const exit = struct {
     pub const denied: u8 = 5;
     /// The tool ran and returned an error.
     pub const tool_error: u8 = 6;
+    /// The tool ran, and its result was larger than fx takes from one call;
+    /// none of it came. A result fx takes always comes whole.
+    pub const too_large: u8 = 7;
 };
 
 pub const Reply = struct {
@@ -347,7 +350,7 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
         .failed => {
             try err.writeAll("fx mcp call: ");
             try writeTerminalSafeLine(arena, err, reply.bytes);
-            return exit.failed;
+            return if (reply.header.too_large) exit.too_large else exit.failed;
         },
         .denied => {
             try err.print("fx mcp call: {f} did not run. ", .{text_utils.terminalSafe(tool)});
@@ -551,6 +554,22 @@ test "a tool error and a denial name the tool as visible escapes, not raw bytes"
             "fx mcp call: mcp_s_\\x1b]0;x\\x07\\x00t returned an error:\nBoom\n",
         err.written(),
     );
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "a result too large exits 7 with its words on stderr and nothing on stdout" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked: wire.Operation = .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const words = "mcp_s_t ran and returned more than 16 MiB, over the 16 MiB fx takes from one call; nothing was saved. Ask the tool for less, such as one page.";
+    try std.testing.expectEqual(exit.too_large, try printReply(arena, std.testing.io, &out.writer, &err.writer, asked, .{
+        .header = .{ .status = .failed, .too_large = true, .bytes = words.len },
+        .bytes = words,
+    }));
+    try std.testing.expectEqualStrings("fx mcp call: " ++ words ++ "\n", err.written());
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }
 

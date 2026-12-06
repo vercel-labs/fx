@@ -565,6 +565,7 @@ pub const StateOptions = struct {
     /// every blob.
     blobs: @FieldType(session_adapter.DoctorOptions, "blobs") = .hash,
     stop: @FieldType(session_adapter.DoctorOptions, "stop") = null,
+    halt: @FieldType(session_adapter.DoctorOptions, "halt") = null,
     progress: @FieldType(session_adapter.DoctorOptions, "progress") = null,
     /// The limit `stop` enforces, in milliseconds, for the report; null when
     /// there is none.
@@ -588,6 +589,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         .orphans = options.orphans,
         .blobs = options.blobs,
         .stop = options.stop,
+        .halt = options.halt,
         .progress = options.progress,
     }) catch |err| {
         try appendStateFailure(checks, alloc, .fail, err);

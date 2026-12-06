@@ -313,14 +313,6 @@ pub const SessionSink = union(enum) {
         }
     }
 
-    /// The inputs accepted and neither delivered nor taken back, in order.
-    pub fn pendingAcceptedInputs(self: SessionSink, alloc: Allocator) !Session.PendingAcceptedInputs {
-        return switch (self) {
-            .none => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.pendingAcceptedInputs(alloc),
-        };
-    }
-
     /// Reads the pending inputs page by page, or null when nothing keeps
     /// them.
     pub fn pendingInputsReader(self: SessionSink) ?session_adapter.PendingInputsReader {
@@ -403,8 +395,9 @@ pub const SessionSink = union(enum) {
     }
 };
 
-/// The lines of `source` above its top-level tests that name a field `.v2`,
-/// but in a struct literal that sets it (`.{ .v2 = log }`). Zig's own parser
+/// The lines of `source` above its top-level tests that name a field `.v2`:
+/// a read, a write or its address. A struct literal that sets the field
+/// (`.{ .v2 = log }`) makes a sink, so it is not counted. Zig's own parser
 /// reads the file, so a test between two functions is skipped and a
 /// comment is never counted.
 fn namedLogFields(alloc: Allocator, source: [:0]const u8, found: *std.ArrayList(usize)) !void {
@@ -416,13 +409,23 @@ fn namedLogFields(alloc: Allocator, source: [:0]const u8, found: *std.ArrayList(
         while (token < tree.lastToken(decl)) : (token += 1) {
             if (tree.tokenTag(token) != .period or tree.tokenTag(token + 1) != .identifier) continue;
             if (!std.mem.eql(u8, tree.tokenSlice(token + 1), "v2")) continue;
-            if (tree.tokenTag(token + 2) == .equal) continue;
+            if (setsLiteralField(tree, token)) continue;
             try found.append(alloc, tree.tokenLocation(0, token).line + 1);
         }
     }
 }
 
-test "a field named v2 is found above the tests, but not in a literal that sets it or in a test" {
+/// Whether the field name at `period` is set in a struct literal: it opens
+/// the literal or follows a comma in it, and `=` follows it.
+fn setsLiteralField(tree: std.zig.Ast, period: std.zig.Ast.TokenIndex) bool {
+    if (period == 0 or tree.tokenTag(period + 2) != .equal) return false;
+    return switch (tree.tokenTag(period - 1)) {
+        .l_brace, .comma => true,
+        else => false,
+    };
+}
+
+test "a field named v2 is found above the tests when it is read, written or taken, but not in a literal that sets it" {
     const alloc = std.testing.allocator;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(alloc);
@@ -431,15 +434,22 @@ test "a field named v2 is found above the tests, but not in a literal that sets 
         \\    s.sink.v2.close();
         \\    // s.v2.close();
         \\    _ = .{ .v2 = s };
+        \\    _ = .{ .id = 1, .v2 = s };
         \\}
         \\test "x" {
         \\    s.v2.close();
         \\}
-        \\fn b(s: anytype) void {
+        \\fn b(s: anytype, other: anytype) void {
         \\    if (s.v2) |log| log.close();
+        \\    s.sink.v2 = other;
+        \\    const held = &s.sink.v2;
+        \\    _ = held;
+        \\    s.sink = .{
+        \\        .v2 = other,
+        \\    };
         \\}
     , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 10 }, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 11, 12, 13 }, found.items);
 }
 
 test "src/acp reaches the session log only through the sink" {
@@ -451,17 +461,19 @@ test "src/acp reaches the session log only through the sink" {
     defer src.close(io);
     var dir = try src.openDir(io, "acp", .{ .iterate = true });
     defer dir.close(io);
-    var it = dir.iterate();
+    // Every file under `src/acp`, in its folders too.
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
     var checked: usize = 0;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(alloc);
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
-        const source = try dir.readFileAllocOptions(io, entry.name, alloc, .limited(16 << 20), .of(u8), 0);
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const source = try dir.readFileAllocOptions(io, entry.path, alloc, .limited(16 << 20), .of(u8), 0);
         defer alloc.free(source);
         found.clearRetainingCapacity();
         try namedLogFields(alloc, source, &found);
-        for (found.items) |line| std.debug.print("src/acp/{s}:{d} reaches the session log past the sink; call SessionSink instead\n", .{ entry.name, line });
+        for (found.items) |line| std.debug.print("src/acp/{s}:{d} reaches the session log past the sink; call SessionSink instead\n", .{ entry.path, line });
         if (found.items.len != 0) return error.BoundaryViolation;
         checked += 1;
     }

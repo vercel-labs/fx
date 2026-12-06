@@ -70,6 +70,8 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_sink = @import("../session/session_sink.zig");
+const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
@@ -2893,13 +2895,13 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
-        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
+        .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
         .cancel_intent = if (ctx.v2 != null) ctx.cancelIntent() else null,
         .session_log_turns = ctx.v2 != null,
-        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
-        .record_usage = if (ctx.v2 != null) recordUsage else null,
-        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
+        .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
+        .record_usage = if (ctx.v2 != null) SessionCallbacks.replyUsage else null,
+        .save_prompt_images = if (ctx.v2 != null) SessionCallbacks.promptImages else null,
         .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
         .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
         .propagate_grant = propagateGrant,
@@ -3933,74 +3935,22 @@ fn commitContextCompaction(
     ctx.session.commitCompactedHistory(ctx.alloc, prepared);
 }
 
-/// Each completed piece is saved before the next request. A failed write
-/// goes back to the runtime, which decides, as on every host: a failed
-/// prompt write at the turn's start is left to the turn's later writes,
-/// and a failed write of a step's tool calls or of the record before a
-/// request ends the turn, so no tool runs and no request goes out without
-/// its saved fact (`src/core/agent/runtime/orchestrator.zig` test "running
-/// tool calls reach append_turn_piece before they run").
-fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    v2.appendProgressWithRecord(
-        progress.user,
-        progress.execution,
-        progress.saved_execution,
-        .{ .calls = progress.running_calls, .assistant = progress.running_assistant },
-        progress.recovery_record,
-    ) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ v2.id(), @errorName(err) });
-        return err;
-    };
-    // The log now refers to this prompt's images.
-    ctx.prompt_snapshot_committed = true;
-}
+/// The callbacks that save the turn's facts to the session log as the
+/// runtime reaches them, as on every host.
+const SessionCallbacks = session_callbacks.SessionCallbacks(AskContext, struct {
+    pub fn writeMutex(ctx: *AskContext) ?*std.Io.Mutex {
+        return &ctx.session_write_mutex;
+    }
 
-/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
-/// recovery checkpoint on an open turn so resumed runs keep retry state.
-fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return false;
-    return v2.saveRecovery(record);
-}
+    pub fn sink(ctx: *AskContext) session_sink.SessionSink {
+        return if (ctx.v2) |log| .{ .v2 = log } else .none;
+    }
 
-/// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
-/// log as it arrives, so a killed run keeps it (D92).
-fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    try v2.recordUsage(usage);
-}
-
-/// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
-/// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    try v2.saveModelRecovery(status);
-}
-
-/// The prompt's images become the session's blobs before its first request
-/// (D89). A failure leaves the rest inline, with no path, as the adapter
-/// does for one image the store refuses.
-fn savePromptImages(raw_ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = ctx.v2 orelse return;
-    v2.savePromptImages(alloc, images) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ v2.id(), @errorName(err) });
-    };
-}
+    /// The log now refers to this prompt's images.
+    pub fn turnPieceSaved(ctx: *AskContext) void {
+        ctx.prompt_snapshot_committed = true;
+    }
+});
 
 fn startWorkspaceCapture(raw_ctx: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));

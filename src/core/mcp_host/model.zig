@@ -967,7 +967,6 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
     const response = switch (answer) {
         .result => |r| if (view == .as_sent)
             return try tool_result.commandData(arena, .{
-                .server_name = server,
                 .tool_name = name,
                 .content_json = r.content,
                 .structured_json = r.structured,
@@ -982,7 +981,13 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
             try fmt_rt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":{d},\"message\":{s},\"data\":{s}}}}}", .{ f.code, f.message, data })
         else
             try fmt_rt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":{d},\"message\":{s}}}}}", .{ f.code, f.message }),
-        .ended => |e| return try ended(arena, server, name, e, max_bytes, how, refused),
+        // A command hears that the tool ran and its answer was too large, as
+        // for data over its cap (`tool_result.commandData`); the model hears
+        // why the call ended.
+        .ended => |e| return if (view == .as_sent and e.too_large != null) .{
+            .model_output = try tool_result.tooLargeText(arena, name, max_bytes, e.too_large.? == .restarted),
+            .status = .too_large,
+        } else try ended(arena, server, name, e, max_bytes, how, refused),
         .unknown_server => return null,
     };
     return try tool_result.extract(arena, .{
@@ -1730,26 +1735,29 @@ test "a command's answer the host refuses gets the reason, as the model does" {
     try expectCommandData(a, .{ .content = "[]", .structured = deep, .status = .protocol_failure, .data = "MCP protocol failure: the server's reply is nested deeper than fx accepts (128 levels)" });
 }
 
-test "a command's answer whose envelope is over the limit gets its text, cut to fit like the model's" {
+test "a command's answer comes whole when its data fits, though the model's envelope of it does not, and is too large otherwise, never cut" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // A structured result and its text copy, with other spacing: the copy, as the server wrote it.
+    // A structured result and its text copy, with other spacing: the
+    // structured data, as a small answer gives it, since it fits whole.
     try expectCommandData(a, .{
         .content = "[{\"type\":\"text\",\"text\":\"{ \\\"blob\\\": \\\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\\\" }\"}]",
         .structured = "{\"blob\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"}",
-        .max_bytes = 220,
-        .data = "{ \"blob\": \"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\" }\n",
+        .max_bytes = 70,
+        .data = "{\"blob\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"}\n",
+    });
+    const text = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    try expectCommandData(a, .{
+        .content = "[{\"type\":\"text\",\"text\":\"" ++ text ++ "\"}]",
+        .max_bytes = text.len + 1,
+        .data = text ++ "\n",
     });
     try expectCommandData(a, .{
-        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
-        .max_bytes = 260,
-        .data = "0123456789012345678901234\n... [mcp tool result truncated for srv/mcp_srv_tool: original 293 bytes; cap is 260 bytes]\n",
-    });
-    try expectCommandData(a, .{
-        .content = "[{\"type\":\"text\",\"text\":\"0123456789012345678901234567890123456789\"}]",
-        .max_bytes = 10,
-        .data = "\n... [mcp tool result truncated for srv/mcp_srv_tool: original 143 bytes; cap is 10 bytes]\n",
+        .content = "[{\"type\":\"text\",\"text\":\"" ++ text ++ "\"}]",
+        .max_bytes = text.len,
+        .status = .too_large,
+        .data = "mcp_srv_tool ran and returned more than 190 bytes, over the 190 bytes fx takes from one call; nothing was saved. Ask the tool for less, such as one page.",
     });
 }
 
@@ -1762,6 +1770,30 @@ fn plainTextContent(a: Allocator, text_bytes: usize) ![]const u8 {
     @memset(content[prefix.len..][0..text_bytes], 'p');
     @memcpy(content[prefix.len + text_bytes ..], suffix);
     return content;
+}
+
+test "a reply larger than fx reads is too large for a command, and the model hears why the call ended" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const restarted: runtime_mod.CallResult = .{ .ended = .{
+        .outcome = .lost,
+        .maybe_ran = true,
+        .timed_out = false,
+        .why = "its reply was larger than fx reads in one message, so fx restarted the server",
+        .too_large = .restarted,
+    } };
+    const command = (try render(a, "srv", "mcp_srv_tool", restarted, command_result_bytes, .as_sent, .terminal, null)).?;
+    try testing.expectEqual(tool_mcp_runtime.CallStatus.too_large, command.status);
+    try testing.expectEqualStrings("mcp_srv_tool ran and returned more than 16 MiB, over the 16 MiB fx takes from one call; nothing was saved. Ask the tool for less, such as one page. fx restarted the MCP server.", command.model_output);
+    const model = (try render(a, "srv", "mcp_srv_tool", restarted, 4096, .model, .terminal, null)).?;
+    try testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, model.status);
+    try testing.expect(std.mem.find(u8, model.model_output, "fx restarted the server") != null);
+    var dropped = restarted;
+    dropped.ended.too_large = .dropped;
+    const http = (try render(a, "srv", "mcp_srv_tool", dropped, command_result_bytes, .as_sent, .terminal, null)).?;
+    try testing.expectEqual(tool_mcp_runtime.CallStatus.too_large, http.status);
+    try testing.expect(std.mem.find(u8, http.model_output, "restarted") == null);
 }
 
 test "a command's data costs a small multiple of its answer, not a copy for each step" {
