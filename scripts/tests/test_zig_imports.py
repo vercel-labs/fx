@@ -727,10 +727,6 @@ RAW_STDERR = {
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
         "adds only line numbers to parts made with display()",
     ),
-    ("scripts/pgso/ir_size.py", "main"): (
-        ("sys.stderr.write(f'ir_size: {error}\\n')",),
-        "runs only as a child of pgso's run_checked, which shows a command's output as the command wrote it",
-    ),
     ("scripts/pgso/runner.py", "run_checked"): (
         ("_Shown(sys.stderr, stderr_capture, signalled)",),
         "shows a command's own output as it comes, as a terminal shows it",
