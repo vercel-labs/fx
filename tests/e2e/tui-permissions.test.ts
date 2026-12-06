@@ -2526,6 +2526,7 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       await session.sendText("Create small.txt");
       await waitForFileApproval(session);
       const owedBefore = readFileSync(tracePath, "utf8").split("progress owed bytes=").length;
+      let resumedAt = 0;
       process.kill(serverPid, "SIGSTOP");
       try {
         // Fills what the terminal can hold; the write waits for the reader.
@@ -2535,9 +2536,11 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
         filler.kill();
         await filler.exited;
       } finally {
+        // Read before the terminal reads again, so the drain it starts is
+        // never left out.
+        resumedAt = readFileSync(tracePath, "utf8").length;
         process.kill(serverPid, "SIGCONT");
       }
-      const resumedAt = readFileSync(tracePath, "utf8").length;
       await waitForTrace(tracePath, (trace) => trace.slice(resumedAt).includes("owed bytes drained"), "the owed bytes to go out with no frame", 5_000);
       await session.sendKeys("1");
       await session.waitForText("SMALL_WRITE_DONE", TIMEOUT);
