@@ -2934,6 +2934,7 @@ const Session = struct {
     }
 
     fn publishStarted(self: *Session, raw_pid: u32) void {
+        defer self.sendEndNoticeIfEnded();
         const pid = std.math.cast(std.posix.pid_t, raw_pid) orelse {
             self.failClosed(.session_lost);
             return;
