@@ -357,52 +357,32 @@ fn killGroup(pid: std.posix.pid_t) void {
 
 /// Stops every process `tree` lists, waits until each stop has landed, and
 /// lists the tree of the check `pid` again, until a listing finds no process
-/// it did not have. kill(2) only queues a SIGSTOP, so a process the check
-/// started outside its group, such as the MCP owner with the servers of the
-/// other checks still to start, can start one more after a listing that came
-/// before its stop landed; once every listed process has stopped, a listing
-/// that finds nothing new has found everything. Each round waits at most
-/// `stop_land_ms`, as `stopTrees` does, and after `max_stop_rounds` doctor
-/// kills what it has. Says whether a listing found nothing new.
+/// it did not have (`process_tree.Tracker.stopUntilNoneNew`). A process the
+/// check started outside its group, such as the MCP owner with the servers of
+/// the other checks still to start, can start one more after a listing that
+/// came before its stop landed. Each round waits at most `stop_land_ms`, as
+/// `stopTrees` does, and after `max_stop_rounds` doctor kills what it has.
+/// Says whether a listing found nothing new.
 fn stopUntilNoneNew(tree: *process_tree.Tracker, pid: std.posix.pid_t) StopRounds {
-    for (0..max_stop_rounds) |_| {
-        tree.stopAll();
-        if (builtin.is_test) if (test_after_stop) |hook| hook(pid);
-        const running = waitForStops(tree);
-        if (running > 0) debug_trace.logf("doctor", "check {d}: {d} of the processes it started had not stopped after {d} ms; listing them again anyway", .{ pid, running, stop_land_ms });
-        const known = tree.processes.items.len;
-        tree.refresh(pid) catch |err| debug_trace.logf("doctor", "check {d}: could not list the processes it started again err={s}", .{ pid, @errorName(err) });
-        if (builtin.is_test) if (test_after_relisting) |hook| hook(pid);
-        if (tree.processes.items.len == known) return .settled;
-    }
-    debug_trace.logf("doctor", "check {d}: what it started still started more after {d} stops; killing what doctor found", .{ pid, max_stop_rounds });
-    return .kept_growing;
+    var subject_buf: [32]u8 = undefined;
+    return tree.stopUntilNoneNew(pid, .{
+        .trace_scope = "doctor",
+        .subject = std.mem.print(&subject_buf, "check {d}", .{pid}) catch "check",
+        .max_rounds = max_stop_rounds,
+        .land_ms = stop_land_ms,
+        .after_stop = if (builtin.is_test) test_after_stop else null,
+        .after_relisting = if (builtin.is_test) test_after_relisting else null,
+        .stop_probe = if (builtin.is_test) test_stop_probe else null,
+    });
 }
 
-const StopRounds = enum { settled, kept_growing };
+const StopRounds = process_tree.Tracker.StopRounds;
 
 /// Waits, `stop_land_ms` at most, until every process `tree` lists has
 /// stopped, exited, or is gone, and returns how many still ran when it
-/// stopped waiting: 0 once every stop has landed. One whose state cannot be
-/// read counts as running.
+/// stopped waiting (`process_tree.Tracker.waitForStops`).
 fn waitForStops(tree: *const process_tree.Tracker) usize {
-    const limit = io_mod.milliTimestamp() + stop_land_ms;
-    while (true) {
-        var running: usize = 0;
-        for (tree.processes.items) |process| {
-            if (process.exited) continue;
-            if (!(processStopped(process.pid) catch false)) running += 1;
-        }
-        if (running == 0 or io_mod.milliTimestamp() >= limit) return running;
-        // Nothing tells doctor when a stop lands, so it looks again each
-        // millisecond, as `stopTrees` does.
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-}
-
-fn processStopped(pid: std.posix.pid_t) !bool {
-    if (builtin.is_test) if (test_stop_probe) |probe| return probe(pid);
-    return process_tree.processIsStopped(std.heap.c_allocator, pid);
+    return tree.waitForStops(stop_land_ms, if (builtin.is_test) test_stop_probe else null);
 }
 
 /// The signals that end doctor early. Each child is in its own group, so the
