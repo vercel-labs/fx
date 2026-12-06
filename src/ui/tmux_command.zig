@@ -67,7 +67,10 @@ fn inTestTmpFolder(path: []const u8) bool {
 }
 
 /// `tmux`, then `-S socket` when there is a socket, then `args`, in `buf`.
-fn argvFor(buf: *[max_argv][]const u8, socket: ?[]const u8, args: []const []const u8) error{TooManyTmuxArgs}![]const []const u8 {
+/// With a socket, `args` may not name a server of its own, which tmux would
+/// reach in place of the socket's.
+fn argvFor(buf: *[max_argv][]const u8, socket: ?[]const u8, args: []const []const u8) error{ TooManyTmuxArgs, TmuxServerNotPrivate }![]const []const u8 {
+    if (socket != null and namesServer(args)) return error.TmuxServerNotPrivate;
     var len: usize = 0;
     buf[len] = "tmux";
     len += 1;
@@ -79,6 +82,28 @@ fn argvFor(buf: *[max_argv][]const u8, socket: ?[]const u8, args: []const []cons
     if (args.len > buf.len - len) return error.TooManyTmuxArgs;
     @memcpy(buf[len..][0..args.len], args);
     return buf[0 .. len + args.len];
+}
+
+/// tmux's options before a command that take a value.
+const options_with_value = "cfLST";
+
+/// Whether `args` names a server, with `-L` or `-S`, in tmux's options
+/// before its command, also as `-S<path>` or bundled, as in `-uS`. An option
+/// after the command is the command's own, such as capture-pane's `-S -`.
+fn namesServer(args: []const []const u8) bool {
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (arg.len < 2 or arg[0] != '-' or std.mem.eql(u8, arg, "--")) return false;
+        for (arg[1..], 1..) |flag, at| {
+            if (flag == 'L' or flag == 'S') return true;
+            if (std.mem.findScalar(u8, options_with_value, flag) == null) continue;
+            // The rest of the word is the option's value, or the next word is.
+            if (at == arg.len - 1) index += 1;
+            break;
+        }
+    }
+    return false;
 }
 
 fn expectArgv(want: []const []const u8, got: []const []const u8) !void {
@@ -129,6 +154,37 @@ test "a tmux call names a private socket only in a test build" {
     try std.testing.expectError(error.TooManyTmuxArgs, argvFor(&buf, null, &many));
 }
 
+test "a tmux call in a test cannot name a server of its own before its command" {
+    var buf: [max_argv][]const u8 = undefined;
+    const socket = ".zig-cache/tmp/a/s";
+    // tmux reads the last -S or -L, so a caller's own would win over the
+    // door's (#4482 deep review F2).
+    for ([_][]const []const u8{
+        &.{ "-S", "/tmp/tmux-1000/default", "list-sessions" },
+        &.{ "-S/tmp/tmux-1000/default", "list-sessions" },
+        &.{ "-uS", "/tmp/tmux-1000/default", "list-sessions" },
+        &.{ "-L", "default", "list-sessions" },
+        &.{ "-Ldefault", "list-sessions" },
+        &.{ "-f", "/dev/null", "-L", "default", "new-session" },
+        &.{ "-2u", "-L", "default", "list-sessions" },
+    }) |args| {
+        try std.testing.expectError(error.TmuxServerNotPrivate, argvFor(&buf, socket, args));
+    }
+    // An option after the command is the command's own, and a value is not
+    // an option, even one that starts with a dash.
+    for ([_][]const []const u8{
+        &.{ "capture-pane", "-p", "-S", "-" },
+        &.{ "-f", "/dev/null", "new-session", "-d" },
+        &.{ "-f", "-L", "new-session", "-d" },
+        &.{ "-u", "-f/dev/null", "list-sessions" },
+        &.{ "wait-for", "-S", "done" },
+        &.{ "--", "-L" },
+    }) |args| {
+        const argv = try argvFor(&buf, socket, args);
+        try std.testing.expectEqualStrings(socket, argv[2]);
+    }
+}
+
 test "a tmux call in a test with no private server starts nothing" {
     const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
     try std.testing.expectError(error.TmuxServerNotPrivate, run(std.testing.allocator, &.{"list-sessions"}));
@@ -148,27 +204,31 @@ test "a tmux call in a test with no private server starts nothing" {
 test "a tmux call in a test reaches the test's own server" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(folder);
-    const socket = try std.Io.Dir.path.join(std.testing.allocator, &.{ folder, "s" });
+    // Relative to the test's working folder, as std.testing.tmpDir makes it,
+    // so the socket's path fits the system's limit for one, 104 bytes on
+    // macOS, however deep the checkout is.
+    const socket = try std.mem.concat(std.testing.allocator, u8, &.{ ".zig-cache/tmp/", &tmp.sub_path, "/s" });
     defer std.testing.allocator.free(socket);
     test_socket = socket;
     defer test_socket = null;
 
     // The session's name is the test folder's random one, so a door that
     // dropped the socket would add and stop only this session elsewhere.
-    const session = try std.mem.concat(std.testing.allocator, u8, &.{ "fx-door-", std.Io.Dir.path.basename(folder) });
+    const session = try std.mem.concat(std.testing.allocator, u8, &.{ "fx-door-", &tmp.sub_path });
     defer std.testing.allocator.free(session);
 
-    // Starts a server of the test's own on the socket; with no tmux, or a
-    // folder whose path is past the socket length limit, the test skips.
+    // Starts a server of the test's own on the socket. Only a system with no
+    // tmux skips; any other failure fails the test.
     const started = run(std.testing.allocator, &.{ "-f", "/dev/null", "new-session", "-d", "-s", session, "sleep 30" }) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
-    std.testing.allocator.free(started.stdout);
-    std.testing.allocator.free(started.stderr);
-    if (started.term != .exited or started.term.exited != 0) return error.SkipZigTest;
+    defer std.testing.allocator.free(started.stdout);
+    defer std.testing.allocator.free(started.stderr);
+    if (started.term != .exited or started.term.exited != 0) {
+        std.debug.print("tmux new-session on {s} failed: {s}\n", .{ socket, started.stderr });
+        return error.TmuxServerDidNotStart;
+    }
     // Stops the whole server only once it answered as the test's own, and
     // else only the test's session, so even a broken door never stops a
     // server that the test did not start.
@@ -182,11 +242,14 @@ test "a tmux call in a test reaches the test's own server" {
     }
 
     // The server that answers is the one on the test's socket, so the command
-    // run started named it.
+    // run started named it. tmux reports the socket's path as it was given,
+    // and a tmux that resolves it reports the same file's real path.
     const answered = try run(std.testing.allocator, &.{ "display-message", "-p", "-t", session, "#{socket_path}" });
     defer std.testing.allocator.free(answered.stdout);
     defer std.testing.allocator.free(answered.stderr);
     const reached = std.mem.trim(u8, answered.stdout, " \t\r\n");
-    reached_own = std.mem.eql(u8, reached, socket);
-    try std.testing.expectEqualStrings(socket, reached);
+    const resolved = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "s");
+    defer std.testing.allocator.free(resolved);
+    reached_own = std.mem.eql(u8, reached, socket) or std.mem.eql(u8, reached, resolved);
+    if (!reached_own) try std.testing.expectEqualStrings(socket, reached);
 }

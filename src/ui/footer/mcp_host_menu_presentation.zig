@@ -3,6 +3,7 @@
 //! The logic is `core/mcp_host/menu.zig`; this only turns it into rows.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const menu = @import("../../core/mcp_host/menu.zig");
@@ -237,6 +238,30 @@ pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_c
         };
     }
     return confirmRow(alloc, arena, p, index, width, row_count);
+}
+
+/// Every row of the panel for a frame of `row_count` rows, in order, as
+/// `composeRow` draws each. The caller owns the slice and each row. A separate
+/// confirmation encodes and wraps its question and target once for the frame,
+/// where `composeRow` does it again for each row, so a long target costs one
+/// pass a frame.
+pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) ![]Row {
+    const rows = try alloc.alloc(Row, row_count);
+    var made: u16 = 0;
+    errdefer {
+        for (rows[0..made]) |*row| row.deinit(alloc);
+        alloc.free(rows);
+    }
+    if (width > 0 and p.active() and !hasTitleGap(p)) {
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const lines = try confirmLines(arena, p, width);
+        while (made < row_count) : (made += 1) rows[made] = try confirmRowFrom(alloc, arena, p, lines, made, width, row_count);
+        return rows;
+    }
+    while (made < row_count) : (made += 1) rows[made] = try composeRow(alloc, p, made, width, row_count);
+    return rows;
 }
 
 fn title(alloc: Allocator, text: []const u8, width: u16) !Row {
@@ -660,8 +685,28 @@ fn confirmLineCount(alloc: Allocator, p: Projection, r: menu.Row, width: u16) !u
 }
 
 fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
+    return confirmRowFrom(alloc, arena, p, try confirmLines(arena, p, width), index, width, row_count);
+}
+
+/// Test builds only: how many times `confirmLines` prepared a confirmation.
+var test_confirm_builds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
+/// The confirmation's lines below the title, in `arena`; none when no server
+/// is open.
+fn confirmLines(arena: Allocator, p: Projection, width: u16) ![]const ConfirmLine {
+    const r = p.openRow() orelse return &.{};
+    if (builtin.is_test) test_confirm_builds += 1;
+    var confirm: Confirm = undefined;
+    try confirm.init(arena, p, r, width);
+    var lines: std.ArrayList(ConfirmLine) = .empty;
+    while (confirm.next()) |line| try lines.append(arena, line);
+    return lines.items;
+}
+
+/// Row `index` of the confirmation whose lines below the title are `lines`.
+fn confirmRowFrom(alloc: Allocator, arena: Allocator, p: Projection, lines: []const ConfirmLine, index: u16, width: u16, row_count: u16) !Row {
     const r = p.openRow() orelse return .empty;
-    const total = try confirmLineCount(arena, p, r, width);
+    const total = lines.len;
     // A panel too short for every line gives its last row, the title's when
     // that is the only one, to how many lines it hides, never the blank.
     if (1 + total > row_count and index + 1 == row_count) {
@@ -671,12 +716,8 @@ fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, wid
     }
     // The confirmation hides the server's facts, so its title keeps the status.
     if (index == 0) return title(alloc, try arena.print("{s} · {s}", .{ r.status.name, try statusFact(arena, r) }), width);
-    var confirm: Confirm = undefined;
-    try confirm.init(arena, p, r, width);
-    var at: u16 = 1;
-    const line = while (confirm.next()) |line| : (at += 1) {
-        if (at == index) break line;
-    } else return .empty;
+    if (index > lines.len) return .empty;
+    const line = lines[index - 1];
     return switch (line.style) {
         .question => row_text.composeTextRow(alloc, line.text, width, ui_render.subtitle_style, 2),
         .detail => row_text.composeTextRow(alloc, line.text, width, ui_render.dim_style, 2),
@@ -1374,6 +1415,45 @@ test "an approval target too long for the panel ends in a row that says how many
     const short = try renderIn(p, 40, 10);
     defer testing.allocator.free(short);
     try testing.expect(std.mem.endsWith(u8, short, "a34 a35 a36 a37 a38 a39 a40 a41 a42\n  ⋯ 2 lines hidden · resize to review\n"));
+}
+
+test "composeRows draws each row as composeRow does, and prepares a confirmation once a frame" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const servers = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(99) ++ " " ++ testWords(60) }};
+    const approval = testApproval(&servers);
+    // The list and a server's screen, which have no confirmation.
+    var list: Projection = .{ .rows = &servers };
+    menu.open(&list.state);
+    var server: Projection = .{ .rows = &servers };
+    menu.open(&server.state);
+    _ = menu.press(&server.state, .{ .rows = &servers }, .enter);
+    const Case = struct { p: Projection, width: u16, rows: u16 };
+    const cases = [_]Case{
+        .{ .p = approval, .width = 40, .rows = try menuRowCount(testing.allocator, approval, 40, 200) },
+        // Too short for every line: the last row says how many it hides.
+        .{ .p = approval, .width = 40, .rows = 9 },
+        .{ .p = approval, .width = 18, .rows = 12 },
+        .{ .p = list, .width = 60, .rows = try menuRowCount(testing.allocator, list, 60, max_inline_rows) },
+        .{ .p = server, .width = 60, .rows = try menuRowCount(testing.allocator, server, 60, max_inline_rows) },
+    };
+    for (cases) |case| {
+        test_confirm_builds = 0;
+        const drawn = try composeRows(testing.allocator, case.p, case.width, case.rows);
+        defer {
+            for (drawn) |*row| row.deinit(testing.allocator);
+            testing.allocator.free(drawn);
+        }
+        const builds = test_confirm_builds;
+        try testing.expectEqual(@as(usize, case.rows), drawn.len);
+        for (drawn, 0..) |row, index| {
+            var one = try composeRow(testing.allocator, case.p, @intCast(index), case.width, case.rows);
+            defer one.deinit(testing.allocator);
+            try testing.expectEqualStrings(one.items, row.items);
+        }
+        try testing.expectEqual(@as(usize, if (case.p.state.screen == .confirm) 1 else 0), builds);
+    }
 }
 
 test "an approval target longer than any fixed list shows every line where the panel has room" {

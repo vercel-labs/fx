@@ -2467,9 +2467,11 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       try {
         // Fills what the terminal can hold; the write waits for the reader.
         filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
-        await Bun.sleep(500);
+        // The terminal is full once a frame of the turn's working row meets
+        // WouldBlock; only then does the approval arrive.
+        await waitForTrace(tracePath, (trace) => trace.includes("WouldBlock"), "a frame the full terminal refused");
         filled();
-        await waitForTrace(tracePath, (trace) => trace.includes("WouldBlock"), "a write the stopped terminal refused");
+        await waitForTrace(tracePath, (trace) => trace.includes("event=permission_requested"), "the approval request while the terminal is full");
         const before = cpuSeconds(fxPid);
         await Bun.sleep(3000);
         cpu = cpuSeconds(fxPid) - before;

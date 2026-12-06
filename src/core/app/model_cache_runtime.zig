@@ -1019,11 +1019,11 @@ pub const Runtime = struct {
         };
     }
 
-    /// Waits up to `launch_effort_catalog_wait_ms` for the catalog, for a
-    /// turn that checks a launch effort, and says whether it is ready. It
-    /// waits while a load is due or running; a failed load that is not
-    /// fetching again ends the wait at once.
-    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool)) model_capabilities.ResolveError!bool {
+    /// Waits up to `bound_ms`, `launch_effort_catalog_wait_ms` for the app,
+    /// for the catalog, for a turn that checks a launch effort, and says
+    /// whether it is ready. It waits while a load is due or running; a
+    /// failed load that is not fetching again ends the wait at once.
+    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool), bound_ms: i64) model_capabilities.ResolveError!bool {
         const started_ms = model_catalog.clockMs();
         var began = false;
         // It polls, as `resolveForRequest` does: the wait also ends on the
@@ -1040,7 +1040,7 @@ pub const Runtime = struct {
                 .failed => if (fetching) null else "failed",
                 .idle, .loading => null,
             };
-            const too_slow: ?[]const u8 = if (waited_ms >= launch_effort_catalog_wait_ms) "too_slow" else null;
+            const too_slow: ?[]const u8 = if (waited_ms >= bound_ms) "too_slow" else null;
             const outcome = settled orelse too_slow;
             if (outcome) |name| {
                 debug_trace.logf("catalog", "launch effort catalog wait outcome={s} waited_ms={d}", .{ name, waited_ms });
@@ -3019,6 +3019,34 @@ test "model cache request resolution distinguishes readiness miss failure idle a
         runtime.resolveForRequest("provider/new-reasoning-model", &cancel_flag),
     );
     runtime.state = .ready;
+}
+
+test "a launch effort's catalog wait ends when the catalog is ready, failed, or too slow, or the turn is cancelled" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    runtime.state = .ready;
+    try std.testing.expect(try runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    // A failed load that is not fetching again ends the wait at once, and the
+    // launch effort stands.
+    runtime.state = .failed;
+    try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    // A failed load that fetches again, a load still running, and one not
+    // started yet hold the turn only for the bound.
+    runtime.fetch_in_flight = true;
+    try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, 0));
+    runtime.fetch_in_flight = false;
+    for ([_]ModelCacheState{ .loading, .idle }) |state| {
+        runtime.state = state;
+        try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, 0));
+    }
+    // The turn's cancel ends a wait the bound has not ended.
+    runtime.state = .loading;
+    cancel_flag.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    runtime.state = .idle;
 }
 
 test "model cache request resolution records lookup misses for the trace report" {

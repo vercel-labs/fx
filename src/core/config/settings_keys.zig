@@ -4,6 +4,7 @@
 //! reports them.
 
 const std = @import("std");
+const provider_order = @import("../shared/provider_order.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -216,7 +217,7 @@ pub const keys = [_]Key{
     .{ .name = "permission_mode", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "ask", "auto", "full-access", "yolo" } }, .description = "How fx handles tool calls that need permission; yolo is an older name for full-access" },
     .{ .name = "prompt_history", .where = .profile, .kind = .switches, .extra = &.{ .children = &.{"enabled"}, .child_descriptions = &.{"Save prompts and slash commands for input history"} }, .description = "Input history" },
     .{ .name = "provider", .where = .profile, .kind = .string, .description = "The service for model requests: gateway, google, codex, grok, or a name under providers" },
-    .{ .name = "provider_order", .where = .project_safe, .kind = .strings, .extra = &.{ .max_items = 8 }, .description = "Preferred AI Gateway providers, in order" },
+    .{ .name = "provider_order", .where = .project_safe, .kind = .strings, .extra = &.{ .max_items = provider_order.max_entries }, .description = "Preferred AI Gateway providers, in order" },
     .{ .name = "provider_strict", .where = .project_safe, .kind = .boolean, .description = "Send AI Gateway requests only to the providers in provider_order" },
     .{ .name = "providers", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "Named custom model connections" },
     .{ .name = "review_model", .where = .profile, .kind = .string, .description = "The AI Gateway model that reviews actions in auto mode" },

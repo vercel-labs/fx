@@ -2780,6 +2780,15 @@ pub fn Runtime(comptime App: type) type {
         /// The agent's conversation, preferences, and totals from a resumed
         /// session's state; the transcript comes from its replay.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState) !void {
+            // A session saved with no model (`session_codec.no_model`)
+            // resumes only with one for this launch, as a new launch with the
+            // same settings does; it stops before the agent takes anything.
+            if (state.preferences.model.len == 0 and agent.session_persistence.process_model_override == null and
+                config_runtime.providerEnvOverride() == null)
+            {
+                const provider = agent.session_persistence.process_provider_override orelse state.preferences.provider;
+                return config_runtime.modelNotSelectedError(provider) orelse error.InvalidSessionFormat;
+            }
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }

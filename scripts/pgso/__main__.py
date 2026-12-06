@@ -9,6 +9,7 @@ import shutil
 import sys
 from collections.abc import Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.model import BuildIdentity, PgsoError, profile_evidence, sha256_file
 from scripts.pgso.pipeline import (
@@ -35,7 +36,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.pgso.runner import cancellation_guard, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -147,8 +148,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         return arguments
     if arguments.command == "report":
         return arguments
-    if arguments.timeout_seconds <= 0:
-        parser.error("--timeout-seconds must be positive")
+    try:
+        child_process.check_time_limit(arguments.timeout_seconds)
+    except ValueError as error:
+        parser.error(f"--timeout-seconds: {error}")
     if arguments.command == "all" and arguments.samples < 50:
         parser.error("--samples must be at least 50 for qualification")
     return arguments
@@ -605,7 +608,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = parse_args(argv)
             if arguments.command == "report":
                 payload = load_read_only_manifest(arguments.output_dir)
-                print(json.dumps(payload, indent=2, sort_keys=True))
+                show_result(json.dumps(payload, indent=2, sort_keys=True) + "\n")
                 return 0
             if arguments.command == "unit-tests":
                 output_dir = ensure_fresh_output(arguments.output_dir)
@@ -617,13 +620,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     update_channel=arguments.update_channel,
                     shard=arguments.shard,
                 )
-                print(json.dumps(summary, indent=2, sort_keys=True))
+                show_result(json.dumps(summary, indent=2, sort_keys=True) + "\n")
                 return 0
             manifest_path = run_command(arguments)
-            print(manifest_path)
+            show_result(f"{manifest_path}\n")
             return 0
     except PgsoError as error:
-        print(f"PGSO failed: {error}", file=sys.stderr)
+        show(sys.stderr, f"PGSO failed: {error}\n")
         return 1
 
 

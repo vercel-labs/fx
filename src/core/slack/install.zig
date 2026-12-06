@@ -77,7 +77,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     const config_url = try fmt_rt.allocPrint(alloc, "{s}/api/slack/install/config", .{origin});
     // fx.sh answers with JSON strings, which `validate_config` then checks,
     // so a field as an array of numbers is refused.
-    const config = (try json_decode.text_only.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
+    const config = (try json_decode.text_only.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null, .stops_at_cancel), .{ .allocate = .alloc_always })).value;
     try validate_config(config);
     const token_url = if (test_origin(origin)) try fmt_rt.allocPrint(alloc, "{s}/api/oauth.v2.access", .{origin}) else "https://slack.com/api/oauth.v2.access";
     const identity_url = if (test_origin(origin)) try fmt_rt.allocPrint(alloc, "{s}/api/auth.test", .{origin}) else "https://slack.com/api/auth.test";
@@ -140,10 +140,10 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         try append(&form.writer, "refresh_token", refresh, false);
     }
     const issued_at = io.milliTimestamp();
-    const exchange = try request(alloc, transport, .post_form, token_url, form.written(), null);
+    const exchange = try request(alloc, transport, .post_form, token_url, form.written(), null, .runs_once_sent);
     var record = try installation(alloc, exchange, config, origin, if (action == .refresh) previous else null, issued_at);
     const authorization = try fmt_rt.allocPrint(alloc, "Bearer {s}", .{record.access_token});
-    const identity = try request(alloc, transport, .post_form, identity_url, "", authorization);
+    const identity = try request(alloc, transport, .post_form, identity_url, "", authorization, .runs_once_sent);
     try validate_identity(alloc, identity, &record, if (action == .refresh) previous else null);
     var serialized: std.Io.Writer.Allocating = .init(alloc);
     try text_utils.writeJsonCompact(record, &serialized.writer);
@@ -193,8 +193,25 @@ fn test_origin(value: []const u8) bool {
     return port >= 1024;
 }
 
-fn request(alloc: Allocator, transport: transport_mod.Provider, method: transport_mod.Method, url: []const u8, payload: ?[]const u8, authorization: ?[]const u8) ![]u8 {
-    var response = try transport.execute(alloc, .{ .method = method, .url = url, .payload = payload, .authorization = authorization, .deadline = .{ .raw = std.Io.Clock.awake.now(io.getIo()).addDuration(.fromSeconds(15)), .clock = .awake } });
+/// How a cancel from the caller's transport ends a request.
+const OnCancel = enum {
+    stops_at_cancel,
+    /// The code or refresh exchange and the identity check after it. Once
+    /// the exchange is sent, Slack has spent the code or rotated the refresh
+    /// token, so both run to their end and the new tokens are saved
+    /// (`transport_mod.Request.outlives_cancel`).
+    runs_once_sent,
+};
+
+fn request(alloc: Allocator, transport: transport_mod.Provider, method: transport_mod.Method, url: []const u8, payload: ?[]const u8, authorization: ?[]const u8, on_cancel: OnCancel) ![]u8 {
+    var response = try transport.execute(alloc, .{
+        .method = method,
+        .url = url,
+        .payload = payload,
+        .authorization = authorization,
+        .deadline = .{ .raw = std.Io.Clock.awake.now(io.getIo()).addDuration(.fromSeconds(15)), .clock = .awake },
+        .outlives_cancel = on_cancel == .runs_once_sent,
+    });
     if (response.disposition != .accepted or response.body.len > 65536) {
         response.deinit(alloc);
         return error.SlackRequestFailed;

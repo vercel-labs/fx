@@ -783,8 +783,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// capabilities `resolve_model_capabilities` gives and this as whether
     /// the catalog was read.
     launch_effort_catalog_read: ?bool = null,
-    /// The effort each `settle_launch_effort` call settled, in order.
-    settled_launch_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
+    /// What each `settle_launch_effort` call settled, in order.
+    settled_launch_efforts: std.ArrayList(model_capabilities.SettledLaunchEffort) = .empty,
     enable_recovery_checkpoint: bool = false,
     /// Wire `start_workspace_capture` and log each of its steps, and each
     /// tool the turn executes, in order in `capture_log`.
@@ -1167,9 +1167,9 @@ pub const FakeAgentRuntimeDeps = struct {
         };
     }
 
-    fn settleLaunchEffort(raw: *anyopaque, effort: types.ReasoningEffort) void {
+    fn settleLaunchEffort(raw: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.settled_launch_efforts.append(self.alloc, effort) catch @panic("out of memory in a test");
+        self.settled_launch_efforts.append(self.alloc, settled) catch @panic("out of memory in a test");
     }
 
     fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {

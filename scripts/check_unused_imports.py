@@ -240,7 +240,7 @@ def tracked_zig_files(root: Path) -> list[str]:
     except subprocess.TimeoutExpired:
         raise SystemExit(f"git ls-files did not finish in {GIT_SECONDS} s") from None
     except OSError as error:
-        raise SystemExit(f"cannot run git ls-files: {error.strerror or error}") from None
+        raise SystemExit(f"cannot run git ls-files: {display(str(error.strerror or error))}") from None
     except subprocess.CalledProcessError as error:
         # Such as a check run outside a repository: the reason, not a
         # traceback, as the boundary checks give it.

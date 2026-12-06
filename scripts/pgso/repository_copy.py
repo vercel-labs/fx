@@ -84,10 +84,11 @@ def require_committed(repo_root: pathlib.Path) -> None:
 
 def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None:
     """Writes the tree of `commit` into `folder`, as `git archive` gives it.
-    The child and its pipes end with the read, whatever ends it: an error, or
-    the PgsoError that the cancellation guard raises on SIGINT or SIGTERM.
-    When git fails, it writes no tree or a cut one, so its own error names the
-    cause, before the error of the read."""
+    The child and its pipes end with the read, whatever ends it: an error, the
+    time limit, or a signal. A signal stops git, the read meets the end, and
+    leaving the block raises the signal again, to the PgsoError of the
+    cancellation guard. When git fails, it writes no tree or a cut one, so its
+    own error names the cause, before the error of the read."""
     with contextlib.ExitStack() as owned:
         try:
             archive = owned.enter_context(
@@ -95,11 +96,11 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error
-        # This function reads stdout itself; the child reads stderr.
+        # This function reads stdout itself; the child reads stderr meanwhile.
         errors = archive.collect("stderr")
         read_error: OSError | tarfile.TarError | None = None
         try:
-            with tarfile.open(fileobj=archive.process.stdout, mode="r|") as tree:
+            with tarfile.open(fileobj=archive.stream("stdout", GIT_TIMEOUT_S), mode="r|") as tree:
                 # `tar` keeps the tracked links and modes as git holds them,
                 # and refuses an entry whose own path leaves the folder.
                 tree.extractall(folder, filter="tar")

@@ -235,7 +235,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | identity (`id`, `role`, `host`, `parent`, `forked_from`, initial `workspace`) | line 1 |
 | `open_turn` | a `turn_started` with no end line yet |
 | `open_turn_cancelling` | a `turn_cancelling` in the open turn (D108) |
-| turn counts | end lines, split by committed or interrupted |
+| turn counts | end lines, split by committed or interrupted, and the ended turns that continue an earlier one (D111) |
 | `last_interrupted` | newest `turn_interrupted`, with `reason` |
 | `prefs`, `title`, `permissions`, `usage`, current `workspace`, `language` | newest `set` per key |
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
@@ -2647,6 +2647,43 @@ not drop the cached prompt):
   a message, which changes the log format for a fact the type already
   holds; or a time written by fx outside the manager, which a crash or an
   older fx leaves wrong.
+
+- **D111 Decision:** the list counts a turn that a later turn continues
+  once. fx sends a turn a crash cut off again, and continues a turn it
+  yielded for an upgrade, as a new turn whose start holds an item the host
+  names as a continuation (fx's `turn_continued`, D23). A session's listed
+  `turns` is `committed + interrupted - continued`, where `continued`
+  counts the ended turns that hold such an item. So a cut-off turn that fx
+  sends again counts once, a cut-off turn followed by a new message counts
+  as the two turns the person had, and a session reopened many times after
+  crashes no longer gains a turn per reopen. `committed` and `interrupted`
+  keep their meaning, so a fork still sees a cut-off turn as ended.
+  - **Names:** the host passes them in `InitOptions.continuation_types`; the
+    manager tags each folded line that holds one and keeps no list of its
+    own (D17).
+  - **Snapshot:** the state gains `continued`, written in every snapshot,
+    and `open_turn_continues`, written only when true. A snapshot an older
+    fx wrote has no `continued`; open then counts the continued turns in
+    the lines before that snapshot once, with one forward read, so its
+    count matches a full replay. Damage among those lines, which open never
+    reads otherwise, gives none, the older count, and does not fail the
+    open (D37). The next snapshot carries the count.
+  - **Index:** a `put` gains `turns_key: "ended"`. An entry without it may
+    count a continued turn twice, so the next list re-reads its log once,
+    as for `updated_key` (D110).
+  - **Model:** `ResumeSnapshot.tla` holds that a resume from the newest
+    snapshot gives the state of a full replay. `continued` is folded and
+    snapshotted like the other counts, and the older-snapshot count
+    restores that equality, so the model's property is unchanged.
+    `Catalog.tla` counts turns in the abstract and is unchanged.
+
+  **Why:** a session cut off by crashes showed turns that never happened,
+  one per reopen: "1 turn, but the session has 52 turns". **Alternative:**
+  not count a turn a crash cut off, which undercounts when the person moves
+  on with a new message instead; fold `interrupted` without them, which
+  changes what a fork reads and what older snapshots mean; or leave older
+  sessions wrong until their next snapshot, which keeps the wrong counts
+  people already see.
 
 ## Design Risks And Failure Behavior
 

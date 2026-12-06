@@ -264,6 +264,7 @@ pub const Store = struct {
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
             .root = root,
             .message_types = &message_item_types,
+            .continuation_types = &continuation_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
         const pid = processId();
@@ -8447,6 +8448,10 @@ const yielded_type = "turn_yielded";
 /// The first item of the turn that continues a yielded one; replay then
 /// drops the yielded turn, whose pieces this turn repeats.
 const continued_type = "turn_continued";
+/// The item types that mark a turn as continuing an earlier one. The list
+/// counts the earlier turn and not this one, so a turn a crash cut off and
+/// fx sent again counts once (D111).
+pub const continuation_item_types = [_][]const u8{continued_type};
 const continued_extends_data = "{\"extends\":true}";
 /// The mark the closer writes into an open turn when fx is closed (`closeOpenTurns`).
 /// A launch reads it as a close, not a death (`interruptedRequest`).

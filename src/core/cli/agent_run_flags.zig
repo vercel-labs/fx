@@ -4,8 +4,8 @@
 //! the same thing everywhere.
 
 const std = @import("std");
-const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -48,7 +48,7 @@ pub const Overrides = struct {
 
     pub fn deinit(self: *Overrides, alloc: Allocator) void {
         if (self.model) |model| alloc.free(model);
-        if (self.provider_order) |order| freeOrder(alloc, order);
+        if (self.provider_order) |order| provider_order.free(alloc, order);
         self.* = .{};
     }
 
@@ -83,11 +83,11 @@ pub const Overrides = struct {
             },
             .no_ultrafast => self.ultrafast = false,
             .provider_order => {
-                const order = switch (config_runtime.parseProviderOrderList(alloc, value)) {
-                    .ok => |maybe| maybe orelse return error.InvalidAgentRunValue,
-                    .invalid => return error.InvalidAgentRunValue,
+                const order = switch (try provider_order.parse(alloc, value)) {
+                    .list => |list| list,
+                    .unset, .invalid => return error.InvalidAgentRunValue,
                 };
-                if (self.provider_order) |old| freeOrder(alloc, old);
+                if (self.provider_order) |old| provider_order.free(alloc, old);
                 self.provider_order = order;
             },
             .provider_strict => self.provider_strict = true,
@@ -95,11 +95,6 @@ pub const Overrides = struct {
         }
     }
 };
-
-fn freeOrder(alloc: Allocator, order: [][]const u8) void {
-    for (order) |slug| alloc.free(@constCast(slug));
-    if (order.len > 0) alloc.free(order);
-}
 
 test "agent-run flags keep the last value and keep Fast and Ultra apart" {
     const alloc = std.testing.allocator;
@@ -128,6 +123,7 @@ test "agent-run flags keep the last value and keep Fast and Ultra apart" {
         // Effort names come from the model's catalog, so only a malformed one fails.
         .{ .flag = .effort, .value = "high effort" },
         .{ .flag = .provider_order, .value = "" },
+        .{ .flag = .provider_order, .value = " , " },
     }) |case| try std.testing.expectError(error.InvalidAgentRunValue, overrides.apply(alloc, case.flag, case.value));
 }
 

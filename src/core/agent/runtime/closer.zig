@@ -147,7 +147,7 @@ pub fn saveAndStop() usize {
 /// to find, and runs on.
 fn stopEveryProcess() void {
     close_latch.stopProcesses();
-    const left = process_group.stopEvery(process_group.stop_every_wait_ms, .{});
+    const left = process_group.stopEvery(process_group.stop_every_wait_ms);
     // Each command's supervisor stops it once fx is gone.
     if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }
