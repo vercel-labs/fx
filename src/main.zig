@@ -1034,12 +1034,18 @@ const App = struct {
     /// the app's own bytes, not memory the app points to.
     fn checkNoPointerIntoInitLocal(self: *const App) void {
         if (comptime builtin.optimize != .debug) return;
-        if (self.pointersIntoInitLocal(true) > 0) @panic("a field still points into the app init built; rebind it in rebindAfterInit");
+        var first: InitLocalPointer = undefined;
+        if (self.pointersIntoInitLocal(&first) == 0) return;
+        std.debug.panic("app field {s} (+{d}) still points into the app init built, at its {s}; rebind it in rebindAfterInit", .{ appFieldAt(first.offset), first.offset, appFieldAt(first.target) });
     }
 
+    /// A word of the app at `offset` that holds the address of `target`
+    /// bytes into the local `init` built the app in.
+    const InitLocalPointer = struct { offset: usize, target: usize };
+
     /// How many words of the app hold an address inside the local `init`
-    /// built it in; with `report`, each one is printed with its field.
-    fn pointersIntoInitLocal(self: *const App, report: bool) usize {
+    /// built it in; `first`, when given, gets the first of them.
+    fn pointersIntoInitLocal(self: *const App, first: ?*InitLocalPointer) usize {
         const old = self.init_address;
         if (old == 0 or old == @intFromPtr(self)) return 0;
         const words: []const usize = @as([*]const usize, @ptrCast(self))[0 .. @sizeOf(App) / @sizeOf(usize)];
@@ -1048,7 +1054,9 @@ const App = struct {
             const offset = index * @sizeOf(usize);
             if (offset == @offsetOf(App, "init_address")) continue;
             if (word < old or word >= old + @sizeOf(App)) continue;
-            if (report) std.debug.print("app field {s} (+{d}) points into init's local app at +{d} ({s})\n", .{ appFieldAt(offset), offset, word - old, appFieldAt(word - old) });
+            if (found == 0) if (first) |out| {
+                out.* = .{ .offset = offset, .target = word - old };
+            };
             found += 1;
         }
         return found;
@@ -16042,9 +16050,9 @@ test "terminal queries after init go to the queue of the app at its final addres
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer app.instances.agents_menu.deinit(alloc);
     // The writer's shell and metrics: the words the check finds.
-    try std.testing.expectEqual(@as(usize, 2), app.pointersIntoInitLocal(false));
+    try std.testing.expectEqual(@as(usize, 2), app.pointersIntoInitLocal(null));
     app.rebindAfterInit(&app.main_agent);
-    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(false));
+    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(null));
 
     // A busy terminal takes none of the query, so it waits in the queue.
     var tty = transcript_io.TestTty{ .file = sink, .budget = 0 };
