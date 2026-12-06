@@ -161,7 +161,9 @@ fn contains(ids: []const []u8, model: []const u8) bool {
 /// after reaping it.
 pub const ProcessProbe = struct {
     name: []const u8,
-    /// What `spawn` runs. A queued check keeps it until a slot frees.
+    /// What `spawn` runs. A queued check keeps it until a slot frees, and
+    /// `spawn` drops it once it has tried the start, so `argv` may point
+    /// into a frame that ends after the start.
     argv: []const []const u8 = &.{},
     child: std.process.Child = undefined,
     /// The child's entry in the process door's list, which `spawn` sets
@@ -206,6 +208,8 @@ pub const ProcessProbe = struct {
     /// reader, go nowhere and are never read. A spawn that fails, or a child
     /// no task can wait for, is done at once with `spawn_error` set.
     fn spawn(self: *ProcessProbe, waiters: *std.Io.Group, environ_map: ?*const std.process.Environ.Map) void {
+        // The start copies `argv`, and nothing reads it after.
+        defer self.argv = &.{};
         // Before the first child exists, so a signal never ends doctor while
         // a child it started is left running.
         installStopHandler();
@@ -2385,6 +2389,27 @@ test "a process whose state cannot be read counts as running until the stop wait
     try std.testing.expect(io_mod.milliTimestamp() - started >= stop_land_ms);
 }
 
+test "a probe keeps no argv once spawn has tried the start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var waiters: std.Io.Group = .init;
+    const cases = [_]struct { program: []const u8, starts: bool }{
+        .{ .program = "/bin/sh", .starts = true },
+        .{ .program = "/nonexistent/fx-doctor-probe", .starts = false },
+    };
+    for (cases) |case| {
+        // Each round's argv is gone after it, as a caller's stack argv is
+        // once its function returns.
+        const argv = [_][]const u8{ case.program, "-c", "exit 0" };
+        const probe = try ProcessProbe.create(alloc, "argv", &argv, null);
+        defer alloc.destroy(probe);
+        probe.spawn(&waiters, null);
+        _ = wait(io_mod.milliTimestamp() + 5_000, null, &.{probe}, &waiters, null, &terminal_open);
+        try std.testing.expectEqual(case.starts, probe.spawn_error == null);
+        try std.testing.expectEqual(@as(usize, 0), probe.argv.len);
+    }
+}
+
 test "a stop round whose stops have not all landed says how many in the trace, and one whose stops landed says nothing" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -2413,23 +2438,15 @@ test "a stop round whose stops have not all landed says how many in the trace, a
     try tree.refresh(root);
     try std.testing.expectEqual(@as(usize, 1), tree.processes.items.len);
 
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "doctor.log" });
-    defer alloc.free(trace_path);
-    debug_trace.resetForTest();
+    try startTraceForTest(alloc, tmp);
     defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "doctor");
     defer test_stop_probe = null;
     test_stop_probe = &stoppedState;
     try std.testing.expectEqual(StopRounds.settled, stopUntilNoneNew(&tree, root));
     test_stop_probe = &unreadableState;
     try std.testing.expectEqual(StopRounds.settled, stopUntilNoneNew(&tree, root));
-    debug_trace.shutdown();
 
-    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer file.close(std.testing.io);
-    var read_buf: [4096]u8 = undefined;
-    var reader = file.reader(std.testing.io, &read_buf);
-    const trace = try reader.interface.allocRemaining(alloc, .limited(64 * 1024));
+    const trace = try readTraceForTest(alloc, tmp);
     defer alloc.free(trace);
     var line_buf: [160]u8 = undefined;
     const line = try std.mem.print(&line_buf, "check {d}: 1 of the processes it started had not stopped after {d} ms; listing them again anyway", .{ root, stop_land_ms });
@@ -2484,8 +2501,6 @@ fn startLateCheck(alloc: Allocator, waiters: *std.Io.Group, dir: []const u8, scr
     const argv = [_][]const u8{ "/usr/bin/perl", "-e", script, dir, count_arg, round_arg, moved_path };
     const probe = try ProcessProbe.create(alloc, "late-owner", &argv, null);
     probe.spawn(waiters, null);
-    // The check has started, so the probe keeps no pointer into this frame.
-    probe.argv = &.{};
     return probe;
 }
 
