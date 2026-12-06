@@ -219,6 +219,28 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(("failed", "passed"), (first["status"], retry["status"]))
         self.assertIn("reached unreachable code", first["stderr"])
 
+    def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
+        # The deep review of #4639: the names come from the run's stderr and
+        # went into the annotation raw.
+        marker = self.root / "first-run-done"
+        binary = self.write_executable(
+            "fx-test",
+            "import os, pathlib, sys\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            "    sys.stderr.write('1/2 a...OK\\n2/2 b\\x1b[2J\\u202ec...FAIL (TestExpectedEqual)\\n1 passed; 0 skipped; 1 failed.\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.stderr.write('1/2 a...OK\\n2/2 b...OK\\nAll 2 tests passed.\\n')",
+        )
+
+        summary, stdout = self.run_tests_capturing_stdout(binary)
+
+        self.assertTrue(summary["retried"])
+        self.assertIn("::warning title=Unit tests passed only on retry::b\\x1b[2J\\u202ec", stdout.splitlines())
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("\u202e", stdout)
+
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
         binary = self.write_executable(

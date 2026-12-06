@@ -220,7 +220,7 @@ def repository_copy(
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
     try:
-        emit_progress(f"{label}: running from a snapshot of {commit} at {folder}")
+        emit_progress(f"{label}: running from a snapshot of {commit} at {display(str(folder))}")
         _extract(repo_root, commit, folder)
         for parts in _outermost(linked):
             name = "/".join(parts)
@@ -236,4 +236,4 @@ def repository_copy(
         except OSError as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
-            emit_progress(f"could not remove the repository snapshot {folder}: {error}")
+            emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")

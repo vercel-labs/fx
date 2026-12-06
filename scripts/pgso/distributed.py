@@ -407,7 +407,7 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
         raise PgsoError(f"{label} does not exist: {path}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read {label}: {error}") from error
     return _mapping(payload, label)
 

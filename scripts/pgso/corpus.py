@@ -314,7 +314,7 @@ def load_corpus(
         raise PgsoError(f"corpus manifest does not exist: {path}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
     root = path.parents[2] if repo_root is None else repo_root.resolve()
     document = _mapping(payload, "corpus manifest")
