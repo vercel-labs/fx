@@ -2890,6 +2890,32 @@ test("a turn a crash cut off and fx sent again counts once in fx sessions (D111)
   }
 }, TIMEOUT * 2);
 
+test("a whole session with turn lines and no message lists at its created time (D110)", async () => {
+  const fixture = createFixture("fx-v2-no-message-");
+  const gateway = replyToLatest([["Quiet ask.", "Quiet answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["Quiet ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const created = logLines(fixture.home, id)[0]!.ts;
+    // Every message becomes a note fx does not count as one, a minute after
+    // the session began, so only its turn lines and notes are newer.
+    rebuildLog(fixture.home, id, (line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)
+      ? { ...line, type: "note", ts: created + 60_000 }
+      : line);
+    const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+    expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    const result = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(result.code).toBe(0);
+    const sessions = JSON.parse(result.stdout).sessions;
+    expect(sessions.map((entry: any) => entry.id)).toEqual([id]);
+    expect(sessions[0].created_at_ms).toBe(created);
+    expect(sessions[0].updated_at_ms).toBe(created);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
   const fixture = createFixture("fx-v2-continue-worked-");
   const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);

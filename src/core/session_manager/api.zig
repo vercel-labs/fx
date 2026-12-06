@@ -2428,9 +2428,14 @@ const api_tests = struct {
                 try testing.expectEqual(want[1], peeked.state.updated_ms);
                 var listed = try m.list(gpa, .all, null, 10);
                 defer listed.deinit();
+                var found = false;
                 for (listed.items) |item| {
-                    if (std.mem.eql(u8, item.id, want[0])) try testing.expectEqual(want[1], item.updated_ms);
+                    if (!std.mem.eql(u8, item.id, want[0])) continue;
+                    try testing.expect(!found);
+                    found = true;
+                    try testing.expectEqual(want[1], item.updated_ms);
                 }
+                try testing.expect(found);
             }
         }
     }
