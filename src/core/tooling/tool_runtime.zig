@@ -13,6 +13,7 @@ const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const child_env = @import("../child_env/child_env.zig");
 const session_layout = @import("../session/session_layout.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -184,9 +185,10 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing inherited by subagent turns. Never
-    /// applied to tool-internal provider requests (vision, web search), which
-    /// keep gateway-default routing.
+    /// Borrowed gateway provider routing. Subagent turns inherit it; the
+    /// safety review and the tools' own gateway requests (vision, web search)
+    /// send what `GatewayRouting.apply` gives a side request, which is the
+    /// list only when `provider_strict` is set.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -306,10 +308,12 @@ pub const Context = struct {
 
     /// The identity of the programs the tools start: `program_identity`, or
     /// else the agent's own session, which is then the chat. Every agent's
-    /// programs also get the outer fx's chat (`session_layout.outerChat`).
+    /// programs also get the outer fx's chat (`session_layout.outerChat`)
+    /// and this fx's own path (`self_exe.programPath`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
         identity.parent_session_id = session_layout.outerChat();
+        identity.executable = self_exe.programPath();
         return identity;
     }
 
@@ -392,39 +396,25 @@ pub const Context = struct {
 
     fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.permission_reviewer_provider orelse
+        const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        // The reviewer is the one of `self.provider`, so it gets only a
-        // sign-in that provider takes (R4.8).
-        const reviewer = if (model_provider.authorizesCredential(self.provider, self.credential_source))
-            provider
-        else
-            sign_in_not_for_provider_reviewer;
-        return permission_auto_classifier.Classifier.withProvider(reviewer, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
     }
+
+    /// The session's AI Gateway routing, for the requests this context makes.
+    pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
+        return .on(self.provider, self.provider_order, self.provider_strict);
+    }
 };
-
-/// Stands in for a reviewer whose provider does not take the sign-in at hand.
-/// The review is unavailable, which never approves (R4.2).
-const sign_in_not_for_provider_reviewer: permission_auto_classifier.Provider = .{ .review_fn = refuseSignInNotForProvider };
-
-fn refuseSignInNotForProvider(
-    _: ?*anyopaque,
-    _: Allocator,
-    input: permission_auto_classifier.ProviderInput,
-    _: permission_auto_classifier.ReviewRequest,
-) anyerror!permission_auto_classifier.ParseOutcome {
-    debug_trace.logf("permission", "event=auto_review_refused reason=sign_in_not_for_provider source={?t}", .{input.credential_source});
-    return .{ .invalid = .provider_context_missing };
-}
 
 fn snapshotSessionPermissionState(
     raw_session: *anyopaque,
@@ -2523,6 +2513,7 @@ fn executeVisionRequest(
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
+        .gateway_routing = state.runtime.gatewayRouting(),
         // A Token Pass session of a team with Token Pass reads images with a
         // Token Pass model. A custom connection reads images with its own
         // vision_model.
@@ -4185,8 +4176,8 @@ test "a safety review never gets a sign-in its provider does not take" {
     ctx.provider = .gateway;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
     // That review is unavailable, so it never approves (R4.2).
-    const refused = try sign_in_not_for_provider_reviewer.review_fn(null, std.testing.allocator, .{ .credential_source = .chatgpt_subscription }, undefined);
-    try std.testing.expect(refused == .invalid);
+    const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
+    try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
 
     // Codex's reviewer takes it.
     ctx.provider = .codex;
