@@ -170,14 +170,6 @@ pub const FooterViewport = struct {
         self.externally_invalidated = false;
     }
 
-    pub fn pushOwnedRow(self: *FooterViewport, alloc: Allocator, row: u16, text: *std.ArrayList(u8)) !void {
-        try self.rows.append(alloc, .{
-            .row = row,
-            .text = text.*,
-        });
-        text.* = .empty;
-    }
-
     pub fn setCursor(self: *FooterViewport, row: u16, col: u16) void {
         self.cursor = .{ .row = row, .col = col };
         self.cursor_visible = true;
@@ -264,9 +256,18 @@ test "footer viewport installs composed frame without allocation" {
     const alloc = failing.allocator();
     var viewport = FooterViewport{};
     defer viewport.deinit(alloc);
+    var first = ComposedFooterFrame{};
+    defer first.deinit(alloc);
     var previous: std.ArrayList(u8) = .empty;
     try previous.appendSlice(alloc, "old");
-    try viewport.pushOwnedRow(alloc, 4, &previous);
+    try first.pushComposedRow(alloc, 4, &previous);
+    viewport.installComposedFrame(alloc, .{
+        .top = 4,
+        .top_divider = 4,
+        .input_base = 4,
+        .bottom_divider = 4,
+        .hint = 4,
+    }, &first);
 
     var composed = ComposedFooterFrame{};
     defer composed.deinit(alloc);
@@ -298,12 +299,16 @@ test "footer viewport installs composed frame without allocation" {
     try std.testing.expectEqual(@as(usize, 0), composed.rows.items.len);
 }
 
+/// Rows the push tests push: more than a new list holds before it grows,
+/// on every target, so a push also fails while the list grows.
+const test_pushed_rows = 9;
+
 /// Composes rows and pushes them as the footer's planner does, with no
 /// cleanup of its own for a row it pushed.
 fn pushRowsAsThePlannerDoes(alloc: Allocator) !void {
     var frame = ComposedFooterFrame{};
     defer frame.deinit(alloc);
-    for (0..3) |index| {
+    for (0..test_pushed_rows) |index| {
         var row: std.ArrayList(u8) = .empty;
         try row.appendSlice(alloc, "row");
         try frame.pushComposedRow(alloc, @intCast(index + 1), &row);
@@ -319,7 +324,7 @@ test "a composed row that the frame cannot hold is freed, so no push leaks it" {
 fn pushRowsFreedAgainAfterThePush(alloc: Allocator) !void {
     var frame = ComposedFooterFrame{};
     defer frame.deinit(alloc);
-    for (0..3) |index| {
+    for (0..test_pushed_rows) |index| {
         var row: std.ArrayList(u8) = .empty;
         defer row.deinit(alloc);
         try row.appendSlice(alloc, "row");

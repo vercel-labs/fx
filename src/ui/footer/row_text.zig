@@ -2,6 +2,7 @@ const std = @import("std");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const ui_render = @import("../render.zig");
 const render_request = @import("../render_request.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -14,6 +15,7 @@ pub const max_top_row_len: usize = 512;
 
 pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.divider_style);
     var col: u16 = 0;
     while (col < width) : (col += 1) {
@@ -21,6 +23,15 @@ pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
+}
+
+fn composeDividerRowAndFree(alloc: Allocator, width: u16) !void {
+    var row = try composeDividerRow(alloc, width);
+    row.deinit(alloc);
+}
+
+test "a divider row that runs out of memory while it grows is freed" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeDividerRowAndFree, .{@as(u16, 80)});
 }
 
 /// Appends `bytes` cut to `width` columns, each line break drawn as a space.
