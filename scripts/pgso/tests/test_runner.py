@@ -756,5 +756,38 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertIn("started\n", log["stdout"])
 
 
+# An error of several lines that holds outside text, as git's or a tool's
+# stderr can: its line breaks and tab must stay, everything else is escaped.
+HOSTILE = "git status failed: fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\x1b[2J\r\u009b2J \udcff"
+SHOWN = "git status failed: fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\\x1b[2J\\x0d\\x9b2J \\xff"
+
+
+class ErrorTextTests(unittest.TestCase):
+    """How PGSO prints a PgsoError: escaped, with its line breaks and tabs
+    kept (the deep review of #4620)."""
+
+    def test_display_text_keeps_line_breaks_and_tabs_and_escapes_the_rest(self) -> None:
+        self.assertEqual(SHOWN, runner.display_text(HOSTILE))
+        self.assertEqual("plain caf\u00e9 \u6f22\u5b57", runner.display_text("plain caf\u00e9 \u6f22\u5b57"))
+        SHOWN.encode("utf-8")
+
+    def test_the_pgso_command_prints_an_error_escaped_with_its_lines(self) -> None:
+        from scripts.pgso import __main__ as pgso_main
+
+        stderr = io.StringIO()
+        with mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stderr(stderr):
+            self.assertEqual(1, pgso_main.main([]))
+        self.assertEqual(f"PGSO failed: {SHOWN}\n", stderr.getvalue())
+
+    def test_the_addon_command_prints_an_error_escaped(self) -> None:
+        from scripts.pgso import addon
+
+        stdout = io.StringIO()
+        with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stdout(stdout):
+            parser.return_value.parse_args.return_value = mock.Mock()
+            self.assertEqual(1, addon.main([]))
+        self.assertEqual(f"[pgso] error: {SHOWN}\n", stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

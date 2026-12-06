@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TextIO
 
 from scripts import child_process
+from scripts.zig_imports import display
 from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
 
 
@@ -89,6 +90,15 @@ class _BoundedCapture:
             return retained
         omitted = self.total_chars - self.retained_chars
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
+
+
+def display_text(text: str) -> str:
+    """`text` made safe to print, as `display` makes it, but with its line
+    breaks and tabs kept: an error can hold outside text of several lines,
+    such as git's advice or a tool's stderr, and it must stay readable. Each
+    line, and each part between tabs, is escaped on its own, so a carriage
+    return or any other control byte still cannot drive the terminal."""
+    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in text.split("\n"))
 
 
 def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:

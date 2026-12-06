@@ -36,11 +36,10 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, display_text, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
-from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -623,7 +622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             show_result(f"{manifest_path}\n")
             return 0
     except PgsoError as error:
-        show(sys.stderr, f"PGSO failed: {display(str(error))}\n")
+        show(sys.stderr, f"PGSO failed: {display_text(str(error))}\n")
         return 1
 
 

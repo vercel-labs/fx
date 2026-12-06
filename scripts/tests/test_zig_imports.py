@@ -750,14 +750,16 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
 def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
     """Whether `text` holds no outside text that display() did not show: a
     written string or number, a name that holds only such text
-    (`safe_names`), the module's doc, a display() call, or an f-string, a
+    (`safe_names`), the module's doc, a display() call or a call of
+    `scripts/pgso/runner.py` display_text(), which is display() with the line
+    breaks and tabs kept, or an f-string, a
     sum, or a conditional made of those, where a part that formats a whole
     number, such as `{status:d}`, counts too."""
     if isinstance(text, ast.Constant):
         return True
     if isinstance(text, ast.Name) and text.id in safe_names:
         return True
-    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id == "display":
+    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in ("display", "display_text"):
         return True
     if isinstance(text, ast.JoinedStr):
         return all(isinstance(part, ast.Constant) or (isinstance(part, ast.FormattedValue) and (shown_safely(part.value, safe_names) or writes_digits(part))) for part in text.values)
