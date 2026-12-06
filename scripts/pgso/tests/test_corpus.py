@@ -846,6 +846,42 @@ class PgsoCorpusTests(unittest.TestCase):
         )
         self.assertFalse(tmux_dir.exists())
 
+    def test_cleanup_never_stops_a_server_that_a_link_leads_to(self) -> None:
+        # The deep review of #4557: a linked tmux-* folder led the cleanup to
+        # the sockets of a server outside the folder.
+        log = self.root / "tmux-calls"
+        fake_bin = self.root / "fake-bin-links"
+        fake_bin.mkdir()
+        tmux = fake_bin / "tmux"
+        tmux.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        tmux.chmod(0o755)
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="fxp-out-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        outside_socket = outside / "default"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(outside_socket))
+        listener.close()
+        tmux_dir = corpus_module._new_tmux_dir()
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        own = servers / "default"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(own))
+        listener.close()
+        (servers / "link").symlink_to(outside_socket)
+        (tmux_dir / "tmux-linked").symlink_to(outside, target_is_directory=True)
+        environment = {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PGSO_TMUX_LOG": str(log),
+            "TMUX_TMPDIR": str(tmux_dir),
+        }
+
+        corpus_module._cleanup_tmux(environment, tmux_dir)
+
+        self.assertEqual([f"-S {own} kill-server", "kill-server"], log.read_text().splitlines())
+        self.assertFalse(tmux_dir.exists())
+        self.assertTrue(outside_socket.is_socket())
+
     def test_tmux_e2e_retries_once_with_fresh_state_and_profiles(self) -> None:
         scenario = dataclasses_replace_test_file(
             self.make_scenario("tui-retry", requires_tmux=True),

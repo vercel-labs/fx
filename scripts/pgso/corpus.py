@@ -456,9 +456,16 @@ def _installed_training_binary(
 
 
 def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
-    """The tmux sockets under `tmux_dir`, one for each server started there."""
+    """The tmux sockets under `tmux_dir`, one for each server started there. A
+    link, to a folder or to a socket, could lead to a server outside it, so
+    only a real socket in a real folder counts, as in
+    tests/e2e/ci-run-files.sh reset_tmux."""
     return sorted(
-        path for path in tmux_dir.glob("tmux-*/*") if path.is_socket() and not path.is_symlink()
+        path
+        for folder in tmux_dir.glob("tmux-*")
+        if folder.is_dir() and not folder.is_symlink()
+        for path in folder.iterdir()
+        if path.is_socket() and not path.is_symlink()
     )
 
 

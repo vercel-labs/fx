@@ -1,5 +1,12 @@
 {
-  "about": "tmux's commands and their aliases. scripts/check_boundaries.py (the tmux-door rule) and tests/e2e/tmux-call-scan.ts read tmux as a program before one of them. Aliases that are plain English words, such as has, display, new, or set, are left out, so a message such as \"tmux has no clipboard here\" is not a command; ls, attach, and run stay.",
+  "about": "tmux's commands and their aliases, and the pattern for tmux in a shell command's text built from them. scripts/check_boundaries.py (the tmux-door rule) and tests/e2e/tmux-call-scan.ts both build their shell-text match from shell_text, so a fix to one fixes both, and both run scripts/tmux_scan_cases.json. Aliases that are plain English words, such as has, display, new, or set, are left out, so a message such as \"tmux has no clipboard here\" is not a command; ls, attach, and run stay.",
+  "shell_text": {
+    "about": "tmux in a shell command's text: tmux by name or by path as a word (tmux), then an option other than -V, alone, attached, or in a cluster, one of its commands, or a shell variable (after). tmux in an argv, after any wrapper: a quoted tmux, then a quoted option other than -V or one of its commands (argv_next, after the quoted tmux; {quote} is the language's quote). A command ends at a character that is not a letter, a digit, \"_\", or \"-\" (command); {commands} is each name and alias, and each prefix tmux takes of a name with a dash that keeps its first word and the dash, such as kill-ser, longest first.",
+    "tmux": "(?<![\\w.-])(?:[\\w.-]*/)*tmux[ \\t]+",
+    "after": "(?:-(?!V\\b)[A-Za-z0-9]|{command}|\\\\?\"?\\$)",
+    "command": "(?:{commands})(?=[^\\w-]|$)",
+    "argv_next": "\\s*,\\s*{quote}(?:-(?!V{quote})[A-Za-z0-9]|{command})"
+  },
   "commands": [
     "attach",
     "attach-session",
