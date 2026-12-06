@@ -560,6 +560,10 @@ class Tree:
             )
         except subprocess.TimeoutExpired:
             raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
+        except OSError as error:
+            # A git that cannot start, such as one whose interpreter is
+            # missing, fails the check with the reason, not a traceback.
+            raise CheckError(f"cannot run git ls-files: {error.strerror or error}") from None
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
