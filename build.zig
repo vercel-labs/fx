@@ -956,14 +956,19 @@ fn addFuzzStep(
 }
 
 /// Runs the test binary `tests` outside the developer's tmux: with no
-/// `TMUX` or `TMUX_PANE`, a tmux command a test runs cannot find the server
-/// the build was started in. `src/ui/tmux_command.zig` also gives every test
-/// call a private socket. Every test run goes through here, and
-/// `refuseTestRunsWithTmux` stops the build at a test run that does not.
+/// `TMUX` or `TMUX_PANE`, and `TMUX_TMPDIR` the build's cache folder,
+/// relative to the test's working folder as std.testing.tmpDir's is, tmux
+/// puts any server a test or a program it starts reaches there, or fails
+/// when that folder is missing, and never finds the server the build was
+/// started in. `src/ui/tmux_command.zig`
+/// also gives every test call a private socket. Every test run goes through
+/// here, and `refuseTestRunsWithTmux` stops the build at a test run that
+/// does not.
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);
     run.removeEnvironmentVariable("TMUX");
     run.removeEnvironmentVariable("TMUX_PANE");
+    run.setEnvironmentVariable("TMUX_TMPDIR", ".zig-cache");
     return run;
 }
 
@@ -987,15 +992,16 @@ fn refuseTestRunsWithTmux(b: *std.Build) void {
         refused.print(b.allocator, "\n  {s} ({s})", .{ step.name, root }) catch @panic("OOM");
     }
     if (refused.items.len != 0) {
-        std.process.fatal("build.zig: these steps run a test binary with the developer's TMUX and TMUX_PANE; make each with runTests:{s}", .{refused.items});
+        std.process.fatal("build.zig: these steps run a test binary with the developer's tmux environment (TMUX, TMUX_PANE, TMUX_TMPDIR); make each with runTests:{s}", .{refused.items});
     }
 }
 
-/// Whether `run` passes on `TMUX` or `TMUX_PANE`: a run that never set its
-/// environment inherits the build's own.
+/// Whether `run` passes on `TMUX` or `TMUX_PANE`, or leaves `TMUX_TMPDIR` as
+/// the build found it: a run that never set its environment inherits the
+/// build's own.
 fn keepsTmux(run: *std.Build.Step.Run) bool {
     const environ = run.environ_map orelse return true;
-    return environ.contains("TMUX") or environ.contains("TMUX_PANE");
+    return environ.contains("TMUX") or environ.contains("TMUX_PANE") or !environ.contains("TMUX_TMPDIR");
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

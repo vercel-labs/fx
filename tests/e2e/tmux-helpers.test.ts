@@ -2540,6 +2540,15 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
     'run("command tmux ls");',
     'run("env TMUX_TMPDIR=/tmp/x tmux kill-ser");',
     "`tmux capturep -p -t ${name}`",
+    // The forms the #4499 deep review found missed: an option that is a
+    // digit, attached, or in a cluster, and tmux after a wrapper.
+    'execSync("tmux -2 kill-server");',
+    'execSync("tmux -Ldefault kill-server");',
+    'execSync("tmux -uS /tmp/tmux-1000/default kill-server");',
+    'execSync("env -u TMUX tmux kill-server");',
+    "TMUX_TMPDIR=/tmp/x tmux kill-server",
+    'Bun.spawn(["env", "-u", "TMUX", "tmux", "kill-server"]);',
+    "timeout 10 tmux ls",
   ]) {
     expect(found(source), source).toEqual([1]);
   }
@@ -2557,6 +2566,8 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
     "// `tmux capture-pane` reads the whole pane.",
     'throw new Error("tmux session did not exit");',
     'throw new Error("tmux has no clipboard here");',
+    'const term = "tmux-256color";',
+    '"2. resize the window to 70x24",',
   ]) {
     expect(found(source), source).toEqual([]);
   }
@@ -2576,10 +2587,17 @@ test("the helpers refuse a server that is not the caller's own, however a call n
     ["-S", "/tmp/tmux-1000/default", "list-sessions"],
     ["-f", "/dev/null", "-Ldefault", "list-sessions"],
     ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+    // A value option at the end of a cluster takes the next word, so the
+    // option after it is still read (#4499 deep review).
+    ["-uf", "/dev/null", "-L", "default", "list-sessions"],
+    ["-2", "-L", "default", "list-sessions"],
   ]) {
     expect(() => tmuxArgv(args), args.join(" ")).toThrow("server option");
     expect(() => tmux(args, { stdio: "pipe" }), args.join(" ")).toThrow("server option");
   }
+  // A value attached to its option is the value, even one with an L or S in it.
+  expect(tmuxArgv(["-fList.conf", "list-sessions"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-fList.conf", "list-sessions"]);
+  expect(tmuxArgv(["-f", "-S", "new-session"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "-S", "new-session"]);
   // An option after the command is the command's own, such as capture-pane's
   // start line.
   expect(tmuxArgv(["capture-pane", "-p", "-S", "-"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "capture-pane", "-p", "-S", "-"]);

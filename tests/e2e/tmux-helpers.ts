@@ -78,25 +78,35 @@ function privateServer(server: string): string {
   return server;
 }
 
+// tmux's own options that take a value.
+const TMUX_VALUE_OPTIONS = "cfLST";
+
 /// The index of tmux's command in `args`, past tmux's own options and their
-/// values, refused when an option names a server, `-L` or `-S`, also bundled
-/// as in `-uS`: the server comes only from the helper's own `-L`, so a call
-/// cannot reach another. Every word up to the command must be plain text.
+/// values, read by tmux's option rules: each letter of a cluster in turn,
+/// and a letter that takes a value takes the rest of the cluster, or the next
+/// word when it ends the cluster, so `-fList.conf` is one option with its
+/// value and `-uf /dev/null -L x` reaches `-L`. A server option, `-L` or
+/// `-S`, is refused: the server comes only from the helper's own `-L`. Every
+/// word up to the command must be plain text.
 function commandIndex(args: readonly (string | ShellWord)[]): number {
   let index = 0;
-  for (; index < args.length; index += 1) {
+  while (index < args.length) {
     const arg = args[index];
     if (typeof arg !== "string") throw new Error("a shell word may only follow tmux's command");
     if (arg === "--") return index + 1;
     if (!arg.startsWith("-") || arg === "-") return index;
-    if (/^-[A-Za-z0-9]*[LS]/.test(arg)) {
-      throw new Error(`a test names its tmux server with the server option, not with ${JSON.stringify(arg)}`);
-    }
-    // An option whose last letter takes a value, alone or bundled as in
-    // -uf: the next word is its value.
-    if (/^-[A-Za-z0-9]*[cfT]$/.test(arg)) {
-      index += 1;
-      if (index < args.length && typeof args[index] !== "string") throw new Error("a shell word may only follow tmux's command");
+    index += 1;
+    for (let at = 1; at < arg.length; at += 1) {
+      const letter = arg[at];
+      if (letter === "L" || letter === "S") {
+        throw new Error(`a test names its tmux server with the server option, not with ${JSON.stringify(arg)}`);
+      }
+      if (!TMUX_VALUE_OPTIONS.includes(letter)) continue;
+      if (at === arg.length - 1) {
+        if (index < args.length && typeof args[index] !== "string") throw new Error("a shell word may only follow tmux's command");
+        index += 1;
+      }
+      break;
     }
   }
   return index;

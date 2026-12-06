@@ -29,19 +29,25 @@ const PROGRAM = String.raw`["'\x60](?:[\w.-]*\/)*tmux["'\x60]`;
 const NOT_VERSION_ARGV = String.raw`(?!\s*["'\x60]-V["'\x60]\s*\])`;
 const NOT_VERSION_ARGS = String.raw`(?!\s*,\s*\[\s*["'\x60]-V["'\x60]\s*\])`;
 
+// A quoted word that is a tmux command or a tmux option, other than -V.
+const QUOTED_COMMAND = String.raw`["'\x60](?:-(?!V["'\x60])[A-Za-z0-9]|${COMMAND})`;
+
+// The scan finds tmux wherever it starts as a word, whatever comes before it,
+// so a wrapper such as env, nohup, timeout, or a VAR=value prefix needs no
+// pattern of its own.
 const PATTERNS = [
   // tmux as the program a call starts, such as execFileSync("tmux", ...).
   new RegExp(String.raw`\b(?:execFileSync|execFile|execSync|exec|spawnSync|spawn)\s*\(\s*${PROGRAM}${NOT_VERSION_ARGS}`, "g"),
   // tmux as the first word of an argv, such as Bun.spawn(["tmux", ...]).
   new RegExp(String.raw`\[\s*${PROGRAM}\s*(?:\]|,${NOT_VERSION_ARGV})`, "g"),
-  // tmux at the start of a shell command, before a flag other than -V or one
-  // of its commands: on a line of its own, in a string, or after a shell
-  // operator, exec, command, or env, such as `tmux capture-pane ...`,
-  // "tmux -L x ls", "a && tmux wait-for x", or "env A=1 /usr/bin/tmux ls".
-  new RegExp(
-    String.raw`(?:^|["'\x60]|&&|\|\|?|;|\$\()[ \t]*(?:(?:exec|command)[ \t]+|env(?:[ \t]+[A-Za-z_]\w*=\S*)*[ \t]+)?(?:[\w.-]*\/)*tmux[ \t]+(?:-(?!V\b)[A-Za-z]\b|${COMMAND})`,
-    "gm",
-  ),
+  // tmux as any word of an argv before a tmux command or option, such as
+  // ["env", "-u", "TMUX", "tmux", "kill-server"].
+  new RegExp(String.raw`${PROGRAM}\s*,\s*${QUOTED_COMMAND}`, "g"),
+  // tmux in a shell command's text, by name or path, before an option other
+  // than -V, alone or in a cluster, or one of its commands, such as
+  // "tmux -2 ls", "tmux -Ldefault ls", "env -u TMUX tmux kill-server", or
+  // "TMUX_TMPDIR=/tmp/x tmux kill-server".
+  new RegExp(String.raw`(?<![\w.-])(?:[\w.-]*\/)*tmux[ \t]+(?:-(?!V\b)[A-Za-z0-9]|${COMMAND})`, "gm"),
 ];
 
 // A line that starts a comment, in TypeScript or in a shell script.
