@@ -19,7 +19,7 @@
 // SO_ERROR, Linux may report it from connect itself, and the model allows
 // the kernel's answer at any point after start.
 //
-// FX_BIN is the binary under test. FX_BIN_RELEASE, when set, is a ReleaseSafe
+// FX_TLA_BIN is the binary under test. FX_TLA_BIN_RELEASE, when set, is a ReleaseSafe
 // binary that runs the same checks.
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, existsSync, writeFileSync, realpathSync, mkdtempSync } from "node:fs";
@@ -125,7 +125,7 @@ async function runOnce(bin: string, servers: number, deadPorts = 0): Promise<See
 }
 
 const binaries: Array<[string, string]> = [["", binary]];
-if (process.env.FX_BIN_RELEASE) binaries.push([" (release build)", process.env.FX_BIN_RELEASE]);
+if (process.env.FX_TLA_BIN_RELEASE) binaries.push([" (release build)", process.env.FX_TLA_BIN_RELEASE]);
 
 for (const [suffix, bin] of binaries) {
   for (const servers of [10, 25, 50]) {

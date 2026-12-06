@@ -1,5 +1,5 @@
 // GeminiDpopRefresh: real fx processes (`fx ask --provider google` and
-// `fx logout google` from zig-out/bin/fx, or FX_BIN) share one saved Google
+// `fx logout google` from zig-out/bin/fx, or FX_TLA_BIN) share one saved Google
 // AI Ultra plan login (`google-auth.json` under `google-auth.lock`) against a
 // fake Google OAuth + Gemini server. Each scenario's ordered log of token
 // requests (with DPoP nonce), issuer answers, disk saves/clears, sign-outs, and

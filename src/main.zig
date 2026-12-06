@@ -1554,6 +1554,11 @@ const App = struct {
         }
     }
 
+    pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.shell.owedOutputHandle();
+    }
+
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (comptime !host_target.is_wasm) {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
@@ -346,62 +347,51 @@ fn requestHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The fx logo's shapes on a 180 by 180 canvas.
-const logo_shapes = "<rect width=\"180\" height=\"180\" rx=\"37\" fill=\"#000\"/>" ++
-    "<g transform=\"translate(34 33.95) scale(0.7186) translate(-166.241 0)\"><path fill=\"#fff\" d=\"" ++
-    "M237.892 0C243.178 0 249.383 1.419 253.025 3.074L255.093 4.014L250.076 18.63L247.677 17.746" ++
-    "C244.901 16.723 241.938 15.8 238.491 15.8C234.984 15.8 232.787 16.56 231.08 18.321" ++
-    "C229.231 20.23 227.629 23.64 226.229 29.758L225.136 34.851H241.669L260.432 34.95L260.694 34.951" ++
-    "L260.842 35.169L278.854 61.633L296.736 34.95H320.866L291.676 76.74L322.102 119.75H299.331" ++
-    "L299.182 119.546L241.144 40.478L239.35 49.4H222.069L205.688 127.208C203.927 135.709 201.185 142.838 196.777 147.866" ++
-    "C192.27 153.008 186.201 155.75 178.342 155.75C174.181 155.75 170.746 155.109 167.909 154.107L166.241 153.519V137.182" ++
-    "L166.899 137.4L169.531 138.278C172.182 139.162 174.414 139.8 177.142 139.8C178.528 139.8 179.703 139.526 180.732 138.98" ++
-    "C181.764 138.434 182.677 137.6 183.52 136.442C185.304 133.989 186.716 130.135 187.897 124.672L203.76 49.4H189.874" ++
-    "L191.759 39.438L192.039 39.346L206.818 34.467L208.154 28.642C210.516 18.207 213.772 10.938 218.708 6.318" ++
-    "C223.737 1.612 230.127 0 237.892 0ZM273.987 99.084L260.073 120.25H234.541L261.003 82.022L273.987 99.084Z" ++
-    "\"/></g>";
-
 const callback_icon_svg_prefix = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\">";
 const callback_svg_suffix = "</svg>";
-
-const callback_page_before_icon = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
-    "<meta name=\"theme-color\" content=\"#000000\">" ++
-    "<link rel=\"icon\" href=\"data:image/svg+xml;base64,";
-
-const callback_page_after_icon = "\">" ++
-    "<title>fx</title><style>" ++
-    ":root{color-scheme:dark;font-family:\"Geist Mono\",ui-monospace,SFMono-Regular,Menlo,monospace;" ++
-    "font-size:15px;line-height:1.75}" ++
-    "*{box-sizing:border-box}" ++
-    "::selection{background:#ededed;color:#000}" ++
-    "body{margin:0;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;" ++
-    "background:#000;color:#ededed;-webkit-font-smoothing:antialiased}" ++
-    "main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px;text-align:center}" ++
-    ".brand{display:block;width:56px;height:56px;margin:0 auto 24px}" ++
-    "h1{margin:0 0 2px;font-size:17px;font-weight:700}" ++
-    "p{margin:0;color:#a1a1a1}" ++
-    "footer{display:flex;justify-content:flex-end;padding:32px 32px 40px;font-size:14px;color:#a1a1a1}" ++
-    "footer a{color:inherit;text-decoration:none;transition:color .15s}" ++
-    "footer a:hover,footer a:focus-visible{color:#ededed}" ++
-    "</style></head><body><main>" ++
-    "<svg class=\"brand\" width=\"64\" height=\"64\" viewBox=\"0 0 180 180\" fill=\"none\" " ++
-    "xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"fx\">";
-
-const callback_page_after_logo = "</svg><h1>";
-const callback_page_mid_heading = "</h1><p>";
-const callback_page_tail = "</p></main><footer><a href=\"https://vercel.com/labs\">Vercel Labs</a></footer></body></html>";
-
-const callback_icon_raw_len = callback_icon_svg_prefix.len + logo_shapes.len + callback_svg_suffix.len;
+const callback_icon_raw_len = callback_icon_svg_prefix.len + cold_blob.browser_callback_logo_len + callback_svg_suffix.len;
 const callback_icon_b64_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(callback_icon_raw_len);
 
+fn logoShapes() []const u8 {
+    return cold_blob.browser_callback.slice(0);
+}
+
+fn callbackPageTemplate() []const u8 {
+    return cold_blob.browser_callback.slice(1);
+}
+
 fn encodeCallbackIcon(out: *[callback_icon_b64_len]u8) []const u8 {
+    const logo = logoShapes();
     var raw: [callback_icon_raw_len]u8 = undefined;
     @memcpy(raw[0..callback_icon_svg_prefix.len], callback_icon_svg_prefix);
-    @memcpy(raw[callback_icon_svg_prefix.len..][0..logo_shapes.len], logo_shapes);
-    @memcpy(raw[callback_icon_svg_prefix.len + logo_shapes.len ..], callback_svg_suffix);
+    @memcpy(raw[callback_icon_svg_prefix.len..][0..logo.len], logo);
+    @memcpy(raw[callback_icon_svg_prefix.len + logo.len ..], callback_svg_suffix);
     const encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
     return encoder.encode(out, &raw);
+}
+
+fn writeCallbackPageBody(
+    w: *std.Io.Writer,
+    tmpl: []const u8,
+    icon: []const u8,
+    logo: []const u8,
+    title: []const u8,
+    detail: []const u8,
+) !void {
+    const slots = [_]struct { marker: []const u8, value: []const u8 }{
+        .{ .marker = "@@ICON@@", .value = icon },
+        .{ .marker = "@@LOGO@@", .value = logo },
+        .{ .marker = "@@TITLE@@", .value = title },
+        .{ .marker = "@@DETAIL@@", .value = detail },
+    };
+    var rest = tmpl;
+    for (slots) |slot| {
+        const at = std.mem.find(u8, rest, slot.marker) orelse unreachable;
+        try w.writeAll(rest[0..at]);
+        try w.writeAll(slot.value);
+        rest = rest[at + slot.marker.len ..];
+    }
+    try w.writeAll(rest);
 }
 
 pub fn writeResponse(stream: std.Io.net.Stream, outcome: Response, cors_origin: ?[]const u8) !void {
@@ -424,21 +414,14 @@ pub fn writeResponse(stream: std.Io.net.Stream, outcome: Response, cors_origin: 
     } else {
         const title: []const u8 = if (outcome == .ok) "Authorization complete" else "Authorization failed";
         const detail: []const u8 = if (outcome == .ok) "You can close this tab and return to fx." else "Return to fx for details.";
+        const logo = logoShapes();
+        const tmpl = callbackPageTemplate();
         var icon_buf: [callback_icon_b64_len]u8 = undefined;
         const icon = encodeCallbackIcon(&icon_buf);
-        const body_len = callback_page_before_icon.len + icon.len + callback_page_after_icon.len +
-            logo_shapes.len + callback_page_after_logo.len + title.len + callback_page_mid_heading.len +
-            detail.len + callback_page_tail.len;
+        const markers_len = "@@ICON@@".len + "@@LOGO@@".len + "@@TITLE@@".len + "@@DETAIL@@".len;
+        const body_len = tmpl.len - markers_len + icon.len + logo.len + title.len + detail.len;
         try writer.interface.print(headers, .{body_len});
-        try writer.interface.writeAll(callback_page_before_icon);
-        try writer.interface.writeAll(icon);
-        try writer.interface.writeAll(callback_page_after_icon);
-        try writer.interface.writeAll(logo_shapes);
-        try writer.interface.writeAll(callback_page_after_logo);
-        try writer.interface.writeAll(title);
-        try writer.interface.writeAll(callback_page_mid_heading);
-        try writer.interface.writeAll(detail);
-        try writer.interface.writeAll(callback_page_tail);
+        try writeCallbackPageBody(&writer.interface, tmpl, icon, logo, title, detail);
     }
     try writer.interface.flush();
 }
@@ -494,7 +477,48 @@ test "callback tab icon decodes to the fx logo" {
     const len = try decoder.calcSizeForSlice(encoded);
     try decoder.decode(svg[0..len], encoded);
     try std.testing.expect(std.mem.startsWith(u8, svg[0..len], "<svg xmlns=\"http://www.w3.org/2000/svg\""));
-    try std.testing.expect(std.mem.find(u8, svg[0..len], logo_shapes) != null);
+    try std.testing.expect(std.mem.find(u8, svg[0..len], logoShapes()) != null);
+}
+
+test "browser callback page templates inflate byte for byte with pinned SHA-256" {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const logo = logoShapes();
+    const tmpl = callbackPageTemplate();
+    try std.testing.expectEqualStrings(@embedFile("callback_logo_shapes.txt"), logo);
+    try std.testing.expectEqualStrings(@embedFile("callback_page_template.txt"), tmpl);
+
+    var logo_digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(logo, &logo_digest, .{});
+    const expected_logo = [Sha256.digest_length]u8{
+        0x1b, 0x68, 0xba, 0x45, 0x6f, 0x8a, 0xf9, 0x14,
+        0xf2, 0x3e, 0xb2, 0xdb, 0xfa, 0x9a, 0xcd, 0x84,
+        0x1a, 0x83, 0xe4, 0xdd, 0x75, 0xf2, 0xb9, 0xb0,
+        0x96, 0x09, 0x41, 0xaf, 0x78, 0xac, 0x39, 0x9f,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_logo, &logo_digest);
+
+    var page_digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(tmpl, &page_digest, .{});
+    const expected_page = [Sha256.digest_length]u8{
+        0xda, 0x2c, 0xb8, 0x9e, 0x08, 0x90, 0xd7, 0xf8,
+        0x06, 0x73, 0x81, 0x53, 0xd1, 0x01, 0x44, 0xf9,
+        0x7f, 0x32, 0xfe, 0x5e, 0xd8, 0x67, 0xab, 0xac,
+        0x34, 0x0c, 0x36, 0xfa, 0x07, 0xbe, 0xc4, 0x69,
+    };
+    try std.testing.expectEqualSlices(u8, &expected_page, &page_digest);
+
+    // Also verify writeCallbackPageBody matches exact Content-Length calculation.
+    var icon_buf: [callback_icon_b64_len]u8 = undefined;
+    const icon = encodeCallbackIcon(&icon_buf);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const title = "Authorization complete";
+    const detail = "You can close this tab and return to fx.";
+    try writeCallbackPageBody(&out.writer, tmpl, icon, logo, title, detail);
+    const markers_len = "@@ICON@@".len + "@@LOGO@@".len + "@@TITLE@@".len + "@@DETAIL@@".len;
+    try std.testing.expectEqual(tmpl.len - markers_len + icon.len + logo.len + title.len + detail.len, out.written().len);
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "<!doctype html><html lang=\"en\">"));
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "Vercel Labs</a></footer></body></html>"));
 }
 
 fn bindTestListener() !std.Io.net.Server {

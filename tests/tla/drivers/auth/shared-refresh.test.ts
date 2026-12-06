@@ -1,5 +1,5 @@
 // SharedLoginRefresh: real fx processes (`fx ask` from zig-out/bin/fx, or
-// FX_BIN) share one saved fx login against the fakes in
+// FX_TLA_BIN) share one saved fx login against the fakes in
 // tests/e2e/shared-login-fakes.ts: an issuer that rotates the refresh token
 // on every refresh, and a gateway that then takes only the newest access
 // token. Each scenario's ordered log, what the fakes saw and what the harness

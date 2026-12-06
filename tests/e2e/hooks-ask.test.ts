@@ -963,6 +963,33 @@ describe("fx ask with hooks", () => {
     }
   });
 
+  test("a hook gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const report = join(root.workspace, "hook-fx-bin");
+    writeProjectHooks(root, {
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: `printf '%s' "\${FX_BIN-unset}" > '${report}'` }] },
+        ],
+      },
+    });
+
+    const { result } = await runAsk(
+      root,
+      "Say hello.",
+      startFakeGateway([fakeGatewayFinalText("hello")]),
+      ["--yolo", "--no-save"],
+      true,
+      true,
+      { FX_BIN: "/outer/fx" },
+    );
+
+    expect(result.code).toBe(0);
+    const bin = readFileSync(report, "utf8");
+    expect(bin.startsWith("/")).toBe(true);
+    expect(existsSync(bin) && realpathSync(bin) === realpathSync(FX_BIN)).toBe(true);
+  });
+
   test("a failing hook does not stop the call", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, failOpenHooks());
