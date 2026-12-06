@@ -1,7 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
+const wait_card = @import("../../host/agent/wait_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -4823,7 +4823,7 @@ const CoordinatorTestApp = struct {
 // A worker that takes only the request it waits on, as `WorkerRuntime` does:
 // an answer for any other id is `.stale`, and one with nothing waiting is
 // `.no_pending` (`permissionSubmissionBlockedLocked` in
-// `src/core/agent/worker_runtime.zig`).
+// `src/libfx/agent/worker_runtime.zig`).
 const approval_screen_failure_feedback_capacity_bytes: usize = 128;
 
 const ApprovalScreenFailureWorker = struct {
@@ -4974,7 +4974,7 @@ test "a failed approval screen never answers the screen's own request with the s
     defer child.approval_prompt.deinit(alloc);
     // Every worker numbers its requests from 1, so main's own request can have
     // the lent request's id (`allocatePermissionRequestIdLocked` in
-    // `src/core/agent/worker_runtime.zig`).
+    // `src/libfx/agent/worker_runtime.zig`).
     app.main_agent.worker.waiting_id = 7;
     child.worker.waiting_id = 7;
     app.lender = &child;

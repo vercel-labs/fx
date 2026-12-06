@@ -4,8 +4,8 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
-const question_prompt = @import("../core/agent/question_prompt.zig");
-const wait_card = @import("../core/agent/wait_card.zig");
+const question_prompt = @import("../host/agent/question_prompt.zig");
+const wait_card = @import("../host/agent/wait_card.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const diff_mod = @import("../core/output/diff.zig");
@@ -15,7 +15,7 @@ const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const usage = @import("../usage/usage.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const types = @import("../core/shared/types.zig");
-const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../host/agent/assistant_presentation.zig");
 const builtin_commands = @import("../builtins/commands.zig");
 
 const surface_frame = @import("footer/surface_frame.zig");
@@ -11373,8 +11373,8 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
     const alloc = std.testing.allocator;
     const app_session_runtime = @import("../core/app/app_session_runtime.zig");
     const restore_test_controls = @import("../core/app/restore_test_controls.zig");
-    const session_adapter = @import("../core/session/session_adapter.zig");
-    const session_persistence = @import("../core/session/session_persistence.zig");
+    const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+    const session_persistence = @import("../libfx/session/session.zig").session_persistence;
 
     const VtRestoreApp = struct {
         alloc: Allocator,

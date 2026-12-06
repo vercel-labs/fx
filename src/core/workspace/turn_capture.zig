@@ -63,7 +63,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const capture_store = @import("capture_store.zig");
 const capture_retention = @import("capture_retention.zig");
 const capture_policy = @import("workspace_capture.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 const profile_paths = @import("../shared/profile_paths.zig");
 const repo_root = @import("repo_root.zig");
 const test_controls = @import("turn_capture_test_controls.zig");
@@ -2162,7 +2162,7 @@ const BriefCapture = struct {
 
 test "a follow-up sent during a capture leaves it running, and the user's cancel still ends it" {
     if (!supported) return error.SkipZigTest;
-    const worker_runtime = @import("../agent/worker_runtime.zig");
+    const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
     const types = @import("../shared/types.zig");
     const Turn = struct {
         fn followUp(worker: *worker_runtime.WorkerRuntime) void {

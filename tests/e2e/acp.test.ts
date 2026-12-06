@@ -302,13 +302,13 @@ function acpTurnContextWorkspaceRoot(body: string): string {
   return match[1]!;
 }
 
-/** Whether the request's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
+/** Whether the request's latest user message is a subagent's report (`src/libfx/subagent/reports.zig`). */
 function acpLatestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
-/** Whether the request's latest user message is a child's approval note (`src/core/subagent/tool_host.zig` noteChildApproval). */
+/** Whether the request's latest user message is a child's approval note (`src/host/subagent/tool_host.zig` noteChildApproval). */
 function acpLatestUserIsApprovalNote(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("I wait for your approval to run:");
@@ -5199,7 +5199,7 @@ describe("acp: model-independent", () => {
     "ACP keeps a subagent child's own profile permission mode when the root changes mode during its turn",
     async () => {
       // The child's profile sets ask. The profile's mode wins over the parent's in the authority resolver that the TUI
-      // child also uses (`src/core/subagent/authority.zig` modeFor), so its second write still asks after the root
+      // child also uses (`src/libfx/subagent/authority.zig` modeFor), so its second write still asks after the root
       // changes to full access.
       const root = createIsolatedRoot("fx-acp-subagent-profile-mode-");
       // A project profile cannot set a permission mode, so the profile is the user's, in the fx home.
@@ -26866,7 +26866,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-// Claude cache warming (src/core/agent/runtime/cache_warmer.zig) in an ACP
+// Claude cache warming (src/libfx/agent/runtime/cache_warmer.zig) in an ACP
 // session: the session's runtime owns the warmer, so a new session closes
 // the old one's. FX_TEST_CACHE_WARMING_TTL_MS sets a two-second lifetime.
 test("ACP keeps an idle Claude session's cache warm while it stays open, and stops when it closes", async () => {

@@ -4,9 +4,9 @@
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const types = @import("../core/shared/types.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");

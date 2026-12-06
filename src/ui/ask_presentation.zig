@@ -1,5 +1,5 @@
 const std = @import("std");
-const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../host/agent/assistant_presentation.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -159,7 +159,7 @@ pub const Runtime = struct {
         self.freed = true;
     }
 
-    pub fn semanticSink(self: *Runtime) @import("../core/agent/agent_runtime.zig").SemanticPresentationSink {
+    pub fn semanticSink(self: *Runtime) @import("../libfx/agent/agent.zig").agent_runtime.SemanticPresentationSink {
         return .{
             .ctx = self,
             .table = pushTable,

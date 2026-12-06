@@ -384,6 +384,25 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left_bytes, right_bytes);
 }
 
+/// The host's stored-credential reader for the cache warmer
+/// (`cache_warmer.StoredCredentialReader`): the stored token of the refused
+/// ping's sign-in, by `storedReplacement`, owned by the caller. Null when the
+/// sign-in is not shared, or the store holds none, the refused token, or
+/// another account's or team's sign-in. It needs no context.
+pub fn readStoredReplacementToken(
+    _: ?*anyopaque,
+    alloc: Allocator,
+    source: ?credentials.Source,
+    account_id: ?[]const u8,
+    team: ?[]const u8,
+    rejected: []const u8,
+) Allocator.Error!?[]u8 {
+    const sign_in = SharedSignIn.forSource(source, account_id, team) orelse return null;
+    var stored = (try storedReplacement(alloc, sign_in, rejected)) orelse return null;
+    defer stored.deinit(alloc);
+    return try alloc.dupe(u8, stored.token);
+}
+
 /// Reads the stored credential for a background request before it sends.
 /// Another fx process may have refreshed the shared sign-in after this one
 /// read it, so the copy in memory can be rejected while the store already

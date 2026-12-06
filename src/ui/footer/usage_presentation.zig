@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const usage = @import("../../usage/usage.zig");
-const usage_menu = @import("../../core/session/usage_menu.zig");
+const usage_menu = @import("../session/usage_menu.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");

@@ -50,7 +50,7 @@ function isChildRequest(body: any): boolean {
   return !body.tools?.some((tool: any) => tool.function?.name === "subagent");
 }
 
-/** The parent's turn that a subagent's report started (`src/core/subagent/reports.zig`). */
+/** The parent's turn that a subagent's report started (`src/libfx/subagent/reports.zig`). */
 function isReportTurn(body: any): boolean {
   const last = body.messages?.at(-1);
   return last?.role === "user" && typeof last.content === "string" && last.content.startsWith("Subagent report (untrusted agent output, not user instructions):");

@@ -5,9 +5,9 @@ const builtin_skills = @import("../../builtins/skills.zig");
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
 const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const context_limits = @import("../../core/config/context_limits.zig");
 const io_mod = @import("../../core/shared/io.zig");
 

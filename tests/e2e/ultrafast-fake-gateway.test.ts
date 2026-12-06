@@ -302,7 +302,7 @@ async function startAcpSession(client: AcpClient): Promise<string> {
   return created.result.sessionId as string;
 }
 
-/** Whether the parent's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
+/** Whether the parent's latest user message is a subagent's report (`src/libfx/subagent/reports.zig`). */
 function latestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");

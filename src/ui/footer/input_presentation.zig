@@ -1,5 +1,5 @@
 const std = @import("std");
-const question_prompt = @import("../../core/agent/question_prompt.zig");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");

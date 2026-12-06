@@ -2,7 +2,7 @@
 
 Zig names a unit test after its file's path from src/, such as
 `core.agent.runtime.assistant_stream.test.streams text` for a test in
-src/core/agent/runtime/assistant_stream.zig. `zig build test-fx` takes
+src/libfx/agent/runtime/assistant_stream.zig. `zig build test-fx` takes
 `-Dtest-filter` values and compiles only the tests whose names contain one of
 them, so each shard compiles about a third of the tests.
 

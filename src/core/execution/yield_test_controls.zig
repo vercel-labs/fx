@@ -24,7 +24,7 @@ pub fn holdTimedYield() void {
     // A test build takes the hook before it reads `build_options`, because a
     // test compile can reach this file without that module: the nested build
     // of "streamed presentation preserves ANSI OSC 8 code fence and table
-    // spans" in `src/core/agent/runtime/assistant_stream.zig`.
+    // spans" in `src/libfx/agent/runtime/assistant_stream.zig`.
     if (builtin.is_test) {
         if (test_hold) |hold| hold();
         return;

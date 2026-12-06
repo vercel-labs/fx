@@ -36,7 +36,7 @@
 (* waiting (map M1.3a). `a` breaks the first and the trial the second.      *)
 (*                                                                         *)
 (* `Ask` is requestChildPermission and registerApproval                    *)
-(* (src/core/subagent/execution.zig:495-537, :621-653): a run the parent   *)
+(* (src/libfx/subagent/execution.zig:495-537, :621-653): a run the parent  *)
 (* started registers and waits on the child's own worker                  *)
 (* (worker_runtime.zig:3274); a turn the person typed has no `turn`        *)
 (* (app_agent_runtime.zig:1660-1676) and registers nothing. `PostNote` is  *)

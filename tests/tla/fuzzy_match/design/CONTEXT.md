@@ -12,7 +12,7 @@ Every place below filters a list by what the user types. Each keeps its base ord
 | 2 | `/model <query>` with Enter and no suggestion list | `resolveModelQueryFromIds` (`src/core/app/session_commands.zig:1425`), scoring with `fuzzyModelScore` (`:1760`) | as row 1 | Catalog order | First ranked match |
 | 3 | `/` menu, commands | `completionCommandMatchRank` and `bestCompletionCommandMatch` (`src/core/slash_commands/command_specs.zig:520`, `:528`): exact, then prefix, then substring, case-sensitive, substring only past one character | command, aliases shown in completion / none | Registry order | Ranked; the matched alias is the one shown |
 | 4 | Skills: the `/skills` menu, the `$` menu, and the skills in the `/` menu | `skillMatchRank` (`src/libfx/skills/skill_runtime.zig:1380`): name prefix, then name substring, then description, source label, or path substring | name / description, source label, path | Source group, then catalog order (`SkillMenuView`, `:1330`) | Ranked |
-| 5 | `/resume` | `matchesQuery` (`src/core/session/session_catalog.zig:129`): title, workspace path, or preview substring | title / workspace path, preview | Most recent first, paged (`applySessionPickerCatalogPage`, `src/core/app/app_session_runtime.zig:683`) | Filtered |
+| 5 | `/resume` | `matchesQuery` (`src/libfx/session/session_catalog.zig:129`): title, workspace path, or preview substring | title / workspace path, preview | Most recent first, paged (`applySessionPickerCatalogPage`, `src/core/app/app_session_runtime.zig:683`) | Filtered |
 | 6 | `/mcp` server list | `matches` (`src/core/mcp_host/menu.zig:86`), called at `:287` | server name / none | Working servers, then those needing attention, each by name (`:279-291`) | Filtered |
 | 7 | `/mcp` tools on a server's screen | `toolMatches` (`src/core/mcp_host/menu.zig:103`): name or description substring | tool name / description | The server's tool order | Filtered |
 | 8 | `/mcp <verb> <server>` suggestions | `runtimeArgMatches` (`src/core/slash_commands/command_specs.zig:892`): prefix of `VERB NAME` | server name / none, after the verb matches by prefix as today | The completion list | Filtered |
@@ -28,15 +28,15 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 | Matcher | Where | Why the engine does not take it |
 | --- | --- | --- |
 | The `@` file picker | `src/core/workspace/file_index.zig:1-9` | It searches up to 100,000 paths per keystroke from pre-lowercased buffers, rejects impossible paths with a per-path ASCII bitmap, ranks by best alignment, returns highlight spans, and folds Unicode case. A per-item field API would be slower and would drop the spans. |
-| The agent's capability and skill search | `src/core/shared/lexical_relevance.zig`, `src/core/tooling/capability_retrieval.zig`, `src/tools/skills/skill_search.zig` | They rank natural-language requests by word relevance. Fuzzy hits would hand the agent the wrong tools. |
-| Subagent model overrides | `matchCatalogModel` (`src/core/subagent/model_contract.zig:30`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`:41-45`). `fuzzyModelScore` stays for it. |
+| The agent's capability and skill search | `src/core/shared/lexical_relevance.zig`, `src/libfx/tools/capability_retrieval.zig`, `src/tools/skills/skill_search.zig` | They rank natural-language requests by word relevance. Fuzzy hits would hand the agent the wrong tools. |
+| Subagent model overrides | `matchCatalogModel` (`src/libfx/subagent/model_contract.zig:30`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`:41-45`). `fuzzyModelScore` stays for it. |
 | Ghost completions | `firstSlashCompletion` (`command_specs.zig:490`), `firstSkillNameCompletion` (`skill_runtime.zig:1399`) | They complete the text already typed, so they must stay prefix matches. |
 | Fixed argument completions | `argCompletionMatches` (`command_specs.zig:1031`) for `/permissions`, `/statusline`, `/sound`, `/workspace`, and `/allowlist` | They complete command syntax one word at a time. With the engine, `/allowlist local a` would also offer `local remove`. |
 
 ## Contracts
 
 - The engine is called on the UI thread, per keystroke, and by some surfaces once per rendered row: the Models menu walks its list once per tier for each row (`modelMenuItemAt`, `model_cache_runtime.zig:300`). It must not allocate or block.
-- Queries are at most 256 bytes in every menu that stores one (`model_cache_runtime.zig:197`, `skill_runtime.zig:1433`, `app_session_runtime.zig:458`). Session titles and previews are at most 240 bytes each (`src/core/session/session_display_metadata.zig:13`, `:15`).
+- Queries are at most 256 bytes in every menu that stores one (`model_cache_runtime.zig:197`, `skill_runtime.zig:1433`, `app_session_runtime.zig:458`). Session titles and previews are at most 240 bytes each (`src/libfx/session/session_display_metadata.zig:13`, `:15`).
 - Every matcher in scope folds only ASCII case today: `text_utils.containsIgnoreCase` (`src/core/shared/text_utils.zig:5`), `std.ascii.findIgnoreCase`, and `std.ascii.startsWithIgnoreCase`.
 - No surface saves a match. The engine's answer lives for one call.
 - Nothing runs at startup, so the 2 ms startup budget (`AGENTS.md`, Benchmarks) is unaffected.

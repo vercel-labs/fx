@@ -11,8 +11,8 @@ const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const catalog_state = @import("catalog_state.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const session_adapter = @import("../../core/session/session_adapter.zig");
+const session_child_store = @import("../session/session.zig").session_child_store;
+const session_adapter = @import("../session/session.zig").session_adapter;
 
 const Allocator = std.mem.Allocator;
 const Identity = catalog_state.ToolIdentity;

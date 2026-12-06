@@ -117,6 +117,22 @@ class MoveEngineFolderTests(unittest.TestCase):
             (repo / "src/core/agent/x.zig").read_text(encoding="utf-8"),
         )
 
+    def test_a_move_rewrites_embed_file_paths_into_and_out_of_the_folder(self) -> None:
+        # A test that reads a moved file's source, and a moved file that reads
+        # a file it does not move, name those files by path as an import does.
+        files = {
+            **RECOVERY,
+            "src/core/recovery/recovery.zig": RECOVERY["src/core/recovery/recovery.zig"]
+            + 'const notes = @embedFile("../shared/notes.txt");\n',
+            "src/core/shared/notes.txt": "notes\n",
+            "src/core/agent/reads.zig": 'test "reads" {\n    _ = @embedFile("../recovery/own.zig");\n}\n',
+        }
+        repo = make_repo(self.root, files)
+        code, _, err = run_tool(repo, *MOVE)
+        self.assertEqual(0, code, err)
+        self.assertIn('@embedFile("../../libfx/recovery/own.zig")', (repo / "src/core/agent/reads.zig").read_text(encoding="utf-8"))
+        self.assertIn('@embedFile("../../core/shared/notes.txt")', (repo / "src/libfx/recovery/recovery.zig").read_text(encoding="utf-8"))
+
     def test_an_import_the_move_does_not_touch_keeps_its_text(self) -> None:
         # A path longer than it needs to be still names the same file; a move
         # that moves neither end leaves it as it is.
@@ -280,6 +296,54 @@ class MoveEngineFolderTests(unittest.TestCase):
             "# pending\nsrc/core/agent/\nsrc/core/recovery/\n",
             (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"),
         )
+
+    def test_a_move_that_names_a_kept_file_moves_it_in_one_run(self) -> None:
+        # The ! line keeps the file on the host while its folder moves; a move
+        # that names the file itself takes it to the host folder at once.
+        files = {
+            "src/main.zig": 'const runtime = @import("core/tooling/tool_runtime.zig");\n',
+            "src/core/tooling/tool_dispatch.zig": 'const std = @import("std");\n',
+            "src/core/tooling/tool_runtime.zig": 'const dispatch = @import("tool_dispatch.zig");\n',
+            "scripts/libfx-folder-pending.txt": "src/core/tooling/\n!src/core/tooling/tool_runtime.zig\n",
+        }
+        repo = make_repo(self.root, files)
+        code, out, err = run_tool(repo, "src/core/tooling/tool_runtime.zig=src/host/tools/tool_runtime.zig")
+        self.assertEqual(0, code, err)
+        self.assertFalse((repo / "src/core/tooling/tool_runtime.zig").exists())
+        self.assertIn('@import("../../core/tooling/tool_dispatch.zig")', (repo / "src/host/tools/tool_runtime.zig").read_text(encoding="utf-8"))
+        self.assertIn('@import("host/tools/tool_runtime.zig")', (repo / "src/main.zig").read_text(encoding="utf-8"))
+        self.assertEqual("src/core/tooling/\n", (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"))
+        self.assertIn("moved 1 file", out)
+
+    def test_a_prefix_line_drops_once_no_file_it_keeps_is_left(self) -> None:
+        # !src/core/permissions/auto_classifier keeps every file whose path
+        # starts with it. It goes once the moves leave none of them in place,
+        # and stays while one is left.
+        files = {
+            "src/main.zig": 'const a = @import("core/permissions/auto_classifier.zig");\n',
+            "src/core/permissions/permissions.zig": 'const std = @import("std");\n',
+            "src/core/permissions/auto_classifier.zig": 'const context = @import("auto_classifier_context.zig");\n',
+            "src/core/permissions/auto_classifier_context.zig": 'const std = @import("std");\n',
+            "scripts/libfx-folder-pending.txt": (
+                "src/core/permissions/\n# The auto reviewer is host policy.\n!src/core/permissions/auto_classifier\n"
+            ),
+        }
+        both = [
+            "src/core/permissions/auto_classifier.zig=src/host/permissions/auto_classifier.zig",
+            "src/core/permissions/auto_classifier_context.zig=src/host/permissions/auto_classifier_context.zig",
+        ]
+        repo = make_repo(self.root / "both", files)
+        code, _, err = run_tool(repo, *both)
+        self.assertEqual(0, code, err)
+        self.assertTrue((repo / "src/host/permissions/auto_classifier_context.zig").is_file())
+        self.assertEqual(
+            "src/core/permissions/\n# The auto reviewer is host policy.\n",
+            (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"),
+        )
+        repo = make_repo(self.root / "one", files)
+        code, _, err = run_tool(repo, both[1])
+        self.assertEqual(0, code, err)
+        self.assertEqual(files["scripts/libfx-folder-pending.txt"], (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"))
 
     def test_a_move_out_of_src_or_into_itself_is_a_usage_error(self) -> None:
         repo = make_repo(self.root, RECOVERY)

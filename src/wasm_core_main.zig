@@ -21,10 +21,10 @@ const model_catalog = libfx.model_catalog;
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = libfx.oauth_transport;
 const output_contracts = libfx.output_contracts;
-const builtin_gateway = libfx.builtin_gateway;
+const builtin_gateway = @import("builtins/gateway.zig");
 const provider_catalog = libfx.provider_catalog;
 const vercel_model_policy = libfx.vercel_model_policy;
-const builtin_modes = libfx.builtin_modes;
+const builtin_modes = @import("builtins/modes.zig");
 
 const Allocator = std.mem.Allocator;
 

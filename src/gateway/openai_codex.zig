@@ -3,7 +3,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const secret = @import("../core/auth/secret.zig");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const io_mod = @import("../core/shared/io.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
@@ -12,7 +12,7 @@ const responses_protocol = @import("responses_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const provider_set = @import("../core/gateway/provider_set.zig");
 
 const Allocator = std.mem.Allocator;

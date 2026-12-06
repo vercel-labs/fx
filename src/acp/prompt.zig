@@ -1,5 +1,5 @@
 const std = @import("std");
-const observation = @import("../core/agent/runtime/observation.zig");
+const observation = @import("../libfx/agent/agent.zig").runtime_observation;
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
@@ -13,7 +13,7 @@ const secret = @import("../core/auth/secret.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const host_module = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
-const session_title_generation = @import("../core/session/session_title_generation.zig");
+const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
 const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
@@ -52,10 +52,10 @@ const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
-const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const agent_runtime = @import("../libfx/agent/agent.zig").agent_runtime;
 const libfx = @import("../libfx/lib.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
+const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
+const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
 const diff_mod = @import("../core/output/diff.zig");
 const file_mutation = @import("../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
@@ -69,20 +69,20 @@ const auto_classifier_context = @import("../host/permissions/auto_classifier_con
 const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const permission_request = @import("../libfx/permissions/permissions.zig").permission_request;
-const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_log = @import("../libfx/session/session.zig").session_log;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../libfx/agent/agent.zig").runtime_journal;
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
-const session_runtime = @import("../core/session/session.zig");
-const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
-const subagent_domain = @import("../core/subagent/domain.zig");
-const subagent_execution = @import("../core/subagent/execution.zig");
-const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+const session_child_store = @import("../libfx/session/session.zig").session_child_store;
+const session_runtime = @import("../libfx/session/session.zig");
+const subagent_agent_adapter = @import("../host/subagent/agent_adapter.zig");
+const subagent_domain = @import("../libfx/subagent/subagent.zig").domain;
+const subagent_execution = @import("../libfx/subagent/subagent.zig").execution;
+const subagent_model_contract = @import("../libfx/subagent/subagent.zig").model_contract;
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
@@ -91,23 +91,23 @@ const context_contract = @import("../core/workspace/context_contract.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const tool_projection_mod = @import("../core/tooling/tooling.zig").tool_projection;
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const tool_projection_mod = @import("../libfx/tools/tools.zig").tool_projection;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const tool_specs = @import("../core/tooling/tooling.zig").tool_specs;
-const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
-const tool_presentation = @import("../core/tooling/tooling.zig").tool_presentation;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const tool_specs = @import("../libfx/tools/tools.zig").tool_specs;
+const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
+const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
+const tool_presentation = @import("../libfx/tools/tools.zig").tool_presentation;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const tool_result_errors = @import("../core/tooling/tooling.zig").tool_result_errors;
+const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;
 const tool_runtime = @import("../host/tools/tool_runtime.zig");
-const command_output_content = @import("../core/tooling/tooling.zig").command_output_content;
+const command_output_content = @import("../libfx/tools/tools.zig").command_output_content;
 const builtin_tools = @import("../builtins/tools.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
@@ -116,12 +116,12 @@ else
     struct {};
 const types = @import("../core/shared/types.zig");
 const history_range = @import("../core/shared/history_range.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
-const agent_stream_provider = @import("../core/agent/stream_provider.zig");
+const agent_stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
-const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
+const runtime_gateway_step = @import("../libfx/agent/agent.zig").runtime_gateway_step;
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -1171,7 +1171,7 @@ fn callHostTool(
         if (parsed.value.object.get("contentType")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
                 const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tooling.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
+                return @import("../libfx/tools/tools.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
             }
         }
     }
@@ -2756,10 +2756,10 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
 /// The session's cache warmer, when the profile keeps it on. Unit tests
 /// share the real provider bundles and never ping, and a libfx host owns
 /// its sessions' lifetimes, so its kernel sends no requests of its own.
-fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../core/agent/runtime/cache_warmer.zig").Warmer {
+fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../libfx/agent/agent.zig").runtime_cache_warmer.Warmer {
     if (comptime @import("builtin").is_test or host_target.is_wasm) return null;
     if (proc.cfg.minimalKernel() or !session.cache_warming) return null;
-    return session.session_rt.cacheWarmer();
+    return session.session_rt.cacheWarmer(.{ .read_fn = auth_runtime.readStoredReplacementToken });
 }
 
 /// Whether the session's main client takes fx's form questions, which the
@@ -4657,7 +4657,7 @@ fn commitContextCompaction(
             next.preferences.effort = session.effort;
             next.preferences.fast_mode = session.fast_mode;
             next.preferences.ultrafast_mode = session.ultrafast_mode;
-            const revision = try @import("../core/session/js_host_session_store.zig").commit(ctx.alloc, next, session.wasm_revision);
+            const revision = try @import("../libfx/session/session.zig").js_host_session_store.commit(ctx.alloc, next, session.wasm_revision);
             if (session.wasm_revision) |old| ctx.alloc.free(old);
             base.deinit(ctx.alloc);
             session.wasm_state = next;

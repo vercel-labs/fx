@@ -13,9 +13,9 @@ const sandbox_launch = @import("../runner/runner.zig");
 const io_mod = @import("../shared/io.zig");
 const process_tree = @import("process_tree.zig");
 const types = @import("../shared/types.zig");
-const command_replay_store = @import("../session/command_replay_store.zig");
+const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
 const quiet_notice = @import("quiet_notice.zig");
-const session_child_store = @import("../session/session_child_store.zig");
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 const text_utils = @import("../shared/text_utils.zig");
 const yield_test_controls = @import("yield_test_controls.zig");
 

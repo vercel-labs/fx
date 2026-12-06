@@ -1,7 +1,7 @@
 ----------------------------- MODULE EmptyReply -----------------------------
 (***************************************************************************)
 (* What one fx turn's step loop does after each model reply, for the       *)
-(* empty-reply nudge in src/core/agent/runtime/orchestrator.zig.           *)
+(* empty-reply nudge in src/libfx/agent/runtime/orchestrator.zig.           *)
 (*                                                                         *)
 (* The AI SDK folds the Gemini stop reasons it does not list, such as      *)
 (* UNEXPECTED_TOOL_CALL, into the finish reason `other`. A reply that      *)

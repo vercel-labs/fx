@@ -29,34 +29,34 @@ v1.
 
 All paths are relative to fx at `46408935b`.
 
-- `src/core/session/session_store.zig::Store` (line 526) is the front desk. Its
+- `src/libfx/session/session_store.zig::Store` (line 526) is the front desk. Its
   47 public methods open, list, delete and migrate; none of them appends.
-- `src/core/session/session_log.zig::LoadedWritableSession.appendEvent`
+- `src/libfx/session/session_log.zig::LoadedWritableSession.appendEvent`
   (line 3353) is the only writer. It routes six update kinds to four files.
-- `src/core/session/session_log.zig::ConversationWriter.writePrepared`
+- `src/libfx/session/session_log.zig::ConversationWriter.writePrepared`
   (line 537) does a positional write plus a plain `fsync` on every append.
-- `src/core/session/session_log.zig::ConversationWriter.init` (line 150)
+- `src/libfx/session/session_log.zig::ConversationWriter.init` (line 150)
   cuts a torn frame and discards an unfinished turn on open.
-- `src/core/session/session_event.zig::Envelope` (line 847) and
-  `src/core/session/session_event.zig::ConversationEvent` (line 174) are
+- `src/libfx/session/session_event.zig::Envelope` (line 847) and
+  `src/libfx/session/session_event.zig::ConversationEvent` (line 174) are
   today's line envelope and history event kinds.
-- `src/core/agent/runtime/deps.zig::AgentRuntimeDeps` (line 189) holds the
+- `src/libfx/agent/runtime/deps.zig::AgentRuntimeDeps` (line 189) holds the
   persistence callbacks the agent loop uses.
-- `src/core/agent/runtime/orchestrator.zig:3857` (`persistRecoveryCheckpoint`)
+- `src/libfx/agent/runtime/orchestrator.zig:3857` (`persistRecoveryCheckpoint`)
   rebuilds the whole current turn at each of 13 step boundaries.
 - The four host copies of the save logic:
   `src/core/app/app_session_runtime.zig::Persistence` (line 1210),
   `src/core/cli/cli_ask.zig:3102`, `src/acp/prompt.zig:2143`,
-  `src/core/subagent/execution.zig:509`.
+  `src/libfx/subagent/execution.zig:509`.
 - `src/core/app/app_session_runtime.zig:2604` and `:1754` make `-c` remember
   only the interactive app's sessions; `session_store.zig:1168` resolves
   `--resume last` as the newest session in the workspace from any host.
-- `src/core/session/session_log.zig:4060` shows today's atomic publish.
+- `src/libfx/session/session_log.zig:4060` shows today's atomic publish.
 - `src/core/hosts/runtime_profile.zig::native` and `::wasm` are the capability
   profiles; wasm sets `js_host_sessions`.
 - `sdk/fx-sdk.js:922` shows the embedder-supplied `sessionStore` with
   `load`, `commit(id, bytes, expectedRevision)`, `list` and `remove`; it
-  backs `src/core/session/js_host_session_store.zig`.
+  backs `src/libfx/session/js_host_session_store.zig`.
 - `src/acp/sessions.zig:45` (`handleNewLibfxSession`): the N-API host keeps
   sessions in memory only.
 - `build.zig.zon` has no dependencies.
@@ -308,7 +308,7 @@ through the API above. These rules live in `session_adapter.zig`, not in the
 manager:
 - **Item types and data:** each completed piece is one `item`, and its
   `data` comes from v1's piece codec (`encodeConversationFrame`,
-  `src/core/session/session_event.zig` lines 439 to 482). The types are
+  `src/libfx/session/session_event.zig` lines 439 to 482). The types are
   `user`, `assistant`, `tool_call`, `tool_result`, `steering`,
   `context_note` (D93), `runtime_context` (D94), `toolbox_menu` and
   `toolbox_noted` (D103), `model_call` (D96),
@@ -390,7 +390,7 @@ Strategy: a new mechanism that replaces v1. The v1 patterns that fit are
 reused as ideas; no v1 code is shared.
 
 - **Extending v1 was rejected.** Extending `Store` and `LoadedWritableSession`
-  (`src/core/session/session_log.zig:3207`) keeps the five-file state split
+  (`src/libfx/session/session_log.zig:3207`) keeps the five-file state split
   and the per-host copies of the save logic.
 - **Composing inside fx was rejected.** Merging the callbacks inside
   `src/core/app/app_session_runtime.zig` alone leaves `fx ask`, ACP and
@@ -775,7 +775,7 @@ Settled in the second 2026-09-27 review:
 - **D19 Decision:** the v2 root is `~/.fx/sessions/v2/`, inside v1's
   sessions folder, so every session stays under `~/.fx/sessions/`.
   - v1 treats every folder there whose name is a valid id as a session
-    (`src/core/session/session_store.zig` lines 385 to 387, and the doctor
+    (`src/libfx/session/session_store.zig` lines 385 to 387, and the doctor
     scan at lines 2549 to 2555). fx skips `v2` there, as it already skips
     `latest`, once v2 is wired in; the converter skips it too.
   - Installed older fx versions never learn the rule. Their `fx doctor`
@@ -810,7 +810,7 @@ Settled in the 2026-09-27 pre-wiring API check:
   work item, and `State.children` lists every child with its newest work,
   outcome, data and seq. **Why:** fx needs the whole list, not only running
   work, to continue a named child, detect replaced work and report status
-  (`src/core/subagent/child_state.zig` `Kind`, `Phase`, and `Outcome`), and this removes
+  (`src/libfx/subagent/child_state.zig` `Kind`, `Phase`, and `Outcome`), and this removes
   `children.json` without a second owner. **Alternative:** keep
   `children.json` next to v2 for now, which gives the same state two owners.
 - **D23 Decision:** "continue" after an interrupted turn starts a new turn
@@ -1657,7 +1657,7 @@ rewriting a cached prompt prefix):
   - **Carrier:** no provider gets a note as a message of its own. Each
     request appends a note to the end of the last tool result of its step,
     past that step's permission feedback, the same way for a live and a
-    resumed turn (`src/core/agent/stream_provider.zig` carryContextNotes);
+    resumed turn (`src/libfx/agent/stream_provider.zig` carryContextNotes);
     the saved order does not change. The session-start instructions always
     say what such a block is and that the user's instructions come first
     (`src/builtins/context.zig` project_instruction_guidance), so they do
@@ -1736,7 +1736,7 @@ permission mode does not rewrite a cached prompt prefix):
     boundary, before its steering. It rides on the turn's user message when
     the change happened between turns, and on the tool result of the step
     that made it otherwise. Tool output escapes the tag the way it escapes
-    `<scoped-rules` (`src/core/agent/stream_provider.zig` carryContextNotes).
+    `<scoped-rules` (`src/libfx/agent/stream_provider.zig` carryContextNotes).
     The system prompt says what the block is and that its values replace
     the runtime context from then on (`src/builtins/system_prompt.md`);
     without that line, GPT-6.1 kept the instructions' permission mode.
@@ -1748,7 +1748,7 @@ permission mode does not rewrite a cached prompt prefix):
     turn, so nothing the turn already saved is written again (D87). The
     summary record is one write, with its copy in it. Later turns and
     resumes read the copy from the summary and send the same bytes after it
-    (`src/core/agent/runtime/runtime_context.zig` restartAfterSummary,
+    (`src/libfx/agent/runtime/runtime_context.zig` restartAfterSummary,
     `tests/tla/prompt_context/PromptCache.tla` "summary"). A turn that
     captured its own copy keeps it, and so does a turn the summary kept:
     the requests after the summary then send the kept turn's copy, not the

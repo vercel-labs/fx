@@ -19,7 +19,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const capability_mod = @import("../tooling/tooling.zig").mcp_call_capability;
+const capability_mod = @import("../../libfx/tools/tools.zig").mcp_call_capability;
 const mcp_call = @import("mcp_call.zig");
 const wire = @import("mcp_call_wire.zig");
 
