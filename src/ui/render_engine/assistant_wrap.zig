@@ -294,53 +294,27 @@ fn wrapAssistantTextWithBaseGutter(
         const w: u16 = if (replace_wide_unit) 1 else @intCast(w_usize);
 
         if (ch == ' ' and display_width.shouldWrapAt(col, w, cols)) {
-            var moved_for_orphan = false;
-            if (word_breaks.last) |word_break| {
-                const next_word_start = i + unit.byte_len;
-                // When the run ends the row's last word, the reflow moves no
-                // word down: it only wraps at the run. A word that moves
-                // keeps the space that did not fit before the last word, and
-                // so does literal text, which keeps every space it draws.
-                const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
-                const keeps_space = moves_word or literal_command;
-                if (remainingWordWidth(text, next_word_start) > 0 and
-                    !in_open_line and
-                    isFinalWordOnLine(text, next_word_start) and
-                    wordBreakFits(out.items[word_break.end..], if (keeps_space) w else 0, text, next_word_start, continuation, cols, base_gutter))
-                {
-                    const next_width = firstVisibleWidth(text[next_word_start..]) orelse w;
-                    if (try reflowAtWordBreak(
-                        alloc,
-                        &out,
-                        word_break,
-                        continuation,
-                        cols,
-                        base_gutter,
-                        next_width,
-                        literal,
-                        source_map,
-                    )) |reflowed_col| {
-                        col = reflowed_col;
-                        word_breaks = .{};
-                        // A row that starts with a kept space has no word
-                        // before it, so that space is no break.
-                        has_word_on_row = moves_word;
-                        row_has_content = true;
-                        moved_for_orphan = true;
-                        // A wrap that moved no word starts its row at the
-                        // next word, as the plain wrap below does for prose:
-                        // it drops the space that did not fit, the run's
-                        // last, since a word follows it.
-                        if (!moves_word and !literal_command) {
-                            i += unit.byte_len;
-                            if (source_map) |map| try map.rows.append(alloc, i);
-                            continue;
-                        }
-                        if (source_map) |map| try map.rows.append(alloc, word_break.source_end);
-                    }
+            const orphan_wrap: ?OrphanWrap = if (word_breaks.last == null or in_open_line)
+                null
+            else
+                try orphanWrapAtSpace(alloc, &out, word_breaks.last.?, text, i + unit.byte_len, w, continuation, cols, base_gutter, literal, source_map);
+            if (orphan_wrap) |wrap| {
+                col = wrap.col;
+                word_breaks = .{};
+                // A row that starts with a kept space has no word before it,
+                // so that space is no break.
+                has_word_on_row = wrap.moves_word;
+                row_has_content = true;
+                // A wrap that keeps no space starts its row at the next word,
+                // as the plain wrap below does for prose: it drops the space
+                // that did not fit, the run's last, since a word follows it.
+                if (!wrap.keeps_space) {
+                    i += unit.byte_len;
+                    if (source_map) |map| try map.rows.append(alloc, i);
+                    continue;
                 }
-            }
-            if (!moved_for_orphan) {
+                if (source_map) |map| try map.rows.append(alloc, wrap.source_end);
+            } else {
                 // Prose drops the rest of the run with the space that did not
                 // fit, so the next row starts at its word, not a column right
                 // of it. The row closes with the styles it drew, and the next
@@ -1013,6 +987,54 @@ fn isContinuationMarkerSeparator(
 
 /// Whether `suffix`, then `gap` columns, then the word at `word_start` fit
 /// on one continuation row.
+/// How the orphan rule wrapped at a space that did not fit.
+const OrphanWrap = struct {
+    /// Where the next row goes on.
+    col: u16,
+    /// The reflow moved a word down, so the new row has a word before the
+    /// kept space.
+    moves_word: bool,
+    /// The new row starts with the space that did not fit. A word that moves
+    /// keeps it before the last word, and literal text keeps every space it
+    /// draws; prose that moved no word drops it.
+    keeps_space: bool,
+    /// The source byte the new row starts at when it keeps the space.
+    source_end: usize,
+};
+
+/// The orphan rule at a space that does not fit, before `next_word_start` in
+/// `text`: when the line's last word would take a row alone, the row's last
+/// break (`word_break`) moves down with it, if the moved text, the kept
+/// space, and the word fit together. When the run ends the row's last word,
+/// the reflow moves no word: it only wraps at the run. Null when the rule
+/// does not apply, and the caller wraps at the space.
+fn orphanWrapAtSpace(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    word_break: WordBreak,
+    text: []const u8,
+    next_word_start: usize,
+    space_width: u16,
+    continuation: ?AssistantContinuation,
+    cols: u16,
+    base_gutter: u16,
+    literal: Literal,
+    source_map: ?*RetentionSourceMap,
+) !?OrphanWrap {
+    const moved = out.items[word_break.end..];
+    const moves_word = display_width.visibleWidthIgnoringAnsi(moved) > 0;
+    const keeps_space = moves_word or literal != .prose;
+    if (remainingWordWidth(text, next_word_start) == 0 or
+        !isFinalWordOnLine(text, next_word_start) or
+        !wordBreakFits(moved, if (keeps_space) space_width else 0, text, next_word_start, continuation, cols, base_gutter))
+    {
+        return null;
+    }
+    const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
+    const col = try reflowAtWordBreak(alloc, out, word_break, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
+    return .{ .col = col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end };
+}
+
 fn wordBreakFits(
     suffix: []const u8,
     gap: usize,
@@ -2178,6 +2200,24 @@ test "the orphan rule moves a word down only when it fits with the space before 
     const full_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   abcdefghijkl", 14);
     defer alloc.free(full_word_command);
     try std.testing.expectEqualStrings("\u{2502} y   r    b  \n\u{2502} abcdefghijkl", full_word_command);
+    // One column narrower, the word and the kept space fill the row exactly,
+    // so they move down together.
+    const exact_word = try wrapLiteralToolOutput(alloc, "y   r    b   abcdefghijk", 16);
+    defer alloc.free(exact_word);
+    try std.testing.expectEqualStrings("    y   r    b\n     abcdefghijk", exact_word);
+    const exact_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   abcdefghijk", 14);
+    defer alloc.free(exact_word_command);
+    try std.testing.expectEqualStrings("\u{2502} y   r    b\n\u{2502}  abcdefghijk", exact_word_command);
+    // The fit counts a tab inside the last word as no column, but the row
+    // draws it to its tab stop, so the word does not fit after the kept space
+    // after all. A row that starts with a kept space has no word before it,
+    // so the space is no break, and the word wraps on with no empty row.
+    const tab_word = try wrapLiteralToolOutput(alloc, "y   r    b   a\tbcdefghijk", 16);
+    defer alloc.free(tab_word);
+    try std.testing.expectEqualStrings("    y   r    b\n     a  bcdefghi\n    jk", tab_word);
+    const tab_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   a\tbcdefghijk", 14);
+    defer alloc.free(tab_word_command);
+    try std.testing.expectEqualStrings("\u{2502} y   r    b\n\u{2502}  a    bcdefg\n\u{2502} hijk", tab_word_command);
 }
 
 test "the retention map starts a row that wraps inside a run of spaces at its next word" {
