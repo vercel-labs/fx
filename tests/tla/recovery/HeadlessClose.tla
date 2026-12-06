@@ -684,7 +684,8 @@ AckCancel ==
     /\ UNCHANGED OldVars
 
 \* A `session/cancel` request that comes once the closer's handler took a
-\* signal gets an error answer: fx is closing and took no cancel, so it
+\* signal gets an error answer, ACP's -32800 for a method that a shutdown
+\* aborted: fx is closing and took no cancel, so it
 \* never says the turn is cancelled (`handleUserCancel`). late_cancel_acked
 \* plants `fx acp` before this rule, which answered it with success.
 LateCancelAck ==

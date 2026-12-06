@@ -4755,9 +4755,9 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
 }
 
 /// The answer to a `session/cancel` request that came after a close was
-/// taken (`handleUserCancel`).
+/// taken (`handleUserCancel`). ACP's code for a method aborted by shutdown.
 const cancel_not_taken_closing: jsonrpc.RpcError = .{
-    .code = ErrorCode.closing,
+    .code = ErrorCode.request_cancelled,
     .message = "fx is closing, so it did not cancel the turn; the turn stays open for the next launch",
 };
 
@@ -6580,7 +6580,7 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
 }
 
-test "a session/cancel request after a close was taken gets the closing error, never success" {
+test "a session/cancel request after a close was taken gets an error that fx is closing, never success" {
     const alloc = std.testing.allocator;
     const Capture = struct {
         var bytes: std.ArrayList(u8) = .empty;
@@ -6624,7 +6624,7 @@ test "a session/cancel request after a close was taken gets the closing error, n
     defer reply.deinit();
     try std.testing.expectEqual(@as(i64, 99), reply.value.object.get("id").?.integer);
     try std.testing.expect(reply.value.object.get("result") == null);
-    try std.testing.expectEqual(ErrorCode.closing, reply.value.object.get("error").?.object.get("code").?.integer);
+    try std.testing.expectEqual(ErrorCode.request_cancelled, reply.value.object.get("error").?.object.get("code").?.integer);
     try std.testing.expect(!state.active_session.?.turn_cancel.load(.seq_cst));
 }
 
