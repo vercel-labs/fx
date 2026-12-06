@@ -4470,11 +4470,13 @@ if (durabilityKind === "queue") {
     await coding.close();
   });
 
+  // Each stream's first read is slower than readLines' quiet spell, so the
+  // read of the cancel's outcome waits for its line, bounded by `bounded`.
   test("a backed cancel displaces a pending opener and ends the stored prompt once without a model request", async () => {
     const dir = await mkdtemp(join(tmpdir(), "libfx-early-abort-"));
     dirs.push(dir);
     const { broker, backstops, durability } = await inRequestAgent(dir);
-    const agent = createAgent({ durability });
+    const agent = createAgent({ durability: slowFirstRead(durability, slowStartMs) });
     const session = agent.session();
     const messageId = "turn-early-abort";
     const controller = new AbortController();
@@ -4487,7 +4489,7 @@ if (durabilityKind === "queue") {
       await until(() => opened.count > openedBefore, "the engine opened while the backstop was sent");
       controller.abort();
       await until(async () => (await logEntries(durability, session.id)).some((entry) => entry.k === "ended" && entry.messageId === messageId), "the backed cancel did not finish the stored prompt");
-      const lines = await bounded(readLines(session.stream(0), 1), "cancel outcome was not shown before the prompt's backstop");
+      const lines = await bounded(readLines(session.stream(0), 1, 30_000), "cancel outcome was not shown before the prompt's backstop");
       assert.deepEqual(lines.map((line) => line.stopReason), ["cancelled"]);
       assert.equal(accepted, false, "prompt acceptance still waits for its own send");
       assert.ok(!prompted.includes(messageId), "cancelled input made no model request");
@@ -4495,7 +4497,9 @@ if (durabilityKind === "queue") {
       await turn.accepted;
       assert.equal((await bounded(turn.result, "cancelled prompt viewer did not settle")).stopReason, "cancelled");
       await untilIdle(agent);
-      const allLines = await readLines(session.stream(0), 32);
+      // Every line is written once the agent is idle; the quiet spell only
+      // has to outlast the slow first read, and still sees a second turn_end.
+      const allLines = await readLines(session.stream(0), 32, 2 * slowStartMs);
       assert.deepEqual(allLines.filter((line) => line.type === "turn_end").map((line) => line.stopReason), ["cancelled"], "the turn ended once, cancelled");
       const entries = await logEntries(durability, session.id);
       assert.equal(entries.filter((entry) => entry.k === "input" && entry.type === "prompt").length, 1);
