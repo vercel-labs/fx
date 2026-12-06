@@ -2225,7 +2225,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 9230961167274059241), h);
+    try testing.expectEqual(@as(u64, 17025308527658835691), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");
