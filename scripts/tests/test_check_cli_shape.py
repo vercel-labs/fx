@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from scripts import check_cli_shape
 
@@ -443,6 +444,17 @@ class CheckCliShapeTests(unittest.TestCase):
             code = check_cli_shape.main(["--root", str(self.root)])
         self.assertEqual(2, code)
         self.assertIn("cannot find fn parseProfileOnlyFields", stderr.getvalue())
+
+    def test_a_source_error_never_writes_a_control_byte(self) -> None:
+        # The deep review of #4360: main printed a caught error as it was,
+        # and its text can hold a path or a name from the repository.
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(check_cli_shape, "Checker", **{"return_value.run.side_effect": check_cli_shape.ShapeSourceError("src/\x1b[31ma.zig: cannot find fn x")}),
+            redirect_stderr(stderr),
+        ):
+            code = check_cli_shape.main(["--root", str(self.root)])
+        self.assertEqual((2, "check_cli_shape: src/\\x1b[31ma.zig: cannot find fn x\n"), (code, stderr.getvalue()))
 
     def run_check_files_only(self) -> None:
         try:

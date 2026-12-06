@@ -20,7 +20,7 @@
 //
 //   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
 //
-// Needs Java with tla2tools.jar and a built fx (FX_BIN or zig-out/bin/fx).
+// Needs Java with tla2tools.jar and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -299,15 +299,18 @@ test("a session/cancel after the close's save leaves the turn open, clean, and i
     await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
     const logPath = join(saved.sessionDir(run.home, sessionId), "log.jsonl");
     acp.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
-    // Waits until the turn's end holds, or the cancel ended the turn.
+    // The close was taken, so the reader drops the cancel at once
+    // (`handleUserCancel`, LateCancelLoses): the turn never gets to end. A
+    // cancel that reached the turn would end it, or hold at its end.
+    const dropped = () => readText(trace).includes("event=cancel_dropped reason=close_taken");
     const holds = () => readText(trace).includes("event=close_hold step=turn_end");
-    await within(waitFor(() => holds() || turnEnd(readText(logPath)) !== null), "the cancelled end to hold, or the turn to end");
+    await within(waitFor(() => dropped() || holds() || turnEnd(readText(logPath)) !== null), "the cancel to be dropped, or the turn to end");
     const endAtHold = turnEnd(readText(logPath));
     writeFileSync(release, "");
     const end = await within(acp.exited, "fx acp to end once the closer goes on");
     const log = readText(logPath);
     expect({ rule: "CloseResumes", endAtHold, end: turnEnd(log) }).toEqual({ rule: "CloseResumes", endAtHold: null, end: null });
-    expect(holds()).toBe(true);
+    expect({ rule: "LateCancelLoses", dropped: dropped(), endHeld: holds() }).toEqual({ rule: "LateCancelLoses", dropped: true, endHeld: false });
     expect(end).toEqual({ code: null, signal: "SIGTERM" });
     expect({ rule: "NoFalseCrash", record: newestRecord(log) }).toEqual({ rule: "NoFalseCrash", record: { phase: 1, clean: true, deaths: 0 } });
     expect(acp.stderr()).not.toContain("panic");

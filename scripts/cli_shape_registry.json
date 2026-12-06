@@ -353,6 +353,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_SESSION_TOOL_CALLS_FAIL": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_WRITE_HELD": {
       "job": "test",
       "stability": "internal"
@@ -560,6 +564,7 @@
   },
   "not_env": {
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
+    "FX_BIN": "Set for each program and hook to the fx that runs it; fx never reads it",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Ultra plan sessions, not an env var",
     "FX_HOOK_EVENT": "Set for each hook process; fx never reads it",

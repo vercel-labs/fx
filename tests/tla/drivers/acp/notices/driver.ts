@@ -15,7 +15,7 @@
 //   bun tests/tla/drivers/acp/notices/driver.ts                # after zig build
 //   bun tests/tla/drivers/acp/notices/driver.ts --stress 100   # adds one turn with 100 stalls
 //
-// FX_BIN names another binary. No live model calls: every fx process gets
+// FX_TLA_BIN names another binary. No live model calls: every fx process gets
 // its environment written out in full, with a fake key and the fake
 // Gateway's URLs, and each turn checks the fake Gateway saw the requests the
 // plan expects.

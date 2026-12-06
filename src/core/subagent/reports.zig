@@ -96,19 +96,12 @@ pub const PendingFold = struct {
             },
             .finished => |finished| {
                 const started = self.takeStarted(finished.child, finished.work_id);
-                const repaired = finished.outcome == .interrupted or finished.outcome == .lost;
-                const owed = child_state.finishOwesFlag(finished.data) orelse (started != null and repaired);
-                var end = child_state.finishEndFacts(finished.data);
-                // Repair writes no fx data, so who started the work is read
-                // from its spawn, and the report still names the user's turn.
-                if (finished.data == null) if (started) |by| {
-                    end.started_by = by;
-                };
-                if (owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
+                const owed = child_state.finishOwed(finished.data, finished.outcome, started);
+                if (owed.owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
                     .child_id = finished.child,
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
-                    .end = end,
+                    .end = owed.end,
                     .failure = child_state.finishFailure(finished.data),
                 });
             },
@@ -573,6 +566,71 @@ test "a subagent row keeps control characters out of what it shows" {
     defer shown.deinit(alloc);
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x07) == null);
+}
+
+/// Fails unless `status` is text that a terminal shows as it is: whole
+/// characters, none of them a control character (R4.6).
+fn expectShowable(status: []const u8) !void {
+    const view = try std.unicode.Utf8View.init(status);
+    var characters = view.iterator();
+    while (characters.nextCodepoint()) |character| {
+        try std.testing.expect(character >= 0x20 and !(character >= 0x7f and character <= 0x9f));
+    }
+}
+
+/// `row` on fuzzed bytes: a turn's text, then an agent name, a body, and how
+/// the work ended. Any text draws as no row, or as one whose status shows no
+/// control character, and a turn the user wrote draws as none. A report or
+/// message fx writes for the fuzzed facts always draws as a row, with the end
+/// fx wrote.
+fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var text_buffer: [4096]u8 = undefined;
+    const text = text_buffer[0..smith.slice(&text_buffer)];
+    if (try row(alloc, .{ .text = text, .author = .child })) |shown| {
+        defer shown.deinit(alloc);
+        try expectShowable(shown.status);
+    }
+    try std.testing.expect((try row(alloc, .{ .text = text, .author = .user })) == null);
+
+    // fx frames a report or message only from a child with an agent name,
+    // or none.
+    var agent_buffer: [64]u8 = undefined;
+    const agent_bytes = agent_buffer[0..smith.slice(&agent_buffer)];
+    const agent: []const u8 = if (@import("domain.zig").validAgentName(agent_bytes)) agent_bytes else "";
+    var body_buffer: [512]u8 = undefined;
+    const body = body_buffer[0..smith.slice(&body_buffer)];
+    const outcomes = std.enums.values(child_state.Outcome);
+    const outcome = outcomes[smith.index(outcomes.len)];
+    const report = try message(alloc, .{ .agent = agent, .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = body }, 4096);
+    defer alloc.free(report);
+    const reported = (try row(alloc, .{ .text = report, .author = .child })).?;
+    defer reported.deinit(alloc);
+    try expectShowable(reported.status);
+    const failed = switch (outcome) {
+        .completed, .cancelled => false,
+        .failed, .interrupted, .lost => true,
+    };
+    try std.testing.expectEqual(if (failed) types.ToolOutcomeKind.failed else .completed, reported.outcome);
+    const sent = try messageText(alloc, agent, "c1", body, 4096, null, &.{});
+    defer alloc.free(sent);
+    const note = (try row(alloc, .{ .text = sent, .author = .child })).?;
+    defer note.deinit(alloc);
+    try expectShowable(note.status);
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, note.outcome);
+}
+
+test "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzRow, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"failed\",\"output\":\"line one\\nline two\"}\n",
+            message_header ++ "{\"agent\":\"rev\\u001b]2;x\\u0007iewer\",\"child_id\":\"c1\",\"message\":\"hi \\u001b]2;pwned\\u0007 there\"}\n",
+            agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\\u0085\\u009b2J\"}\n",
+            header ++ "{\"agent\":[114,101,118],\"outcome\":\"completed\",\"output\":\"done\"}\n",
+            header ++ "not json\n",
+            "please review",
+        }) ++ @import("fuzz_corpus").subagent_report_row.*),
+    });
 }
 
 test "reportable matches the design's table for every rule, starter, and end" {

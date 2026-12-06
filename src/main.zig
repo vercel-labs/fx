@@ -8,6 +8,13 @@ const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
 const env_settings = @import("core/config/env_settings.zig");
+const pgso_inflate = @import("core/shared/pgso_inflate.zig");
+
+comptime {
+    if (!build_options.libfx) {
+        _ = &pgso_inflate.__pgso_inflate_once;
+    }
+}
 
 pub const version = "0.0.19";
 
@@ -39,7 +46,6 @@ const js_host_clipboard = @import("core/hosts/js_host_clipboard.zig");
 const credentials = @import("core/auth/credentials.zig");
 const secret = @import("core/auth/secret.zig");
 const model_cache_runtime = @import("core/app/model_cache_runtime.zig");
-const launch_effort_runtime = @import("core/app/launch_effort_runtime.zig");
 const personal_shortcut_runtime = @import("core/app/personal_shortcut_runtime.zig");
 const usage = @import("usage/usage.zig");
 const usage_host = @import("core/app/usage_host.zig");
@@ -190,7 +196,6 @@ const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
-const ui_title_status = @import("ui/terminal/title_status.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
@@ -670,7 +675,6 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     terminal_progress: ui_terminal_progress.Reporter = .{},
-    title_status: ui_title_status.Tracker = .{},
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -1443,10 +1447,9 @@ const App = struct {
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
-        // them again on resume (defer runs LIFO, so sync runs after invalidate).
+        // them again on resume.
         self.terminalTitle().clear();
         defer SessionAppRuntime.syncTerminalTitle(self, agents.screenAgentOf(self));
-        defer self.title_status.invalidate();
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
@@ -1549,6 +1552,11 @@ const App = struct {
                 .input_closed => return error.TerminalInputClosed,
             }
         }
+    }
+
+    pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.shell.owedOutputHandle();
     }
 
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
@@ -2904,11 +2912,6 @@ const App = struct {
         return self.model_cache.isReady();
     }
 
-    /// Checks the launch `--effort` before `agent`'s first prompt goes out.
-    pub fn checkLaunchEffort(self: *App, agent: *agents.Agent) !launch_effort_runtime.Outcome {
-        return launch_effort_runtime.Runtime(App).beforePrompt(self, agent, provider_runtime.modelOf(self, agent));
-    }
-
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
         return self.model_cache.downFailure();
     }
@@ -2941,6 +2944,14 @@ const App = struct {
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         return self.resolvedModelCapabilitiesOf(agent, model);
+    }
+
+    /// `model`'s capabilities for a turn that checks a launch `--effort`,
+    /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
+    pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+        const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested);
+        return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 
     /// Must be called after init() returns so the loader thread captures

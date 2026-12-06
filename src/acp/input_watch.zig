@@ -21,7 +21,7 @@ pub const Watch = struct {
     reader: ?*jsonrpc.Reader,
     /// The request that waits. A `$/cancel_request` for it ends the wait, and
     /// so does a `session/cancel` of the session a `session/load` or
-    /// `session/resume` opens.
+    /// `session/resume` opens or a `session/prompt` runs in.
     request: ?*const jsonrpc.Message,
     /// The wait's cancel flag.
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -151,14 +151,20 @@ fn cancels(alloc: Allocator, line: []const u8, request: ?*const jsonrpc.Message)
     if (std.mem.eql(u8, message.method, "session/cancel")) {
         const named = params.get("sessionId") orelse return false;
         if (named != .string) return false;
-        return opensSession(alloc, waiting, named.string);
+        return waitsInSession(alloc, waiting, named.string);
     }
     return false;
 }
 
-/// Whether `request` is a `session/load` or `session/resume` of `session_id`.
-fn opensSession(alloc: Allocator, request: *const jsonrpc.Message, session_id: []const u8) bool {
-    if (!std.mem.eql(u8, request.method, "session/load") and !std.mem.eql(u8, request.method, "session/resume")) return false;
+/// Whether `request` is a `session/load` or `session/resume` of
+/// `session_id`, or a `session/prompt` to it, such as the first prompt that
+/// waits for the catalog (`catalog_update.beforePrompt`): a `session/cancel`
+/// of the session cancels the prompt.
+fn waitsInSession(alloc: Allocator, request: *const jsonrpc.Message, session_id: []const u8) bool {
+    const methods = [_][]const u8{ "session/load", "session/resume", "session/prompt" };
+    for (methods) |method| {
+        if (std.mem.eql(u8, request.method, method)) break;
+    } else return false;
     const raw = request.params_raw orelse return false;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
     defer parsed.deinit();
@@ -204,10 +210,10 @@ test "a cancel the reader refuses ends nothing: params nested past the depth lim
     try std.testing.expect(!cancels(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":7},\"result\":1}", &request));
 }
 
-test "a session/cancel ends the wait of a session/load or session/resume of its session only" {
+test "a session/cancel ends the wait of a session/load, session/resume or session/prompt of its session only" {
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-1\"}}";
-    for ([_][]const u8{ "session/load", "session/resume" }) |method| {
+    for ([_][]const u8{ "session/load", "session/resume", "session/prompt" }) |method| {
         const line = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"{s}\",\"params\":{{\"sessionId\":\"s-1\"}}}}", .{method});
         defer alloc.free(line);
         var request = try jsonrpc.parseMessage(alloc, line);

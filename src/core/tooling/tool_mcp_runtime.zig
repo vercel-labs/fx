@@ -248,11 +248,15 @@ pub const CallStatus = enum {
     success,
     tool_failure,
     protocol_failure,
+    /// The tool ran, and its answer was larger than fx takes from one call
+    /// in the `as_sent` view, so fx kept none of it. A command hears so and
+    /// never gets a cut (`tool_result.tooLargeText`).
+    too_large,
 
     pub fn observed(self: CallStatus) observation.McpStatus {
         return switch (self) {
             .success => .success,
-            .tool_failure, .protocol_failure => .failure,
+            .tool_failure, .protocol_failure, .too_large => .failure,
         };
     }
 };
