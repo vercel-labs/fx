@@ -716,6 +716,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "max_tool_result_bytes")) return integer(arena, state.max_tool_result_bytes);
     if (eql(u8, key, "permission_mode")) return string(state.permission_mode.label());
     if (eql(u8, key, "experimental.hooks")) return boolean(state.experimental_hooks);
+    if (secretExperiment(key)) |experiment| return boolean(experiments.on(experiment));
     if (eql(u8, key, "prompt_history.enabled")) return boolean(state.prompt_history_enabled);
     if (eql(u8, key, "provider")) return string(try arena.dupe(u8, provider.label()));
     if (eql(u8, key, "provider_order")) {
@@ -881,6 +882,8 @@ fn labeled(set: []const settings_entries.Entry, key: []const u8, value: std.json
         index -= 1;
         const entry = set[index];
         if (!std.mem.eql(u8, entry.key, key)) continue;
+        // Only the top level of the profile turns an experiment on.
+        if (secretExperiment(key) != null and entry.origin != .global) continue;
         if (sameValue(key, entry.value, value)) return .{ .key = key, .value = value, .origin = entry.origin, .variable = entry.variable };
     }
     return .{ .key = key, .value = value, .origin = .default };
@@ -1499,6 +1502,39 @@ test "effective entries show the value in use and the layer that set it" {
     };
     try std.testing.expect(!fast_mode.?.value.bool);
     try std.testing.expectEqual(settings_entries.Origin.default, fast_mode.?.origin);
+}
+
+test "a secret experiment shows the switch in use, not a workspace override fx ignores" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+
+    const state = startup_state.StartupState{ .agent_step_limit = 25 };
+    const set = [_]settings_entries.Entry{
+        .{ .key = "experimental.mods", .value = .{ .bool = true }, .origin = .workspace },
+        .{ .key = "experimental.google", .value = .{ .string = "true" }, .origin = .global },
+    };
+    const all = try effectiveEntries(arena, &state, .gateway, &set);
+    try std.testing.expectEqualStrings("experimental.mods", all[0].key);
+    try std.testing.expect(!all[0].value.bool);
+    try std.testing.expectEqual(settings_entries.Origin.default, all[0].origin);
+    try std.testing.expectEqualStrings("experimental.google", all[1].key);
+    try std.testing.expect(!all[1].value.bool);
+    try std.testing.expectEqual(settings_entries.Origin.default, all[1].origin);
+
+    experiments.forceForTest(.mods, true);
+    const on_set = [_]settings_entries.Entry{
+        .{ .key = "experimental.mods", .value = .{ .bool = true }, .origin = .global },
+        .{ .key = "experimental.mods", .value = .{ .bool = true }, .origin = .workspace },
+    };
+    const on = try effectiveEntries(arena, &state, .gateway, &on_set);
+    try std.testing.expect(on[0].value.bool);
+    try std.testing.expectEqual(settings_entries.Origin.global, on[0].origin);
+    for (on) |entry| try std.testing.expect(!std.mem.eql(u8, entry.key, "experimental.google"));
 }
 
 test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox_project values" {

@@ -1296,3 +1296,82 @@ for (const scenario of accountErrorCases) {
     90_000,
   );
 }
+
+tmuxTest(
+  "with experimental.google off, TUI /logout on a resumed Google session keeps the saved Google login and key and sends nothing to Google",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-off-logout-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const google = startFakeGoogleOAuth({ email: "kept@example.com", sub: "sub-kept-1" });
+    cleanups.push(() => google.stop());
+    const geminiRequests: string[] = [];
+    const geminiServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        geminiRequests.push(new URL(request.url).pathname);
+        if (request.method === "GET") {
+          return Response.json({ models: [{ name: "models/gemini-4-neon", supportedGenerationMethods: ["generateContent"], thinking: true }] });
+        }
+        const body = await request.json();
+        return textReply(body.model, "int_saved_google", "SAVED_GOOGLE_ANSWER");
+      },
+    });
+    cleanups.push(() => geminiServer.stop(true));
+    const env = { HOME: home, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`, ...google.env };
+
+    const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+    const authPath = join(home, ".fx", "google-auth.json");
+    const keyPath = join(home, ".fx", "gemini-api-key");
+    writeFileSync(keyPath, "AIza-kept-gemini-key\n", { mode: 0o600 });
+    const saved = await runFx(["ask", "--provider", "google", "--json", "Save a session"], {
+      cwd: home,
+      env,
+      timeoutMs: TIMEOUT,
+    });
+    expect(saved.code, saved.stderr).toBe(0);
+    const sessionId = JSON.parse(saved.stdout).session_id as string;
+    expect(sessionId.length).toBeGreaterThan(0);
+
+    writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+    const authBefore = readFileSync(authPath, "utf8");
+    const tokenCallsBefore = google.tokenChecks.length;
+    const geminiCallsBefore = geminiRequests.length;
+    const stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`,
+      cwd: home,
+      env: { ...env, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_TEST_SKIP_ONBOARDING: "1", FX_AUTO_UPGRADE: "0" },
+      stderrPath,
+      width: 110,
+      height: 30,
+    });
+    cleanups.push(() => session.kill());
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/logout");
+    const afterLogout = await session.waitForPane((pane) => /No fx login session found\.|Signed out/.test(pane), TIMEOUT);
+    expect(afterLogout).toContain("No fx login session found.");
+    expect(afterLogout).not.toContain("Signed out of Google");
+    expect(afterLogout).not.toContain("Signed out on this device");
+    expect(readFileSync(authPath, "utf8")).toBe(authBefore);
+    expect(readFileSync(keyPath, "utf8")).toBe("AIza-kept-gemini-key\n");
+
+    await session.sendText("/logout --disconnect");
+    await session.waitForText("/logout: --disconnect works only with google", TIMEOUT);
+    // Once fx has exited it can send nothing more, so the counts below are final.
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd()).toBe(true);
+    expect(readFileSync(authPath, "utf8")).toBe(authBefore);
+    expect(readFileSync(keyPath, "utf8")).toBe("AIza-kept-gemini-key\n");
+    expect(existsSync(join(home, ".fx", "google-revocations.json"))).toBe(false);
+    expect(google.revokeCalls).toHaveLength(0);
+    expect(google.tokenChecks.length).toBe(tokenCallsBefore);
+    expect(geminiRequests.length).toBe(geminiCallsBefore);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
