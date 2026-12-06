@@ -526,7 +526,7 @@ pub const ModelFailureDiagnostic = struct {
 /// shows it for the startup error and in the configuration diagnostic.
 pub const provider_order_override_rule = "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-')";
 pub const provider_strict_override_rule = "FX_PROVIDER_STRICT accepts 1, true, on, yes, 0, false, off, or no";
-pub const review_model_override_rule = "FX_REVIEW_MODEL must be a model id with no control characters or surrounding spaces";
+pub const review_model_override_rule = std.fmt.comptimePrint("FX_REVIEW_MODEL accepts a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes});
 
 /// Plain words for an error name fx shows people: the phrase for a name it
 /// knows, else the name split into lowercase words, so `InvalidModelReply`

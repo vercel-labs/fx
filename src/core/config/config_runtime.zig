@@ -5990,6 +5990,28 @@ test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never a
     try std.testing.expectEqualStrings("; " ++ types.provider_order_override_rule, detail.written());
 }
 
+test "FX_REVIEW_MODEL takes a model id with spaces around it, and its rule does not say spaces are refused" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    try home.map.put("FX_REVIEW_MODEL", "  openai/review \t");
+    var loaded = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("openai/review", loaded.settings.review_model.?);
+    for (loaded.diagnostics) |diagnostic| try std.testing.expect(diagnostic.cause != .invalid_review_model_override);
+    // fx shows the rule when it refuses a value, so it names only what fx refuses.
+    try std.testing.expect(std.mem.find(u8, types.review_model_override_rule, "space") == null);
+}
+
 /// Whether `parseSettingsValueForLayer` accepts `json` as a whole file.
 fn settingsTextAcceptedForTest(layer: SettingsLayer, json: []const u8) !bool {
     const alloc = std.testing.allocator;

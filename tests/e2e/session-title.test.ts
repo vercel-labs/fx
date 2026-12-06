@@ -186,7 +186,7 @@ for (const strict of [false, true]) {
 for (const [name, value, rule] of [
   ["FX_PROVIDER_ORDER", "a,b,c,d,e,f,g,h,i", "FX_PROVIDER_ORDER accepts comma-separated provider slugs"],
   ["FX_PROVIDER_STRICT", "maybe", "FX_PROVIDER_STRICT accepts 1, true, on, yes, 0, false, off, or no"],
-  ["FX_REVIEW_MODEL", "bad\x07model", "FX_REVIEW_MODEL must be a model id"],
+  ["FX_REVIEW_MODEL", "bad\x07model", "FX_REVIEW_MODEL accepts a model id: UTF-8 text of at most 1024 bytes with no control characters"],
 ] as const) {
   test(`fx ask refuses a ${name} value it cannot use before any request`, async () => {
     const root = createFixtureRoot(`refused-${name}`, JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
