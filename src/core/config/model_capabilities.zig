@@ -82,7 +82,24 @@ pub const GatewayRouting = struct {
         routed.provider_strict = sends and self.strict;
         return routed;
     }
+
+    /// Whether the routing keeps AI Gateway requests with the listed
+    /// providers: `provider_strict` with a list, which `apply` sends as the
+    /// `only` list. A request that cannot carry the list, such as a
+    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint, must not
+    /// go. Strict with no list restricts nothing, as `apply` then sends none.
+    pub fn restricts(self: GatewayRouting) bool {
+        return self.strict and self.order.len > 0;
+    }
 };
+
+test "only a strict routing with a list restricts a request" {
+    const order = [_][]const u8{"azure"};
+    try std.testing.expect((GatewayRouting{ .order = &order, .strict = true }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .order = &order }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .strict = true }).restricts());
+    try std.testing.expect(!GatewayRouting.on(.codex, &order, true).restricts());
+}
 
 test "the agent's requests send the order, and other requests send only a strict list" {
     const order = [_][]const u8{ "azure", "anthropic" };

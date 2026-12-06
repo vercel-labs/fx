@@ -35,6 +35,7 @@ const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const mcp_call_capability = @import("mcp_call_capability.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
@@ -338,6 +339,9 @@ pub const DispatchContext = struct {
     web_fetch_artifact_store: ?*web_fetch_artifacts.Store = null,
     web_fetch_artifact_error: ?anyerror = null,
     web_search_backend: ?WebSearchBackend = null,
+    /// The AI Gateway routing for this call's own model requests, such as
+    /// fx's web search worker (`tool_runtime.Context.gatewayRouting`).
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     tool_call_id: []const u8 = "",
     tool_call_name: []const u8 = "",
     /// `ToolCall.carried_by`: the tool the model called when this is the call
