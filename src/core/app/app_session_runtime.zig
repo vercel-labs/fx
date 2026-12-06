@@ -3769,8 +3769,6 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.turn_capture.end(context, &agent.session_persistence.write_mutex);
         }
 
-        /// `AgentRuntimeDeps.save_prompt_images` on v2: the prompt's images
-        /// become the session's blobs before its first request (D89).
         /// The prompt's images become the session's blobs before its first
         /// request (D89). A failed save is traced and keeps the rest inline,
         /// with no path, as D89 keeps an image the store does not save and

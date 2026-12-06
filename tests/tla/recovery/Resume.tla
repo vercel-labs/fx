@@ -78,7 +78,8 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
          "guard_asks", "no_guard", "tool_death_uncounted",
          "rerun_death_uncounted", "guard_late", "no_cancel_mark",
-         "close_ignores_cancel", "tools_run_unsaved"}
+         "close_ignores_cancel", "tools_run_unsaved",
+         "tools_run_unsaved_later"}
 
 Procs == {1, 2}
 Reqs  == 1..MaxReq
@@ -109,10 +110,12 @@ TurnEnds == {"open", "done", "cancel", "crash", "closed", "stopped", "failed",
 \* nothing yet, tool calls or results the model has not seen, or the final
 \* answer.
 Works == {"none", "tools", "final"}
+\* calls: the log holds the tool calls of the step in flight; the response
+\* saved them, and the step's tools have not finished.
 Turns == [req: 0..MaxReq, st: TurnEnds, rec: Records, work: Works,
-          crashes: 0..CrashLoopAfter, yield: BOOLEAN]
+          crashes: 0..CrashLoopAfter, yield: BOOLEAN, calls: BOOLEAN]
 NoTurn == [req |-> 0, st |-> "done", rec |-> NoRec, work |-> "none",
-           crashes |-> 0, yield |-> FALSE]
+           crashes |-> 0, yield |-> FALSE, calls |-> FALSE]
 
 \* What a process is doing. "save" has the module started and about to save
 \* and send (or rerun first); "rerun" runs a safe call before the first send;
@@ -207,8 +210,8 @@ SavedCrashes(p) == IF Bug = "reset_on_resume" THEN 0 ELSE ps[p].md
 Written(p, r) ==
     IF ps[p].cont
        THEN [req |-> ps[p].req, st |-> "open", rec |-> r, work |-> KeptWork(p),
-             crashes |-> SavedCrashes(p), yield |-> FALSE]
-       ELSE [turn EXCEPT !.rec = r, !.crashes = SavedCrashes(p), !.yield = FALSE]
+             crashes |-> SavedCrashes(p), yield |-> FALSE, calls |-> FALSE]
+       ELSE [turn EXCEPT !.rec = r, !.crashes = SavedCrashes(p), !.yield = FALSE, !.calls = FALSE]
 
 \* A save that resumes a stopped turn splits it when it does not keep the
 \* turn's work.
@@ -262,7 +265,7 @@ Launch(p) ==
         \* A question the record was already waiting on ("other") is shown
         \* again on launch.
         ask(q) == /\ turn' = [req |-> t.req, st |-> "open", work |-> t.work,
-                              crashes |-> c, yield |-> FALSE,
+                              crashes |-> c, yield |-> FALSE, calls |-> FALSE,
                               rec |-> [ph |-> "need", clean |-> FALSE,
                                        need |-> IF q = "crash" THEN "none" ELSE q]]
                   /\ ps' = [ps EXCEPT ![p] = [pc |-> "ask", req |-> t.req, cont |-> FALSE,
@@ -341,8 +344,8 @@ Steer(p) ==
 Cancelled(p) ==
     IF ps[p].cont
        THEN [req |-> ps[p].req, st |-> "cancel", rec |-> NoRec, work |-> KeptWork(p),
-             crashes |-> SavedCrashes(p), yield |-> FALSE]
-       ELSE [turn EXCEPT !.st = "cancel", !.rec = NoRec, !.yield = FALSE]
+             crashes |-> SavedCrashes(p), yield |-> FALSE, calls |-> FALSE]
+       ELSE [turn EXCEPT !.st = "cancel", !.rec = NoRec, !.yield = FALSE, !.calls = FALSE]
 
 CancelPCs == {"ask", "save", "rerun", "flight", "late", "wait", "need", "held"}
 
@@ -468,7 +471,7 @@ LateSave(p) ==
 \* pieces are saved.
 Respond(p) ==
     /\ ps[p].pc = "flight"
-    /\ \/ /\ turn' = [turn EXCEPT !.work = "tools", !.rec = Cleared]
+    /\ \/ /\ turn' = [turn EXCEPT !.work = "tools", !.rec = Cleared, !.calls = TRUE]
           /\ ps' = [ps EXCEPT ![p] = [@ EXCEPT !.pc = "tools", !.auto = FALSE]]
           /\ UNCHANGED answered
        \/ /\ turn' = [turn EXCEPT !.work = "final", !.rec = Cleared]
@@ -481,12 +484,15 @@ Respond(p) ==
 \* tool runs only once the log holds its call (G-008 design fact 3; every
 \* host's `append_turn_piece` returns the error, and the runtime ends the
 \* turn). Planted defect tools_run_unsaved: the host traces the error and
-\* the tools run anyway, as `fx ask` and `fx acp` did before.
+\* the tools run anyway, as `fx ask` and `fx acp` did before;
+\* tools_run_unsaved_later does so only on a step after one that ran tools,
+\* where the turn's work already reads "tools".
 ToolsSaveFails(p) ==
     /\ ~Today
     /\ ps[p].pc = "flight" /\ CanFault
     /\ faults' = faults + 1
-    /\ IF Bug = "tools_run_unsaved"
+    /\ IF \/ Bug = "tools_run_unsaved"
+          \/ Bug = "tools_run_unsaved_later" /\ turn.work = "tools"
        THEN /\ ps' = [ps EXCEPT ![p] = [@ EXCEPT !.pc = "tools", !.auto = FALSE]]
             /\ UNCHANGED <<turn, fate>>
        ELSE /\ turn' = [turn EXCEPT !.st = "failed", !.rec = NoRec]
@@ -503,10 +509,12 @@ Finish(p) ==
     /\ UNCHANGED <<lock, faults, answered, deaths, stranded, up, split, closeAsked>>
 
 \* The tools finish and the turn's next request starts with a new module.
+\* The next step's calls are not in the log yet.
 ToolsDone(p) ==
     /\ ps[p].pc = "tools"
     /\ ps' = [ps EXCEPT ![p].pc = "save"]
-    /\ UNCHANGED <<turn, lock, faults, fate, answered, deaths, stranded, up, split, closeAsked>>
+    /\ turn' = [turn EXCEPT !.calls = FALSE]
+    /\ UNCHANGED <<lock, faults, fate, answered, deaths, stranded, up, split, closeAsked>>
 
 \* A failure the module waits out, and the retry when the wait ends.
 Fail(p) ==
@@ -766,8 +774,10 @@ HeldOnlyWhileRestartWaits == \A p \in Procs : ps[p].pc = "held" => up.pending
 \* An exit after a cancelled restart is a plain exit, not the restart.
 CancelledRestartStays == ~up.stray
 
-\* The turn's tool calls run only while the log holds them, so a launch
-\* after any end knows which calls may have run.
-ToolsRunSaved == \A p \in Procs : ps[p].pc = "tools" => turn.work = "tools"
+\* A step's tool calls run only while the log holds them, so a launch after
+\* any end knows which calls may have run. It follows the step in flight:
+\* the turn's work alone still reads "tools" on a later step whose save
+\* failed.
+ToolsRunSaved == \A p \in Procs : ps[p].pc = "tools" => turn.calls
 
 =============================================================================
