@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import socket
 import tempfile
 import unittest
@@ -1069,7 +1070,12 @@ class PgsoCorpusTests(unittest.TestCase):
             raise KeyboardInterrupt()
 
         with (
-            mock.patch("scripts.pgso.corpus._cleanup_tmux") as cleanup,
+            # It removes the folder as the real cleanup does, so the test
+            # leaves no /tmp/fxp-tmux-* behind.
+            mock.patch(
+                "scripts.pgso.corpus._cleanup_tmux",
+                side_effect=lambda _environment, tmux_dir: shutil.rmtree(tmux_dir, ignore_errors=True),
+            ) as cleanup,
             self.assertRaises(KeyboardInterrupt),
         ):
             run_behavior_corpus(

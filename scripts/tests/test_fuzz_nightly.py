@@ -5,6 +5,7 @@ import io
 import json
 import pathlib
 import posixpath
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -511,6 +512,32 @@ class ToolStartTests(unittest.TestCase):
             with self.assertRaises(FuzzNightlyError) as raised:
                 fuzz_nightly.run_gh(["issue", "list"], None)
         self.assertEqual("cannot run gh issue: Permission denied", str(raised.exception))
+
+
+class ReportWithoutResultTests(unittest.TestCase):
+    """The Fuzz workflow's "Report failure" step runs after any failed run,
+    also one that stopped before it wrote result.json (the gate of #4545)."""
+
+    def test_a_run_that_wrote_no_result_is_reported_as_failed_before_fuzzing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        body = issue_body(result, "https://example.invalid/run/1", "abc123")
+        self.assertIn("failed before it started fuzzing", body)
+        calls: list[list[str]] = []
+
+        def gh(args, stdin):
+            calls.append(list(args))
+            return "[]" if args[:2] == ["issue", "list"] else ""
+
+        report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh)
+        self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_gh_that_fails_gives_its_status_and_reason(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh", "issue", "list"], output="", stderr="HTTP 401: Bad credentials\n")
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=failed):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 1: HTTP 401: Bad credentials", str(raised.exception))
 
 
 if __name__ == "__main__":
