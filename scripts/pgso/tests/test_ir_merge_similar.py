@@ -1484,6 +1484,100 @@ attributes #0 = { minsize nounwind }
         self.assertEqual(0, summary["merged_groups"])
         self.assertEqual(3, summary["skipped_returnaddress"])
 
+    def test_returnaddress_skips_large_return_and_coldcc(self) -> None:
+        ir = """
+target triple = "x86_64-unknown-linux-gnu"
+
+declare ptr @llvm.returnaddress(i32 immarg)
+
+define internal { i64, i64, i64, i64 } @big_ret_ra_1(i64 %a) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, 11
+  %s1 = xor i64 %s0, %i
+  %s2 = add i64 %s1, 1
+  %s3 = xor i64 %s2, 0
+  %s4 = or i64 %s3, 0
+  %s5 = add i64 %s4, 0
+  %s6 = xor i64 %s5, 0
+  %s7 = or i64 %s6, 0
+  %r0 = insertvalue { i64, i64, i64, i64 } poison, i64 %s7, 0
+  %r1 = insertvalue { i64, i64, i64, i64 } %r0, i64 %a, 1
+  %r2 = insertvalue { i64, i64, i64, i64 } %r1, i64 1, 2
+  %r3 = insertvalue { i64, i64, i64, i64 } %r2, i64 2, 3
+  ret { i64, i64, i64, i64 } %r3
+}
+
+define internal { i64, i64, i64, i64 } @big_ret_ra_2(i64 %a) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, 22
+  %s1 = xor i64 %s0, %i
+  %s2 = add i64 %s1, 1
+  %s3 = xor i64 %s2, 0
+  %s4 = or i64 %s3, 0
+  %s5 = add i64 %s4, 0
+  %s6 = xor i64 %s5, 0
+  %s7 = or i64 %s6, 0
+  %r0 = insertvalue { i64, i64, i64, i64 } poison, i64 %s7, 0
+  %r1 = insertvalue { i64, i64, i64, i64 } %r0, i64 %a, 1
+  %r2 = insertvalue { i64, i64, i64, i64 } %r1, i64 1, 2
+  %r3 = insertvalue { i64, i64, i64, i64 } %r2, i64 2, 3
+  ret { i64, i64, i64, i64 } %r3
+}
+
+define internal coldcc i64 @coldcc_ra_1(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, 101
+  %s5 = xor i64 %s4, %i
+  %s6 = add i64 %s5, 1
+  %s7 = xor i64 %s6, 0
+  %s8 = or i64 %s7, 0
+  %s9 = add i64 %s8, 0
+  ret i64 %s9
+}
+
+define internal coldcc i64 @coldcc_ra_2(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, 202
+  %s5 = xor i64 %s4, %i
+  %s6 = add i64 %s5, 1
+  %s7 = xor i64 %s6, 0
+  %s8 = or i64 %s7, 0
+  %s9 = add i64 %s8, 0
+  ret i64 %s9
+}
+
+define i32 @main() #0 {
+  %b1 = call { i64, i64, i64, i64 } @big_ret_ra_1(i64 1)
+  %b2 = call { i64, i64, i64, i64 } @big_ret_ra_2(i64 2)
+  %c1 = call coldcc i64 @coldcc_ra_1(i64 1, i64 2, i64 3, i64 4, i64 5)
+  %c2 = call coldcc i64 @coldcc_ra_2(i64 1, i64 2, i64 3, i64 4, i64 5)
+  %e1 = extractvalue { i64, i64, i64, i64 } %b1, 0
+  %e2 = extractvalue { i64, i64, i64, i64 } %b2, 0
+  %s0 = add i64 %e1, %e2
+  %s1 = add i64 %s0, %c1
+  %s2 = add i64 %s1, %c2
+  %out = trunc i64 %s2 to i32
+  ret i32 %out
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertEqual(2, summary["skipped_returnaddress"])
+
     def test_deny_by_default_text_check_blocks_switch_even_without_field_fix_and_header_diffs(self) -> None:
         from scripts.pgso import ir_merge_similar
 

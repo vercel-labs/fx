@@ -1171,7 +1171,12 @@ def merge_similar_cold(
             return False
 
         def frame_sensitive_budget_ok(target_fn: Any, orig_ptys: Any, n_orig: int, diff_params: list[Any]) -> bool:
-            """Return True only when every parameter (orig + added) fits in target GPRs without spilling."""
+            """Return True only when every parameter and return fits in target GPRs without spilling."""
+            if int(api.GetFunctionCallConv(target_fn)) not in (0, 8):
+                return False
+            ret_ty = api.GetReturnType(api.GlobalGetValueType(target_fn))
+            if int(api.GetTypeKind(ret_ty)) != TK_VOID and not is_single_gpr_type(ret_ty):
+                return False
             gprs = 0
             for pi in range(n_orig):
                 for kind in stack_pass_kinds:
