@@ -8,6 +8,7 @@
 //! shows what it found. The App owns the state: the pending list and the one job, which `deinit` awaits on exit (R3.9).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -250,7 +251,8 @@ fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
             error.TrustFileBusy => "Another fx is saving the trust file. Run /trust again.",
             error.HooksChanged => changed_line,
             error.TrustFileNotSaved => {
-                const message = try app.alloc.print(
+                const message = try fmt_rt.allocPrint(
+                    app.alloc,
                     "Couldn't save the trust file. Check that {s} is writable, then run /trust again.",
                     .{profile_paths.displayText("~/.fx/hooks-trust.json")},
                 );
@@ -346,7 +348,7 @@ const TestFolder = struct {
     fn writeHooks(self: *TestFolder, command: []const u8) !void {
         var text: std.Io.Writer.Allocating = .init(testing.allocator);
         defer text.deinit();
-        try text.writer.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"shell\",\"hooks\":[{{\"type\":\"command\",\"id\":\"guard\",\"command\":\"{s}\"}}]}}]}}}}", .{command});
+        try fmt_rt.print(&text.writer, "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"shell\",\"hooks\":[{{\"type\":\"command\",\"id\":\"guard\",\"command\":\"{s}\"}}]}}]}}}}", .{command});
         try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.fx/hooks.json", .data = text.written() });
     }
 
@@ -385,7 +387,7 @@ test "/trust lists the folder's hooks and saves nothing, and /trust yes trusts t
     try testing.expectEqual(@as(usize, 4), app.notices.items.len);
     try testing.expectEqualStrings(heading, app.notices.items[0]);
     try testing.expectEqualStrings("  .fx/hooks.json", app.notices.items[1]);
-    try testing.expectEqualStrings("    PreToolUse shell: ./guard.sh", app.notices.items[2]);
+    try testing.expectEqualStrings("    guard  PreToolUse shell: ./guard.sh", app.notices.items[2]);
     try testing.expectEqualStrings(listed_last_line, app.last());
     try testing.expect(!folder.trustFileExists());
 

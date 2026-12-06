@@ -4,6 +4,7 @@
 //! between, so the person trusts only what they were shown.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const loader = @import("loader.zig");
@@ -85,7 +86,7 @@ pub fn review(gpa: std.mem.Allocator, paths: loader.Paths) std.mem.Allocator.Err
     result.refusal = try trust.resolvedFolderRefusal(arena, paths.workspace_root);
     if (result.trust_refused or result.refusal != null) return result;
 
-    var files: std.ArrayList(ListedFile) = .empty;
+    var files: collections.List(ListedFile) = .empty;
     var has_repo_file = false;
     for (snapshot.hook_files) |hook_file| {
         if (hook_file.owner() == .repo) has_repo_file = true;
@@ -101,7 +102,7 @@ pub fn review(gpa: std.mem.Allocator, paths: loader.Paths) std.mem.Allocator.Err
 fn listFile(arena: std.mem.Allocator, snapshot: *const loader.Snapshot, hook_file: loader.HookFile) std.mem.Allocator.Error!ListedFile {
     var copy = hook_file;
     copy.path = try arena.dupe(u8, hook_file.path);
-    var listed: std.ArrayList(ListedHook) = .empty;
+    var listed: collections.List(ListedHook) = .empty;
     for (snapshot.files[hook_file.file_index].hooks) |*hook| {
         if (hook.layer != hook_file.layer) continue;
         try listed.append(arena, .{
@@ -211,17 +212,18 @@ fn traceNotSaved(step: []const u8, err: anyerror) void {
     debug_trace.logf("hooks", "the trust step could not {s} the trust file: {s}", .{ step, @errorName(err) });
 }
 
-/// Writes each listed source and its hooks, one hook to a line, as `/trust` and `fx hook trust` print them:
+/// Writes each listed source and its hooks, one hook to a line with its id first, as `/trust` and `fx hook trust`
+/// print them. The id is what `fx hook disable` names, so a renamed hook shows its new id here:
 ///
 ///     .fx/hooks.json
-///       PreToolUse shell: ./guard.sh
+///       guard  PreToolUse shell: ./guard.sh
 ///
 /// Text from the files is made terminal-safe (R4.6).
 pub fn writeListing(writer: *std.Io.Writer, files: []const ListedFile) std.Io.Writer.Error!void {
     for (files) |file| {
         try writer.print("  {f}\n", .{text_utils.terminalSafe(file.shown)});
         for (file.hooks) |hook| {
-            try writer.print("    {s}", .{hook.event});
+            try writer.print("    {f}  {s}", .{ text_utils.terminalSafe(hook.id), hook.event });
             if (hook.matcher.len > 0) try writer.print(" {f}", .{text_utils.terminalSafe(hook.matcher)});
             try writer.print(": {f}\n", .{text_utils.terminalSafe(hook.command)});
         }
@@ -282,7 +284,7 @@ test "a review lists each waiting source with its hooks, and apply records exact
     var listing: std.Io.Writer.Allocating = .init(alloc);
     defer listing.deinit();
     try writeListing(&listing.writer, first.files);
-    try std.testing.expectEqualStrings("  .fx/hooks.json\n    PreToolUse shell: ./guard.sh\n", listing.written());
+    try std.testing.expectEqualStrings("  .fx/hooks.json\n    guard  PreToolUse shell: ./guard.sh\n", listing.written());
 
     try std.testing.expect(try apply(alloc, home, &first));
 

@@ -468,6 +468,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             toolchain,
             paths,
             bitcode_sha256,
+            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
         )
         link_candidate(toolchain, paths)

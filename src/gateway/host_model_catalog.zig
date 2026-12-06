@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
@@ -16,9 +17,9 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Al
     const transport: *host_stream.Transport = @ptrCast(@alignCast(raw.?));
     const team_path = try builtin_gateway.modelCatalogTeamPath(alloc, input.endpoint, input.access);
     defer if (team_path) |owned| alloc.free(owned);
-    const url = try alloc.print("{s}{s}", .{ builtin_gateway.default_model_catalog_base_url, team_path orelse input.endpoint });
+    const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ builtin_gateway.default_model_catalog_base_url, team_path orelse input.endpoint });
     defer alloc.free(url);
-    const auth = if (input.access.authorizationCredential()) |credential| try alloc.print("Bearer {s}", .{credential}) else null;
+    const auth = if (input.access.authorizationCredential()) |credential| try fmt_rt.allocPrint(alloc, "Bearer {s}", .{credential}) else null;
     defer if (auth) |value| alloc.free(value);
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(alloc);

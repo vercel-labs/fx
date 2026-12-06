@@ -1559,6 +1559,45 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
     });
   }, TIMEOUT * 3);
 
+  test("a user check answered 503 once is sent again, and the command runs remote", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      setup.api.faults.setupStatus = { user: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo after-retry", runner: "remote" }),
+        async (fixture) => {
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(run.elicitations).toHaveLength(1);
+          const users = setup.api.log.filter((entry) => entry.route === "user");
+          expect(users.map((entry) => entry.status).slice(0, 2)).toEqual([503, 200]);
+          const texts = toolTexts(fixture.gateway);
+          expect(texts).not.toContain("remote setup failed");
+          expect(texts).toContain("after-retry");
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("a create of fx-sandbox answered 503 is sent once and refused, and nothing runs", async () => {
+    await withSetup({ teams: [fakeTeam] }, async (setup) => {
+      setup.api.faults.setupStatus = { createProject: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo never", runner: "remote" }),
+        async (fixture) => {
+          await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
+          expect(toolTexts(fixture.gateway)).toContain("could not create project `fx-sandbox` (HTTP 503)");
+          expect(execEvents(fixture)).toEqual([]);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
   test("consent in repo A asks again in repo B, and a destination change asks again", async () => {
     await withSetup({ teams: [teamWithSandbox(fakeTeam), teamWithSandbox(fakeSecondTeam)] }, async (setup) => {
       await withSandboxFixture(
@@ -2901,6 +2940,50 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.stderr).toBe(ranLine(1));
   }, TIMEOUT * 2);
 
+  // 70,000,000 bytes is past the 64 MiB limit on one file brought back (67,108,864 bytes).
+  const writeBigFile = (path: string) => `head -c 70000000 /dev/zero > ${path}`;
+
+  test("an ignored file over 64 MiB that was never pushed stays in the sandbox with no note (V9, N8)", async () => {
+    const repo = makeRepo("ignored-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await runRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`);
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(ranLine(0));
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("a file over 64 MiB that would come back stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("big");
+    git(repo, ["init", "-q"]);
+    try {
+      const result = await runRemote(repo, writeBigFile("big.bin"));
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "big.bin"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("an ignored file over 64 MiB under a bring-back root stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("root-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await spawnRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`, [], ["zig-out/bin"]).result;
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
   test("a file changed on the Mac during the run stays as the Mac has it, and N9 counts it (V9, AC-12)", async () => {
     const repo = makeRepo("keep-mac");
     writeFileSync(join(repo, "a.txt"), "pushed\n");
@@ -3416,6 +3499,31 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expectIsolatedRan(second.stderr, 0);
     expect(runner.api.log.slice(secondFrom).some((entry) => entry.route === "createSandbox")).toBe(true);
   }, TIMEOUT * 4);
+
+  test("the sweep reads past the first page with cursor= and deletes a leftover on page 2 (I1)", async () => {
+    const hour = 60 * 60 * 1000;
+    const prefix = hostPrefix();
+    const here = { teamId: fakeTeam.id, projectId: fakeTeam.projects[0]!.id };
+    // The fake's page holds 20, so these sandboxes fill page 1 and the last leftover sorts onto page 2.
+    // The leftover on page 1 is deleted before page 2 is read, which must not move page 2's entries.
+    for (let index = 0; index < 20; index++) {
+      const status = index === 3 ? "stopped" : "running";
+      runner.api.seedSandbox({ name: `${prefix}page1-${String(index).padStart(2, "0")}`, createdAt: Date.now() - 2 * hour, status, ...here });
+    }
+    runner.api.seedSandbox({ name: `${prefix}page2-old`, createdAt: Date.now() - 2 * hour, status: "stopped", ...here });
+    const before = runner.api.log.length;
+    const result = await spawnRemote(makeRepo("sweep-pages"), "true", [], [], ["--profile", "media"], "isolated").result;
+    expect(result.code).toBe(0);
+    const later = runner.api.log.slice(before);
+    const cursors = later.filter((entry) => entry.route === "listSandboxes").map((entry) => entry.query.cursor);
+    expect(cursors.length).toBeGreaterThanOrEqual(2);
+    expect(cursors[0]).toBeUndefined();
+    expect(cursors.slice(1).every((cursor) => typeof cursor === "string" && cursor.length > 0)).toBe(true);
+    expect(new Set(cursors).size).toBe(cursors.length);
+    const deleted = later.filter((entry) => entry.route === "deleteSandbox").map((entry) => entry.path);
+    expect(deleted).toContain(`/v2/sandboxes/${prefix}page1-03`);
+    expect(deleted).toContain(`/v2/sandboxes/${prefix}page2-old`);
+  }, TIMEOUT * 2);
 
   test("a stop during an isolated run still deletes its sandbox (I4)", async () => {
     const repo = makeRepo("isolated-stop");

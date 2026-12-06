@@ -40,7 +40,220 @@ pub const DurableSessionPreferences = struct {
             .ultrafast_mode = self.ultrafast_mode,
         };
     }
+
+    /// The preferences a session keeps after a run that chose `choices`.
+    /// Borrows `choices.model`; save the result before it is freed.
+    pub fn withRunChoices(self: DurableSessionPreferences, choices: RunChoices) DurableSessionPreferences {
+        var next = self;
+        if (choices.provider) |provider| next.provider = provider;
+        if (choices.model) |model| next.model = @constCast(model);
+        if (choices.effort) |effort| next.effort = effort;
+        // Fast and Ultrafast exclude each other, as the run's flags do.
+        if (choices.fast_mode) |fast| {
+            next.fast_mode = fast;
+            if (fast) next.ultrafast_mode = false;
+        }
+        if (choices.ultrafast_mode) |ultrafast| {
+            next.ultrafast_mode = ultrafast;
+            if (ultrafast) next.fast_mode = false;
+        }
+        return next;
+    }
 };
+
+/// What a run's flags chose for its session. A session goes on with the
+/// provider, model, effort, Fast and Ultrafast it last ran with, so each
+/// field set here replaces the saved value on every host, and a later run
+/// with no flag continues with it. An environment value, such as `FX_MODEL`
+/// or `FX_ULTRAFAST`, applies to every run of its shell and is never a
+/// choice for the session.
+pub const RunChoices = struct {
+    provider: ?model_provider.ProviderId = null,
+    model: ?[]const u8 = null,
+    effort: ?types.ReasoningEffort = null,
+    fast_mode: ?bool = null,
+    ultrafast_mode: ?bool = null,
+    /// A flagged provider that the session does not keep (`runChoices`).
+    provider_not_kept: ?ProviderNotKept = null,
+
+    pub fn any(self: RunChoices) bool {
+        return self.provider != null or self.model != null or self.effort != null or
+            self.fast_mode != null or self.ultrafast_mode != null;
+    }
+};
+
+/// A `--provider` the session does not keep, because the run has no model
+/// of that provider that a session keeps.
+pub const ProviderNotKept = struct {
+    provider: model_provider.ProviderId,
+    /// Where the run's model came from instead.
+    model_source: ?ValueSource,
+
+    /// The line that tells the person, safe for a terminal. Caller owns it.
+    pub fn text(self: ProviderNotKept, alloc: Allocator) ![]u8 {
+        const name = text_utils.terminalSafe(self.provider.label());
+        const where: []const u8 = if (self.model_source) |source| switch (source) {
+            .env => "outside FX_MODEL",
+            .profile => "outside the launch profile",
+            .flag, .settings, .default => "in the settings",
+        } else "in the settings";
+        return alloc.print("--provider {f} is not kept for this session: no {f} model is set {s}", .{ name, name, where });
+    }
+};
+
+/// Where a run got one of its values.
+pub const ValueSource = enum {
+    /// A flag of this run, such as `--model`.
+    flag,
+    /// An environment variable, such as `FX_MODEL`.
+    env,
+    /// A settings file.
+    settings,
+    /// The launch profile that is active.
+    profile,
+    /// fx's own default.
+    default,
+};
+
+pub fn Sourced(comptime T: type) type {
+    return struct { value: T, source: ValueSource };
+}
+
+/// The values a run ran with, each with its source. A field left null is a
+/// value the run took from its session.
+pub const RunValues = struct {
+    provider: ?Sourced(model_provider.ProviderId) = null,
+    model: ?Sourced([]const u8) = null,
+    /// The model `provider` resolves to from the settings files and its own
+    /// default alone, without an environment value, a flag, or a profile;
+    /// null when it has none, as a Codex connection with no saved model.
+    durable_provider_model: ?[]const u8 = null,
+    effort: ?Sourced(types.ReasoningEffort) = null,
+    fast_mode: ?Sourced(bool) = null,
+    ultrafast_mode: ?Sourced(bool) = null,
+};
+
+/// What a run chose for its session: the values its flags set, and nothing
+/// else. An environment value, a settings file, a launch profile and fx's
+/// defaults shape the run, but are not the session's choices. A session
+/// keeps a provider only with a model of that provider: a flagged provider
+/// is kept with the flagged model, else with `durable_provider_model`, never
+/// with an environment or profile model; without one, the session keeps the
+/// provider and model it had. Borrows the models.
+pub fn runChoices(values: RunValues) RunChoices {
+    var choices: RunChoices = .{};
+    const flagged_model = flagValue([]const u8, values.model);
+    if (flagValue(model_provider.ProviderId, values.provider)) |provider| {
+        if (flagged_model orelse values.durable_provider_model) |model| {
+            choices.provider = provider;
+            choices.model = model;
+        } else {
+            debug_trace.logf("session", "run choice dropped provider={s} reason=no_model_outside_the_environment_or_a_profile", .{provider.label()});
+            choices.provider_not_kept = .{ .provider = provider, .model_source = if (values.model) |model| model.source else null };
+        }
+    }
+    if (flagged_model) |model| choices.model = model;
+    choices.effort = flagValue(types.ReasoningEffort, values.effort);
+    choices.fast_mode = flagValue(bool, values.fast_mode);
+    choices.ultrafast_mode = flagValue(bool, values.ultrafast_mode);
+    return choices;
+}
+
+fn flagValue(comptime T: type, value: ?Sourced(T)) ?T {
+    const sourced = value orelse return null;
+    return if (sourced.source == .flag) sourced.value else null;
+}
+
+test "a run keeps only its flags, and a flagged provider only with a model of its own outside the environment and the profile" {
+    const settings_model = "openai/settings-model";
+    const env_model = "openai/env-model";
+
+    // --provider with FX_MODEL: the provider's settings model, not FX_MODEL.
+    const with_env = runChoices(.{
+        .provider = .{ .value = .gateway, .source = .flag },
+        .model = .{ .value = env_model, .source = .env },
+        .durable_provider_model = settings_model,
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .gateway), with_env.provider);
+    try std.testing.expectEqualStrings(settings_model, with_env.model.?);
+
+    // --provider under a launch profile: the settings model, not the profile's.
+    const with_profile = runChoices(.{
+        .provider = .{ .value = .gateway, .source = .flag },
+        .model = .{ .value = "openai/profile-model", .source = .profile },
+        .durable_provider_model = settings_model,
+    });
+    try std.testing.expectEqualStrings(settings_model, with_profile.model.?);
+
+    // --provider with --model: both flags.
+    const both_flags = runChoices(.{
+        .provider = .{ .value = .codex, .source = .flag },
+        .model = .{ .value = "gpt-flagged", .source = .flag },
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .codex), both_flags.provider);
+    try std.testing.expectEqualStrings("gpt-flagged", both_flags.model.?);
+
+    // A flagged provider with no model of its own but FX_MODEL is not kept,
+    // and the person is told so.
+    const no_model = runChoices(.{
+        .provider = .{ .value = .codex, .source = .flag },
+        .model = .{ .value = env_model, .source = .env },
+    });
+    try std.testing.expect(!no_model.any());
+    const not_kept = try no_model.provider_not_kept.?.text(std.testing.allocator);
+    defer std.testing.allocator.free(not_kept);
+    try std.testing.expectEqualStrings("--provider codex is not kept for this session: no codex model is set outside FX_MODEL", not_kept);
+    const from_profile = try (ProviderNotKept{ .provider = .grok, .model_source = .profile }).text(std.testing.allocator);
+    defer std.testing.allocator.free(from_profile);
+    try std.testing.expectEqualStrings("--provider grok is not kept for this session: no grok model is set outside the launch profile", from_profile);
+    try std.testing.expect(with_env.provider_not_kept == null);
+
+    // Values from the environment, the settings, a profile or the defaults are not choices.
+    const unflagged = runChoices(.{
+        .provider = .{ .value = .codex, .source = .env },
+        .model = .{ .value = env_model, .source = .env },
+        .durable_provider_model = settings_model,
+        .effort = .{ .value = .literal("high"), .source = .profile },
+        .fast_mode = .{ .value = true, .source = .settings },
+        .ultrafast_mode = .{ .value = false, .source = .default },
+    });
+    try std.testing.expect(!unflagged.any());
+
+    const flags = runChoices(.{
+        .model = .{ .value = "openai/flagged", .source = .flag },
+        .effort = .{ .value = .literal("low"), .source = .flag },
+        .fast_mode = .{ .value = false, .source = .flag },
+        .ultrafast_mode = .{ .value = true, .source = .flag },
+    });
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), flags.provider);
+    try std.testing.expectEqualStrings("openai/flagged", flags.model.?);
+    try std.testing.expect(flags.effort.?.eql(.literal("low")));
+    try std.testing.expectEqual(@as(?bool, false), flags.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), flags.ultrafast_mode);
+}
+
+test "a run's choices replace only what it chose, and Fast and Ultrafast exclude each other" {
+    var model = "saved/model".*;
+    const saved: DurableSessionPreferences = .{ .model = &model, .effort = .literal("medium"), .fast_mode = false, .ultrafast_mode = true };
+
+    const none = saved.withRunChoices(.{});
+    try std.testing.expect(!(RunChoices{}).any());
+    try std.testing.expectEqualStrings("saved/model", none.model);
+    try std.testing.expect(none.effort.eql(.literal("medium")));
+    try std.testing.expect(none.ultrafast_mode and !none.fast_mode);
+
+    const fast = saved.withRunChoices(.{ .effort = .literal("high"), .fast_mode = true });
+    try std.testing.expect(fast.effort.eql(.literal("high")));
+    try std.testing.expect(fast.fast_mode and !fast.ultrafast_mode);
+    try std.testing.expectEqualStrings("saved/model", fast.model);
+
+    const both = saved.withRunChoices(.{ .fast_mode = true, .ultrafast_mode = true, .model = "chosen/model" });
+    try std.testing.expect(both.ultrafast_mode and !both.fast_mode);
+    try std.testing.expectEqualStrings("chosen/model", both.model);
+
+    const off = saved.withRunChoices(.{ .ultrafast_mode = false });
+    try std.testing.expect(!off.ultrafast_mode and !off.fast_mode);
+}
 
 /// Decodes persisted preferences; the caller owns the returned model.
 pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessionPreferences {
@@ -3207,7 +3420,7 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
     const object = try requireObject(value);
     _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
     _ = try requireString(object, "parts_json");
-    const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
+    const parsed = json_decode.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
     };

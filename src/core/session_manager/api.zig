@@ -95,6 +95,11 @@ const InitOptions = struct {
     /// Index size past which an append rewrites the index with one line
     /// per id, once at least half its lines are stale.
     index_compact_bytes: u64 = 1 << 20,
+    /// The item types that are messages; a session's `updated_ms` is the
+    /// time of its newest one (D110). fx passes `user`, `assistant` and
+    /// `steering`; the manager only compares names (D17). Must outlive the
+    /// manager.
+    message_types: []const []const u8 = &.{},
 };
 
 const NewOptions = struct {
@@ -193,6 +198,7 @@ pub const Manager = struct {
                     .lock_wait_ms = options.lock_wait_ms,
                     .snapshot_every_bytes = options.snapshot_every_bytes,
                     .index_compact_bytes = options.index_compact_bytes,
+                    .message_types = options.message_types,
                 },
                 .diagnostics = options.diagnostics,
             },
@@ -700,8 +706,8 @@ pub const Session = struct {
             .language = st.language,
             .parent = identity.parent,
             .created_ms = created_ms,
-            // The newest activity's time, else the created time, as a
-            // rebuild computes it (D20, D104).
+            // The newest message's time, else the created time, as a
+            // rebuild computes it (D20, D110).
             .updated_ms = if (st.updated_ms != 0) st.updated_ms else created_ms,
             .turns = st.committed + st.interrupted,
         };
@@ -759,12 +765,26 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 /// (D18); any bytes, so every v1 value converts.
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
-    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+    var scanner = std.json.Scanner.initCompleteInput(gpa, raw);
+    defer scanner.deinit();
+    const token = scanner.nextAlloc(gpa, .alloc_if_needed) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidArgument,
     };
-    defer parsed.deinit();
-    if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+    defer switch (token) {
+        .allocated_string => |s| gpa.free(s),
+        else => {},
+    };
+    const text = switch (token) {
+        .string, .allocated_string => |s| s,
+        else => return error.InvalidArgument,
+    };
+    const trailing = scanner.next() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
+    if (trailing != .end_of_document) return error.InvalidArgument;
+    if (text.len == 0 or text.len > max_language_bytes) return error.InvalidArgument;
 }
 
 test "checkLanguage reports running out of memory, never a bad language" {
@@ -779,7 +799,7 @@ const max_language_bytes = 24;
 fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) AppendError!void {
     if (events.len == 0) return error.InvalidArgument;
     for (events) |event| switch (event) {
-        .turn_started, .turn_committed => {},
+        .turn_started, .turn_committed, .turn_cancelling => {},
         .item => |piece| {
             if (!schema.validItemType(piece.type)) return error.InvalidArgument;
             try checkJson(gpa, piece.data);
@@ -997,6 +1017,7 @@ const api_tests = struct {
             f.recorder = .{};
             f.manager = try api.Manager.init(gpa, io, .{
                 .root = f.root,
+                .message_types = &test_message_types,
                 .diagnostics = f.recorder.sink(),
                 .lock_wait_ms = 50,
                 .index_compact_bytes = index_compact_bytes,
@@ -1015,6 +1036,8 @@ const api_tests = struct {
         }
     };
 
+    /// fx's message types (`session_adapter.message_item_types`).
+    const test_message_types = [_][]const u8{ "user", "assistant", "steering" };
     const piece: api.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"hi\"}" } };
 
     /// Returns once the wall clock shows a later millisecond than when called.
@@ -1694,7 +1717,9 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings("1786460757753-v1", listed.items[0].id);
         try testing.expectEqual(@as(u64, 1000), listed.items[0].created_ms);
-        try testing.expectEqual(@as(u64, 3000), listed.items[0].updated_ms);
+        // The newest message is the converted turn's, at 2000; the cut-off
+        // turn at 3000 said nothing (D110).
+        try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
     }
 
     test "an import stages its blobs, publishes once, and leaves nothing visible when abandoned (D59)" {
@@ -1835,7 +1860,7 @@ const api_tests = struct {
         s.release();
 
         // Resume reads both back from the log; the list shows the same times.
-        // The newest line is now `closed`, which is not activity (D104).
+        // The newest line is now `closed`, which is no message (D110).
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
         var st = try r.state(gpa);
         defer st.deinit(gpa);
@@ -1858,7 +1883,7 @@ const api_tests = struct {
         try testing.expectEqual(forked.created_ms, forked.updated_ms);
     }
 
-    test "a turn's end writes the index at once, and an open handle leaves it right (D104)" {
+    test "a turn's end writes the index at once, and an open handle leaves it right (D107, D110)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1870,6 +1895,7 @@ const api_tests = struct {
         _ = try s.append(&.{.turn_started});
         try nextMillisecond();
         _ = try s.append(&.{piece});
+        const said = try newestTs(m, s.id());
         try nextMillisecond();
         _ = try s.append(&.{.turn_committed});
         var listed = try m.list(gpa, .all, null, 10);
@@ -1877,10 +1903,12 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
-        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
+        // The time is the answer's, not the turn's end that followed it.
+        try testing.expectEqual(said, listed.items[0].updated_ms);
+        try testing.expect(try newestTs(m, s.id()) > said);
     }
 
-    test "a cancelled turn writes the index at once, with its time and count (D104, D107)" {
+    test "a cancelled turn writes the index at once, with its count, and moves no time (D107, D110)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1896,8 +1924,9 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
-        try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
-        try testing.expect(listed.items[0].updated_ms > before);
+        // Nothing was said, so the session keeps its created time.
+        try testing.expectEqual(listed.items[0].created_ms, listed.items[0].updated_ms);
+        try testing.expect(try newestTs(m, s.id()) > before);
     }
 
     test "a clean close writes the log's own stamp, and the first listing after it writes nothing (D107)" {
@@ -1945,6 +1974,7 @@ const api_tests = struct {
         _ = try s.append(&.{.turn_started});
         try nextMillisecond();
         _ = try s.append(&.{piece});
+        const said = try newestTs(m, s.id());
         try nextMillisecond();
         _ = try s.append(&.{.turn_committed});
 
@@ -1956,7 +1986,7 @@ const api_tests = struct {
         var snapshot = try s.inner.indexSnapshot(arena.allocator());
         defer snapshot.state.deinit(arena.allocator());
         try testing.expectEqual(@as(u64, 1), snapshot.state.committed);
-        try testing.expectEqual(try newestTs(m, s.id()), snapshot.state.updated_ms);
+        try testing.expectEqual(said, snapshot.state.updated_ms);
         // The stamp is the log the state came from, so it is real.
         try testing.expect(snapshot.log.len > 0);
     }
@@ -2154,7 +2184,7 @@ const api_tests = struct {
         }
     }
 
-    test "a close that interrupts a running turn moves the time, and a fork at turn 0 keeps its created time (D104)" {
+    test "a close that interrupts a running turn keeps its message's time, and a fork at turn 0 keeps its created time (D110)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -2169,11 +2199,12 @@ const api_tests = struct {
         s.release();
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
-        // The turn ran until the close interrupted it.
+        // The close interrupts the turn, but it is no message: the session
+        // keeps the time of the message that started the turn.
         try testing.expectEqual(@as(usize, 1), listed.items.len);
         try testing.expectEqualStrings(id, listed.items[0].id);
-        try testing.expect(listed.items[0].updated_ms > running.updated_ms);
-        try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
+        try testing.expectEqual(running.updated_ms, listed.items[0].updated_ms);
+        try testing.expect(try newestTs(m, id) > listed.items[0].updated_ms);
 
         const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 0 }, .workspace = "/w", .host = .app });
         const fork_id = try gpa.dupe(u8, fork.id());
@@ -2187,6 +2218,151 @@ const api_tests = struct {
         var peeked = try m.peek(gpa, fork_id);
         defer peeked.deinit(gpa);
         try testing.expectEqual(forked.created_ms, peeked.state.updated_ms);
+    }
+
+    const user_item: api.Event = .{ .item = .{ .type = "user", .data = "{\"text\":\"fix it\"}" } };
+    const steering_item: api.Event = .{ .item = .{ .type = "steering", .data = "{\"text\":\"and the docs\"}" } };
+    const tool_call_item: api.Event = .{ .item = .{ .type = "tool_call", .data = "{}" } };
+    const tool_result_item: api.Event = .{ .item = .{ .type = "tool_result", .data = "{}" } };
+    const recovery_item: api.Event = .{ .item = .{ .type = "recovery", .data = "{}" } };
+
+    /// Holds the listed time of every session in `expected`, in that order,
+    /// from the index and then from the logs alone.
+    fn expectListedTimes(m: *api.Manager, expected: []const struct { []const u8, u64 }) !void {
+        var ids: [4][]const u8 = undefined;
+        for (expected, 0..) |want, i| ids[i] = want[0];
+        for (0..2) |pass| {
+            if (pass == 1) _ = try m.rebuild();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try expectListedExactly(listed.items, ids[0..expected.len]);
+            for (expected, listed.items) |want, item| try testing.expectEqual(want[1], item.updated_ms);
+            for (expected) |want| {
+                var peeked = try m.peek(gpa, want[0]);
+                defer peeked.deinit(gpa);
+                try testing.expectEqual(want[1], peeked.state.updated_ms);
+            }
+        }
+    }
+
+    test "a session's time is its newest message, not its newest line (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const worked = "1786460757753-worked";
+        const other = "1786460757753-other1";
+        {
+            const s = try m.openImport(.{ .id = worked, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2000);
+            // A turn of tool calls and recovery notes with no message, then
+            // a turn started and cancelled before anything was said.
+            _ = try s.appendAt(&.{ .turn_started, tool_call_item, tool_result_item, recovery_item, .turn_committed }, 3000);
+            _ = try s.appendAt(&.{ .turn_started, .{ .turn_interrupted = .cancel } }, 4000);
+            try s.publishImport();
+            var st = try s.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 2000), st.updated_ms);
+        }
+        {
+            const s = try m.openImport(.{ .id = other, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2500);
+            try s.publishImport();
+        }
+        // The newest line of `worked` is at 4000, but its newest message is
+        // at 2000, so `other` leads.
+        try expectListedTimes(m, &.{ .{ other, 2500 }, .{ worked, 2000 } });
+
+        // Live, a turn of tool calls alone still moves nothing.
+        {
+            const r = try m.openResume(.{ .target = .{ .id = worked }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, tool_call_item, tool_result_item, .turn_committed });
+            var st = try r.state(gpa);
+            defer st.deinit(gpa);
+            try testing.expectEqual(@as(u64, 2000), st.updated_ms);
+        }
+        try expectListedTimes(m, &.{ .{ other, 2500 }, .{ worked, 2000 } });
+
+        // An answer is a message: it moves the session to the top. Its time
+        // is read before the release, whose `closed` line can come later.
+        const answered = blk: {
+            const r = try m.openResume(.{ .target = .{ .id = worked }, .workspace = "/w", .host = .app });
+            defer r.release();
+            _ = try r.append(&.{ .turn_started, piece, .turn_committed });
+            break :blk try newestTs(m, worked);
+        };
+        try testing.expect(answered > 4000);
+        try expectListedTimes(m, &.{ .{ worked, answered }, .{ other, 2500 } });
+    }
+
+    test "an entry an older fx wrote is repaired by the next list, though its stamp matches (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const worked = "1786460757753-older1";
+        {
+            const s = try m.openImport(.{ .id = worked, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item, piece, .turn_committed }, 2000);
+            _ = try s.appendAt(&.{ .turn_started, tool_call_item, .turn_committed }, 3000);
+            try s.publishImport();
+        }
+        try expectListedTimes(m, &.{.{ worked, 2000 }});
+
+        // Rewrite the entry as an older fx wrote it: the stamp of the same
+        // log, the time of its newest activity line, and no rule.
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var root = try f.dir();
+        defer root.close(io);
+        const index = try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20));
+        var stamp: ?session_mod.LogStamp = null;
+        var lines = std.mem.splitScalar(u8, index, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const record = (try catalog_mod.decodeRecord(a, try std.mem.concat(a, u8, &.{ line, "\n" }))) orelse continue;
+            if (record == .put and std.mem.eql(u8, record.put.id, worked)) stamp = record.put.log;
+        }
+        const log = stamp.?;
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try a.print("{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1000,\"updated\":3000,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d}", .{ worked, log.len, log.mtime_ms }));
+        try root.writeFile(io, .{ .sub_path = "index.jsonl", .data = older.items });
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try expectListedExactly(listed.items, &.{worked});
+        try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
+    }
+
+    test "a steering note is a message, and so is a person's message alone (D110)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const steered = "1786460757753-steer1";
+        const asked = "1786460757753-asked1";
+        {
+            const s = try m.openImport(.{ .id = steered, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item }, 2000);
+            _ = try s.appendAt(&.{ tool_call_item, steering_item }, 3000);
+            _ = try s.appendAt(&.{ tool_result_item, .turn_committed }, 4000);
+            try s.publishImport();
+        }
+        {
+            // A turn the person started and that never got an answer.
+            const s = try m.openImport(.{ .id = asked, .workspace = "/w", .host = .app, .created_ms = 1000 });
+            defer s.release();
+            _ = try s.appendAt(&.{ .turn_started, user_item }, 2500);
+            _ = try s.appendAt(&.{ tool_call_item, .{ .turn_interrupted = .failed } }, 5000);
+            try s.publishImport();
+        }
+        try expectListedTimes(m, &.{ .{ steered, 3000 }, .{ asked, 2500 } });
     }
 
     test "opening a session and leaving it without a turn keeps its time, its place in the list, and -c (D104)" {
@@ -2645,7 +2821,10 @@ const api_tests = struct {
         // The fixture's manager waits 50 ms; each open's own wait wins.
         try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
         try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, null) < 400);
+        // No wait of its own still waits out the manager's.
+        const default_ms = try Timed.busyAfterMs(m, id, null);
+        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
+        try testing.expect(default_ms < 400);
 
         held.release();
         released = true;

@@ -214,7 +214,8 @@ One event is one JSON object followed by `\n`. The last field is always
 | `item` | `turn`, `type`, `data`, `blobs` (optional hashes) | host, through `append_turn_piece` | Only inside an open turn; one line per completed piece, never per token; `type` is required, 1 to 32 of `a-z`, `0-9` and `_`, named by fx (D17); every blob named in `blobs` must already exist in the session |
 | `compacted` | `turn` (inside a turn), `data` | host | Allowed at any time; a snapshot follows |
 | `turn_committed` | `turn` | host | Ends the open turn |
-| `turn_interrupted` | `turn`, `reason`: `cancel` or `failed` (host), `closed` or `crash` (manager) | host, or the manager on close or reopen | Ends the open turn (D21) |
+| `turn_interrupted` | `turn`, `reason`: `cancel` or `failed` (host), `closed` or `crash` (manager) | host, or the manager on close or reopen | Ends the open turn (D21); the manager ends a turn that carries `turn_cancelling` with `cancel` (D108) |
+| `turn_cancelling` | `turn` | host | Only inside an open turn, once per turn; the turn stays open and keeps taking items until its own end (D108) |
 | `set` | `key` (`prefs`, `title`, `permissions`, `usage`, `workspace`, `language`), `value` | host | Allowed at any time; the newest per key wins; before the first turn it is held in memory |
 | `child_spawned` | `child`, `work_id`, `data` (optional, at most 4 KiB) | host (parent) | A new spawn, or a new work id for a persistent child; refused while that child has unfinished work (D22) |
 | `child_finished` | `child`, `work_id`, `outcome` (`ok`, `failed`, `cancelled`, `interrupted`, `lost`), `data` (optional, at most 4 KiB) | host, or the manager on parent reopen (`interrupted`, `lost`) | That work item is the child's unfinished one; hosts never write `lost` (D22) |
@@ -233,6 +234,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 |---|---|
 | identity (`id`, `role`, `host`, `parent`, `forked_from`, initial `workspace`) | line 1 |
 | `open_turn` | a `turn_started` with no end line yet |
+| `open_turn_cancelling` | a `turn_cancelling` in the open turn (D108) |
 | turn counts | end lines, split by committed or interrupted |
 | `last_interrupted` | newest `turn_interrupted`, with `reason` |
 | `prefs`, `title`, `permissions`, `usage`, current `workspace`, `language` | newest `set` per key |
@@ -240,7 +242,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
-| `created_ms`, `updated_ms` | `ts` of line 1 and of the newest activity line, a turn's start or end or an item; 0 before the first turn (D20, D104) |
+| `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one; 0 before the first message (D20, D110) |
 
 A snapshot carries this state without the identity fields and the two
 times: the session reads both from the log it opens and updates them on
@@ -424,7 +426,8 @@ reused as ideas; no v1 code is shared.
 - **Durability points** (a plain `fsync` on native; a `sessionStore` commit
   on wasm):
   - after a batch containing `turn_committed`, `turn_interrupted`,
-    `set permissions`, `set usage`, `child_spawned` or `child_finished`
+    `turn_cancelling` (D108), `set permissions`, `set usage`,
+    `child_spawned` or `child_finished`
     (`set usage` since the wiring check, while fx cleared a usage-recovery
     marker only after the usage was durable; `Wiring.tla` modeled it until
     D85);
@@ -456,7 +459,8 @@ reused as ideas; no v1 code is shared.
   - A session that never starts a turn never touches the disk.
 - **Restart:**
   - `open(.resume)` cuts a torn or bad-checksum final line.
-  - It appends `turn_interrupted{reason: crash}` for an open turn, and
+  - It appends `turn_interrupted{reason: crash}` for an open turn, or
+    `reason: cancel` when the turn carries `turn_cancelling` (D108), and
     `child_finished{interrupted or lost}` for unfinished children.
   - Then it syncs (`TurnLifecycle.tla`, `Subagents.tla`).
 - **Versioning:** `v` is on every line, and only the manager writes it.
@@ -496,7 +500,8 @@ reused as ideas; no v1 code is shared.
 - **Between processes (native):** one exclusive `flock` on `{id}/lock`, held
   from open to close. A contender retries for up to 2 s on the monotonic
   clock, however long each sleep between tries lasts, then gets Busy; a
-  resume may set its own wait, and fx's session picker sets none (D38). The
+  resume may set its own wait, and fx's session picker and ACP's
+  `session/load` and `session/resume` set none (D38, D109). The
   wait for `index.lock` is measured the same way (`lock_wait.zig`). The
   kernel releases the lock on process death (`WriterLock.tla`).
 - **Between writers (wasm):** single-writer is optimistic. Every commit
@@ -639,6 +644,7 @@ The figures are medians from 2026-09-27 on a Mac (APFS, SSD).
 | Bad-checksum line that open reads (line 1, the newest snapshot, or after it) | Read-only up to the last good line |
 | Bad-checksum line before the newest snapshot | Open does not read it and stays writable; `read` stops there and reports the damage, `verify` finds it, and `recover` forks the good prefix |
 | Open turn | `turn_interrupted{reason: crash}`; fx decides whether to offer "continue", which starts a new linked turn (D23) |
+| Open turn with `turn_cancelling` | `turn_interrupted{reason: cancel}`; fx never continues it (D108) |
 | No `closed` line | `clean_exit` is false |
 | Lock | Already released by the kernel |
 | Child spawned without a log | `child_finished{outcome: lost}`; a named child keeps its name, and its next message starts it fresh (D33) |
@@ -712,7 +718,11 @@ Settled in the 2026-09-27 scope lock:
   resume (two listing paths) or don't convert.
 - **D9 Decision:** wasm persists through a JS-host L0 over the unchanged
   `sessionStore`. **Why:** embedders change nothing. **Alternative:** a new
-  append-style SDK API, or dropping wasm persistence.
+  append-style SDK API, or dropping wasm persistence. **Superseded** by D63
+  and the session sink (`src/core/session/session_sink.zig`): an app's store
+  keeps the snapshot format, and each store, the native log, the libfx
+  journal, and the snapshot store, keeps its own format behind one sink,
+  with no v2 manager over the JS store.
 - **D10 Decision:** each completed piece of a turn is appended as it happens,
   with no sync until the commit. **Why:** a crash keeps every finished piece,
   with no separate recovery snapshot. **Alternative:** one batch at commit, as
@@ -794,7 +804,8 @@ Settled in the 2026-09-27 pre-wiring API check:
   removed), and a converted
   session keeps its original times in the list rather than the conversion
   time. **Alternative:** the adapter looks the session up in `list`.
-  `updated_ms` now counts only activity lines (D104).
+  `updated_ms` now counts only activity lines (D104), and since D110 only
+  messages.
 - **D21 Decision:** a host may end a turn with `reason: failed` as well as
   `cancel`. **Why:** fx ends turns both ways
   (`src/core/shared/types.zig` lines 2243 to 2246), and recording a failure
@@ -2309,8 +2320,8 @@ cached prompt prefix):
   --resume` and ACP `session/load` rebuild; or derive what a change note told
   from its text, which the note does not hold in full.
 
-- **D104 Decision:** a session's `updated_ms` is the `ts` of its newest
-  activity line: `turn_started`, an `item`, `turn_committed`, or a
+- **D104 Decision** (its key replaced by D110; its `-c` credit stands): a
+  session's `updated_ms` is the `ts` of its newest activity line: `turn_started`, an `item`, `turn_committed`, or a
   `turn_interrupted` whose reason is not `crash`. `closed`, snapshots,
   settings, child repairs, and the crash repair and `set workspace` a
   resume writes are not activity, so opening a session and leaving it
@@ -2523,6 +2534,111 @@ not drop the cached prompt):
   message and every turn's end only, with no stamp, which is right until
   the first lost write and wrong forever after; or rebuild the index on
   every listing, which reads every log.
+
+- **D108 Decision:** a turn the person cancels gets a durable mark,
+  `turn_cancelling{turn}`, the moment fx takes the cancel, and fx says the
+  turn is cancelled only once that line is synced. No later start continues
+  a marked turn, whatever ended fx: a close, a signal, the end of input, a
+  crash, `kill -9`, or a power loss after the sync.
+  - **Hosts:** `fx acp`, `fx ask`, and libfx's in-process core write the
+    mark. The terminal app, subagent turns, and the libfx journal do not
+    write it yet.
+  - **Write:** the host's thread that takes the cancel (the ACP reader,
+    `fx ask`'s signal handler) only sets the turn's cancel
+    flag and wakes one thread of the session adapter's own, the cancel
+    marker, which appends the line and syncs it. No input or render path
+    waits on the disk (`RULES.md` R2.1). A close (a signal, the end of
+    input, or an exit) wakes the marker too and waits for every cancelled
+    turn's mark, all of them within one shared wait of at most a second
+    (`io_mod.close_wait_ms`), and it writes neither a clean record nor
+    `turn_closing` for them. A cancel that comes after the close marked the
+    turn `turn_closing` loses to the close: the turn gets no mark, and the
+    next start continues it (`HeadlessClose.tla` `LateCancelLoses`).
+  - **Rules:** only inside an open turn, once per turn. The turn stays open:
+    the partial reply and the tool results that come after the cancel are
+    still its pieces, and its own end, `turn_interrupted{reason: cancel}`
+    from the turn's thread, comes last. One writer still ends the turn: the
+    host, or the manager at a close or a reopen, which writes `cancel` for a
+    marked turn instead of `closed` or `crash`.
+  - **Durability:** a durable-class line, synced in the batch that holds it
+    (D3). The commit point of the cancel is that sync: before it, a kill or
+    a power loss loses the cancel, and fx has not said "cancelled" yet.
+  - **Older fx:** an fx without the kind skips the line, as it skips every
+    unknown kind, and sees an ordinary open turn, which it continues. That
+    is the downgrade limit.
+  - **Model:** `tests/tla/session_manager/TurnLifecycle.tla`
+    `MarkInsideTurns` and `MarkedTurnEndsCancelled`, with planted bugs for
+    a second mark, a reopen that ends a marked turn as a crash, and a close
+    that ends it as closed; the hosts' side is
+    `tests/tla/recovery/HeadlessClose.tla` `CancelKept`, `CloseKeepsCancel`,
+    `NoCleanAfterCancel` and `LateCancelLoses`.
+
+  **Why:** the turn's own end comes only when its thread reaches it, after
+  the stream stops and the tools end, so a kill or a close before then left
+  the cancelled turn open, and the next start continued it. **Alternative:**
+  the close waits for the turn's own end, which a kill or a power loss
+  before it still loses, and which waits as long as the slowest tool; the
+  close writes the turn's end itself, which gives the end two writers; or
+  the cancel ends the turn at once, which loses the pieces that arrive after
+  it.
+
+- **D109 Decision:** ACP's `session/load` and `session/resume` try the
+  writer lock once (`lock_wait_ms` 0, as D38's picker does), and their
+  Busy answer names the holder's PID as `data._meta.fx.holderPid`, read
+  with one more try of the lock (`lockStatus`). A PID that cannot be read
+  is left out; the answer is still Busy. Every other resume keeps the 2 s.
+  **Why:** the desktop app waited 2 s to learn that a chat was open in
+  another fx. An fx that is exiting still holds the lock for a few ms, so
+  one try can say Busy just before the lock frees; the app watches the PID
+  with a kernel exit event and loads again the moment it exits, so it
+  never needs fx to wait. **Alternative:** keep the 2 s, which the app
+  shows as a frozen chat; or a shorter wait, which still delays every busy
+  answer and still races an exit. No TLA+ change: `WriterLock.tla` models
+  Busy as `Open` being disabled while the lock is held, with no clock, and
+  `LiveSessions.tla` already checks an open with no wait
+  (`live-witness-open-fails-on-scan.cfg`, `Wait = 0`) and the lock try
+  that `lockStatus` makes (`ScanHoldsOneTry`).
+- **D110 Decision:** a session's `updated_ms` is the `ts` of its newest
+  message: an `item` whose `type` the host names as a message. fx names
+  `user`, `assistant` and `steering`
+  (`session_adapter.message_item_types`); a subagent's report reaches its
+  parent as one of those. Turn lines, tool calls and results, recovery
+  notes, `closed`, settings, the crash repair, and the `turn_started` a
+  resume writes to send a cut-off turn again are not messages, so none of
+  them moves a session's age or its place in `fx -r`, `/resume`,
+  `fx sessions` and ACP `session/list`. A session with no message uses its
+  `created_ms`. This replaces D104's key; D104's credit for `-c` is
+  unchanged, so a host still gets its `opened` entry for any activity line
+  it writes, and that entry holds the session's message time.
+  - **Names:** the host passes the names in `InitOptions.message_types`.
+    The manager compares an item's `type` with them and keeps no list of
+    its own (D17); with none named, every session lists at its created
+    time.
+  - **Write:** a batch moves `updated_ms` only when it holds a message.
+  - **Read:** a resume, `peek`, and a rebuild find the newest message in
+    the backward scan that finds the newest snapshot, parsing only `item`
+    lines; when no message follows the snapshot, the scan goes on past it.
+    A damaged item behind the snapshot, which open never reads, is not a
+    message and the scan goes on; one after it is damage, as before.
+  - **Formats:** the log and the snapshot keep their fields. A `put` gains
+    `updated_key: "message"`. An entry without it, as an older fx wrote,
+    holds the time of its newest activity line, so its stamp proves nothing
+    about its time: the next list re-reads its log once, as D107 does for
+    an entry with no stamp. An older fx ignores the field.
+  - **Model:** no model holds the key. `Catalog.tla` folds the entries a
+    session writes and is indifferent to which time they carry.
+
+  **Why:** the newest activity line counted bookkeeping as work. A session
+  that retried a model call moved itself up with every recovery note, 61 of
+  1,461 roots in one real index listed at a tool or recovery line, and a
+  resume that sent a cut-off turn again moved the session to the top with
+  no new word from anyone. The list is where a person finds the
+  conversation they want, and a conversation's time is when it last said
+  something. **Alternative:** the manager keeps fx's names, which ties it
+  to fx's message model (D17); a field on each line that says whether it is
+  a message, which changes the log format for a fact the type already
+  holds; or a time written by fx outside the manager, which a crash or an
+  older fx leaves wrong.
 
 ## Design Risks And Failure Behavior
 

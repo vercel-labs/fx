@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import sys
 from pathlib import Path
 
 # The white space Zig's tokenizer reads: a space, a tab, a carriage return, or
@@ -52,6 +53,12 @@ def string_value(literal: str) -> str:
     out += literal[written:].encode("utf-8", "surrogateescape")
     # Bytes that are not UTF-8 stay as the same bytes in a file name.
     return out.decode("utf-8", errors="surrogateescape")
+
+
+def show_error(program: str, error: object) -> None:
+    """Prints `program: error` on stderr, the error's text made safe as
+    `display` makes it, since an error names outside text, such as a path."""
+    print(f"{program}: {display(str(error))}", file=sys.stderr)
 
 
 def display(text: str) -> str:

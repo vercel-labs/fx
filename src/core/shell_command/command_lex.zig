@@ -118,6 +118,13 @@ fn escapedAt(input: []const u8, i: usize) bool {
     return backslashes % 2 == 1;
 }
 
+/// Whether the byte at `i` ends a word: a blank, a newline, or an operator
+/// (`word_delimiters`) that no `\` quotes. A quoted one is a byte of the
+/// word, as the space of `x\ #y` and the `;` of `x\;(#qN)`.
+pub fn delimitsWordAt(input: []const u8, i: usize) bool {
+    return std.mem.findScalar(u8, word_delimiters, input[i]) != null and !escapedAt(input, i);
+}
+
 /// Whether the byte before `i` is a ksh pattern's operator that no `\`
 /// quotes, so a `(` at `i` opens a pattern even when only blanks or nothing
 /// come before its `)`, as bash with extglob reads `@( )` and `*()`. bash
@@ -127,14 +134,21 @@ pub fn followsPatternOperator(input: []const u8, i: usize) bool {
 }
 
 /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
-/// a ksh pattern does, and is no function's empty `()`, which may hold
-/// blanks and line continuations, as in `f( )`. After a ksh pattern's
-/// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
-/// `( )` and `()` as a pattern too. The words before the `(` end at
-/// `before`, and `after` is the byte after it.
+/// a ksh pattern does, and is no function's empty `()`. The words before
+/// the `(` end at `before`, and `after` is the byte after it. A blank or an
+/// operator that a `\` quotes is the word's last byte, as in `x\ (#qN)`.
 pub fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
     if (before == 0) return false;
-    if (std.mem.findScalar(u8, word_delimiters, command[before - 1]) != null) return false;
+    if (delimitsWordAt(command, before - 1)) return false;
+    return patternAfterWord(command, before, after);
+}
+
+/// Whether a `(` right after a word's last byte opens a pattern: it is no
+/// function's empty `()`, which may hold blanks and line continuations, as
+/// in `f( )`. After a ksh pattern's `@`, `?`, `*`, `+`, or `!` that no `\`
+/// quotes, bash with extglob reads `( )` and `()` as a pattern too. The
+/// word ends at `before`, and `after` is the byte after the `(`.
+fn patternAfterWord(command: []const u8, before: usize, after: usize) bool {
     if (followsPatternOperator(command, before)) return true;
     var next = after;
     while (true) {
@@ -148,20 +162,24 @@ pub fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
 
 /// Whether the `(` at `open` opens a ksh pattern or a zsh glob qualifier,
 /// as in `@(a|b)`, `*( )`, `test(N)`, or `'a'(N)`, whose `)` the word goes
-/// on after, so a `#` in it or right after it starts no comment. A line
-/// continuation may come before the `(`. An array's `(`, as in `a=(`, and
-/// a function's empty `()` open none.
-pub fn opensPatternAt(command: []const u8, open: usize) bool {
+/// on after, so a `#` in it or right after it starts no comment. The
+/// caller's own scan knows that the byte before the `(`, past line
+/// continuations, is a word's: a blank or an operator that a `\` quotes,
+/// as in `/tmp\ (N)`, and the `)` of a `$( )` or of a pattern, as in
+/// `$(echo /tmp)(N)` or `/tmp(N)(.)`, are. An array's `(`, as in `a=(`,
+/// and a function's empty `()` open none. When a comment ends the line
+/// before, `command` starts at that comment's newline: a `\` at the end of
+/// a comment joins no line, so the look-back for an array's name stops there.
+pub fn opensPatternAfterWordAt(command: []const u8, open: usize) bool {
     const before = endBeforeContinuations(command, open);
-    return !opensArrayAt(command, before) and qualifiesWordAt(command, before, open + 1);
+    return !opensArrayAt(command, before) and patternAfterWord(command, before, open + 1);
 }
 
 /// Whether the `|` or `&` at `i` joins the `>` before it, past line
 /// continuations, into `>|` or `>&`. An escaped `\>` is a plain byte, so
 /// the `|` after it is a pipe and the `&` a background job.
 fn followsRedirect(input: []const u8, i: usize) bool {
-    const at = indexBeforeContinuations(input, i) orelse return false;
-    return input[at] == '>' and !escapedAt(input, at);
+    return followsAngle(input, i, ">");
 }
 
 pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegment {
@@ -467,7 +485,9 @@ pub const word_delimiters = whitespace ++ ";&|()<>";
 /// Whether a `(` opens an array's words, as in `files=(a b)` or
 /// `files+=(c)`. The words before the `(` end at `before_end`. A line
 /// continuation may come before the `=` or the `+`, and in the name, as the
-/// shell reads `files\<newline>+=(c)` as `files+=(c)`.
+/// shell reads `files\<newline>+=(c)` as `files+=(c)`. A redirection's
+/// target assigns nothing, so the `(` of `> a=(a|b)` or `>|a=(a|b)` opens no
+/// array: zsh reads both as a file name pattern, as it reads `>a=(a|b)`.
 pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
     var start = endBeforeContinuations(command, before_end);
     if (start == 0 or command[start - 1] != '=') return false;
@@ -482,9 +502,53 @@ pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
         start = endBeforeContinuations(command, start - 1);
     }
     if (start == name_end or std.ascii.isDigit(command[first])) return false;
+    if (start == 0) return true;
     // A blank or an operator that a `\` quotes is part of the word, as in
     // `x\ a=(`, so the name starts no word there.
-    return start == 0 or (std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null and !escapedAt(command, start - 1));
+    const delimiter = start - 1;
+    if (std.mem.findScalar(u8, whitespace ++ ";&|(", command[delimiter]) == null or escapedAt(command, delimiter)) return false;
+    return !startsRedirectionTarget(command, delimiter);
+}
+
+/// Whether the word after the byte at `i`, which no `\` quotes, is a
+/// redirection's target: the byte is the last of the operator, as the `&`
+/// of `>&` or the `|` of `>|`, or one of the blanks after it, as in `> a`.
+fn startsRedirectionTarget(command: []const u8, i: usize) bool {
+    var last = i;
+    while (command[last] == ' ' or command[last] == '\t') {
+        last = indexBeforeContinuations(command, last) orelse return false;
+        // A quoted blank or operator is a byte of the word before.
+        if (escapedAt(command, last)) return false;
+    }
+    return switch (command[last]) {
+        '<', '>' => true,
+        '&' => followsAngle(command, last, "<>"),
+        '|' => followsAngle(command, last, ">"),
+        // The `-` of `<<-`. After `<` or `<<<` the `-` is the target, so
+        // `<<<- a=(1)` assigns an array, as bash and zsh read it.
+        '-' => lessThansBefore(command, last) == 2,
+        else => false,
+    };
+}
+
+/// How many `<` that no `\` quotes come right before `i`, past line
+/// continuations.
+fn lessThansBefore(command: []const u8, i: usize) usize {
+    var count: usize = 0;
+    var at = i;
+    while (indexBeforeContinuations(command, at)) |before| {
+        if (command[before] != '<' or escapedAt(command, before)) break;
+        count += 1;
+        at = before;
+    }
+    return count;
+}
+
+/// Whether the byte before `i`, past line continuations, is one of
+/// `angles` that no `\` quotes.
+fn followsAngle(input: []const u8, i: usize, angles: []const u8) bool {
+    const at = indexBeforeContinuations(input, i) orelse return false;
+    return std.mem.findScalar(u8, angles, input[at]) != null and !escapedAt(input, at);
 }
 
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
@@ -735,6 +799,8 @@ test "a ksh pattern's operator that a \\ quotes is a plain byte" {
 }
 
 test "a ( right after a word opens a pattern, but an array's or a function's empty () opens none" {
+    // Each `(` here follows a word's byte, as the caller's scan knows; the
+    // last `(` of each command is the one asked about.
     for ([_]struct { command: []const u8, pattern: bool }{
         .{ .command = "echo @(a|b)", .pattern = true },
         .{ .command = "echo test(N)", .pattern = true },
@@ -742,18 +808,43 @@ test "a ( right after a word opens a pattern, but an array's or a function's emp
         .{ .command = "echo @( )", .pattern = true },
         .{ .command = "echo *()", .pattern = true },
         .{ .command = "echo @\\\n(a|b)", .pattern = true },
+        // zsh reads a glob qualifier after a quoted blank, after a `$( )`,
+        // and after another qualifier.
+        .{ .command = "echo /tmp\\ (N)", .pattern = true },
+        .{ .command = "echo $(echo /tmp)(N)", .pattern = true },
+        .{ .command = "echo /tmp(N)(.)", .pattern = true },
         .{ .command = "f()", .pattern = false },
         .{ .command = "f( )", .pattern = false },
         .{ .command = "f\\@()", .pattern = false },
         .{ .command = "a=(1 2)", .pattern = false },
         .{ .command = "a+=(1)", .pattern = false },
         .{ .command = "a\\\n=(1)", .pattern = false },
-        .{ .command = "(cd x)", .pattern = false },
-        .{ .command = "echo x;(cd x)", .pattern = false },
-        .{ .command = "echo x (cd x)", .pattern = false },
+        // An array's name may start the slice, which starts at the newline
+        // of the comment before.
+        .{ .command = "\na=(1 # )", .pattern = false },
     }) |case| {
-        const open = std.mem.findScalar(u8, case.command, '(').?;
-        std.testing.expectEqual(case.pattern, opensPatternAt(case.command, open)) catch |err| {
+        const open = std.mem.findScalarLast(u8, case.command, '(').?;
+        std.testing.expectEqual(case.pattern, opensPatternAfterWordAt(case.command, open)) catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
+            return err;
+        };
+    }
+}
+
+test "the look-back finds no word before a ( after a blank or an operator that no \\ quotes" {
+    for ([_]struct { command: []const u8, follows: bool }{
+        .{ .command = "(cd x)", .follows = false },
+        .{ .command = "echo x;(cd x)", .follows = false },
+        .{ .command = "echo x (cd x)", .follows = false },
+        // A blank or an operator that a `\` quotes is the word's last byte,
+        // so zsh reads `(#qN)` as its glob qualifier. After `\\` the blank
+        // ends the word again.
+        .{ .command = "echo x\\ (#qN)", .follows = true },
+        .{ .command = "echo x\\;(#qN)", .follows = true },
+        .{ .command = "echo x\\\\ (cd x)", .follows = false },
+    }) |case| {
+        const open = std.mem.findScalarLast(u8, case.command, '(').?;
+        std.testing.expectEqual(case.follows, qualifiesWordAt(case.command, endBeforeContinuations(case.command, open), open + 1)) catch |err| {
             std.debug.print("command: {s}\n", .{case.command});
             return err;
         };
@@ -1035,14 +1126,56 @@ test "an array's ( follows its name and = past line continuations" {
     try std.testing.expectEqual(@as(usize, 0), endBeforeContinuations("\\\n", 2));
 }
 
+test "a redirection's target opens no array, also after blanks" {
+    // zsh reads each target as a file name pattern and runs the command, as
+    // it does for `>a=(a|b)`; bash rejects them all.
+    for ([_][]const u8{
+        "> a=",      "x > a=", ">> a=", "2> a=",     ">| a=",  ">|a=",     ">& a=",     ">&a=",
+        "<& a=",     "&> a=",  "< a=",  ">\t \ta+=", "<<- a=", ">\\\n a=", "> \\\n a=", ">|\\\n a=",
+        "x\\\\> a=",
+    }) |before| {
+        std.testing.expect(!opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+    // After a control operator, a quoted `>`, or a target that a quoted blank
+    // ends, the name starts a new command, so its `(` opens an array.
+    for ([_][]const u8{ "x & a=", "x | a=", "x && a=", "x |& a=", "x; a=", "\\> a=", ">\\  a=" }) |before| {
+        std.testing.expect(opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+}
+
+test "the - after a here-string or a < is its target, so the name after it opens an array" {
+    // bash and zsh read `<<<- a=(1)` as the here-string `-` and an array,
+    // and `<- a=(1)` as the file `-` and an array.
+    for ([_][]const u8{ "<<<- a=", "x <<<- a=", "<<<\\\n- a=", "<- a=" }) |before| {
+        std.testing.expect(opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+    // Only `<<-` takes the `-` into its operator, also after a quoted `<`, a
+    // descriptor, or a line continuation, so its delimiter is the word after.
+    for ([_][]const u8{ "<<- a=", "2<<- a=", "<\\\n<- a=", "\\<<<- a=" }) |before| {
+        std.testing.expect(!opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+}
+
 /// Pieces of generated commands, weighted toward the quoting, escapes, and
 /// operators where two readings of a command can disagree.
 const fuzz_fragments = [_][]const u8{
-    " ",    "\t",   "a",    "-x", "=",  "'",    "\"",     "\\",
-    "\\ ",  "''",   "\"\"", "|",  "||", "&",    "&&",     ";",
-    "(",    ")",    ">",    ">>", "<",  "2>&1", "&>",     "<<<",
-    ">|",   "$",    "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
-    "\xff", "\\\n", "\\\t",
+    " ",    "\t",   "a",    "-x", "=",   "'",    "\"",     "\\",
+    "\\ ",  "''",   "\"\"", "|",  "||",  "&",    "&&",     ";",
+    "(",    ")",    ">",    ">>", "<",   "2>&1", "&>",     "<<<",
+    ">|",   "$",    "`",    "#",  "\n",  "\r",   "\u{e9}", "\x00",
+    "\xff", "\\\n", "\\\t", "@(", "a=(",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1065,6 +1198,20 @@ fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
         error.WriteFailed => {},
     };
     const command = writer.buffered();
+
+    // Each `(` is read inside the command. A `(` that the look-back finds
+    // right after a word opens a pattern when no array's `(` is there, and an
+    // array's `(` opens none.
+    for (command, 0..) |byte, open| {
+        if (byte != '(') continue;
+        const before = endBeforeContinuations(command, open);
+        const after_word = opensPatternAfterWordAt(command, open);
+        if (opensArrayAt(command, before)) {
+            try std.testing.expect(!after_word);
+        } else if (qualifiesWordAt(command, before, open + 1)) {
+            try std.testing.expect(after_word);
+        }
+    }
 
     var argv = tokenize_argv(alloc, command) catch |err| {
         // Both read quotes and escapes the same way, so both reject it.

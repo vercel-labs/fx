@@ -8,6 +8,7 @@
 //! stdin watchdog. Nothing here outlives the process.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const builtin = @import("builtin");
@@ -18,6 +19,7 @@ const native_session = @import("native_session.zig");
 const terminal_store = @import("store.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const process_provider_mod = @import(
     "../execution/process_provider.zig",
@@ -260,7 +262,53 @@ const Backend = struct {
     registry: native_session.Registry,
     owner_identity_bytes: [terminal_store.max_owner_identity_bytes]u8,
     process_owner: contracts.ProcessOwner,
+    /// In `open_backends` from its open until its runtime's `deinit`.
+    open_node: std.DoublyLinkedList.Node = .{},
 };
+
+/// Every backend a runtime in this process opened and has not freed, so a
+/// close ends every terminal (`closeEveryTerminal`). Its mutex is taken
+/// under a runtime's `backend_mutex`, never the other way round.
+const open_backends = struct {
+    var mutex: std.Io.Mutex = .init;
+    var list: std.DoublyLinkedList = .{};
+};
+
+/// For a close, after its save: ends every terminal any runtime in this
+/// process started, as `closeOwnedTerminals` does for one runtime's, so no
+/// tty command acts after the save. Later starts are refused. Bounded by
+/// each registry's exit grace and join limits. A runtime that frees its
+/// backend meanwhile waits for this to end.
+pub fn closeEveryTerminal() void {
+    const zio = io_mod.getIo();
+    open_backends.mutex.lockUncancelable(zio);
+    defer open_backends.mutex.unlock(zio);
+    var node = open_backends.list.first;
+    var closed: usize = 0;
+    while (node) |current| : (node = current.next) {
+        const backend: *Backend = @fieldParentPtr("open_node", current);
+        _ = backend.registry.closeAllForExit();
+        closed += 1;
+    }
+    debug_trace.logf("terminal_client", "event=close_terminals_ended backends={d}", .{closed});
+}
+
+fn listOpenBackend(backend: *Backend) void {
+    // The process door lists each terminal's launcher and ends the terminals
+    // by this stop, in a close's pass (`process_group.stopEvery`).
+    process_group.setTerminalStop(closeEveryTerminal);
+    const zio = io_mod.getIo();
+    open_backends.mutex.lockUncancelable(zio);
+    defer open_backends.mutex.unlock(zio);
+    open_backends.list.append(&backend.open_node);
+}
+
+fn unlistOpenBackend(backend: *Backend) void {
+    const zio = io_mod.getIo();
+    open_backends.mutex.lockUncancelable(zio);
+    defer open_backends.mutex.unlock(zio);
+    open_backends.list.remove(&backend.open_node);
+}
 
 pub const Runtime = struct {
     process_provider: process_provider_mod.Provider =
@@ -508,6 +556,7 @@ pub const Runtime = struct {
         }
         self.projection.deinit(alloc);
         if (self.backend) |backend| {
+            unlistOpenBackend(backend);
             if (self.backend_drained) {
                 backend.registry.deinit();
                 backend.store.deinit();
@@ -648,7 +697,7 @@ pub const Runtime = struct {
 
         const pid = std.c.getpid();
         var pid_buffer: [32]u8 = undefined;
-        const pid_text = try std.mem.print(&pid_buffer, "{d}", .{pid});
+        const pid_text = try fmt_rt.bufPrint(&pid_buffer, "{d}", .{pid});
         const token = try self.process_provider.captureToken(alloc, pid_text);
         var instance_bytes: [16]u8 = undefined;
         zio.random(&instance_bytes);
@@ -674,7 +723,9 @@ pub const Runtime = struct {
             &backend.store,
             owner_identity,
         );
+        backend.open_node = .{};
         self.backend = backend;
+        listOpenBackend(backend);
         debug_trace.logf(
             "terminal_client",
             "terminal backend opened pid={d}",
@@ -1940,6 +1991,32 @@ test "closing owned terminals for exit leaves no orphan and records them ended" 
     } });
     defer refused.deinit(alloc);
     try std.testing.expect(refused.view() == .failure);
+}
+
+test "a close ends the terminals of every runtime and records them ended" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    const session_id = try fixture.start("sleep 30");
+    defer alloc.free(session_id);
+    const pid = try fixture.shellPid(session_id);
+    try std.testing.expect(!processGone(pid));
+
+    // The close reaches this runtime's terminal through the list of open
+    // backends, not through the runtime.
+    const started = io_mod.milliTimestamp();
+    closeEveryTerminal();
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_500);
+    try std.testing.expect(processGoneWithin(pid, 1_000));
+    try std.testing.expectEqual(
+        contracts.Lifecycle.lost,
+        try fixture.recordedLifecycle(session_id),
+    );
+    // The runtime's own exit close still runs, and the backend leaves the
+    // list when the runtime frees it.
+    fixture.runtime.closeOwnedTerminals();
 }
 
 /// A named pipe the exit close writes one byte to, so a terminal's command can

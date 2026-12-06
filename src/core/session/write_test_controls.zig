@@ -7,7 +7,9 @@
 //! writes took the due records, and when to let them go
 //! (`tests/e2e/gateway-stream-lifecycle.test.ts`, "a compaction commit while
 //! a subagent finishes lists each record once";
-//! `tests/tla/drivers/session/write.test.ts`). Only tests set the
+//! `tests/tla/drivers/session/write.test.ts`). The cancel mark has two more
+//! (`noteCancelMarkSynced`, `cancelMarkDeferred`), and a failed tool-call
+//! write one (`toolCallsWriteFails`). Only tests set the
 //! controls, so the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -56,6 +58,34 @@ pub fn holdDueRecords(count: usize) void {
     while (!pathExists(release) and !pathExists(own_release) and io_mod.milliTimestamp() < deadline) {
         io_mod.sleep(std.time.ns_per_ms);
     }
+}
+
+/// Called by the cancel marker after a turn's cancel mark is synced (D108).
+/// With `FX_TEST_CANCEL_MARK_SYNCED` set, writes that file, so a test can
+/// end fx in the moment after the sync and before the turn's own end.
+pub fn noteCancelMarkSynced() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const path = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_MARK_SYNCED") orelse return;
+    // A test that finds no file fails on its own wait.
+    hold_marker.write(path, "cancel_mark_synced") catch {};
+}
+
+/// With `FX_TEST_CANCEL_MARK_DEFERRED=1`, the cancel marker leaves every mark
+/// to the close, so a test can close fx between the cancel and its mark.
+pub fn cancelMarkDeferred() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const value = io_mod.getenv("FX_TEST_CANCEL_MARK_DEFERRED") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+/// With `FX_TEST_SESSION_TOOL_CALLS_FAIL=1`, every write of a turn's
+/// running tool calls fails as a full disk fails it, so a test can show that
+/// no tool runs without its saved intent (`tests/e2e/cli.test.ts` and
+/// `tests/e2e/acp.test.ts`, "a refused tool-call write runs no tool").
+pub fn toolCallsWriteFails() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const value = io_mod.getenv("FX_TEST_SESSION_TOOL_CALLS_FAIL") orelse return false;
+    return std.mem.eql(u8, value, "1");
 }
 
 fn pathExists(path: []const u8) bool {

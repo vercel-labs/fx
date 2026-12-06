@@ -4,9 +4,10 @@
 //! `runner_main.zig` runs them in order. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const cli_flags = @import("../../cli/cli_flags.zig");
 const flags = @import("../flags.zig");
-const OptionDoc = @import("../../slash_commands/command_specs.zig").OptionDoc;
+const command_specs = @import("../../slash_commands/command_specs.zig");
 const io_mod = @import("../../shared/io.zig");
 const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
@@ -46,21 +47,21 @@ pub const Parsed = union(enum) {
 };
 
 /// The options of a profile's network arguments (I2), read through `cli_flags`.
-const network_options = [_]OptionDoc{
+const network_options = command_specs.packOptions(&.{
     .{ .flag = "--network <mode>", .description = "deny-all, the default, or allow-all" },
     .{ .flag = "--allow-domain <domain>", .description = "a domain the sandbox may reach; repeat for each" },
-};
+});
 
 const NetworkFlag = enum { network, allow_domain };
 
-const network_ids = cli_flags.idTable(NetworkFlag, &network_options);
+const network_ids = cli_flags.idTable(NetworkFlag, network_options);
 
 /// I2: the network arguments of a profile. Nothing given means deny-all. `--allow-domain` may repeat,
 /// and it does not mix with `--network`. A word that is not one of these is the unknown argument
 /// (N27), reported as the user wrote it.
 pub fn parseNetwork(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
     const words = try flags.sentinelWords(arena, args);
-    var parser = cli_flags.Parser.init(&network_options, words);
+    var parser = cli_flags.Parser.init(network_options, words);
     var mode: ?Network = null;
     var domains: std.ArrayList([]const u8) = .empty;
     while (true) {
@@ -74,7 +75,7 @@ pub fn parseNetwork(arena: Allocator, args: []const []const u8) Allocator.Error!
             },
             .option => |match| {
                 const flag = network_ids[match.index].?;
-                const name = cli_flags.flagName(network_options[match.index]);
+                const name = cli_flags.flagName(network_options.flag(match.index));
                 // `--flag=value` is not the form the profile takes, so the whole word is unknown.
                 if (parser.index - before == 1) return .{ .unknown_argument = args[before] };
                 const text = match.value.?;
@@ -124,7 +125,7 @@ pub fn hostKey(arena: Allocator, user_id: []const u8, hostname: []const u8) Allo
 
 /// The prefix every isolated sandbox of this host shares, `fx-iso-{host_key}-` (I1).
 pub fn namePrefix(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
-    return arena.print("fx-iso-{s}-", .{key});
+    return fmt_rt.allocPrint(arena, "fx-iso-{s}-", .{key});
 }
 
 /// A new isolated sandbox name, `fx-iso-{host_key}-{12 hex}` (I2).
@@ -132,7 +133,7 @@ pub fn newSandboxName(arena: Allocator, key: []const u8) Allocator.Error![]const
     var bytes: [name_random_bytes]u8 = undefined;
     io_mod.getIo().random(&bytes);
     const hex = std.fmt.bytesToHex(bytes, .lower);
-    return arena.print("fx-iso-{s}-{s}", .{ key, hex[0..] });
+    return fmt_rt.allocPrint(arena, "fx-iso-{s}-{s}", .{ key, hex[0..] });
 }
 
 pub const Listed = struct {
@@ -178,7 +179,7 @@ fn cursorOf(arena: Allocator, pagination: ?std.json.Value) reply.ParseError!?[]c
     const object = try reply.objectOf(pagination orelse return null);
     return switch (object.get("next") orelse return null) {
         .null => null,
-        .integer => |number| try arena.print("{d}", .{number}),
+        .integer => |number| try fmt_rt.allocPrint(arena, "{d}", .{number}),
         .string => |text| if (text.len == 0) null else try arena.dupe(u8, text),
         else => return error.BadReply,
     };
@@ -267,6 +268,50 @@ test "a sweep that cannot list the sandboxes says so in the trace, and deletes n
     const text = try io_mod.readFileToEnd(alloc, &file, 8192);
     defer alloc.free(text);
     try testing.expect(std.mem.find(u8, text, "event=sweep_skipped what=isolated reason=list_refused status=500") != null);
+}
+
+test "a sweep asks for the next page with cursor=, the field the sandbox list reads (I1)" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const page_one =
+        \\{"pagination":{"count":1,"next":"c2"},"sandboxes":[{"name":"fx-a","createdAt":0,"status":"running"}]}
+    ;
+    const page_two =
+        \\{"pagination":{"count":1,"next":null},"sandboxes":[{"name":"fx-b","createdAt":0,"status":"running"}]}
+    ;
+    var server: test_server.Server = .{ .replies = &.{ .{ .body = page_one }, .{ .body = page_two } } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const origin = try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{server.port()});
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var ctx: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(origin),
+        .token = .{ .value = "fx-test-token" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-test",
+        .repo_root = "/w/repo",
+        .state_dir = &state_dir,
+    };
+
+    sweep(arena, &ctx, "fx-", 0);
+
+    try testing.expectEqual(@as(usize, 2), server.servedCount());
+    try testing.expectEqualStrings("GET /v2/sandboxes?project=prj_1&sortBy=name&namePrefix=fx-&teamId=team_1 HTTP/1.1", server.line(0));
+    try testing.expectEqualStrings("GET /v2/sandboxes?project=prj_1&sortBy=name&namePrefix=fx-&cursor=c2&teamId=team_1 HTTP/1.1", server.line(1));
 }
 
 pub const RunEntry = struct {

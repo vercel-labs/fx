@@ -88,7 +88,11 @@ fn exitAnnotationFor(analysis: []const u8, exit_code: i64, stderr_text: []const 
     // A command that opens a here-document has no terminal segment, as its
     // body is no command, so it gets no note.
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
-    const base = command_classification.base_command_token(terminal) orelse return null;
+    // A `$` before the last command, as in `CI=$(echo 1) gr\<newline>ep foo`,
+    // keeps `semantic_exit_annotation` from joining the lines, so the last
+    // command's own lines are joined here.
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    const base = command_classification.base_command_token(joinLineContinuations(terminal, &buffer)) orelse return null;
 
     if (is_pattern_matcher(base)) {
         return if (exit_code == 1) "note: no matches found" else null;
@@ -143,6 +147,9 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     // Whether the byte before is an unquoted `<` or `>`. A removed pair
     // keeps it, as bash reads `<\<newline>(` as `<(`.
     var after_angle = false;
+    // Where a comment ended the line before: its `\` joins no line, so a
+    // look-back from a `(` stops at its newline.
+    var line_start: usize = 0;
     var i: usize = 0;
     while (i < command.len) : (i += 1) {
         const ch = command[i];
@@ -151,6 +158,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
         if (in_comment) {
             in_comment = ch != '\n';
             word_start = !in_comment;
+            if (!in_comment) line_start = i;
         } else if (quote == .single) {
             if (ch == '\'') quote = .none;
         } else if (ch == '\\' and i + 1 < command.len) {
@@ -177,7 +185,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
                 else => {},
             }
             word_start = false;
-        } else if (ch == '(' and command_lex.opensPatternAt(command, i)) {
+        } else if (ch == '(' and !word_start and command_lex.opensPatternAfterWordAt(command[line_start..], i - line_start)) {
             pattern_depth = 1;
             word_start = false;
         } else {
@@ -387,8 +395,15 @@ noinline fn warningInSuScriptAs(outer: SuScript, digits: command_classification.
         // `root`, and a here-document's body on the lines after it is no
         // command, so a first command that opens one gets no note. A word
         // that never closes is a syntax error, and the shell runs nothing.
-        const first = firstCommand(text) orelse return null;
-        if (command_classification.opensHereDocument(first)) return null;
+        // A line with no program, as `>/dev/null` or `CI=1 # quiet`, runs
+        // none, so the first command is on a line after it.
+        var lines = text;
+        const first = while (true) {
+            const command = firstCommand(lines) orelse return null;
+            if (command_classification.opensHereDocument(command)) return null;
+            if (hasProgram(command, digits)) break command;
+            lines = lines[lineAfter(lines, command) orelse return null ..];
+        };
         switch (readCommandPosition(first, digits)) {
             .effect => |effect| return effect,
             .su_script => |next| script = next,
@@ -428,6 +443,31 @@ fn firstCommand(script: []const u8) ?[]const u8 {
         at = end;
     }
     return script[start..];
+}
+
+/// Whether `command` names a program after its assignments and
+/// redirections, as `readCommandPosition` reads them.
+fn hasProgram(command: []const u8, digits: command_classification.RedirectDigits) bool {
+    var at: usize = 0;
+    while (command_classification.nextCommandArgument(command, at, digits)) |word| {
+        if (!command_classification.startsAssignment(word.text)) return true;
+        at = word.end;
+    }
+    return false;
+}
+
+/// Where the line after `command`, a command that `firstCommand` read from
+/// `script`, starts: past the newline that ends it, or past a comment and its
+/// newline. Null when a control operator or the end of `script` ends it.
+fn lineAfter(script: []const u8, command: []const u8) ?usize {
+    const end = @intFromPtr(command.ptr) - @intFromPtr(script.ptr) + command.len;
+    if (end >= script.len) return null;
+    const newline = switch (script[end]) {
+        '\n' => end,
+        '#' => std.mem.findScalarPos(u8, script, end, '\n') orelse return null,
+        else => return null,
+    };
+    return newline + 1;
 }
 
 /// Where the first command of `script` starts, past the blanks, newlines,
@@ -1886,6 +1926,14 @@ test "semantic annotation reads line continuations as the shell does" {
     try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
 }
 
+test "semantic annotation joins the last command's lines after a $" {
+    // The `$` keeps the whole command from being joined, and the shell still
+    // runs `grep` or `diff` last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("CI=$(echo 1) gr\\\nep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo $HOME; gr\\\nep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("CI=$(echo 1) di\\\nff a b", 1, "").?);
+}
+
 test "semantic annotation reads a redirection to stdout as part of the command" {
     // `2>&1` sends errors to stdout and starts no background job, so `grep` ran last.
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar 2>&1", 1, "").?);
@@ -1975,10 +2023,94 @@ test "a # in a pattern or glob qualifier or right after its ) starts no comment,
     }
 }
 
+test "a ( after a comment's last \\ or after a quoted blank, a $( ), or a qualifier is read as the shell reads it" {
+    const remove = "note: command may remove files forcefully";
+    // A `\` at the end of a comment joins no line, so the `(` on the next
+    // line opens a subshell or an array, whose `#` starts a comment; the
+    // `)` on the line after closes it, and the next `)` closes the `$( )`.
+    // zsh with extendedglob reads a glob qualifier after a quoted blank,
+    // after a `$( )`, and after another qualifier, and its `#2` is part of
+    // the word. Each shell runs `rm`.
+    for ([_][]const u8{
+        "CI=$(\n# note\\\n(echo # )\n)) rm -rf /tmp/x",
+        "CI=$(\n# note!\\\na=(1 # )\n)) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp\\ (N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp(N)(.)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s $(echo /tmp)(N)#2 | wc -c) rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings(remove, command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The comment in the array keeps its last `\`, and the pair later on the
+    // line after joins `gr` and `ep`.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("# note!\\\na=(1 # x\\\n2); gr\\\nep foo bar", 1, "").?);
+    // The `#2` after a second qualifier or after a quoted blank starts no
+    // comment, so the pair later on the line joins.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp(N)(.)#2; gr\\\nep foo bar", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp\\ (N)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "a removal after an assignment or a redirection whose word holds a pattern gets its note" {
+    // bash with extglob and zsh read each pattern as part of its word, so
+    // they run `rm`.
+    for ([_][]const u8{
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=@(a|b)#2 rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a removal after a redirection whose target name=( ) holds a pattern gets its note, also after a blank" {
+    // zsh reads each target as a file name pattern, as it reads
+    // `>a=(a|b)`, so it runs `rm`.
+    for ([_][]const u8{
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "su -c 'CI=1 > a=(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The `#` that such a target holds starts no comment, so the line
+    // continuation after it joins `grep`, as zsh joins it.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo hi > a=(x)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "an option word that holds a pattern is read whole, so a > in it hides none of its letters" {
+    // bash with extglob passes `-@(a>n)` on as one word, as it passes
+    // `-@(a|n)`, so each reads as its twin.
+    for ([_][2][]const u8{
+        .{ "git clean -f -@(a>n)", "git clean -f -@(a|n)" },
+        .{ "git clean -f -@(a>h)", "git clean -f -@(a|h)" },
+        .{ "su -c 'git clean -f -@(a>n)'", "su -c 'git clean -f -@(a|n)'" },
+    }) |pair| {
+        std.testing.expectEqualDeep(command_risk_note_for(pair[1]), command_risk_note_for(pair[0])) catch |err| {
+            std.debug.print("command: {s}\n", .{pair[0]});
+            return err;
+        };
+    }
+}
+
 test "command notes read a command as written when its line continuations cannot be joined" {
     // A here-document and a `$'...'` quote keep their pairs, so nothing is joined.
     try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
-    try std.testing.expect(semantic_exit_annotation("echo $'a\\\nb'; gr\\\nep foo bar", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("gr\\\nep $'a\\\nb' bar", 1, "") == null);
+    // The last command after a `$'...'` quote holds no `$` of its own, so its
+    // lines are joined, and every shell runs `grep` last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo $'a\\\nb'; gr\\\nep foo bar", 1, "").?);
 
     // A command longer than the join buffer still gets the note that its words as written show.
     const alloc = std.testing.allocator;
@@ -2122,6 +2254,32 @@ test "command risk note reads names and options that line continuations split af
     const long = try std.mem.concat(alloc, u8, &.{ "CI=$(echo 1) rm -rf /tmp/", &@as([max_joined_word_bytes]u8, @splat('a')), "\\\nb" });
     defer alloc.free(long);
     try std.testing.expectEqualStrings(remove, command_risk_note_for(long).?);
+}
+
+test "an su -c script's line with no program leaves its first command to the next line" {
+    // sh, dash, bash, and zsh run `rm` in each script: `>/dev/null` alone
+    // only opens the file, an assignment alone only sets a variable, and a
+    // comment runs to its newline.
+    const remove = "note: command may remove files forcefully";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "su -c '>/dev/null\nrm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=1 # quiet\nrm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=1\nrm -rf /tmp/x'", remove },
+        .{ "su -c '2>&1 </dev/null\nCI=1\n# a\nsudo rm -rf /tmp/x'", remove },
+        .{ "su -c \">/dev/null\nrm -rf /tmp/x\"", remove },
+        .{ "su -c 'CI=1\nsu -c \"rm -rf /tmp/x\"'", remove },
+        .{ "su -c 'CI=$(echo 1) >/dev/null\nr\\\nm -rf /tmp/x'", remove },
+        // A here-document's body is no command.
+        .{ "su -c '>/dev/null <<EOF\nrm -rf /tmp/x\nEOF'", null },
+        // A comment that no newline ends holds the rest of the script.
+        .{ "su -c 'CI=1 # rm -rf /tmp/x'", null },
+    }) |case| {
+        const note = command_risk_note_for(case[0]);
+        std.testing.expectEqualStrings(case[1] orelse "none", note orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
 }
 
 test "command risk note reads a double-quoted su -c script as the outer shell passes it on" {
@@ -2385,7 +2543,7 @@ const fuzz_fragments = [_][]const u8{
     "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
     "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
     "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",      "(",
-    "<(",     ">(",    "&>",     "10>",
+    "<(",     ">(",    "&>",     "10>",      "@(",
 };
 
 const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };

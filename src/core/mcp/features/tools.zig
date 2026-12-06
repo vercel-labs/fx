@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -244,7 +245,7 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
     const properties = schema.object.get("properties") orelse return null;
     if (properties != .object) return null;
 
-    var fields: std.ArrayList(RepairedField) = .empty;
+    var fields: collections.List(RepairedField) = .empty;
     var entries = arguments.object.iterator();
     while (entries.next()) |entry| {
         if (entry.value_ptr.* != .string) continue;
@@ -1106,15 +1107,15 @@ test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
         &.{ .{ .int = 3 }, .{ .int = 0 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 9 }, .{ .int = 2 }, .{ .int = 13 }, .{ .int = 2 }, .{ .int = 14 }, .{ .int = 3 }, .{ .int = 0 }, .{ .int = 3 }, .{ .int = 18 }, .{ .int = 1 }, .{ .int = 0 } },
         &.{ .{ .int = 0 }, .{ .int = 2 }, .{ .int = 8 }, .{ .int = 2 }, .{ .int = 6 }, .{ .int = 2 }, .{ .int = 11 }, .{ .int = 2 }, .{ .int = 16 } },
     };
-    try std.testing.fuzz({}, fuzzArgumentRepair, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "",
-            "40",
-            "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
-            "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
-            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
-        }, tails) ++ @import("fuzz_corpus").mcp_argument_repair.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "40",
+        "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
+        "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzArgumentRepair, &seeds);
+    try std.testing.fuzz({}, fuzzArgumentRepair, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_argument_repair.*) });
 }
 
 test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds" {

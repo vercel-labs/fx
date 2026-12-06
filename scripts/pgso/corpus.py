@@ -14,6 +14,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked
@@ -467,13 +468,11 @@ def _cleanup_tmux(
 
     cleanup_failure: tuple[str, BaseException] | None = None
     try:
-        subprocess.run(
+        child_process.run(
             ("tmux", "kill-server"),
+            timeout_s=15,
             env=dict(environment),
-            capture_output=True,
             text=True,
-            timeout=15,
-            check=False,
         )
     except FileNotFoundError as error:
         cleanup_failure = ("tmux is required by the corpus scenario", error)

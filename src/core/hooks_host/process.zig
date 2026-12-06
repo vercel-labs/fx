@@ -2,13 +2,20 @@
 //! read loop, a deadline, and a kill that reaches everything it started.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
+const process_group = @import("../shared/process_group.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const test_markers = @import("../shared/test_markers.zig");
+const child_env = @import("../child_env/child_env.zig");
+const session_layout = @import("../session/session_layout.zig");
+const self_exe = @import("../shared/self_exe.zig");
 
 /// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
@@ -40,8 +47,8 @@ pub fn run(
         if (flag.load(.acquire)) return .cancelled;
     }
 
-    // A hook that would be past the registry's size does not start. The check is only a hint: `add` decides below.
-    if (!live_groups.hasRoom()) return refuseFull(alloc, request.argv);
+    // A hook that would be past the list's size does not start. The check is only a hint: the door decides below.
+    if (!process_group.hasRoom()) return refuseFull(alloc, request.argv);
 
     var env = if (base_env) |map|
         try map.clone(alloc)
@@ -51,10 +58,22 @@ pub fn run(
             else => return .{ .spawn_failed = try alloc.dupe(u8, "fx could not read its environment") },
         };
     defer env.deinit();
-    try env.put("AI_AGENT", "fx");
+    // The event agent's chat and names, as every program of that agent gets
+    // them, so the ones fx inherited from an outer fx are removed.
+    try child_env.apply(&env, .{
+        .session_id = request.session_id,
+        .agent = request.agent,
+        .parent_session_id = session_layout.outerChat(),
+        .executable = self_exe.programPath(),
+    });
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
-    var child = std.process.spawn(io, .{
+    // The door lists the group at once, so a signal handler or a close can
+    // stop it, and from a close's save on no hook starts: not even the next
+    // hook of a chain whose first one ended after the save
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). fx does not
+    // run a hook it could not stop.
+    const spawned = process_group.spawn(io, .{
         .argv = request.argv,
         .cwd = .{ .path = request.cwd },
         .environ_map = &env,
@@ -62,19 +81,13 @@ pub fn run(
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    }) catch |err| {
-        return .{ .spawn_failed = try alloc.print("{s}: {s}", .{ request.argv[0], @errorName(err) }) };
+    }, .{ .owner = owner }) catch |err| switch (err) {
+        error.TooManyChildren => return refuseFull(alloc, request.argv),
+        else => return .{ .spawn_failed = try fmt_rt.allocPrint(alloc, "{s}: {s}", .{ request.argv[0], @errorName(err) }) },
     };
+    var child = spawned.child;
+    const slot = spawned.slot;
     const pid = child.id.?;
-    // The group is registered at once, so a signal handler can stop it. A group that cannot be
-    // registered is stopped here, because fx does not run a hook it cannot stop.
-    const slot = live_groups.add(pid, owner) catch {
-        stopGroup(pid, request.argv[0], "refused: too many live groups");
-        closeChildPipes(io, &child);
-        var refused_tasks: std.Io.Group = .init;
-        _ = reap(io, &child, &refused_tasks);
-        return refuseFull(alloc, request.argv);
-    };
 
     const stdin_file = child.stdin.?;
     child.stdin = null;
@@ -85,7 +98,7 @@ pub fn run(
         } else {
             stdin_file.close(io);
             stopGroup(pid, request.argv[0], "no task to write its input");
-            live_groups.remove(slot);
+            process_group.release(slot);
             _ = reap(io, &child, &tasks);
             debug_trace.logf("hooks", "could not start a task to write hook input err={s}", .{@errorName(err)});
             return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start a task to write the hook's input") };
@@ -146,8 +159,8 @@ pub fn run(
     if (stop != .none) {
         stopGroup(pid, request.argv[0], @tagName(stop));
     }
-    // The group has ended or is about to be stopped, so the registry lets go before the reap.
-    live_groups.remove(slot);
+    // The group has ended or is about to be stopped, so the list lets go before the reap.
+    process_group.release(slot);
     // Pending reads point into the reader buffers, so they must stop before the
     // buffers move and before the pipes close.
     multi_reader.batch.cancel(io);
@@ -453,6 +466,54 @@ test "a hook reads its input and both streams come back" {
     try std.testing.expectEqualStrings("err", exited.stderr);
 }
 
+test "no hook process starts once a close saved" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const dir_path = try io_mod.dirRealpathAlloc(alloc, dir.dir, ".");
+    defer alloc.free(dir_path);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ dir_path, "ran" });
+    defer alloc.free(marker);
+    const script = try alloc.print("touch '{s}'", .{marker});
+    defer alloc.free(script);
+
+    // The close saved before this hook, the second of a chain, reached its
+    // start: it holds there and never runs until the latch goes.
+    close_latch.close();
+    const Hook = struct {
+        fn start(a: std.mem.Allocator, hook_io: std.Io, hook_env: *const std.process.Environ.Map, argv: []const []const u8, done: *std.atomic.Value(bool)) void {
+            const result = run(a, hook_io, hook_env, live_groups.newOwner(), .{
+                .argv = argv,
+                .stdin = "",
+                .cwd = "/tmp",
+                .env = &.{},
+                .timeout_ms = 5000,
+                .stdout_limit = 1024,
+                .stderr_limit = 1024,
+                .cancel = null,
+            }) catch return;
+            freeResult(a, result);
+            done.store(true, .seq_cst);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const thread = try std.Thread.spawn(.{}, Hook.start, .{ alloc, io, &env, &argv, &done });
+    // A failed yield only makes this wait look again sooner.
+    while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
+    const ran_while_closing = test_markers.pathExists(marker);
+    const returned_while_closing = done.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    try std.testing.expect(!ran_while_closing);
+    try std.testing.expect(!returned_while_closing);
+}
+
 test "hook environment adds AI_AGENT and the request entries win" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -472,6 +533,40 @@ test "hook environment adds AI_AGENT and the request entries win" {
     defer freeResult(alloc, result);
 
     try std.testing.expectEqualStrings("PreToolUse:fx", result.exited.stdout);
+}
+
+test "a hook sees the chat and the subagent its event names, never ones fx inherited" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    try env.put("FX_SESSION_ID", "outer-session");
+    try env.put("FX_AGENT", "outer-agent");
+    const print_ids = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}\"" };
+
+    const cases = [_]struct { session_id: ?[]const u8, agent: ?[]const u8, expected: []const u8 }{
+        .{ .session_id = null, .agent = null, .expected = "unset/unset" },
+        .{ .session_id = "own-session", .agent = null, .expected = "own-session/unset" },
+        .{ .session_id = "chat-1", .agent = "reviewer/helper", .expected = "chat-1/reviewer/helper" },
+        // A subagent whose chat is not saved names no chat.
+        .{ .session_id = "", .agent = "reviewer", .expected = "unset/reviewer" },
+    };
+    for (cases) |case| {
+        const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+            .argv = &print_ids,
+            .stdin = "",
+            .cwd = "/tmp",
+            .session_id = case.session_id,
+            .agent = case.agent,
+            .env = &.{},
+            .timeout_ms = 5000,
+            .stdout_limit = 1024 * 1024,
+            .stderr_limit = 64 * 1024,
+            .cancel = null,
+        });
+        defer freeResult(alloc, result);
+        try std.testing.expectEqualStrings(case.expected, result.exited.stdout);
+    }
 }
 
 test "a hook starts in the directory it is given" {
@@ -584,11 +679,7 @@ test "a hook is stopped when it is cancelled while running" {
     try std.testing.expect(watch.pid != null);
 }
 
-/// Runs a hook that writes its pid to `pid` in `dir`, closes its output, and then sleeps 5 s.
-/// A pid no process has, for the test that fills the registry. No test signals it.
-const registry_fill_pid: std.posix.pid_t = 0x7ffffff0;
-
-test "a hook that finds the registry full does not start" {
+test "a hook that finds the list full does not start" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var env = try testEnv(alloc);
@@ -602,12 +693,9 @@ test "a hook that finds the registry full does not start" {
     const script = try alloc.print("touch '{s}'", .{marker});
     defer alloc.free(script);
 
-    var taken: [live_groups.max_live_groups]live_groups.Slot = undefined;
-    var count: usize = 0;
-    defer for (taken[0..count]) |slot| live_groups.remove(slot);
-    while (live_groups.hasRoom()) : (count += 1) {
-        taken[count] = try live_groups.add(registry_fill_pid, live_groups.newOwner());
-    }
+    var taken: [process_group.capacity]process_group.Slot = undefined;
+    const count = process_group.fillForTest(&taken);
+    defer for (taken[0..count]) |slot| process_group.release(slot);
 
     const result = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{ "/bin/sh", "-c", script },
@@ -630,7 +718,7 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
     const io = std.testing.io;
     var env = try testEnv(alloc);
     defer env.deinit();
-    const before = live_groups.liveCount();
+    const before = process_group.listedCount();
 
     const exited = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{ "/bin/sh", "-c", "exit 0" },
@@ -644,7 +732,7 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
     });
     defer freeResult(alloc, exited);
     try std.testing.expect(exited == .exited);
-    try std.testing.expectEqual(before, live_groups.liveCount());
+    try std.testing.expectEqual(before, process_group.listedCount());
 
     const timed_out = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
@@ -657,7 +745,7 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
         .cancel = null,
     });
     try std.testing.expect(timed_out == .timed_out);
-    try std.testing.expectEqual(before, live_groups.liveCount());
+    try std.testing.expectEqual(before, process_group.listedCount());
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -683,9 +771,10 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
     });
     try std.testing.expect(cancelled == .cancelled);
     try std.testing.expect(watch.pid != null);
-    try std.testing.expectEqual(before, live_groups.liveCount());
+    try std.testing.expectEqual(before, process_group.listedCount());
 }
 
+/// Runs a hook that writes its pid to `pid` in `dir`, closes its output, and then sleeps 5 s.
 fn runOutputClosingHook(
     alloc: std.mem.Allocator,
     io: std.Io,

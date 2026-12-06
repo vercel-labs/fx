@@ -56,6 +56,10 @@ pub const ApprovalPrompt = struct {
     review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
     rule_management: ?session_permission_state.OwnedConfirmedRuleEvent = null,
+    /// The request is a command's `fx mcp call`, which the person answers on
+    /// screen whether or not a turn runs. A subagent's is the person's even in
+    /// a run its parent started, so it shows wherever the person looks.
+    any_time: bool = false,
 
     pub fn deinit(self: *ApprovalPrompt, alloc: Allocator) void {
         self.clearWithReason(alloc, "deinit");
@@ -90,6 +94,7 @@ pub const ApprovalPrompt = struct {
         if (self.rule_management) |*event| event.deinit(alloc);
         self.rule_management = null;
         self.request = null;
+        self.any_time = false;
         self.decision.reset(alloc, reason);
         self.clearReview(alloc);
     }

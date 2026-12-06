@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
@@ -133,7 +134,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const result = loadInput(ctx, input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .failure = try ctx.allocator.print("skill failed: {s}", .{@errorName(err)}) },
+        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "skill failed: {s}", .{@errorName(err)}) },
     };
     errdefer skill_invocation.freeExecuteResult(ctx.allocator, result);
     if (result.contextNotice()) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
@@ -179,7 +180,7 @@ fn prepareForTest(ctx: tool_dispatch.DispatchContext, args_json: []const u8) too
     return prepareInput(ctx, input.as(Input)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .failure = .{ .model_output = try ctx.allocator.print("skill failed: {s}. Refresh available skills and retry with an exact advertised location.", .{@errorName(err)}) } },
+        else => return .{ .failure = .{ .model_output = try fmt_rt.allocPrint(ctx.allocator, "skill failed: {s}. Refresh available skills and retry with an exact advertised location.", .{@errorName(err)}) } },
     };
 }
 

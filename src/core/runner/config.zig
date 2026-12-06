@@ -2,6 +2,7 @@
 //! it gives a shell command. The caller reads the file and passes its text and
 //! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -683,7 +684,7 @@ noinline fn concat3(arena: std.mem.Allocator, a: []const u8, b: []const u8, c: [
 }
 
 noinline fn indexLabel(arena: std.mem.Allocator, prefix: []const u8, index: usize) std.mem.Allocator.Error![]u8 {
-    return arena.print("{s}[{d}]", .{ prefix, index });
+    return fmt_rt.allocPrint(arena, "{s}[{d}]", .{ prefix, index });
 }
 
 noinline fn failParts(arena: std.mem.Allocator, diagnostic: *Diagnostic, parts: []const []const u8) ParseError {

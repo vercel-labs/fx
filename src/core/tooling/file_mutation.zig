@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const diff_mod = @import("../output/diff.zig");
@@ -1684,7 +1685,8 @@ fn matchFailureMessage(
         .file_lines => try notFoundMessage(alloc, content, old_string),
     };
     return switch (detail) {
-        .plain => try alloc.print(
+        .plain => try fmt_rt.allocPrint(
+            alloc,
             "edit_file failed: old_string is not unique (found {d} occurrences), provide more context",
             .{occurrence_count},
         ),
@@ -2654,14 +2656,26 @@ test "hints for a CRLF file keep its line endings except after the last quoted l
 }
 
 test "edit failure hints stay within their bounds for any file and old_string" {
-    try std.testing.fuzz({}, fuzzEditFailureHints, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "a = 1\nb = 2\na = 1\n",
-            "port = 8080\r\nhost = 1\r\nport = 8080\r\n",
-            "\n\n\n\n",
-            "\xff\x00\xe2\x82\n\xe2\x82\n",
-        }) ++ @import("fuzz_corpus").edit_failure_hints.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each file, then a part of it copied: where it starts, its length less one, which byte in it
+    // changes, and to what. A byte changed to itself copies a line the file holds twice, and one
+    // changed to another byte copies a line the file doesn't hold.
+    const seeds = fuzz_seed.slices(.{
+        "a = 1\nb = 2\na = 1\n",
+        "port = 8080\r\nhost = 1\r\nport = 8080\r\n",
+        "\n\n\n\n",
+        "\xff\x00\xe2\x82\n\xe2\x82\n",
+    }) ++ [_][]const u8{
+        fuzz_seed.encode(&.{ .{ .bytes = "a = 1\nb = 2\na = 1\n" }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 0 }, fuzz_seed.value(u8, 'a') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "a = 1\nb = 2\na = 1\n" }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 4 }, fuzz_seed.value(u8, '2') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "port = 8080\r\nhost = 1\r\nport = 8080\r\n" }, .{ .int = 0 }, .{ .int = 10 }, .{ .int = 0 }, fuzz_seed.value(u8, 'p') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "port = 8080\r\nhost = 1\r\nport = 8080\r\n" }, .{ .int = 0 }, .{ .int = 10 }, .{ .int = 10 }, fuzz_seed.value(u8, '1') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "\n\n\n\n" }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, fuzz_seed.value(u8, '\n') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "\xff\x00\xe2\x82\n\xe2\x82\n" }, .{ .int = 2 }, .{ .int = 1 }, .{ .int = 1 }, fuzz_seed.value(u8, 0x82) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "\xff\x00\xe2\x82\n\xe2\x82\n" }, .{ .int = 5 }, .{ .int = 2 }, .{ .int = 2 }, fuzz_seed.value(u8, '\r') }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEditFailureHints, &seeds);
+    try std.testing.fuzz({}, fuzzEditFailureHints, .{ .corpus = &(seeds ++ @import("fuzz_corpus").edit_failure_hints.*) });
 }
 
 test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds" {

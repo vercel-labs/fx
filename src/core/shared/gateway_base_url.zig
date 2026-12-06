@@ -3,6 +3,7 @@
 //! nothing, and `warningText` allocates only the text it returns.
 
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 const url_authority = @import("url_authority.zig");
 
@@ -81,7 +82,8 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     // `shown` is valid UTF-8, because `terminalSafeTextLine` escapes every invalid byte.
     const cut = text_utils.utf8BackwardBoundary(shown, max_shown_bytes);
     const ellipsis: []const u8 = if (cut < shown.len) "…" else "";
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}={s}{s} is ignored: {s}. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         .{ env_name, shown[0..cut], ellipsis, refusal.reason() },
     );
@@ -334,18 +336,18 @@ test "decide and warningText keep their rules on fuzzed bytes" {
     // Each value with the secret put at its start, after `http://`, and after `http://user:pw@`, between
     // a value's first `@` and its last.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 15 }} };
-    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "",
-            "http://127.0.0.1:8080",
-            "http://user:pw@127.0.0.1",
-            "http://user:pw@127.0.0.1:8080",
-            "user:pw@host?next=https://x",
-            "https:/example.com/v1?token=abc&next=https://other.com",
-            "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
-            "Svn+SSH.v-2://u@h/x?k#f",
-        }, tails) ++ @import("fuzz_corpus").gateway_base_url.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "http://127.0.0.1:8080",
+        "http://user:pw@127.0.0.1",
+        "http://user:pw@127.0.0.1:8080",
+        "user:pw@host?next=https://x",
+        "https:/example.com/v1?token=abc&next=https://other.com",
+        "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
+        "Svn+SSH.v-2://u@h/x?k#f",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzGatewayBaseUrl, &seeds);
+    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_base_url.*) });
 }
 
 test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds" {

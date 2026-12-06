@@ -122,7 +122,7 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
         return error.StoredKeyUnreadable;
     };
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("stored_key", "load failed step=open_home err={s}", .{@errorName(err)});
+        debug_trace.logf("stored_key", "load failed step=open_home err={t}", .{err});
         return error.StoredKeyUnreadable;
     };
     defer home_dir.close(io_mod.getIo());
@@ -133,7 +133,7 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
     }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
-            debug_trace.logf("stored_key", "load failed step=open_profile err={s}", .{@errorName(err)});
+            debug_trace.logf("stored_key", "load failed step=open_profile err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
     };
@@ -148,14 +148,14 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
     var file = io_mod.openExistingReadOnlyRegularFile(fx_dir.*, profile_paths.api_key_file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
-            debug_trace.logf("stored_key", "load failed step=open_file err={s}", .{@errorName(err)});
+            debug_trace.logf("stored_key", "load failed step=open_file err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
     };
     defer file.close(io_mod.getIo());
 
     const stat = file.stat(io_mod.getIo()) catch |err| {
-        debug_trace.logf("stored_key", "load failed step=stat err={s}", .{@errorName(err)});
+        debug_trace.logf("stored_key", "load failed step=stat err={t}", .{err});
         return error.StoredKeyUnreadable;
     };
     if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
@@ -168,7 +168,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
     const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("stored_key", "load failed step=read err={s}", .{@errorName(err)});
+            debug_trace.logf("stored_key", "load failed step=read err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
     };

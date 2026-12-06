@@ -2086,11 +2086,26 @@ pub fn tcsetattr(
     while (true) switch (tcsetattrErrno(fd, action, &term)) {
         .SUCCESS => return,
         .INTR => continue,
-        .BADF, .NOTTY => return error.NotATerminal,
-        .IO => return error.ProcessOrphaned,
-        .INVAL => return error.Unexpected,
-        else => |err| return std.posix.unexpectedErrno(err),
+        else => |err| return tcsetattrError(err),
     };
+}
+
+/// The error of a failed `tcsetattr`. macOS answers ENOENT for the terminal
+/// of a window that closed (a tmux window's kill), so it is no terminal any
+/// more, as EBADF and ENOTTY are.
+fn tcsetattrError(err: std.posix.E) std.posix.TermiosSetError {
+    return switch (err) {
+        .BADF, .NOTTY, .NOENT => error.NotATerminal,
+        .IO => error.ProcessOrphaned,
+        .INVAL => error.Unexpected,
+        else => std.posix.unexpectedErrno(err),
+    };
+}
+
+test "a closed window's terminal is no terminal for tcsetattr, so nothing prints an unexpected errno" {
+    try std.testing.expectEqual(error.NotATerminal, tcsetattrError(.NOENT));
+    try std.testing.expectEqual(error.NotATerminal, tcsetattrError(.NOTTY));
+    try std.testing.expectEqual(error.ProcessOrphaned, tcsetattrError(.IO));
 }
 
 fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.posix.termios) std.posix.E {

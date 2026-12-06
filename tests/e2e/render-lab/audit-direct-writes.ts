@@ -1,17 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-
-type Category =
-  | "frame_commit"
-  | "interactive_terminal_owner"
-  | "initialization_teardown"
-  | "terminal_reset"
-  | "crash_recovery"
-  | "terminal_probe"
-  | "noninteractive_output"
-  | "acp_protocol_transport"
-  | "subprocess_protocol_transport"
-  | "tests";
+import { allowlist, type AllowRule, type Category, unusedRuleFindings } from "./direct-write-rules";
 
 type Site = {
   path: string;
@@ -23,103 +12,10 @@ type Site = {
   reason: string;
 };
 
-type AllowRule = {
-  path: string;
-  functionName: RegExp;
-  primitive: RegExp;
-  category: Category;
-  reason: string;
-};
-
 type StdioProvenance = {
   acquirers: Set<string>;
   handles: Set<string>;
 };
-
-const allowlist: AllowRule[] = [
-  rule("src/ui/transcript/io.zig", "writeFrameBytes", /stdio_write/, "frame_commit", "normal interactive frame delivery"),
-  rule("src/ui/transcript/runtime.zig", "<top-level>", /stdio_acquisition/, "interactive_terminal_owner", "stored interactive stdout handle"),
-  rule("src/core/app/app_lifecycle.zig", "writeLifecycleTerminalBytes", /stdio_write/, "initialization_teardown", "interactive startup and teardown control"),
-  rule("src/ui/shell_runtime.zig", "clearTmuxScreenAndHistory", /stdio_(?:acquisition|write)/, "terminal_reset", "tmux pane reset before history cleanup"),
-  rule("src/ui/shell_runtime.zig", "enableThemeNotifications", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal theme notification control"),
-  rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
-  rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),
-  rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
-  rule("src/core/hosts/wasm_panic.zig", "panicToStderr", /debug_print/, "crash_recovery", "WASM panic message before trap"),
-  rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
-  rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
-  rule("src/ui/shell_runtime.zig", "(?:requestThemeColorScheme|requestThemeResponseFence|requestThemeBackground)", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal theme query"),
-  rule("src/ui/shell_runtime.zig", "requestClipboardImage", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal clipboard image request"),
-  rule("src/ui/shell_runtime.zig", "requestClipboardPasteRead", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal clipboard paste-event read request"),
-  rule("src/ui/terminal/theme_detection.zig", "queryTerminalBackground", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal background query"),
-  rule("src/ui/ask_presentation.zig", "init", /fixed_descriptor/, "terminal_probe", "ask stdout geometry probe"),
-  rule("src/ui/ask_presentation.zig", "init", /stdio_acquisition/, "interactive_terminal_owner", "stored ask presenter stdout handle"),
-  rule("src/ui/ask_presentation.zig", "writeTerminalBytes", /stdio_write/, "initialization_teardown", "ask terminal prepare and restore control"),
-  rule("src/acp/jsonrpc.zig", ".+", /stdio_(?:acquisition|write)/, "acp_protocol_transport", "ACP JSON-RPC transport"),
-  rule("src/core/execution/command_runner.zig", "(?:runForegroundSessionBootstrap|writeForegroundSessionReplaceFailure)", /stdio_acquisition_write/, "subprocess_protocol_transport", "foreground command bootstrap protocol"),
-  rule("src/core/terminal/native_session.zig", "(?:acceptMarker|runLauncher)", /fixed_descriptor/, "subprocess_protocol_transport", "private native launcher PTY and control descriptors"),
-  rule("src/core/shared/darwin_process_spawn.zig", "process_spawn_inheriting_fd", /fixed_descriptor/, "subprocess_protocol_transport", "child stdio and witness file-action mapping"),
-  rule("src/core/mcp_host/owner.zig", "serveInternal", /fixed_descriptor/, "subprocess_protocol_transport", "detached MCP owner ready byte on its spawn pipe"),
-  rule("src/core/app/app_entry_runtime.zig", "(?:writeRealStdout|writeRealStderr)", /stdio_acquisition_write/, "noninteractive_output", "post-terminal handoff or failure output"),
-  rule("src/core/runner/runner_main.zig", "runBuiltin", /stdio_acquisition/, "noninteractive_output", "built-in runner output: its stdout and stderr are pipes the calling fx reads"),
-  rule("src/core/upgrade/upgrade_runtime.zig", "progressWait", /stdio_(?:acquisition|write)/, "noninteractive_output", "upgrade progress output"),
-  rule("src/core/cli/cli_ask.zig", "(?:writeRealStdout|writeRealStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "workflow CLI output"),
-  rule("src/core/cli/cli_ask.zig", "realStdoutIsTty", /stdio_acquisition/, "terminal_probe", "ask presentation TTY capability probe"),
-  rule("src/core/cli/cli_ask.zig", "realStderrIsTty", /stdio_acquisition/, "terminal_probe", "notification fallback TTY capability probe"),
-  rule("src/core/mcp_host/mcp_call_client.zig", "stdoutIsTerminal", /stdio_acquisition/, "terminal_probe", "fx mcp call result summary TTY probe"),
-  rule("src/core/cli/cli_replay.zig", "(?:writeStdout|writeStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "replay process output"),
-  rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
-  rule("src/core/cli/cli_surface.zig", "(?:setupTerminalAvailableDefault|enable)", /fixed_descriptor/, "terminal_probe", "masked setup prompt TTY and raw-mode setup"),
-  rule("src/core/cli/cli_surface.zig", "stderrIsTerminal", /stdio_acquisition/, "terminal_probe", "fx doctor wait notice TTY probe"),
-  rule("src/core/auth/login_flow.zig", "(?:canUseInteractiveTeamPicker|enable)", /fixed_descriptor/, "terminal_probe", "auth login team-picker TTY probe"),
-  rule("src/core/auth/login_flow.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "CLI auth login output"),
-  rule("src/core/auth/chatgpt_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Codex CLI login output"),
-  rule("src/core/auth/grok_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Grok CLI login output"),
-  rule("src/core/auth/google_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Google CLI login output"),
-  rule("src/core/auth/login_flow.zig", "(?:realTerminalHungUp|runLogin)", /fixed_descriptor/, "terminal_probe", "gateway login hang-up probe of stdin and stdout, at the start of the sign-in and in its wait"),
-  rule("src/core/auth/login_flow.zig", "selectTeam", /fixed_descriptor/, "terminal_probe", "team choice hang-up probe of stdin and stdout"),
-  rule("src/core/auth/chatgpt_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Codex login hang-up probe of stdin and stdout"),
-  rule("src/core/auth/google_oauth.zig", "runLoginWithOptions", /fixed_descriptor/, "terminal_probe", "Google login hang-up probe of stdout, and of stdin once it reached end of file"),
-  rule("src/core/auth/grok_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Grok login hang-up probe of stdout, and of stdin once it reached end of file"),
-  rule("src/core/auth/google_oauth.zig", "(?:point|restore)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or closed PTY"),
-  rule("src/core/slack/install.zig", "writeProgress", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Slack CLI installation authorization prompt on stderr, and its hang-up and closed-reader classification"),
-  rule("src/core/slack/install.zig", "failIfTerminalsHungUp", /fixed_descriptor/, "terminal_probe", "Slack install hang-up probe of stdin, stdout, and stderr"),
-  rule("src/core/mcp_host/verbs.zig", "(?:waitForLogin|login|signInAfterAdd)", /fixed_descriptor/, "terminal_probe", "fx mcp login and add hang-up probe of stdin and stdout"),
-  rule("src/core/shared/debug_trace.zig", "(?:writeLine|writeNoninteractiveStderr)", /debug_print/, "noninteractive_output", "opt-in tracing"),
-  rule("src/main.zig", "(?:writeStdoutFast|writeStderrFast)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write)/, "noninteractive_output", "top-level help and CLI validation output"),
-  rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns|terminalColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
-  rule("src/core/shell_command/command_effect.zig", "(?:expectDirect|expectNativePrintfEquivalent)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/flight_recorder/lab.zig", ".+", /^stdio_acquisition_write$/, "noninteractive_output", "flight-recorder-lab test program output"),
-  rule("src/core/flight_recorder/lab_script.zig", ".+", /^(?:stdio_acquisition|stdio_acquisition_write|debug_print)$/, "noninteractive_output", "flight-recorder-lab test program output"),
-  rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/mcp_host/owner_client.zig", "expectStormWaitEnded", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/workspace/turn_capture.zig", "runGit", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/app/trace_report.zig", "(?:parse|nth|fieldProblem|expectStartsWith|expectEndsWith|expectNotIn)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
-  rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
-  rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
-  rule("src/tools/shell/shell.zig", "traceLineWith", /debug_print/, "tests", "test diagnostics: a test helper that finds a trace line, called only from test blocks"),
-  rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|checkRefs|expectMetaObjectKeys|printTableFailure|tableValues|requireField|requireStringField|checkBacktickedNames)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/ui/transcript/tool_group_projection.zig", "expectNoRawMcpEscapesForTest", /debug_print/, "tests", "test diagnostics"),
-  rule("src/fuzz_seed.zig", "(?:expectSavedSlices|expectSavedSlicesWithin|expectEqualEscaped|expectSeedsReadWhole)", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front, or one past its buffer, or a seed with bytes left unread, or prints both sides of a mismatch escaped"),
-  rule("src/core/session_manager/testing_corpus.zig", "expectSavedSlicesWithin", /debug_print/, "tests", "test diagnostics: names the session manager's saved fuzz input that has no length in front, or one past its buffer"),
-];
-
-function rule(
-  path: string,
-  functionName: string,
-  primitive: RegExp,
-  category: Category,
-  reason: string,
-): AllowRule {
-  return { path, functionName: new RegExp(`^${functionName}$`), primitive, category, reason };
-}
 
 function listZigFiles(root: string, directory = "src"): string[] {
   const absolute = join(root, directory);
@@ -246,6 +142,8 @@ function detectPrimitive(
 }
 
 const usedRules = new Set<AllowRule>();
+/** The names of a rule's list that classified a site. */
+const usedNames = new Map<AllowRule, Set<string>>();
 
 function classify(path: string, functionName: string, primitive: string): Pick<Site, "category" | "reason"> {
   const match = allowlist.find((entry) =>
@@ -253,7 +151,14 @@ function classify(path: string, functionName: string, primitive: string): Pick<S
     entry.functionName.test(functionName) &&
     entry.primitive.test(primitive)
   );
-  if (match) usedRules.add(match);
+  if (match) {
+    usedRules.add(match);
+    if (match.names) {
+      const names = usedNames.get(match) ?? new Set<string>();
+      names.add(functionName);
+      usedNames.set(match, names);
+    }
+  }
   return match
     ? { category: match.category, reason: match.reason }
     : { category: "unclassified", reason: "no matching ownership exception" };
@@ -341,17 +246,24 @@ if (failures.length > 0) {
   throw new Error(`direct-write audit found ${failures.length} unclassified site(s)`);
 }
 
-// Every rule must classify a site in this repository. A rule left behind by
-// deleted code would otherwise quietly allow a later write in its place.
-// A fixture tree holds only a few files, so this applies to the repository.
+// Every rule must classify a site in this repository, and so must every name
+// of a rule that lists names. A rule or a name left behind by deleted code
+// would otherwise quietly allow a later write in its place. A fixture tree
+// holds only a few files, so this applies to the repository.
 const repositoryRoot = join(import.meta.dir, "..", "..", "..");
 if (realpathSync(root) === realpathSync(repositoryRoot)) {
-  const unused = allowlist.filter((entry) => !usedRules.has(entry));
+  const { rules: unused, names: unusedNames } = unusedRuleFindings(allowlist, usedRules, usedNames);
   for (const entry of unused) {
     console.error(`unused_direct_write_rule ${entry.path} function=${entry.functionName.source}`);
   }
+  for (const { entry, name } of unusedNames) {
+    console.error(`unused_direct_write_rule_name ${entry.path} function=${name}`);
+  }
   if (unused.length > 0) {
     throw new Error(`direct-write audit found ${unused.length} rule(s) that classify no site`);
+  }
+  if (unusedNames.length > 0) {
+    throw new Error(`direct-write audit found ${unusedNames.length} rule name(s) that classify no site`);
   }
 }
 

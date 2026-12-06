@@ -108,6 +108,7 @@ pub fn build(b: *std.Build) void {
     const session_manager = addSessionManager(b, exe.root_module, target, optimize, null, fuzz_corpora);
     session_manager.sanitize_thread = sanitize_thread;
 
+    attachColdBlobs(b, exe.root_module);
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -126,6 +127,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
+    withoutTmux(run_exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
     // Tests launch the installed fx binary, and the session boundary test
     // walks the source tree.
@@ -217,6 +219,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    attachColdBlobs(b, fuzz_root);
     fuzz_root.addImport("build_options", build_options.createModule());
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
@@ -284,6 +287,7 @@ pub fn build(b: *std.Build) void {
     );
     test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
 
+    attachColdBlobs(b, benchmark_exports_mod);
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
@@ -521,6 +525,7 @@ fn addWasmArtifact(
     _ = addSessionManager(b, wasm_exe.root_module, wasm_target, .small, true, &.{});
 
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
+    attachColdBlobs(b, wasm_exe.root_module);
     const wasm_step = b.step(name ++ "-wasm", description);
     wasm_step.dependOn(&install_wasm.step);
     b.getInstallStep().dependOn(&install_wasm.step);
@@ -597,6 +602,7 @@ fn addNapiArtifact(
     node_api.addSystemIncludePath(.{ .cwd_relative = node_include });
     lib.root_module.addImport("node_api", node_api.createModule());
     lib.linker_allow_shlib_undefined = true;
+    attachColdBlobs(b, lib.root_module);
 
     const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libfx.node" });
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");
@@ -946,6 +952,28 @@ fn addFuzzStep(
             .filters = binary.filters,
             .use_llvm = true,
         });
-        step.dependOn(&b.addRunArtifact(tests).step);
+        const run_tests = b.addRunArtifact(tests);
+        withoutTmux(run_tests);
+        step.dependOn(&run_tests.step);
     }
+}
+
+/// Runs fx's tests outside the developer's tmux: with no `TMUX` or
+/// `TMUX_PANE`, a tmux command a test runs cannot find the server the build
+/// was started in. `src/ui/tmux_command.zig` also gives every test call a
+/// private socket.
+fn withoutTmux(run: *std.Build.Step.Run) void {
+    run.removeEnvironmentVariable("TMUX");
+    run.removeEnvironmentVariable("TMUX_PANE");
+}
+
+var cached_cold_blobs: ?*std.Build.Module = null;
+
+fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
+    const cold_blobs = cached_cold_blobs orelse blk: {
+        const created = @import("build_cold_blobs.zig").addModule(b);
+        cached_cold_blobs = created;
+        break :blk created;
+    };
+    mod.addImport("cold_blobs", cold_blobs);
 }

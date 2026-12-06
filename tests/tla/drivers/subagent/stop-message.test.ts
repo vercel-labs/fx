@@ -23,7 +23,7 @@
 //   FX_TLA_STOP_STRESS=40                       adds walks that stop and message 40 subagents in one step, that message 40 starting ones,
 //                                               and that start one more beside 40 idle ones
 //   FX_TLA_REPEAT=3                             runs each walk 3 times
-//   FX_BIN=<binary>                             drives another build
+//   FX_TLA_BIN=<binary>                         drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

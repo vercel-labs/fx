@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const darwin_pidinfo = @import("darwin_pidinfo.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
@@ -228,7 +229,7 @@ const SystemSignalEffects = struct {
         parent_pid: std.posix.pid_t,
         out: *std.ArrayList(std.posix.pid_t),
     ) !void {
-        const task_path = try alloc.print("/proc/{d}/task", .{parent_pid});
+        const task_path = try fmt_rt.allocPrint(alloc, "/proc/{d}/task", .{parent_pid});
         defer alloc.free(task_path);
         var task_dir = (try openLinuxProcDir(task_path)) orelse return;
         defer task_dir.close(io_mod.getIo());
@@ -251,7 +252,7 @@ const SystemSignalEffects = struct {
         tid: std.posix.pid_t,
         out: *std.ArrayList(std.posix.pid_t),
     ) !void {
-        const path = try alloc.print("/proc/{d}/task/{d}/children", .{ parent_pid, tid });
+        const path = try fmt_rt.allocPrint(alloc, "/proc/{d}/task/{d}/children", .{ parent_pid, tid });
         defer alloc.free(path);
         var file = (try openLinuxProcFile(path)) orelse return;
         defer file.close(io_mod.getIo());

@@ -42,7 +42,25 @@ export function sessionDir(home: string, id: string): string {
 export function savedText(home: string, id: string): string {
   const dir = sessionDir(home, id);
   const blobs = join(dir, "blobs");
-  return [readFileSync(join(dir, "log.jsonl"), "utf8"), ...readdirSync(blobs).map((name) => readFileSync(join(blobs, name), "utf8"))].join("\n");
+  // fx writes a blob before the log line that names it, so the log is read
+  // first: every blob it names is then on disk when the blobs are listed.
+  const log = readFileSync(join(dir, "log.jsonl"), "utf8");
+  const blobTexts = readdirSync(blobs).flatMap((name) => unlessGone(() => [readFileSync(join(blobs, name), "utf8")], []));
+  return [log, ...blobTexts].join("\n");
+}
+
+/// Runs `read`, or returns `gone` when the file or folder it reads is not
+/// there. fx writes a blob under a temporary name and then renames it, and it
+/// renames a session's folder as it publishes or deletes it, so a path listed
+/// a moment ago can be gone: the next listing has its new name. Any other
+/// error still throws.
+export function unlessGone<T>(read: () => T, gone: T): T {
+  try {
+    return read();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return gone;
+    throw err;
+  }
 }
 
 export type LogLine = { seq: number; kind: string; role?: string; type?: string; reason?: string; key?: string };

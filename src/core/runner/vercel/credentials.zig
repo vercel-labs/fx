@@ -4,6 +4,7 @@
 //! pass fakes. Only `disk` touches the disk.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_fifo = @import("../../shared/testing_fifo.zig");
 
@@ -297,14 +298,14 @@ fn parseCliConfig(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator
 /// reason, never the file's value or path (R4.8).
 fn traceTeamRejection(trace: Trace, reason: TeamRejection) void {
     var buffer: [128]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
     trace.write(text);
 }
 
 /// One trace line: the source and the outcome. Never the token or a path.
 fn traceOutcome(trace: Trace, source: []const u8, result: AuthResult) void {
     var buffer: [128]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
     trace.write(text);
 }
 
@@ -755,18 +756,18 @@ fn fuzzAuthJson(_: void, smith: *std.testing.Smith) !void {
 test "auth.json parses to one of three results, and a token equals its JSON string, on fuzzed bytes" {
     // Each body read at 0, at the second the 1900000000 expiry is inside the margin, and a second before.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{comptime @import("fuzz_seed").value(i64, 1_900_000_000 - expiry_margin_s)}, &.{comptime @import("fuzz_seed").value(i64, 1_900_000_000 - expiry_margin_s - 1)} };
-    try std.testing.fuzz({}, fuzzAuthJson, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "{\"token\":\"vca_fake_example_token\",\"expiresAt\":1900000000}",
-            "{\"token\":\"vca_fake_example_token\"}",
-            "{\"token\":\"\"}",
-            "{\"token\":1}",
-            "{\"token\":\"vca_fake\",\"expiresAt\":\"1900000000\"}",
-            "{\"token\":\"\\u0061bc\",\"expiresAt\":1900000000}",
-            "[]",
-            "",
-        }, tails) ++ @import("fuzz_corpus").vercel_auth_json.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "{\"token\":\"vca_fake_example_token\",\"expiresAt\":1900000000}",
+        "{\"token\":\"vca_fake_example_token\"}",
+        "{\"token\":\"\"}",
+        "{\"token\":1}",
+        "{\"token\":\"vca_fake\",\"expiresAt\":\"1900000000\"}",
+        "{\"token\":\"\\u0061bc\",\"expiresAt\":1900000000}",
+        "[]",
+        "",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzAuthJson, &seeds);
+    try std.testing.fuzz({}, fuzzAuthJson, .{ .corpus = &(seeds ++ @import("fuzz_corpus").vercel_auth_json.*) });
 }
 
 test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds" {

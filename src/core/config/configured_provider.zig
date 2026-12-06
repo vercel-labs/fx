@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -460,7 +461,8 @@ pub const Registry = struct {
             // refused in `parse_definition` instead.
             if (mod_source == null) {
                 if (late_reserved_name(entry.key_ptr.*)) |reserved| {
-                    const warning = try owned.print(
+                    const warning = try fmt_rt.allocPrint(
+                        owned,
                         "providers.{s}: {s} is now fx's own provider; rename this connection to keep using it",
                         .{ entry.key_ptr.*, reserved },
                     );

@@ -45,6 +45,11 @@ const Options = struct {
     /// The index is rewritten with one line per id past this size, once at
     /// least half its lines are stale.
     index_compact_bytes: u64 = 1 << 20,
+    /// The item types that are messages, such as fx's `user`, `assistant`
+    /// and `steering`. A session's `updated_ms` is the time of its newest
+    /// item of one of these types (D110). The host names them; the manager
+    /// only compares names (D17). Must outlive the manager.
+    message_types: []const []const u8 = &.{},
 };
 
 /// What every Session of one manager shares. Owned by L4; outlives them.
@@ -230,8 +235,8 @@ pub const Session = struct {
     /// `ts` of line 1: set by an import, else by the first publish or fork,
     /// or read back on resume.
     created_ms: ?u64 = null,
-    /// `ts` of the newest activity line (`isActivity`), never before
-    /// `created_ms`; 0 until the first write (D20, D104). Under `mutex`.
+    /// `ts` of the newest message (`isMessage`), never before `created_ms`;
+    /// 0 until the first message (D20, D110). Under `mutex`.
     updated_ms: u64 = 0,
     /// This handle wrote an activity line, or created the session with
     /// one: the host using it worked in it. An import's held lines do not
@@ -368,24 +373,25 @@ pub const Session = struct {
         return copy;
     }
 
-    /// Activity lines stamped `ts` reached the log through this handle.
+    /// Created the session at `ts` through this handle, with its first
+    /// turn or as a fork: the host worked in it, and its time starts there.
     fn wrote(session: *Session, ts: u64) void {
         session.moveTime(ts);
         session.worked = true;
     }
 
-    /// Activity lines stamped `ts` reached the log, as by an import, which
-    /// is no host's work (D104).
+    /// A message stamped `ts` reached the log (D110).
     fn moveTime(session: *Session, ts: u64) void {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
-    /// `wrote`, when `bodies` hold an activity line that the host wrote.
-    /// The manager's own lines, such as the close that interrupts an
-    /// imported turn, move the time but are no host's work (D104).
+    /// A batch stamped `ts` reached the log. A message in it moves the
+    /// time (D110). An activity line the host wrote credits the host for
+    /// `-c`; the manager's own lines, such as the close that interrupts an
+    /// imported turn, are no host's work (D104).
     fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64, cause: Cause) void {
-        if (!hasActivity(bodies)) return;
-        if (cause == .host) session.wrote(ts) else session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
+        if (cause == .host and hasActivity(bodies)) session.worked = true;
     }
 
     /// Appends a batch and returns the seq of its last line. The batch is
@@ -537,7 +543,7 @@ pub const Session = struct {
                 .body = body,
             });
         }
-        if (hasActivity(bodies)) session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
     }
 
     /// Import only (D59): writes every held line through the staged publish
@@ -616,7 +622,8 @@ pub const Session = struct {
             });
         }
         session.phase = .{ .live = live };
-        session.wrote(ts);
+        session.worked = true;
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
         session.held.clearAndFree(gpa);
         session.held_lines = 0;
         session.written_seq.store(session.env.s.io, session.state.last_seq);
@@ -747,6 +754,15 @@ pub const Session = struct {
         const dir = blk: {
             session.mutex.lockUncancelable(io);
             defer session.mutex.unlock(io);
+            // A sync that failed outside the mutex fails the session for
+            // every later call, as `appendLocked` does (D40).
+            switch (session.phase) {
+                .held, .live => if (faultFromCode(session.sync_fault.load(.acquire))) |cause| {
+                    session.markFailed(cause);
+                    return cause;
+                },
+                .failed, .closed => {},
+            }
             switch (session.phase) {
                 .live => |live| break :blk s.openDir(live.dir, "blobs") catch |io_err| return storage.ioFault(io_err),
                 // An import stages its blobs before its one publish (D59).
@@ -932,6 +948,10 @@ pub const Session = struct {
         session.sync_mutex.lockUncancelable(io);
         defer session.sync_mutex.unlock(io);
         if (session.synced_seq >= seq) return;
+        // A sync that failed while this call waited for the mutex leaves
+        // its bytes unknown, so this call reports that cause and does not
+        // sync again (D40).
+        if (faultFromCode(session.sync_fault.load(.acquire))) |cause| return cause;
         const file = session.sync_file orelse return error.SessionClosed;
         const target = session.written_seq.load(io);
         std.debug.assert(target >= seq);
@@ -960,7 +980,10 @@ pub const Session = struct {
         defer session.mutex.unlock(io);
         return switch (session.phase) {
             .failed => session.fault orelse error.Io,
-            else => faultFromCode(session.sync_fault.load(.acquire)),
+            // A closed session reports `SessionClosed`, even when its close's
+            // own sync failed, so no fault is left to name.
+            .closed => null,
+            .held, .live => faultFromCode(session.sync_fault.load(.acquire)),
         };
     }
 
@@ -1001,6 +1024,12 @@ pub const Session = struct {
         const io = session.env.s.io;
         session.mutex.lockUncancelable(io);
         defer session.mutex.unlock(io);
+        // A sync that failed outside the mutex fails the session first, so
+        // the close neither writes after the unknown bytes nor syncs them
+        // again (D40).
+        if (session.phase == .live) {
+            if (faultFromCode(session.sync_fault.load(.acquire))) |cause| session.markFailed(cause);
+        }
         const was_live = session.phase == .live;
         try session.closeLocked();
         return was_live;
@@ -1035,7 +1064,7 @@ pub const Session = struct {
                 var bodies_buffer: [2]schema.Body = undefined;
                 var n: usize = 0;
                 if (session.state.open_turn) |turn| {
-                    bodies_buffer[n] = .{ .turn_interrupted = .{ .turn = turn, .reason = .closed } };
+                    bodies_buffer[n] = .{ .turn_interrupted = .{ .turn = turn, .reason = endReason(&session.state, .closed) } };
                     n += 1;
                 }
                 bodies_buffer[n] = .closed;
@@ -1197,8 +1226,8 @@ fn copyBlob(env: *const Env, source: storage.Dir, target: storage.Dir, name: []c
 
 /// Whether a line records work in the session: a turn's start or end, or an
 /// item in a turn. `closed`, snapshots, settings, and the crash repair a
-/// later open writes are not, so opening a session and leaving it moves
-/// neither its time in the list nor its place there (D104).
+/// later open writes are not. It credits the host that wrote it for `-c`
+/// (D104); only a message moves the session's time (D110).
 fn isActivity(body: schema.Body) bool {
     return switch (body) {
         .turn_interrupted => |interrupted| interrupted.reason != .crash,
@@ -1209,7 +1238,7 @@ fn isActivity(body: schema.Body) bool {
 /// `isActivity` for every kind but `turn_interrupted`, which needs its reason.
 fn isActivityKind(kind: schema.Kind) bool {
     return switch (kind) {
-        .turn_started, .item, .turn_committed => true,
+        .turn_started, .item, .turn_committed, .turn_cancelling => true,
         else => false,
     };
 }
@@ -1219,6 +1248,31 @@ fn changesListing(events: []const fold.Event) bool {
         .set => |s| if (s.key == .title or s.key == .workspace or s.key == .language) return true,
         else => {},
     };
+    return false;
+}
+
+/// Whether a line is a message: an item whose type the host named as one
+/// (D110). Turn lines, tool calls, recovery notes, the crash repair and the
+/// `turn_started` a resume writes to send a cut-off turn again are not, so
+/// none of them moves a session's time or its place in the list.
+fn isMessage(message_types: []const []const u8, body: schema.Body) bool {
+    return switch (body) {
+        .item => |piece| isMessageType(message_types, piece.type),
+        else => false,
+    };
+}
+
+fn isMessageType(message_types: []const []const u8, item_type: []const u8) bool {
+    for (message_types) |name| {
+        if (std.mem.eql(u8, name, item_type)) return true;
+    }
+    return false;
+}
+
+fn hasMessage(message_types: []const []const u8, bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (isMessage(message_types, body)) return true;
+    }
     return false;
 }
 
@@ -1246,7 +1300,8 @@ fn hasTurnStart(bodies: []const schema.Body) bool {
 /// Durability points (`tests/tla/session_manager/system-design.md` "Durable State And Schema").
 fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
-        .turn_committed, .turn_interrupted, .child_spawned, .child_finished => return true,
+        // A cancel mark is synced before fx says the turn is cancelled (D108).
+        .turn_committed, .turn_interrupted, .turn_cancelling, .child_spawned, .child_finished => return true,
         // Usage is durable before fx clears its usage-recovery marker
         // (`tests/tla/session_manager/Wiring.tla` UsageNeverSilent).
         // fx removes the side folder only once the move is durable (D47).
@@ -1482,11 +1537,11 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     // Lines parsed one at a time, in the scan and the tail.
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
-    // The newest snapshot and the newest activity line, scanning back from
-    // the end. When only lines such as `closed` follow the snapshot, the
-    // scan goes on past it to the session's last turn (D104).
+    // The newest snapshot and the newest message, scanning back from the
+    // end. When no message follows the snapshot, the scan goes on past it
+    // to the session's last message (D110).
     var snapshot: ?struct { seq: u64, end: u64, state: []const u8 } = null;
-    var activity_ms: ?u64 = null;
+    var message_ms: ?u64 = null;
     {
         var back = log_mod.BackwardReader.init(gpa, env.s, file, end);
         defer back.deinit();
@@ -1496,18 +1551,23 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         }) |line| {
             if (line.offset < line1_end) break;
             const kind = line.header.kind orelse continue;
-            if (activity_ms == null) {
-                const activity = if (kind != .turn_interrupted) isActivityKind(kind) else blk: {
-                    _ = line_arena.reset(.retain_capacity);
-                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err));
+            if (message_ms == null and kind == .item) {
+                _ = line_arena.reset(.retain_capacity);
+                const body = schema.parseBody(line_arena.allocator(), .item, line.body()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Past the snapshot the tail's fold reads this line and
+                    // reports the damage. Before it, open never reads the
+                    // line, so a damaged one is not a message and the scan
+                    // goes on (D37).
+                    error.BadBody => if (snapshot == null) return error.Corrupt else continue,
                 };
-                if (activity) activity_ms = line.header.ts_ms;
+                if (isMessage(env.options.message_types, body)) message_ms = line.header.ts_ms;
             }
             if (snapshot == null and kind == .snapshot) {
                 const body = schema.parseBody(arena, .snapshot, line.body()) catch |err| return corruptBody(err);
                 snapshot = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .state = body.snapshot.state };
             }
-            if (snapshot != null and activity_ms != null) break;
+            if (snapshot != null and message_ms != null) break;
         }
     }
 
@@ -1550,7 +1610,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         .snapshot_end = if (snapshot) |snap| snap.end else 0,
         .created_ms = created_ms,
         // A fork's copied lines keep the source's older times (D20).
-        .updated_ms = @max(activity_ms orelse created_ms, created_ms),
+        .updated_ms = @max(message_ms orelse created_ms, created_ms),
     };
 }
 
@@ -1571,6 +1631,14 @@ fn mapRead(err: log_mod.ReadError) OpenError {
     };
 }
 
+/// The reason the manager ends the open turn with at a close or a reopen:
+/// `cancel` for a turn the person cancelled, so no later launch continues
+/// it, and `otherwise` for the rest (D108,
+/// `tests/tla/session_manager/TurnLifecycle.tla` MarkedTurnEndsCancelled).
+fn endReason(state: *const fold.State, otherwise: schema.Reason) schema.Reason {
+    return if (state.open_turn_cancelling) .cancel else otherwise;
+}
+
 /// Crash repair at the end of `openResume` (D1, `tests/tla/session_manager/Subagents.tla`).
 fn repair(session: *Session, workspace: []const u8) AppendError!void {
     const gpa = session.env.gpa;
@@ -1578,7 +1646,7 @@ fn repair(session: *Session, workspace: []const u8) AppendError!void {
     const ts = session.timestamp();
     // An open turn from the previous owner is interrupted (D1).
     if (session.state.open_turn) |turn| {
-        try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = .crash } }}, ts, .interrupt_repair);
+        try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = endReason(&session.state, .crash) } }}, ts, .interrupt_repair);
     }
     session.observe(.reopened);
     // Every unfinished work item gets a known outcome (tests/tla/session_manager/Subagents.tla).
@@ -3005,16 +3073,79 @@ const session_tests = struct {
         try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_interrupted, .turn_started, .item, .turn_committed, .closed });
     }
 
+    test "a turn the person cancelled stays cancelled through a crash: resume ends it as a cancel (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        const marked_seq = try s.append(&.{.turn_cancelling});
+        // The mark returns only after its own sync, so fx may then say the
+        // turn is cancelled.
+        s.sync_mutex.lockUncancelable(io);
+        const synced = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(synced >= marked_seq);
+        // The turn stays open and keeps taking its pieces.
+        _ = try s.append(&.{item});
+        var open = try s.stateCopy(gpa);
+        defer open.deinit(gpa);
+        try testing.expectEqual(@as(?u64, 1), open.open_turn);
+        try testing.expect(open.open_turn_cancelling);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        const r = try resumeRoot(&t, id);
+        var state = try r.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), state.open_turn);
+        try testing.expect(!state.open_turn_cancelling);
+        try testing.expectEqual(schema.Reason.cancel, state.last_interrupted.?.reason);
+        try closeAndDestroy(r);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_cancelling, .item, .turn_interrupted, .closed });
+    }
+
+    test "close ends a turn the person cancelled as a cancel, not as closed (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_cancelling });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_cancelling, .turn_interrupted, .closed });
+        const r = try resumeRoot(&t, id);
+        var state = try r.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(schema.Reason.cancel, state.last_interrupted.?.reason);
+        try closeAndDestroy(r);
+    }
+
+    test "a cancel mark needs an open turn, once per turn (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        try testing.expectError(error.InvalidTransition, s.append(&.{.turn_cancelling}));
+        _ = try s.append(&.{ .turn_started, .turn_cancelling });
+        try testing.expectError(error.InvalidTransition, s.append(&.{.turn_cancelling}));
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        try closeAndDestroy(s);
+    }
+
     /// Returns once the wall clock shows a later millisecond than when called.
     fn nextMillisecond() !void {
         const start = std.Io.Timestamp.now(io, .real).toMilliseconds();
         while (std.Io.Timestamp.now(io, .real).toMilliseconds() == start) try io.sleep(.fromMilliseconds(1), .awake);
     }
 
-    test "only turns and their items move the updated time, read back past a later snapshot (D104)" {
+    test "only messages move the updated time, read back past a later snapshot (D110)" {
         var t: TestEnv = undefined;
-        // A snapshot after every batch, so a resume starts after the last activity.
-        t.init(.{ .snapshot_every_bytes = 1 });
+        // A snapshot after every batch, so a resume starts after the last message.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" } });
         defer t.deinit();
         const s = try newRoot(&t);
         _ = try s.append(&.{ .turn_started, item });
@@ -3025,7 +3156,7 @@ const session_tests = struct {
         crash(&t, s);
 
         // The crash repair, the move to another workspace, a title, and the
-        // close are lines fx writes later; none of them is activity.
+        // close are lines fx writes later; none of them is a message.
         try nextMillisecond();
         const r = try session_mod.openResume(&t.env, .{ .id = id, .workspace = "/x", .host = .app });
         _ = try r.append(&.{.{ .set = .{ .key = .title, .value = "\"later\"" } }});
@@ -3037,7 +3168,7 @@ const session_tests = struct {
         defer listed.deinit(gpa);
         try testing.expectEqual(worked.updated_ms, listed.updated_ms);
 
-        // A new turn is activity.
+        // A new turn's answer is a message.
         try nextMillisecond();
         const again = try resumeRoot(&t, id);
         _ = try again.append(&.{ .turn_started, item, .turn_committed });
@@ -3417,6 +3548,120 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
+    }
+
+    test "a close after a failed sync writes nothing and does not sync again (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        // The failed sync's bytes stay unknown, so the close neither adds a
+        // line after them nor syncs them again, and it reports the session
+        // as not live.
+        const was_live = s.closeReport();
+        s.destroy();
+        const unsynced = t.fault.closed_unsynced;
+        t.fault.closed_unsynced = 0;
+        try testing.expect(!(try was_live));
+        try testing.expectEqual(@as(usize, 1), unsynced);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed });
+    }
+
+    test "a sync after another call's failed sync reports that sync's cause (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        defer {
+            // Safe: the close of a failed session writes nothing and returns
+            // no error; the catch only keeps this cleanup going when an
+            // earlier check fails.
+            closeAndDestroy(s) catch {};
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        // An append that waited for the sync mutex syncs next. The fault has
+        // cleared, but the bytes the failed sync left stay unknown, so it
+        // reports that sync's cause and does not sync them again.
+        try testing.expectError(error.ReadOnlyFileSystem, s.syncThrough(s.state.last_seq));
+        // A sequence the log already holds needs no sync, so it still
+        // returns at once.
+        try s.syncThrough(s.synced_seq);
+        // The close then leaves the failed sync's bytes unsynced.
+        try testing.expect(!(try s.closeReport()));
+        try testing.expectEqual(@as(usize, 1), t.fault.closed_unsynced);
+    }
+
+    test "a blob stored after a failed sync reports the sync's cause and writes nothing (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        defer {
+            // Safe: the close of a failed session writes nothing and returns
+            // no error; the catch only keeps this cleanup going when an
+            // earlier check fails.
+            closeAndDestroy(s) catch {};
+            // The failed sync's bytes stay unknown, so the close does not
+            // sync them again.
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        // The sync that ends the turn fails after the line is written, so
+        // the session is still live with the sync's cause kept.
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        const hash = schema.blobHash("after the failed sync");
+        try testing.expectError(error.ReadOnlyFileSystem, s.putBlob("after the failed sync"));
+        try testing.expectError(error.NotFound, session_mod.readBlob(&t.env, gpa, s.id(), &hash));
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_started}));
+    }
+
+    test "failedCause names the fault of a failed session, and nothing once the session is closed (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, error.NoSpaceLeft), s.failedCause());
+        try closeAndDestroy(s);
+
+        // A live session whose close fails its sync is closed, not failed:
+        // later calls report `SessionClosed`, so no fault is left to name.
+        const c = try newRoot(&t);
+        defer {
+            c.destroy();
+            // The close's own sync failed, so its file closed unsynced.
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try c.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, c.close());
+        try testing.expectError(error.SessionClosed, c.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, null), c.failedCause());
     }
 
     // ---------------------------------------------------------------------------

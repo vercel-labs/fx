@@ -7,6 +7,8 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -40,7 +42,7 @@ const LaunchOutcome = enum {
 };
 
 fn launchActual(_: *anyopaque, arena: Allocator, argv: []const []const u8) anyerror!LaunchResult {
-    const result = try std.process.run(arena, io_mod.getIo(), .{ .argv = argv });
+    const result = try process_group.runChild(arena, io_mod.getIo(), .{ .argv = argv });
     defer arena.free(result.stdout);
     defer arena.free(result.stderr);
     return .{ .term = result.term };
@@ -140,4 +142,15 @@ test "url opener treats nonzero exit, bad terms, and launch errors as failed" {
     var erroring = MockLauncher{ .result = error.SpawnFailed };
     defer erroring.deinit(alloc);
     try std.testing.expectEqual(LaunchOutcome.failed, launchUrl(alloc, "http://x", .linux, erroring.launcher()));
+}
+
+test "the browser launch holds at the process door once a close saved" {
+    const Launch = struct {
+        fn run() void {
+            var unused: u8 = 0;
+            // Only whether the start held counts.
+            _ = launchActual(&unused, std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Launch.run, .{}));
 }

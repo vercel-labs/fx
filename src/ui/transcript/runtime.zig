@@ -265,12 +265,12 @@ const CommittedTranscriptAnchor = struct {
     layout_id: u64,
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
     row_provenance: []transcript_blocks.RowProvenance = &.{},
-    normal_buffer_recovery_pending: bool = false,
+    normal_buffer_recovery_pending: bool,
     /// Stable-anchor settlement obligation. It is preserved while final rows
     /// remain ahead of history and cleared once history reaches the viewport.
     /// The offset gap alone is insufficient because footer displacement can
     /// create the same shape without content debt.
-    history_catchup_pending: bool = false,
+    history_catchup_pending: bool,
     /// The emulator's presentation states at prefixes of `flow`, so the
     /// next append resumes from one instead of feeding the whole flow
     /// through the emulator again. Set only from states computed for these
@@ -391,6 +391,48 @@ const ResetKeptFlow = struct {
 /// their owner: this frame's own, the previous anchor's, or after a reset
 /// the ones it set aside, while `flow` still starts with the bytes they were
 /// computed from.
+/// Goes before the rest of a cut screen paint: a screen paint keeps the
+/// cursor hidden from its first bytes on, and the cut frame's cleanup showed
+/// it (`render_engine.terminal_diff.cutCleanup`).
+const screen_paint_resume_prefix = "\x1b[?25l";
+
+/// Where a screen paint starts writing after the kept start of a cut one
+/// (`TranscriptRuntime.writeScreenFrame`): after those bytes when the paint
+/// starts with exactly them, or 0 for the whole paint.
+fn screenPaintResumeOffset(held: []const u8, bytes: []const u8) usize {
+    if (held.len == 0 or !std.mem.startsWith(u8, bytes, held)) return 0;
+    return held.len;
+}
+
+/// The last row start of `bytes` after `from` and at or before `reached`, or
+/// `from` when the terminal took no row whole after it.
+fn lastScreenPaintRowStart(bytes: []const u8, from: usize, reached: usize) usize {
+    var index = reached;
+    while (index > from) : (index -= 1) {
+        if (isScreenPaintRowStart(bytes, index)) return index;
+    }
+    return from;
+}
+
+/// A screen paint writes each row from its first column, after the row
+/// before it ended with the style reset (and maybe an erase to its end), as
+/// `approval_screen.paint` does. There the terminal is in the state a cut
+/// frame's cleanup leaves, so the rest of the paint can start there.
+fn isScreenPaintRowStart(bytes: []const u8, index: usize) bool {
+    const reset_style = "\x1b[0m";
+    const before = bytes[0..index];
+    if (!std.mem.endsWith(u8, before, reset_style) and
+        !std.mem.endsWith(u8, before, reset_style ++ "\x1b[K"))
+    {
+        return false;
+    }
+    const rest = bytes[index..];
+    if (!std.mem.startsWith(u8, rest, "\x1b[")) return false;
+    var at: usize = 2;
+    while (at < rest.len and std.ascii.isDigit(rest[at])) : (at += 1) {}
+    return at > 2 and std.mem.startsWith(u8, rest[at..], ";1H");
+}
+
 fn takeCommittedFlowBoundaries(
     transition: *TranscriptTransition,
     previous: *TranscriptCommitState,
@@ -507,7 +549,9 @@ const TranscriptRecoveryReceipt = struct {
     attempt_resize_history_row_delta: ?i32 = null,
     attempt_resize_history_committed: bool = false,
     projection_rebase_pending: bool = false,
-    tracks_semantic_progress: bool = false,
+    // The debt fields below have no default: every receipt states them, so
+    // none can drop a debt it was given.
+    tracks_semantic_progress: bool,
     flow: []u8 = &.{},
     flow_owned: bool = true,
     retention_identity: source_preparation.RetentionIdentity = .{},
@@ -516,16 +560,17 @@ const TranscriptRecoveryReceipt = struct {
     document_append_committed: bool = false,
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
     row_provenance: []transcript_blocks.RowProvenance = &.{},
-    normal_buffer_recovery_pending: bool = false,
+    normal_buffer_recovery_pending: bool,
     /// The rows from `accepted_history_visual_offset` up to the view are owed
     /// to scrollback, as on the stable anchor the frame started from. A frame
     /// the terminal took only part of leaves them owed
     /// (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
-    history_catchup_pending: bool = false,
-    /// The recorded frame wrote owed rows behind the live view. Rows it did
-    /// not scroll out never reached the terminal, because only the frame's
-    /// history append writes them, so the recovery does not scroll for them.
-    history_behind_live_view: bool = false,
+    history_catchup_pending: bool,
+    /// The recorded frame wrote owed rows behind the live view, or recovered
+    /// from a frame that did. Rows it did not scroll out never reached the
+    /// terminal, because only the frame's history append writes them, so
+    /// the recovery does not scroll for them.
+    history_behind_live_view: bool,
 
     fn deinit(self: *TranscriptRecoveryReceipt, alloc: Allocator) void {
         self.retention_identity.deinit(alloc);
@@ -557,6 +602,8 @@ test "kept presentation states are refused once the bytes before them change" {
     runtime.layout.cols = 40;
     const flow = "one\ntwo\nthree\nfour\n";
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, flow),
         .visual_offset = 0,
         .history_visual_offset = 0,
@@ -606,6 +653,7 @@ test "retention rebase carries stable and recovering source boundaries" {
         defer runtime.deinit(alloc);
         const flow = try alloc.dupe(u8, before.bytes);
         runtime.transcript_commit_state = if (recovering) .{ .recovering = .{
+            .normal_buffer_recovery_pending = false,
             .flow = flow,
             .accepted_visual_offset = 4,
             .accepted_history_visual_offset = 3,
@@ -617,7 +665,12 @@ test "retention rebase carries stable and recovering source boundaries" {
             .attempt_cols = 80,
             .remaining_semantic_rows = 2,
             .remaining_semantic_progress_rows = 1,
+            .tracks_semantic_progress = false,
+            .history_catchup_pending = false,
+            .history_behind_live_view = false,
         } } else .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .flow = flow,
             .visual_offset = 4,
             .history_visual_offset = 3,
@@ -679,6 +732,8 @@ test "retention rebase keeps the presentation states before a rewritten tail" {
     defer runtime.deinit(alloc);
     runtime.layout.cols = 80;
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .visual_offset = 0,
         .history_visual_offset = 0,
@@ -718,6 +773,7 @@ test "retention rebase recovery rejects the removed entry partial-row endpoint" 
     var mapping = try source_preparation.RetentionRebase.init(alloc, &before, &after);
     defer mapping.deinit(alloc);
     var runtime = TranscriptRuntime{ .detached_commit_alloc = alloc, .transcript_commit_state = .{ .recovering = .{
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .accepted_visual_offset = 2,
         .accepted_history_visual_offset = 2,
@@ -727,6 +783,9 @@ test "retention rebase recovery rejects the removed entry partial-row endpoint" 
         .attempt_cols = 3,
         .attempt_visual_offset = 2,
         .attempt_total_visual_rows = 6,
+        .tracks_semantic_progress = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     } } };
     defer runtime.deinit(alloc);
     try runtime.rebaseRetainedTranscript(alloc, mapping, .{});
@@ -764,18 +823,20 @@ pub const TranscriptScrollFacts = struct {
     geometry_rebase: bool = false,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
-    recovery_tracks_semantic_progress: bool = false,
+    // The debt fields have no default: every plan states them, so none can
+    // drop a debt the frame it recovers from owed.
+    recovery_tracks_semantic_progress: bool,
     recovery_projection_deferred: bool = false,
-    /// The frame writes owed history rows behind the live view: they reach
-    /// scrollback only through the frame's history append, never by
-    /// scrolling the rows on screen.
-    history_behind_live_view: bool = false,
+    /// The frame writes owed history rows behind the live view, or recovers
+    /// from a frame that did: they reach scrollback only through a history
+    /// append, never by scrolling the rows on screen.
+    history_behind_live_view: bool,
     /// The finality floor withheld release this frame (mutable rows above
     /// the viewport top), or final rows remain to settle beyond what this
     /// frame planned. Routes into history_catchup_pending at commit so the
     /// existing catch-up machinery settles the debt; footer displacement
     /// (visual ahead of history with nothing to settle) stays unflagged.
-    finality_hold: bool = false,
+    finality_hold: bool,
 };
 
 pub const RetainedTranscriptBody = render_engine.frame_retention.RetainedTranscriptBody;
@@ -799,7 +860,7 @@ pub const TranscriptTransition = struct {
     /// Final rows exist beyond materialized history that this frame could
     /// not release; consuming the transition requests a follow-up frame so
     /// the debt settles promptly instead of waiting for outside activity.
-    history_settle_pending: bool = false,
+    history_settle_pending: bool,
     /// Owns `document_append.bytes` when append preparation allocates wire bytes.
     document_append_bytes: []u8 = &.{},
     resize_reflow_rows: u16 = 0,
@@ -807,9 +868,9 @@ pub const TranscriptTransition = struct {
     semantic_progress_rows: u32 = 0,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
-    recovery_tracks_semantic_progress: bool = false,
+    recovery_tracks_semantic_progress: bool,
     recovery_projection_deferred: bool = false,
-    history_behind_live_view: bool = false,
+    history_behind_live_view: bool,
     body_disposition: TranscriptBodyDisposition = .paint,
     target_flow: []u8,
     // Painter borrows outlive sealing when the receipt keeps only a prefix.
@@ -842,8 +903,8 @@ pub const TranscriptTransition = struct {
     trace_visible_rows: u16,
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
     row_provenance: []transcript_blocks.RowProvenance = &.{},
-    normal_buffer_recovery_pending: bool = false,
-    history_catchup_pending: bool = false,
+    normal_buffer_recovery_pending: bool,
+    history_catchup_pending: bool,
     consumed: bool = false,
 
     pub fn deinit(self: *TranscriptTransition, alloc: Allocator) void {
@@ -2287,6 +2348,7 @@ test "committed transcript source is not cached while released rows are still pu
     identity.publication_entries = try alloc.dupe(u32, &.{id});
     identity.publication_release_floor = 1;
     runtime.transcript_commit_state = .{ .recovering = .{
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, flow.bytes),
         .retention_identity = identity,
         .attempt_cols = 40,
@@ -2294,6 +2356,8 @@ test "committed transcript source is not cached while released rows are still pu
         .materialized_visual_rows = 1,
         .materialized_flow_len = flow.bytes.len,
         .tracks_semantic_progress = true,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     } };
     identity = .{};
 
@@ -5547,6 +5611,7 @@ const transcript_slot_fields = [_][:0]const u8{
 const transcript_screen_fields = [_][:0]const u8{
     "stdout_file",
     "test_frame_sink",
+    "test_tty",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "layout",
@@ -5601,6 +5666,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "last_paint_bottom_reserved_rows",
     "shadow_vt",
     "shadow_vt_alloc",
+    "terminal_owed",
+    "screen_paint_cut",
     "detached_commit_alloc",
     "ui_observer",
 };
@@ -5657,6 +5724,9 @@ pub const TranscriptRuntime = struct {
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
     stdout_file: std.Io.File = std.Io.File.stdout(),
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
+    /// A busy terminal for tests (`transcript_io.TestTty`): the one tty
+    /// writer writes to it instead of `stdout_file`.
+    test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     layout: Layout = undefined,
@@ -5852,6 +5922,13 @@ pub const TranscriptRuntime = struct {
     /// update boundaries.
     shadow_vt: ?*vt_emulator.Grid = null,
     shadow_vt_alloc: ?Allocator = null,
+    /// Bytes the terminal must get before any other byte, such as the rest
+    /// of a cut frame's cleanup a busy terminal did not take.
+    terminal_owed: transcript_io.OwedBytes = .{},
+    /// The first bytes of a full-screen paint a busy terminal cut, up to the
+    /// last row it took whole; empty when no cut paint waits
+    /// (`writeScreenFrame`).
+    screen_paint_cut: std.ArrayList(u8) = .empty,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
     /// This allocator releases that commit state without claiming ownership
@@ -5926,6 +6003,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
+        self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
         self.discardInstalledFullTranscriptPage();
@@ -9342,6 +9420,7 @@ pub const TranscriptRuntime = struct {
         );
         const min_body_rows = self.min_visible_viewport_rows;
         self.reflow_clear_guard_rows = 0;
+        self.forgetScreenPaintCut();
         self.resize_history_row_delta = null;
         self.viewport_clear_pending = false;
         // Job-control resume (and other full resets) reanchor at row 1. Drop
@@ -10253,9 +10332,13 @@ pub const TranscriptRuntime = struct {
                 "transcript_transition_plan source_state=reset target_visual_offset={d} target_total_visual_rows={d} planned_rows=0",
                 .{ target_offset, target_total_visual_rows },
             );
+            // A reset replays every row, so it owes none behind the view.
             return .{
                 .target_visual_offset = target_offset,
                 .recovery_rebase = true,
+                .recovery_tracks_semantic_progress = false,
+                .history_behind_live_view = false,
+                .finality_hold = false,
             };
         }
         const anchor = switch (self.transcript_commit_state) {
@@ -10423,12 +10506,24 @@ pub const TranscriptRuntime = struct {
                     .recovery_progress_compatible = recovery_progress_compatible,
                     .recovery_tracks_semantic_progress = recovery_tracks_semantic_progress,
                     .recovery_projection_deferred = recovery_projection_deferred,
+                    // A recovery owes what the frame it recovers from owed,
+                    // through any number of further cuts. At another width
+                    // the rows count differently, and the resize's replay
+                    // writes every row (`tests/tla/flow_ledger/FlowLedger.tla`
+                    // FramePartial, Completes).
+                    .history_behind_live_view = receipt.history_behind_live_view and
+                        receipt.attempt_cols == self.layout.cols and
+                        self.resize_history_row_delta == null,
+                    .finality_hold = false,
                 };
             },
             .invalid => {
                 return .{
                     .target_visual_offset = target_offset,
                     .recovery_rebase = true,
+                    .recovery_tracks_semantic_progress = false,
+                    .history_behind_live_view = false,
+                    .finality_hold = false,
                 };
             },
         };
@@ -13015,20 +13110,141 @@ pub const TranscriptRuntime = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_frame_sink) |sink| return sink;
         }
-        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink);
+        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
+    }
+
+    /// Writes a whole control sequence to the terminal after the bytes it
+    /// still owes (`transcript_io.writeControlBytes`). What a busy terminal
+    /// does not take stays owed and goes out first; a sequence that does not
+    /// fit in the queue fails with `error.TerminalOwedBytesFull`.
+    pub fn writeTerminalBytes(self: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+        switch (try transcript_io.writeControlBytes(self, metrics, .event, bytes)) {
+            .written, .owed => {},
+            .dropped => {
+                debug_trace.logf("terminal", "control write dropped bytes={d} owed={d}: the queue is full", .{ bytes.len, self.terminal_owed.len });
+                return error.TerminalOwedBytesFull;
+            },
+        }
+    }
+
+    /// What became of a full-screen paint (`writeScreenFrame`).
+    pub const ScreenWrite = enum {
+        /// The terminal took all of it.
+        complete,
+        /// A busy terminal took only part of it. Its cleanup is owed, and
+        /// the next paint of the same screen writes only the rows the
+        /// terminal did not take whole.
+        cut,
+    };
+
+    /// Writes a full-screen paint, such as the approval screen, as a frame:
+    /// after the bytes the terminal still owes, never through the bounded
+    /// control queue, so a paint of any size goes out. A busy terminal that
+    /// takes only part of it is owed the same cleanup a cut frame is
+    /// (`render_engine.terminal_diff.cutCleanup`), and the paint's first
+    /// bytes up to the last row the terminal took whole are kept
+    /// (`screen_paint_cut`). The next paint whose bytes start with those same
+    /// bytes writes only the rest, so a screen larger than one write of a
+    /// busy terminal still reaches it whole, a part each time it reads. A
+    /// paint that starts with other bytes, because the screen changed, is
+    /// written from its first byte. A hang-up or another write error is
+    /// returned.
+    pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        const resume_at = screenPaintResumeOffset(self.screen_paint_cut.items, bytes);
+        const resumed: ?[]u8 = if (resume_at == 0) null else try std.mem.concat(alloc, u8, &.{ screen_paint_resume_prefix, bytes[resume_at..] });
+        defer if (resumed) |wire| alloc.free(wire);
+        const wire = resumed orelse bytes;
+        const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
+            .complete => {
+                self.forgetScreenPaintCut();
+                return .complete;
+            },
+            .partial => |partial| partial,
+        };
+        if (partial.err != error.WouldBlock) return partial.err;
+        if (partial.accepted_bytes > 0) {
+            var cleanup_buf: render_engine.terminal_diff.CutCleanupBuffer = undefined;
+            const autowrap = if (self.shadow_vt) |grid| grid.autowrap else false;
+            const cleanup = render_engine.terminal_diff.cutCleanup(&cleanup_buf, wire, partial.accepted_bytes, false, autowrap);
+            if (!transcript_io.oweFrameBytes(self, cleanup)) return error.TerminalSyncRecoveryFailed;
+        }
+        const prefix_len = if (resume_at > 0) screen_paint_resume_prefix.len else 0;
+        const reached = @min(bytes.len, resume_at + (partial.accepted_bytes -| prefix_len));
+        const held = lastScreenPaintRowStart(bytes, resume_at, reached);
+        if (held == 0) {
+            self.forgetScreenPaintCut();
+        } else if (held > resume_at) {
+            self.screen_paint_cut.clearRetainingCapacity();
+            try self.screen_paint_cut.appendSlice(alloc, bytes[0..held]);
+        }
+        debug_trace.logf("terminal", "screen paint cut bytes={d} resumed_at={d} accepted_bytes={d} held={d} owed={d}", .{ bytes.len, resume_at, partial.accepted_bytes, held, self.terminal_owed.len });
+        return .cut;
+    }
+
+    /// Drops the kept start of a cut screen paint, when the screen it was
+    /// painted on is gone: the alternate screen opened or closed, or the
+    /// terminal was reset.
+    pub fn forgetScreenPaintCut(self: *TranscriptRuntime) void {
+        self.screen_paint_cut.clearRetainingCapacity();
+    }
+
+    /// Writes what a busy terminal is owed once it takes bytes again, with or
+    /// without a frame (`transcript_io.drainOwedBytes`).
+    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) void {
+        transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    /// The terminal the loop watches for room while it holds back owed bytes
+    /// (`transcript_io.owedOutputHandle`).
+    pub fn owedOutputHandle(self: *const TranscriptRuntime) ?std.posix.fd_t {
+        return transcript_io.owedOutputHandle(self);
+    }
+
+    /// False while a busy terminal still cannot take the rest of the last
+    /// write; no frame is built until it can (`transcript_io.terminalTakesBytes`).
+    pub fn terminalTakesBytes(self: *TranscriptRuntime) bool {
+        return transcript_io.terminalTakesBytes(self);
+    }
+
+    /// The terminal holds the last frame fx committed, whole: no frame a busy
+    /// terminal cut is being recovered from, and no byte is owed to it. Only
+    /// then does its cursor stand where the committed footer says, so only
+    /// then can a cursor report tell that the screen was cleared outside fx.
+    pub fn terminalHoldsCommittedFrame(self: *const TranscriptRuntime) bool {
+        return self.transcript_commit_state != .recovering and self.terminal_owed.len == 0;
+    }
+
+    fn oweFrameSink(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        return transcript_io.oweFrameBytes(self, bytes);
     }
 
     pub fn writeNotificationBell(
         self: *TranscriptRuntime,
         metrics: *Metrics,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, "\x07")) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "notifications",
-                "terminal bell write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
+        self.writeControlReport(metrics, .event, "\x07", "notifications", "terminal bell");
+    }
+
+    /// Writes a report between frames, whole, after the bytes the terminal
+    /// still owes. A busy terminal takes it later; a report that does not fit
+    /// in the queue is not written at all, and the trace says so.
+    fn writeControlReport(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        kind: transcript_io.OwedKind,
+        report: []const u8,
+        comptime scope: []const u8,
+        comptime label: []const u8,
+    ) void {
+        const result = transcript_io.writeControlBytes(self, metrics, kind, report) catch |err| {
+            debug_trace.logf(scope, label ++ " write failed bytes={d} err={s}", .{ report.len, @errorName(err) });
+            return;
+        };
+        switch (result) {
+            .written => {},
+            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress) }),
+            .dropped => debug_trace.logf(scope, label ++ " dropped bytes={d} owed_total={d}: the queue is full", .{ report.len, self.terminal_owed.len }),
         }
     }
 
@@ -13038,14 +13254,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_status",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .event, report, "program_status", "report");
     }
 
     /// Writes an OSC 9;4 progress report between frames, like OSC 7501.
@@ -13054,14 +13263,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "terminal",
-                "progress write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .terminal_progress, report, "terminal", "progress");
     }
 
     /// Writes an OSC 7577 report between frames, like the notification bell.
@@ -13070,14 +13272,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_resume",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .event, report, "program_resume", "report");
     }
 
     fn writeFrameSink(ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
@@ -15077,6 +15272,11 @@ fn testFrameCommitResult(
 test "transition commit snapshot derives accepted rows and stable state from frame result" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -15172,6 +15372,10 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
         .cursor_col = 1,
     };
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = document_append,
         .semantic_rows = 2,
@@ -15281,6 +15485,10 @@ test "a partial publication keeps its flow and debt and requests the next frame"
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
     defer runtime.deinit(alloc);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -15349,6 +15557,11 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     runtime.bindDetachedCommitAllocator(alloc);
     runtime.installed_flow_unwritten = true;
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(8, 1),
         .document_append = .{},
         .target_flow = try alloc.dupe(u8, "a\nb\nc\nfresh"),
@@ -15435,6 +15648,11 @@ fn commitResumeHandoff(
     cursor_col: u16,
 ) !void {
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
             runtime.layout.rows,
             runtime.owned_top_row,
@@ -15718,6 +15936,7 @@ test "history recovery preserves retained geometry and stages painted frames" {
         };
         // A pending card left fewer canonical rows in the committed frame.
         runtime.transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
             .selection = committed_selection,
             .visual_offset = 64,
             .history_visual_offset = 62,
@@ -15810,6 +16029,11 @@ test "history recovery preserves retained geometry and stages painted frames" {
 test "transition commit keeps unplanned physical scroll as recovery debt" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -16020,6 +16244,7 @@ test "an installed flow whose transcript area gains one row moves the live view 
 
     runtime.transcript_commit_state = .{
         .stable = .{
+            .normal_buffer_recovery_pending = false,
             .selection = .{
                 .top_row = 1,
                 .bottom_row = 68,
@@ -16435,8 +16660,12 @@ test "recovery append prefix requires exact materialized bytes" {
     const receipt_flow = try alloc.dupe(u8, "prefix-good");
     defer alloc.free(receipt_flow);
     const receipt = TranscriptRecoveryReceipt{
+        .normal_buffer_recovery_pending = false,
         .flow = receipt_flow,
         .materialized_flow_len = 7,
+        .tracks_semantic_progress = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     };
 
     try std.testing.expect(recoveryAppendPrefixMatches("prefix-next", receipt, 7));
@@ -16483,6 +16712,7 @@ test "measured recovery rebases from accepted projection before retiring resize 
     defer runtime.deinit(alloc);
     try runtime.notebook.transcript.appendSlice(alloc, flow);
     runtime.transcript_commit_state = .{ .recovering = .{
+        .normal_buffer_recovery_pending = false,
         .accepted_visual_offset = 6,
         .accepted_history_visual_offset = 6,
         .attempt_visual_offset = 8,
@@ -16499,6 +16729,8 @@ test "measured recovery rebases from accepted projection before retiring resize 
         .flow = try alloc.dupe(u8, flow),
         .cursor_row = 4,
         .cursor_col = 1,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
     } };
     const projection = runtime.measuredResizeProjectionForFlow(flow) orelse
         return error.TestExpectedMeasuredResizeProjection;
@@ -16689,6 +16921,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
     const previous_flow = try alloc.dupe(u8, target_flow);
     previous_flow[previous_flow.len - 2] = 'X';
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
         .selection = prepared.selection,
         .visual_offset = target_offset,
         .history_visual_offset = history_offset,
@@ -16822,6 +17055,7 @@ test "history replay starts at committed source top and follows resize eligibili
             .terminal_cols = 40,
         },
         .transcript_commit_state = .{ .stable = .{
+            .normal_buffer_recovery_pending = false,
             .selection = .{
                 .top_row = 5,
                 .bottom_row = 8,
@@ -16923,6 +17157,8 @@ test "preserved source rewrite holds the normal buffer at committed history" {
             .terminal_cols = 40,
         },
         .transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .selection = .{
                 .top_row = 1,
                 .bottom_row = 4,
@@ -16997,6 +17233,7 @@ test "a target between the on-screen history offset and the logical offset is no
     // The footer shrank during a long turn: the logical offset is 30, and the
     // screen shows the history offset, 27.
     const anchor: CommittedTranscriptAnchor = .{
+        .history_catchup_pending = false,
         .selection = selection,
         .visual_offset = 30,
         .history_visual_offset = 27,
@@ -17020,9 +17257,12 @@ test "a target between the on-screen history offset and the logical offset is no
         .measured_history_origin = null,
     };
     const facts: TranscriptScrollFacts = .{
+        .finality_hold = false,
         .source_compatible = true,
         .geometry_rebase = false,
         .target_visual_offset = 28,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
     };
 
     try std.testing.expect(!runtime.paintedStableTargetWouldRewind(target, anchor, facts, false));
@@ -17074,6 +17314,11 @@ test "frame scroll commit consumption releases rows before transition advancemen
 
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 4, 3, 1);
     var transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = scroll_plan,
         .document_append = .{},
         .materialized_without_append = .{},
@@ -17408,4 +17653,92 @@ test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves expli
     explicit.history_slice_bytes = 1024;
     try explicit.initViewport(&metrics, 1);
     try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
+}
+
+fn testScreenPaint(alloc: Allocator, first_row: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("\x1b[?25l\x1b[H\x1b[2J");
+    for (1..41) |row| {
+        try out.writer.print("\x1b[{d};1H\x1b[0m\x1b[K", .{row});
+        if (row == 1) try out.writer.writeAll(first_row) else try out.writer.print("row {d} 日本語テスト ", .{row});
+        try out.writer.splatByteAll('x', 90);
+        try out.writer.writeAll("\x1b[0m");
+    }
+    return out.toOwnedSlice();
+}
+
+fn testScreenWire(alloc: Allocator, file: std.Io.File) ![]u8 {
+    const len: usize = @intCast(try file.length(std.testing.io));
+    const bytes = try alloc.alloc(u8, len);
+    errdefer alloc.free(bytes);
+    _ = try file.readPositionalAll(std.testing.io, bytes, 0);
+    return bytes;
+}
+
+test "a screen paint a busy terminal cuts goes on after the rows it took, and starts again when the screen changed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "screen-paint.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const paint = try testScreenPaint(alloc, "first ");
+    defer alloc.free(paint);
+    var writes: usize = 0;
+    while (true) : (writes += 1) {
+        try std.testing.expect(writes < 20);
+        tty.budget = 1000;
+        if (try shell.writeScreenFrame(alloc, &metrics, paint) == .complete) break;
+        // What is kept is the paint's own start, up to a row start.
+        const held = shell.screen_paint_cut.items;
+        try std.testing.expect(held.len > 0 and held.len < paint.len);
+        try std.testing.expect(std.mem.startsWith(u8, paint, held));
+        try std.testing.expect(isScreenPaintRowStart(paint, held.len));
+    }
+    try std.testing.expect(writes > 3);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+
+    // The terminal ends with the cells of the whole paint, and got far less
+    // than the paint again for each write.
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expect(wire.len < paint.len + 400 * writes);
+    var want = try vt_emulator.Grid.init(alloc, 140, 40);
+    defer want.deinit();
+    try want.feed(paint);
+    var got = try vt_emulator.Grid.init(alloc, 140, 40);
+    defer got.deinit();
+    try got.feed(wire);
+    var want_row: std.ArrayList(u8) = .empty;
+    defer want_row.deinit(alloc);
+    var got_row: std.ArrayList(u8) = .empty;
+    defer got_row.deinit(alloc);
+    for (1..41) |row| {
+        want_row.clearRetainingCapacity();
+        got_row.clearRetainingCapacity();
+        try want.rowText(@intCast(row), &want_row);
+        try got.rowText(@intCast(row), &got_row);
+        try std.testing.expectEqualStrings(want_row.items, got_row.items);
+    }
+    try std.testing.expect(!got.cursor_visible);
+
+    // A cut, then a paint of a changed screen: it goes out from its first byte.
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, paint));
+    try std.testing.expect(shell.screen_paint_cut.items.len > 0);
+    const changed = try testScreenPaint(alloc, "changed ");
+    defer alloc.free(changed);
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.complete, try shell.writeScreenFrame(alloc, &metrics, changed));
+    const after = try testScreenWire(alloc, file);
+    defer alloc.free(after);
+    try std.testing.expect(std.mem.endsWith(u8, after, changed));
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
 }

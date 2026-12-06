@@ -5,7 +5,6 @@ import io
 import json
 import pathlib
 import posixpath
-import re
 import tempfile
 import unittest
 from unittest import mock
@@ -29,7 +28,7 @@ from scripts.fuzz_nightly import (
     recover_inputs,
     report,
 )
-from scripts import zig_facts
+from scripts import unit_test_shards, zig_facts, zig_text
 
 TARGET = Target(
     name="sse_framing",
@@ -116,9 +115,9 @@ class RegistryTests(unittest.TestCase):
 
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
-        imported = set(root_imports((src / "fuzz_targets.zig").read_text()))
+        imported = set(root_imports(zig_text.read(src / "fuzz_targets.zig")))
         session_manager = src / "core" / "session_manager"
-        sources = {path: path.read_text() for path in src.rglob("*.zig")}
+        sources = {path: zig_text.read(path) for path in src.rglob("*.zig")}
         for target in load_targets():
             with self.subTest(target=target.name):
                 declaration = f'test "{target.test}" {{'
@@ -135,7 +134,7 @@ class RegistryTests(unittest.TestCase):
     def test_fuzz_root_imports_each_file_once(self) -> None:
         # The membership check above passes when a file is imported twice, so
         # a copied import line would go unseen.
-        fuzz_root = (fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig").read_text()
+        fuzz_root = zig_text.read(fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig")
         self.assertEqual([], duplicate_imports(fuzz_root))
 
     def test_a_commented_out_import_is_not_an_import(self) -> None:
@@ -154,8 +153,8 @@ class RegistryTests(unittest.TestCase):
         # `zig build fuzz` keeps each test whose name contains a registered
         # name, and confirm_reproducer replays raw candidates that way, so any
         # other test it keeps can fail on a harmless candidate and be blamed.
-        named_test = re.compile(r'^[ \t]*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
-        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
+        # The test names the unit test shards read, from every file in src/.
+        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in unit_test_shards._named_tests(path)]
         for target in load_targets():
             with self.subTest(target=target.name):
                 self.assertEqual([target.test], [name for name in names if target.test in name])

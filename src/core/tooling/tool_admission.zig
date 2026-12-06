@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -498,7 +499,7 @@ fn decodeFileMutationInput(
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
-        else => try alloc.print("file mutation target resolution failed: {s}", .{@tagName(failure)}),
+        else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
 
@@ -1306,18 +1307,20 @@ fn unavailableReviewExplanation(
     };
 }
 
-/// Whether a person answers the prompt for an action whose review gave no
-/// decision. Only the terminal's and an ACP client's prompters reach one;
-/// elsewhere the hold stands
-/// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked, AsksPerson).
-fn unavailableReviewAsksPerson(input: Input, outcome: command_admission.PermissionOutcome) bool {
+/// Whether fx asks about an action whose review gave no decision. Only a
+/// person or a fresh check may let it run: the terminal's and an ACP
+/// client's prompters reach a person, and a subagent's reaches its parent,
+/// which answers only through its own check. Elsewhere, as in `fx ask`, the
+/// hold stands (`tests/tla/auto_classifier/ReviewWait.tla`
+/// OnlyPersonOrParentAsked, NoSilentHold).
+fn unavailableReviewAsks(input: Input, outcome: command_admission.PermissionOutcome) bool {
     if (outcome.denial_reason != .review_unavailable) return false;
     const prompter = input.permission_prompter orelse return false;
-    return prompter.person_answers;
+    return prompter.person_answers or prompter.parent_checks;
 }
 
-/// Asks the person about `hold`, an action whose safety review gave no
-/// decision, and says why. A prompt that cannot open keeps the hold.
+/// Asks about `hold`, an action whose safety review gave no decision, and
+/// says why. A prompt that cannot open keeps the hold.
 fn promptUnavailableReview(
     input: Input,
     arena: Allocator,
@@ -1330,7 +1333,18 @@ fn promptUnavailableReview(
         "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
-    const asked = try promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation);
+    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation) catch |err| switch (err) {
+        error.OutOfMemory, error.Cancelled => return err,
+        // A subagent whose request has no turn to wait in cannot ask.
+        else => {
+            debug_trace.logf(
+                "permission",
+                "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
+                .{ call.name, call.id, @errorName(err) },
+            );
+            return hold;
+        },
+    };
     if (asked.decision == .permission_required) return hold;
     return asked;
 }
@@ -1675,7 +1689,7 @@ fn resolveFileMutationPreflightAdmission(
                     authorization,
                 );
                 if (reviewed.decision != .permission_required) {
-                    if (unavailableReviewAsksPerson(input, reviewed)) break :blk .{ .prompt = .{
+                    if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
                         .authorization = authorization,
                         .unavailable_review = reviewed,
                     } };
@@ -1747,6 +1761,15 @@ fn permissionRequestVerdictOf(
     return hook.run(hook.context, arena, call, label);
 }
 
+/// The refusal for an error from reading a call's arguments or targets, with
+/// one trace line, or null when the shared failure text does not cover the
+/// error, such as running out of memory, so the caller returns it.
+fn permissionTargetRefusal(arena: Allocator, call: ToolCall, err: anyerror) !?command_admission.PermissionOutcome {
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+    debug_trace.logf("permission", "event=permission_target_refused tool_name={s} err={s}", .{ call.name, @errorName(err) });
+    return .{ .tool_failure = failure.model, .display_output = failure.display };
+}
+
 fn requestPermissionOutcomeResolved(
     input: Input,
     arena: Allocator,
@@ -1773,12 +1796,16 @@ fn requestPermissionOutcomeResolved(
         );
     }
     const is_mcp_tool = isAvailableDynamicTool(input, call.name);
-    const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
+    const command_call = if (builtin_tools_built)
+        isRunCommandCall(input, arena, call) catch |err|
+            return (try permissionTargetRefusal(arena, call, err)) orelse return err
+    else
+        false;
     // A refusal comes before any permission step, so nothing is asked and nothing runs.
     if (command_call) {
-        if (try commandCallRefusal(input, arena, call)) |refusal| {
-            return .{ .tool_failure = refusal.model, .display_output = refusal.display };
-        }
+        const refusal = commandCallRefusal(input, arena, call) catch |err|
+            return (try permissionTargetRefusal(arena, call, err)) orelse return err;
+        if (refusal) |texts| return .{ .tool_failure = texts.model, .display_output = texts.display };
     }
     // A rule that takes the tool away from the tools fx sends refuses its
     // call too, by name or through toolbox: a shell or monitor call is
@@ -1795,20 +1822,8 @@ fn requestPermissionOutcomeResolved(
     }
     const permission_name = try permissionNameForCall(input, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
-    var targets = permissionTargetsForCall(input, arena, call) catch |err| {
-        if (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
-            return .{ .tool_failure = failure.model, .display_output = failure.display };
-        }
-        // Vision's decoder refuses paths with the same text. Paths with different
-        // text, such as `logo.png` and `./logo.png`, are found only here, once
-        // they resolve to the same file.
-        if (err == error.InvalidToolArguments and std.mem.eql(u8, call.name, "vision")) {
-            return .{
-                .tool_failure = "Vision paths must reference different files; two paths resolve to the same file.",
-            };
-        }
-        return err;
-    };
+    var targets = permissionTargetsForCall(input, arena, call) catch |err|
+        return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     defer targets.deinit(arena);
     const vision_path_authority = visionPathExecutionAuthority(
         arena,
@@ -1963,7 +1978,7 @@ fn requestPermissionOutcomeResolved(
         permission_mode,
     );
     if (resolution.decision != .permission_required) {
-        if (unavailableReviewAsksPerson(input, resolution)) return bindVisionPathExecutionAuthority(
+        if (unavailableReviewAsks(input, resolution)) return bindVisionPathExecutionAuthority(
             try promptUnavailableReview(input, arena, call, resolution, vision_path_label),
             vision_path_authority,
         );
@@ -2574,7 +2589,18 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 authorization.grant_offer.?.grants,
             ) catch |err| switch (err) {
                 error.PermissionPromptUnavailable => break :blk unavailable,
-                else => return err,
+                error.OutOfMemory, error.Cancelled => return err,
+                // A review with no decision whose prompt cannot open, as for
+                // a subagent whose request has no turn to wait in, keeps its
+                // hold.
+                else => if (pending.unavailable_review != null) {
+                    debug_trace.logf(
+                        "permission",
+                        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
+                        .{ call.name, call.id, @errorName(err) },
+                    );
+                    break :blk unavailable;
+                } else return err,
             };
             defer response.deinit();
             if (response.decision == .once) {
@@ -3643,12 +3669,32 @@ fn shellResolutionFailureMessageTexts(
     ) };
 }
 
+/// A decoder can accept arguments that the permission check cannot judge,
+/// and a direct caller of admission may not run the decoder at all. Such a
+/// call is refused, never approved, and the turn goes on.
+const invalid_tool_arguments_failure = "The tool arguments are not valid for this call.";
+const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
+
+test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const call = ToolCall{ .id = "call-1", .name = "vision", .arguments_json = "{\"paths\":[\"logo.png\",\"./logo.png\"]}" };
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.DuplicateVisionPath)) orelse
+        return error.TestExpectedFailureText;
+    try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
+}
+
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
     err: anyerror,
 ) !?model_context_encoding.ModelAndDisplay {
     if (try shellResolutionFailureMessageTexts(arena, call, err)) |msg| return msg;
+    // Vision's decoder refuses paths with the same text. Paths with different
+    // text, such as `logo.png` and `./logo.png`, are found only when the
+    // permission check resolves them to the same file.
+    if (err == error.DuplicateVisionPath) return .{ .model = try arena.dupe(u8, duplicate_vision_path_failure) };
+    if (err == error.InvalidToolArguments) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
         error.NotDir => "Path is not a directory",
@@ -4449,6 +4495,125 @@ test "Vision path revalidation returns a tool failure when two approved paths be
         "Vision paths must reference different files; two paths resolve to the same file.",
         revalidated.tool_failure orelse return error.TestExpectedEqual,
     );
+}
+
+test "a saved-session rule for two Vision paths that name the same file is refused with DuplicateVisionPath" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "logo.png", .{});
+    file.close(std.testing.io);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.vision} };
+
+    const call: ToolCall = .{
+        .id = "vision-duplicate-rule",
+        .name = "vision",
+        .arguments_json = "{\"paths\":[\"logo.png\",\"./logo.png\"],\"focus\":\"dup\"}",
+    };
+    try std.testing.expectError(error.DuplicateVisionPath, permissionStateKeyForCall(input, arena_state.allocator(), call));
+    try std.testing.expectError(error.DuplicateVisionPath, preparePermissionStateAction(input, arena_state.allocator(), call));
+}
+
+test "admission refuses arguments the permission check cannot judge, in every mode, and never approves them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, config);
+    defer policy.destroy();
+    const trace_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ trace_dir, "refusal.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = .{ .tools = &.{ test_builtin_tools.web_fetch, test_builtin_tools.vision, test_builtin_tools.shell } };
+
+    // The decoders refuse every call here, but `requestPermissionOutcome` is
+    // public, so admission must refuse them on its own. A shell run's
+    // arguments are read before any permission step, and its `command` too
+    // when a sandbox policy is set.
+    const Case = struct { call: ToolCall, sandboxed: bool = false };
+    const cases = [_]Case{
+        .{ .call = .{ .id = "fetch-ftp", .name = "web_fetch", .arguments_json = "{\"url\":\"ftp://example.com/x\"}" } },
+        .{ .call = .{ .id = "vision-no-paths", .name = "vision", .arguments_json = "{\"paths\":[],\"focus\":\"inspect\"}" } },
+        .{ .call = .{ .id = "shell-array", .name = "shell", .arguments_json = "[]" } },
+        .{ .call = .{ .id = "shell-run-no-command", .name = "shell", .arguments_json = "{\"action\":\"run\"}" } },
+        .{ .call = .{ .id = "shell-array-sandboxed", .name = "shell", .arguments_json = "[]" }, .sandboxed = true },
+        .{ .call = .{ .id = "shell-run-no-command-sandboxed", .name = "shell", .arguments_json = "{\"action\":\"run\"}" }, .sandboxed = true },
+    };
+    for (cases) |case| {
+        const call = case.call;
+        input.sandbox_policy = if (case.sandboxed) policy else null;
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+            try std.testing.expect(outcome.decision.isDenied());
+            try std.testing.expect(outcome.execution_authority == null);
+            try std.testing.expectEqualStrings(
+                "The tool arguments are not valid for this call.",
+                outcome.tool_failure orelse return error.TestExpectedEqual,
+            );
+        }
+        // The live-authority target and the agent loop's permission error
+        // read the same refusal.
+        const failure = (try permissionTargetResolutionFailureMessageTexts(arena, call, error.InvalidToolArguments)) orelse
+            return error.TestExpectedToolFailure;
+        try std.testing.expectEqualStrings("The tool arguments are not valid for this call.", failure.model);
+    }
+
+    // Every shell refusal, in each of the three modes, leaves the same trace line.
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace_text = try io_mod.readFileToEnd(arena, &file, 64 * 1024);
+    try std.testing.expectEqual(
+        @as(usize, 4 * 3),
+        std.mem.count(u8, trace_text, "event=permission_target_refused tool_name=shell err=InvalidToolArguments"),
+    );
+}
+
+test "a web_fetch URL padded with whitespace is judged by its domain's deny and allow rules" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.web_fetch} };
+    const call: ToolCall = .{ .id = "fetch-padded", .name = "web_fetch", .arguments_json = "{\"url\":\" https://example.com/x \"}" };
+
+    var deny_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &deny_rules };
+    const denied = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
+    try std.testing.expect(denied.tool_failure == null);
+
+    var allow_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .ask },
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = .allow },
+    };
+    input.permission_rules = .{ .rules = &allow_rules };
+    const allowed = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.tool_failure == null);
 }
 
 test "Vision path admission retains the canonical execution targets" {
@@ -5842,7 +6007,50 @@ const RecordingPrompter = struct {
         value.person_answers = true;
         return value;
     }
+
+    fn parentPrompter(self: *@This()) permission_prompter.Prompter {
+        var value = self.prompter();
+        value.parent_checks = true;
+        return value;
+    }
 };
+
+// A subagent's parent answers its prompts only through its own permission
+// check, so an action whose review gave no decision goes to it, never held
+// in silence (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
+test "an unavailable review in a subagent goes to its parent, and says why" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_permanent };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.permission_prompter = recording.parentPrompter();
+    const call = ToolCall{
+        .id = "child-unavailable-review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
+    };
+
+    const allowed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqualStrings("child-unavailable-review", recording.last_call_id.?);
+    try std.testing.expect(std.mem.startsWith(u8, recording.last_explanation.?, "Safety review unavailable: the reviewer refused the request"));
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.execution_authority != null);
+
+    // A parent's refusal keeps it from running.
+    recording.decision = .deny;
+    const refused = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expect(refused.decision.isDenied());
+    try std.testing.expect(refused.execution_authority == null);
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
 
 test "an unavailable review asks a person who can answer, and says why" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5862,8 +6070,8 @@ test "an unavailable review asks a person who can answer, and says why" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
     };
 
-    // A prompter that a model answers, as a parent answers its subagent,
-    // never sees the action: the hold stands.
+    // A prompter no person answers, as in `fx ask`, never sees the action:
+    // the hold stands.
     input.permission_prompter = recording.prompter();
     const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);

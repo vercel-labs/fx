@@ -711,6 +711,7 @@ pub fn Runtime(comptime App: type) type {
                 // Fresh sessions only: on resume the transcript must stay
                 // empty until the deferred session load replays history.
                 try writeSessionAssemblyNotice(app, agent, startup.provider.label());
+                try app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, agent);
             }
             // A deferred catalog reports its discovery issues when it lands.
             if (!skills_deferred) try writeSkillDiagnosticsNotice(app, agent);

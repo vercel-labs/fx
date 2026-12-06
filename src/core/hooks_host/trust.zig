@@ -4,6 +4,8 @@
 //! NoHookFromChangedFile).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -68,11 +70,11 @@ const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_a
 /// Everything the trust file holds. Owns its memory; free it with deinit.
 pub const Store = struct {
     /// Real paths of the folders the person trusted.
-    folders: std.ArrayList([]u8) = .empty,
-    approved: std.ArrayList(Approval) = .empty,
+    folders: collections.List([]u8) = .empty,
+    approved: collections.List(Approval) = .empty,
     /// One entry per workspace and hook id.
-    disabled: std.ArrayList(Disabled) = .empty,
-    legacy: std.ArrayList(LegacyEntry) = .empty,
+    disabled: collections.List(Disabled) = .empty,
+    legacy: collections.List(LegacyEntry) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
         for (self.folders.items) |folder| alloc.free(folder);
@@ -489,7 +491,7 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
     if (std.Io.Dir.path.dirname(file_path)) |folder| {
         try std.Io.Dir.cwd().createDirPath(io, folder);
     }
-    const lock_path = try alloc.print("{s}.lock", .{file_path});
+    const lock_path = try fmt_rt.allocPrint(alloc, "{s}.lock", .{file_path});
     defer alloc.free(lock_path);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, wait_ms);
     while (true) {
@@ -517,7 +519,7 @@ fn createTemp(alloc: std.mem.Allocator, io: std.Io, file_path: []const u8) !Temp
         var random_bytes: [8]u8 = undefined;
         io.random(&random_bytes);
         const suffix = std.fmt.bytesToHex(random_bytes, .lower);
-        const name = try alloc.print("{s}.tmp.{s}", .{ file_path, suffix });
+        const name = try fmt_rt.allocPrint(alloc, "{s}.tmp.{s}", .{ file_path, suffix });
         if (std.Io.Dir.createFileAbsolute(io, name, .{
             .exclusive = true,
             .permissions = std.Io.File.Permissions.fromMode(private_file_mode),

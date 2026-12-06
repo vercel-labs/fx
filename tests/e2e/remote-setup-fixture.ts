@@ -162,11 +162,16 @@ export function startRemoteSetupFixture(
  * headers, so the proof is by status: the user check was answered, every
  * answer was a success (the fake signs in only the test token, so each
  * success carried it), no request was refused, and the login never appears.
+ * A planted setup fault answers after the fake's sign-in check, so a user
+ * check the test failed on purpose was signed in too.
  */
 export function expectRemoteLoginNeverSent(api: FakeVercelApi): void {
   const userChecks = api.log.filter((entry) => entry.route === "user");
   expect(userChecks.length).toBeGreaterThan(0);
-  expect(userChecks.map((entry) => entry.status)).toEqual(userChecks.map(() => 200));
+  const planted = (entry: (typeof userChecks)[number]) => entry.notes.some((note) => note.startsWith("fault: "));
+  expect(userChecks.filter((entry) => !planted(entry)).map((entry) => entry.status)).toEqual(
+    userChecks.filter((entry) => !planted(entry)).map(() => 200),
+  );
   expect(api.log.filter((entry) => entry.status === 401 || entry.status === 403)).toEqual([]);
   expect(JSON.stringify(api.log)).not.toContain(fakeLoginToken);
 }

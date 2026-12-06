@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const vision_contracts = @import("../../core/agent/runtime/vision_contracts.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -14,7 +15,8 @@ pub fn decode(
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     const request = vision_contracts.parse_vision_request_with_scratch(ctx.allocator, ctx.scratch_allocator, args_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |invalid| return .{ .failure = try ctx.allocator.print(
+        else => |invalid| return .{ .failure = try fmt_rt.allocPrint(
+            ctx.allocator,
             "vision arguments are invalid: {s}. {s}",
             .{ @errorName(invalid), requestFix(invalid) },
         ) },

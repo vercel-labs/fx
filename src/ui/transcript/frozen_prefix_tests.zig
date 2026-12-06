@@ -204,23 +204,12 @@ fn fuzzRuntime(_: void, smith: *std.testing.Smith) !void {
     try driveRuntime(std.testing.allocator, FuzzDraws{ .smith = smith });
 }
 
-/// A fuzz corpus entry: the draws `driveRuntime` reads, one little-endian u64
-/// each, as the fuzzer's input format holds them.
-fn corpusOf(comptime values: []const u64) []const u8 {
-    comptime {
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, index| std.mem.writeInt(u64, bytes[index * 8 ..][0..8], value, .little);
-        const final = bytes;
-        return &final;
-    }
-}
-
 test "a runtime resuming after its frozen prefix matches a full render on arbitrary edits" {
     try std.testing.fuzz({}, fuzzRuntime, .{
         .corpus = &(.{
-            // Two finished turns, a tool line in the first edited in place, a
-            // new width, then a third turn with command output and a notice.
-            comptime corpusOf(&.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
+            // The draws `driveRuntime` reads, in order. Two finished turns, a tool line in the first edited
+            // in place, a new width, then a third turn with command output and a notice.
+            comptime @import("fuzz_seed").sequence(.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
         } ++ @import("fuzz_corpus").frozen_prefix.*),
     });
 }

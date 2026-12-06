@@ -1183,18 +1183,15 @@ const oauth_answer_statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
 /// The longest body `fuzzOauthAnswers` reads. A saved body longer than this reads as empty.
 const oauth_answer_body_cap = 1024;
 
-/// An input as `fuzzOauthAnswers` reads it: the body as a slice (`fuzz_seed.slices`), then the index of its status
-/// in `oauth_answer_statuses` as 8 little-endian bytes.
+/// An input as `fuzzOauthAnswers` reads it: the body as a `bytes` read, then the index of its status in
+/// `oauth_answer_statuses` as an `int` read (`fuzz_seed.encode`).
 fn oauthAnswerSeed(comptime body: []const u8, comptime status: u16) []const u8 {
     return comptime encoded: {
         if (body.len > oauth_answer_body_cap) @compileError("a seed body is longer than oauth_answer_body_cap");
         const at = for (oauth_answer_statuses, 0..) |known, i| {
             if (known == status) break i;
         } else @compileError("not a fuzzed status");
-        var index_bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &index_bytes, at, .little);
-        const input = @import("fuzz_seed").slices(.{body})[0][0 .. 4 + body.len].* ++ index_bytes;
-        break :encoded &input;
+        break :encoded @import("fuzz_seed").encode(&.{ .{ .bytes = body }, .{ .int = at } });
     };
 }
 

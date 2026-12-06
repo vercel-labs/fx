@@ -65,6 +65,11 @@ pub const AgentTurnSettings = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
+    /// Set while `effort` is a launch `--effort` that no turn has checked
+    /// against the model's levels: the effort a turn uses instead when the
+    /// model does not list it (`model_capabilities.effortVerdict`). It rides
+    /// with `effort`, so a later choice of effort clears both at once.
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Gateway provider slugs in preference order; empty leaves routing to
     /// the gateway.
     provider_order: []const []const u8 = &.{},
@@ -123,6 +128,7 @@ pub const AgentTurnSettings = struct {
     pub fn forChild(alloc: std.mem.Allocator, parent: AgentTurnSettings, child: Child) std.mem.Allocator.Error!AgentTurnSettings {
         var settings = try parent.clone(alloc);
         settings.effort = child.effort;
+        settings.effort_if_unlisted = null;
         settings.fast_mode = child.fast_mode;
         settings.ultrafast_mode = parent.ultrafast_mode and child.ultrafast_allowed;
         return settings;
@@ -144,6 +150,7 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
     .{ .field = "deferred_credential", .reason = "sign-in the terminal resolves after its first frame" },
     .{ .field = "credential_load_failure", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "credential_read", .reason = "what the startup sign-in read was for, not a setting" },
     .{ .field = "auth_mode", .reason = "how the host signs in" },
     .{ .field = "credential_source_preference", .reason = "which sign-in the host prefers" },
     .{ .field = "credential_onboarding_skipped", .reason = "sign-in onboarding state" },
@@ -154,6 +161,9 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "provider", .reason = "the session's selection; the job carries it" },
     .{ .field = "selected_model", .reason = "the session's selection; the job carries it" },
     .{ .field = "configured_model", .reason = "the saved model preference behind the selection" },
+    .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
+    .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
+    .{ .field = "seed_model", .reason = "the model a new session starts with" },
     .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
@@ -202,23 +212,40 @@ pub const outside_turn_settings = [_]OutsideSetting{
 /// nor listed in `outside`, or the first entry of `outside` that names no
 /// field of `Startup` or one `AgentTurnSettings` carries; null when every
 /// field has exactly one place.
-fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?[]const u8 {
+/// A startup field the guard cannot place, and why.
+const Misclassified = struct {
+    field: []const u8,
+    problem: enum {
+        /// Neither a turn setting nor listed in `outside_turn_settings`.
+        unplaced,
+        /// Listed, but startup has no such field.
+        stale,
+        /// Listed, but the turn settings carry it too.
+        doubled,
+    },
+};
+
+fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
         for (outside) |entry| {
             if (std.mem.eql(u8, entry.field, name)) break;
-        } else return name;
+        } else return .{ .field = name, .problem = .unplaced };
     }
     for (outside) |entry| {
-        if (!@hasField(Startup, entry.field) or @hasField(AgentTurnSettings, entry.field)) return entry.field;
+        if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
+        if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
     }
     return null;
 }
 
 comptime {
     @setEvalBranchQuota(200_000);
-    if (misclassifiedSetting(StartupState, &outside_turn_settings)) |name| @compileError("StartupState." ++ name ++
-        " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason (src/core/agent/worker_runtime.zig)");
+    if (misclassifiedSetting(StartupState, &outside_turn_settings)) |found| @compileError(switch (found.problem) {
+        .unplaced => "StartupState." ++ found.field ++ " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason",
+        .stale => "outside_turn_settings lists " ++ found.field ++ ", which StartupState no longer has; remove the entry",
+        .doubled => "outside_turn_settings lists " ++ found.field ++ ", which AgentTurnSettings also carries; keep one",
+    } ++ " (src/core/agent/worker_runtime.zig)");
 }
 
 pub const SkillBinding = struct {
@@ -615,6 +642,9 @@ pub const StateSnapshot = struct {
     cancel_continues_turn: bool = false,
     pending_permission_request: ?permission_request.OwnedPermissionRequest = null,
     pending_permission_review: ?PendingPermissionReview = null,
+    /// The pending request is a command's `fx mcp call`, which the person
+    /// answers whether or not a turn runs (`requestPermissionAnyTime`).
+    pending_permission_any_time: bool = false,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -769,6 +799,9 @@ pub const WorkerEvent = union(enum) {
     open_model_picker,
     open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
+    /// A turn checked the launch `--effort` against the model's levels and
+    /// runs at this effort, so the screen shows it as the session's.
+    launch_effort_settled: types.ReasoningEffort,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
@@ -883,6 +916,13 @@ pub const WorkerRuntime = struct {
     /// iteration without waiting; read once. Guarded by `worker_mutex`.
     drain_continuation_due: bool = false,
     worker_processing: bool = false,
+    /// A count that `noteTurnBegins` adds one to, and wakes, each time a turn
+    /// begins on this worker. The managed owner sets it while the worker runs
+    /// one of its works, so a message waiting for that work's turn to begin
+    /// wakes then (`managed_owner.Owner.start_changes`). Guarded by
+    /// `worker_mutex`, which a turn's begin holds, so once `watchTurnBegins`
+    /// clears it no begin writes to the count any more.
+    turn_begins: ?*std.atomic.Value(u32) = null,
     /// Set when a turn begins, or goes on after the user answers its
     /// question, its approval, or a request that waits for them;
     /// `takeBeganWork` clears it. A turn can begin
@@ -1008,6 +1048,15 @@ pub const WorkerRuntime = struct {
     /// under `worker_mutex` and read with no lock (`userWait`), so a reader
     /// that holds other locks cannot deadlock with a wait that is ending.
     permission_waits: std.atomic.Value(u32) = .init(0),
+    /// Permission requests that wait for the one being asked to be answered.
+    /// The worker asks one at a time, and a command's `fx mcp call` can ask
+    /// while a turn asks too. Changed under `worker_mutex`.
+    permission_requests_in_line: std.atomic.Value(u32) = .init(0),
+    /// The request being asked is a command's `fx mcp call`, which a person
+    /// answers on screen whether or not a turn runs, so it is awaited while
+    /// the worker is idle too (`requestPermissionAnyTime`). Guarded by
+    /// `worker_mutex`.
+    pending_permission_any_time: bool = false,
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -1758,6 +1807,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
+        self.noteTurnBegins();
         self.active_turn_id = turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3094,6 +3144,7 @@ pub const WorkerRuntime = struct {
             self.worker_cancel_requested.store(false, .seq_cst);
             self.worker_processing = true;
             self.began_work = true;
+            self.noteTurnBegins();
             self.active_turn_id = task.turn_id;
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
@@ -3170,6 +3221,7 @@ pub const WorkerRuntime = struct {
         self.dropContinueSelectionLocked();
         self.worker_processing = true;
         self.began_work = true;
+        self.noteTurnBegins();
         self.active_turn_id = job.turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3241,6 +3293,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
+        self.noteTurnBegins();
         self.active_turn_id = turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3376,6 +3429,24 @@ pub const WorkerRuntime = struct {
         return self.worker_processing;
     }
 
+    /// Sets the count each turn's begin adds one to (`turn_begins`), or
+    /// clears it with null. After it returns with null, no begin touches the
+    /// old count, so its owner may free it.
+    pub fn watchTurnBegins(self: *WorkerRuntime, count: ?*std.atomic.Value(u32)) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.turn_begins = count;
+    }
+
+    /// Tells the watcher in `turn_begins`, if any, that a turn began: after
+    /// `worker_processing` is set, so a waiter that sees the count move sees
+    /// the turn too. The caller holds `worker_mutex`.
+    fn noteTurnBegins(self: *WorkerRuntime) void {
+        const count = self.turn_begins orelse return;
+        _ = count.fetchAdd(1, .release);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+    }
+
     /// Whether a turn began or went on since the last call (`began_work`).
     /// The main loop's Herdr reconcile is its one reader.
     pub fn takeBeganWork(self: *WorkerRuntime) bool {
@@ -3434,6 +3505,8 @@ pub const WorkerRuntime = struct {
                     null
             else
                 null,
+            .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
+                self.pending_permission_any_time,
         };
     }
 
@@ -3707,11 +3780,48 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |*prompt| prompt.agent_settings.ultrafast_mode = enabled;
     }
 
+    /// Gives the next turns an effort the person chose, which was checked
+    /// against the model when it was chosen, so it replaces an unchecked
+    /// launch effort with its mark.
     pub fn syncQueuedPromptEffort(self: *WorkerRuntime, effort: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, null);
+    }
+
+    /// Gives the next turns a launch `--effort` that no turn checked yet:
+    /// the turn that starts with it checks it against the model, and runs at
+    /// `if_unlisted` when the model does not list it, even when the two are
+    /// the same effort.
+    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, if_unlisted);
+    }
+
+    /// A turn checked the launch effort and runs at `effort`, so the turns
+    /// after it run at it too, unless the person chose an effort since,
+    /// which cleared the mark.
+    pub fn settleLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        settleIn(&self.agent_turn_settings, effort);
+        if (self.active_agent_turn_settings) |*active| settleIn(active, effort);
+        for (self.queued_prompts.items) |*prompt| settleIn(&prompt.agent_settings, effort);
+        if (self.active_turn_selection) |*selection| selection.effort = effort;
+    }
+
+    fn settleIn(settings: *AgentTurnSettings, effort: types.ReasoningEffort) void {
+        if (settings.effort_if_unlisted == null) return;
+        settings.effort = effort;
+        settings.effort_if_unlisted = null;
+    }
+
+    fn setQueuedPromptEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: ?types.ReasoningEffort) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.effort = effort;
-        for (self.queued_prompts.items) |*prompt| prompt.agent_settings.effort = effort;
+        self.agent_turn_settings.effort_if_unlisted = if_unlisted;
+        for (self.queued_prompts.items) |*prompt| {
+            prompt.agent_settings.effort = effort;
+            prompt.agent_settings.effort_if_unlisted = if_unlisted;
+        }
     }
 
     pub fn setActiveAgentTurnSettings(self: *WorkerRuntime, settings: AgentTurnSettings) void {
@@ -4147,6 +4257,36 @@ pub const WorkerRuntime = struct {
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
     })!permission_request.OwnedPermissionResponse {
+        return self.requestPermissionWhen(alloc, request, review, observer, false);
+    }
+
+    /// `requestPermissionBlockingWithReview` for a command's `fx mcp call`: the
+    /// person is asked at once, whether or not a turn of this worker runs.
+    pub fn requestPermissionAnyTime(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
+    ) permission_request.RequestCloneError!permission_request.OwnedPermissionResponse {
+        return self.requestPermissionWhen(alloc, request, review, null, true) catch |err| switch (err) {
+            error.PermissionRegistrationFailed,
+            error.PermissionCapacityExceeded,
+            => unreachable,
+            else => |request_err| return request_err,
+        };
+    }
+
+    fn requestPermissionWhen(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
+        observer: ?PermissionRequestObserver,
+        any_time: bool,
+    ) (permission_request.RequestCloneError || error{
+        PermissionRegistrationFailed,
+        PermissionCapacityExceeded,
+    })!permission_request.OwnedPermissionResponse {
         var shared_request: ?permission_request.OwnedPermissionRequest =
             try permission_request.OwnedPermissionRequest.dupe(
                 alloc,
@@ -4156,6 +4296,25 @@ pub const WorkerRuntime = struct {
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+
+        // One request is asked at a time: a later one waits for the earlier
+        // one's answer, so no answer reaches the wrong asker.
+        _ = self.permission_requests_in_line.fetchAdd(1, .release);
+        // Tells a waiter on the worker that one more request is in line.
+        self.worker_cond.broadcast(io_mod.getIo());
+        while (self.pending_permission_waiting and !self.worker_stop_requested) {
+            self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch break;
+        }
+        _ = self.permission_requests_in_line.fetchSub(1, .release);
+        // A stop ended the wait while another request is still asked: this
+        // one is denied, and never takes the other's place. With none asked,
+        // a stopped worker's request goes on as before: it is registered,
+        // and the stop denies it at once below.
+        if (self.pending_permission_waiting) {
+            shared_request.?.deinit(alloc);
+            shared_request = null;
+            return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
+        }
 
         shared_request.?.id = try self.allocatePermissionRequestIdLocked();
         if (self.pending_permission_request_shared) |*old| old.deinit(alloc);
@@ -4167,6 +4326,7 @@ pub const WorkerRuntime = struct {
         }
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
+        self.pending_permission_any_time = any_time;
 
         if (observer) |value| {
             value.observe_fn(
@@ -4175,9 +4335,11 @@ pub const WorkerRuntime = struct {
                 self.pending_permission_request_shared.?.view(),
             ) catch |err| {
                 self.pending_permission_waiting = false;
+                self.pending_permission_any_time = false;
                 self.pending_permission_request_shared.?.deinit(alloc);
                 self.pending_permission_request_shared = null;
                 self.pending_permission_review = null;
+                self.worker_cond.broadcast(io_mod.getIo());
                 return err;
             };
         }
@@ -4191,12 +4353,15 @@ pub const WorkerRuntime = struct {
         const response = self.pending_permission_response orelse
             permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
         self.pending_permission_waiting = false;
+        self.pending_permission_any_time = false;
         self.pending_permission_response = null;
         if (self.pending_permission_request_shared) |*old| {
             old.deinit(alloc);
             self.pending_permission_request_shared = null;
         }
         self.pending_permission_review = null;
+        // The next request in line may ask now.
+        self.worker_cond.broadcast(io_mod.getIo());
         return response;
     }
 
@@ -4292,7 +4457,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn permissionRequestAwaitedLocked(self: *const WorkerRuntime) bool {
-        return self.worker_processing and
+        return (self.worker_processing or self.pending_permission_any_time) and
             !self.worker_stop_requested and
             self.pending_permission_waiting and
             self.pending_permission_request_shared != null;
@@ -6032,6 +6197,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
+        .launch_effort_settled => |effort| .{ .launch_effort_settled = effort },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
         .clear_route_recovery_status => .clear_route_recovery_status,
@@ -6128,6 +6294,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .notification => {},
         .open_model_picker, .open_google_api_key_picker => {},
         .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
+        .launch_effort_settled => {},
         .model_call => |record| types.freeModelCallRecordStrings(alloc, record),
         .route_recovery_status => {},
         .clear_route_recovery_status => {},
@@ -9500,6 +9667,42 @@ test "sync queued prompt fast mode and effort updates queued prompts and future 
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), runtime.queued_prompts.items[1].agent_settings.effort);
 }
 
+test "a launch effort rides with its mark until a turn settles it or the person chooses an effort" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    const low = types.ReasoningEffort.literal("low");
+
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "model"));
+    runtime.syncQueuedPromptLaunchEffort(xhigh, low);
+    try std.testing.expectEqual(xhigh, runtime.queued_prompts.items[0].agent_settings.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), runtime.queued_prompts.items[0].agent_settings.effort_if_unlisted);
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "later", "model"));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), runtime.queued_prompts.items[1].agent_settings.effort_if_unlisted);
+
+    // A turn found the launch effort unlisted: every marked turn after it runs at the session's effort.
+    runtime.settleLaunchEffort(low);
+    for (runtime.queued_prompts.items) |prompt| {
+        try std.testing.expectEqual(low, prompt.agent_settings.effort);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), prompt.agent_settings.effort_if_unlisted);
+    }
+    try std.testing.expectEqual(low, runtime.agent_turn_settings.effort);
+
+    // The person's choice clears the mark, so a later settle changes nothing.
+    runtime.syncQueuedPromptLaunchEffort(xhigh, low);
+    runtime.syncQueuedPromptEffort(.literal("medium"));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.agent_turn_settings.effort_if_unlisted);
+    runtime.settleLaunchEffort(low);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), runtime.agent_turn_settings.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), runtime.queued_prompts.items[0].agent_settings.effort);
+
+    // A launch effort equal to the session's is checked too: the model may
+    // not list it.
+    runtime.syncQueuedPromptLaunchEffort(xhigh, xhigh);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), runtime.agent_turn_settings.effort_if_unlisted);
+}
+
 const EnqueueThreadState = struct {
     started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     err: ?anyerror = null,
@@ -9658,16 +9861,16 @@ test "fromStartup takes each turn setting from the startup field of the same nam
 test "the turn settings guard names a startup field with no place, and a stale or doubled entry" {
     const outside = [_]OutsideSetting{.{ .field = "theme", .reason = "a terminal preference" }};
     const Classified = struct { fast_mode: bool, theme: u8 };
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime misclassifiedSetting(Classified, &outside));
+    try std.testing.expectEqual(@as(?Misclassified, null), comptime misclassifiedSetting(Classified, &outside));
     // A new startup field that is neither a turn setting nor listed.
     const NewField = struct { fast_mode: bool, theme: u8, new_setting: u8 };
-    try std.testing.expectEqualStrings("new_setting", comptime misclassifiedSetting(NewField, &outside).?);
+    try std.testing.expectEqualDeep(Misclassified{ .field = "new_setting", .problem = .unplaced }, comptime misclassifiedSetting(NewField, &outside).?);
     // An entry for a field that startup no longer has.
     const Removed = struct { fast_mode: bool };
-    try std.testing.expectEqualStrings("theme", comptime misclassifiedSetting(Removed, &outside).?);
+    try std.testing.expectEqualDeep(Misclassified{ .field = "theme", .problem = .stale }, comptime misclassifiedSetting(Removed, &outside).?);
     // An entry for a field the turn settings carry.
     const doubled = [_]OutsideSetting{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "fast_mode", .reason = "doubled" } };
-    try std.testing.expectEqualStrings("fast_mode", comptime misclassifiedSetting(Classified, &doubled).?);
+    try std.testing.expectEqualDeep(Misclassified{ .field = "fast_mode", .problem = .doubled }, comptime misclassifiedSetting(Classified, &doubled).?);
 }
 
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {
@@ -10363,6 +10566,57 @@ fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
     return error.TestExpectedEqual;
 }
 
+fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
+    defer state.returned.set(io_mod.getIo());
+    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null) catch |err| {
+        state.err = err;
+        return;
+    };
+    defer response.deinit();
+    state.decision = response.decision;
+}
+
+test "a command's fx mcp call asks at once while no turn runs, and its answer reaches it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    // No turn runs.
+    runtime.worker_processing = false;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fx mcp call?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow fx mcp call?");
+    // The screen learns that the person answers it, turn or not, so a
+    // subagent's is never left to main (`app_agents_runtime` parentRoutedApproval).
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(waiting.pending_permission_any_time);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), state.decision);
+    var after = try runtime.snapshotState(alloc);
+    defer after.deinit(alloc);
+    try std.testing.expect(after.pending_permission_request == null);
+    try std.testing.expect(!after.pending_permission_any_time);
+    try std.testing.expect(!runtime.pending_permission_any_time);
+}
+
+test "a turn's own permission request is not marked as a command's fx mcp call" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(!waiting.pending_permission_any_time);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    thread.join();
+}
+
 test "permission blocking handles submit and stop" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -10424,6 +10678,65 @@ test "permission blocking handles submit and stop" {
     var shutdown_snapshot = try shutdown_runtime.snapshotState(alloc);
     defer shutdown_snapshot.deinit(alloc);
     try std.testing.expect(shutdown_snapshot.pending_permission_request == null);
+}
+
+/// Waits until `expected` requests wait in line, on the broadcast a request
+/// sends when it joins the line, for at most 5 s.
+fn waitForPermissionsInLine(worker: *WorkerRuntime, expected: u32) !void {
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (worker.permission_requests_in_line.load(.acquire) != expected) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestExpectedEqual;
+        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
+    }
+}
+
+test "a second permission request waits for the first one's answer, so each asker gets its own" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    var first = PermissionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
+    const first_id = try waitForPermissionLabel(&runtime, "first");
+    // A command's `fx mcp call` asks while the turn's own request is open.
+    var second = PermissionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &second, &runtime, "second" });
+    try waitForPermissionsInLine(&runtime, 1);
+    try std.testing.expectEqual(first_id, try waitForPermissionLabel(&runtime, "first"));
+
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, first_id, .once));
+    first_thread.join();
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, first.decision.?);
+    const second_id = try waitForPermissionLabel(&runtime, "second");
+    try std.testing.expect(second_id != first_id);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, second_id, .deny));
+    second_thread.join();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, second.decision.?);
+    try std.testing.expectEqual(@as(u32, 0), runtime.permission_requests_in_line.load(.acquire));
+
+    // A stop answers a request that waits in line too.
+    var stop_runtime = WorkerRuntime{};
+    defer stop_runtime.deinit(alloc);
+    stop_runtime.worker_processing = true;
+    var asked = PermissionThreadState{};
+    const asked_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &asked, &stop_runtime, "asked" });
+    _ = try waitForPermissionLabel(&stop_runtime, "asked");
+    var waiting = PermissionThreadState{};
+    const waiting_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &waiting, &stop_runtime, "waiting" });
+    try waitForPermissionsInLine(&stop_runtime, 1);
+    stop_runtime.requestStop();
+    asked_thread.join();
+    waiting_thread.join();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, asked.decision.?);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, waiting.decision.?);
 }
 
 test "permission response accepts feedback ownership" {

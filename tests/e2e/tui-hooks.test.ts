@@ -273,7 +273,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
     const listing = await session.captureFullScrollback();
     expect(listing).toContain(".fx/hooks.json");
-    expect(listing).toContain("PreToolUse shell: touch");
+    expect(listing).toContain("guard  PreToolUse shell: touch");
     expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
 
     await session.sendText("/trust yes");
@@ -305,6 +305,44 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     // No folder entry, so no server of .mcp.json is trusted.
     expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/mcp approve and the /mcp menu's Approve inside fx's own agent are refused, and approve no server",
+  async () => {
+    const fixture = makeFixture();
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
+    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const gateway = startFakeGateway([], { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
+    const refusal = "/mcp approve needs a person, so it does not run inside fx's own agent.";
+    const noApproval = () => expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+
+    await session.sendText("/mcp approve docs");
+    await session.waitForText(refusal, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    noApproval();
+
+    // The menu's Approve runs the same verb, after its own question.
+    await session.sendText("/mcp");
+    await session.waitForText("MCP servers", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("enter confirm     esc cancel", TIMEOUT);
+    await session.sendKeys("Enter");
+    const deadline = Date.now() + TIMEOUT;
+    while ((await session.captureFullScrollback()).split(refusal).length - 1 < 2) {
+      if (Date.now() > deadline) throw new Error("the /mcp menu's Approve showed no refusal");
+      await Bun.sleep(100);
+    }
+    await session.sendKeys("Escape");
+    await session.sendKeys("Escape");
+    await session.waitForComposer(TIMEOUT);
+    noApproval();
   },
   TEST_TIMEOUT,
 );
@@ -1309,6 +1347,70 @@ test.skipIf(!tmuxAvailable())(
     expect(existsSync(hookRan)).toBe(true);
     expect(existsSync(childMarker)).toBe(false);
     expect(second.gateway.requests.some((request) => request.body.includes("no shell in tui children"))).toBe(true);
+  },
+  TEST_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent's hook in the TUI names the chat in FX_SESSION_ID and the subagent in FX_AGENT, as main's names the chat",
+  async () => {
+    const fixture = makeFixture();
+    const report = join(fixture.workspace, "tui-hook-ids");
+    // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "shell",
+            hooks: [
+              {
+                type: "command",
+                id: "ids",
+                command: `printf 'S=%s A=%s P=%s\\n' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" >> '${report}'`,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await trust(fixture, "ids");
+    const typed = "Run a command, then delegate one in the TUI.";
+    const run = await launchGateway(
+      fixture,
+      startDynamicFakeGateway(
+        (body) => {
+          if (isAppChildRequest(body, [typed])) {
+            if (body.includes("tui-child-ids")) return fakeGatewayFinalText("TUI_CHILD_IDS_DONE");
+            return fakeShellRun("tui-child-ids", "true");
+          }
+          if (isReportTurn(body)) return fakeGatewayFinalText("TUI_PARENT_IDS_DONE");
+          if (body.includes("tui-delegate-ids")) return fakeGatewayFinalText("TUI_PARENT_IDS_SENT");
+          if (body.includes("tui-main-ids")) {
+            return fakeGatewayToolCall("tui-delegate-ids", "subagent", {
+              request: { action: "message", agent: "marker", message: "Run one command." },
+            });
+          }
+          return fakeShellRun("tui-main-ids", "true");
+        },
+        { models: () => catalog },
+      ),
+      // The outer fx's values: its chat stays as FX_PARENT_SESSION_ID, and its names reach no hook.
+      { FX_SESSION_ID: "outer-chat-03", FX_AGENT: "outer-agent" },
+    );
+    await run.session.sendText(typed);
+    await run.session.waitForText("TUI_PARENT_IDS_DONE", TEST_TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+
+    const lines = readFileSync(report, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(2);
+    const main = lines.find((line) => line.includes(" A=unset "));
+    const child = lines.find((line) => line.includes(" A=marker "));
+    expect({ main: main !== undefined, child: child !== undefined }).toEqual({ main: true, child: true });
+    const chat = /^S=(\S+) /.exec(main!)?.[1] ?? "";
+    expect(chat.length).toBeGreaterThan(0);
+    expect(chat).not.toBe("unset");
+    expect(main).toBe(`S=${chat} A=unset P=outer-chat-03`);
+    expect(child).toBe(`S=${chat} A=marker P=outer-chat-03`);
   },
   TEST_TIMEOUT * 2,
 );
