@@ -910,7 +910,7 @@ test "a put names the rule of its time, and one that names no rule or another is
     summary.log = .{ .len = 40, .mtime_ms = 9 };
     var out: std.ArrayList(u8) = .empty;
     try encodeRecord(a, &out, .{ .put = summary });
-    try testing.expect(std.mem.indexOf(u8, out.items, "\"updated_key\":\"message\"") != null);
+    try testing.expect(std.mem.find(u8, out.items, "\"updated_key\":\"message\"") != null);
     const written = (try decodeRecord(a, out.items)).?.put;
     try testing.expectEqual(@as(u64, 40), written.log.len);
     try testing.expectEqual(@as(u64, 9), written.log.mtime_ms);

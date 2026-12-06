@@ -2330,7 +2330,7 @@ const api_tests = struct {
         }
         const log = stamp.?;
         var older: std.ArrayList(u8) = .empty;
-        try log_mod.appendFramed(a, &older, try std.fmt.allocPrint(a, "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1000,\"updated\":3000,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d}", .{ worked, log.len, log.mtime_ms }));
+        try log_mod.appendFramed(a, &older, try a.print("{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1000,\"updated\":3000,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d}", .{ worked, log.len, log.mtime_ms }));
         try root.writeFile(io, .{ .sub_path = "index.jsonl", .data = older.items });
 
         var listed = try m.list(gpa, .all, null, 10);
