@@ -1221,9 +1221,11 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// writes, owes one when repair closed as interrupted or lost a work whose
 /// spawn named a report rule: `started_by` is who started that work, as the
 /// spawn says, and null for a spawn that named none. `Repair` always reports.
-/// fx itself writes data on every interrupted or lost finish
-/// (`finishLineData`), so only repair, or an fx older than that, leaves it
-/// out there.
+/// fx writes data on every interrupted or lost finish of a work it ran
+/// (`finishLineData`). Only repair, an fx older than that, and the import of
+/// a v1 session (`v1ImportLines`), which writes data only for a failure,
+/// leave it out there; the import's spawns name no report rule, so its
+/// finishes owe nothing.
 pub const FinishOwed = struct {
     owed: bool,
     end: EndFacts,

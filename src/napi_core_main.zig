@@ -12,6 +12,7 @@ const secret = @import("core/auth/secret.zig");
 const host_attachments = @import("core/hosts/host_attachments.zig");
 const agent_checkpoint = @import("core/agent/runtime/checkpoint.zig");
 const io_mod = @import("core/shared/io.zig");
+const cond_wait = @import("core/shared/cond_wait.zig");
 const fetch_state = @import("napi_fetch_state.zig");
 const http_config = @import("core/mcp/http_config.zig");
 const host_stream_provider = @import("gateway/host_stream_provider.zig");
@@ -538,11 +539,23 @@ const FetchBridge = struct {
             // While no bytes arrive, the reader checks its request's cancel
             // flag and deadline every pulse, so a cancel the core sets, such
             // as a libfx steer cutting a reply short, does not wait for the
-            // model's next byte.
-            self.wake.waitTimeout(io, &self.mutex, next_idle_wait) catch |err| switch (err) {
-                error.Timeout => return -3,
-                error.Canceled => return -2,
+            // model's next byte. `wake` is broadcast for other changes too,
+            // such as a status with no bytes yet, so the pulse counts from
+            // this wait, not from each wake.
+            const ForReader = struct {
+                bridge: *const FetchBridge,
+                handle: i32,
+                pub fn done(ready: @This()) bool {
+                    const bridge = ready.bridge;
+                    const streaming = switch (bridge.phase) {
+                        .streaming => |active| active == ready.handle,
+                        else => false,
+                    };
+                    return !streaming or bridge.response.items.len > bridge.response_offset;
+                }
             };
+            const woke = cond_wait.waitUntil(io, &self.wake, &self.mutex, next_idle_wait, ForReader{ .bridge = self, .handle = handle }) catch return -2;
+            if (!woke) return -3;
         }
     }
 
