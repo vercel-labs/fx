@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const model_provider = @import("model_provider.zig");
 const image_route = @import("../images/image_route.zig");
 
@@ -44,6 +45,73 @@ pub const ResolvedProviderOptions = struct {
     /// prints each turn's saved update before its message (D106).
     effort_updates: ?EffortUpdates = null,
 };
+
+/// A session's AI Gateway provider routing: the `provider_order` and
+/// `provider_strict` settings. `apply` is the one rule for what each request
+/// sends.
+pub const GatewayRouting = struct {
+    order: []const []const u8 = &.{},
+    strict: bool = false,
+
+    /// Who a request is for.
+    pub const Purpose = enum {
+        /// The agent's own requests: its turns, a compaction's summary, and
+        /// a subagent's turns.
+        agent,
+        /// Every other AI Gateway request that carries the session's data,
+        /// such as a session title, a safety review, or an image's
+        /// description.
+        side,
+    };
+
+    /// The session's routing for requests to `provider`: none off AI Gateway.
+    pub fn on(provider: model_provider.ProviderId, order: []const []const u8, strict: bool) GatewayRouting {
+        if (provider != .gateway) return .{};
+        return .{ .order = order, .strict = strict };
+    }
+
+    /// `options` with the routing a request for `purpose` sends. The agent's
+    /// own requests send the order, as the hard `only` list when strict.
+    /// `provider_strict` keeps every AI Gateway request with the listed
+    /// providers, so any other request sends the list only when strict; the
+    /// order alone is a preference for the agent's model.
+    pub fn apply(self: GatewayRouting, options: ResolvedProviderOptions, purpose: Purpose) ResolvedProviderOptions {
+        var routed = options;
+        const sends = purpose == .agent or self.strict;
+        routed.provider_order = if (sends) self.order else &.{};
+        routed.provider_strict = sends and self.strict;
+        return routed;
+    }
+};
+
+test "the agent's requests send the order, and other requests send only a strict list" {
+    const order = [_][]const u8{ "azure", "anthropic" };
+    const preferred: GatewayRouting = .{ .order = &order };
+    const strict: GatewayRouting = .{ .order = &order, .strict = true };
+    const base: ResolvedProviderOptions = .{ .fast = true, .prompt_caching = true };
+
+    const agent_preferred = preferred.apply(base, .agent);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &order), agent_preferred.provider_order);
+    try std.testing.expect(!agent_preferred.provider_strict);
+    const side_preferred = preferred.apply(base, .side);
+    try std.testing.expectEqual(@as(usize, 0), side_preferred.provider_order.len);
+    try std.testing.expect(!side_preferred.provider_strict);
+
+    for ([_]GatewayRouting.Purpose{ .agent, .side }) |purpose| {
+        const routed = strict.apply(base, purpose);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &order), routed.provider_order);
+        try std.testing.expect(routed.provider_strict);
+        // The rest of the options stay as they were.
+        try std.testing.expect(routed.fast and routed.prompt_caching);
+    }
+
+    // Off AI Gateway nothing is routed, and a request sends no list.
+    const elsewhere = GatewayRouting.on(.codex, &order, true);
+    const routed = elsewhere.apply(base, .side);
+    try std.testing.expectEqual(@as(usize, 0), routed.provider_order.len);
+    try std.testing.expect(!routed.provider_strict);
+    try std.testing.expectEqualDeep(strict, GatewayRouting.on(.gateway, &order, true));
+}
 
 pub const EffortUpdates = struct {
     /// The efforts the model lists. A saved update to any other is left out,
@@ -381,9 +449,13 @@ pub fn chosenEffortRejection(
         if (index > 0) try set.appendSlice(alloc, ", ");
         try set.appendSlice(alloc, option.label());
     }
+    // Every host shows this text as it is. An effort's name has only the
+    // characters `types.ReasoningEffort` takes, but a model id comes from a
+    // flag or a catalog and can hold escape bytes, so it is made
+    // terminal-safe here, once for every host.
     return try alloc.print(
-        "Reasoning effort \"{s}\" is not available for model \"{s}\" (available: {s})",
-        .{ effort.label(), model, set.items },
+        "Reasoning effort \"{s}\" is not available for model \"{f}\" (available: {s})",
+        .{ effort.label(), text_utils.terminalSafe(model), set.items },
     );
 }
 
@@ -991,6 +1063,21 @@ test "chosenEffortRejection names the advertised set" {
     try std.testing.expect(std.mem.find(u8, rejection, "\"max\"") != null);
     try std.testing.expect(std.mem.find(u8, rejection, "provider/model") != null);
     try std.testing.expect(std.mem.find(u8, rejection, "low, high") != null);
+}
+
+test "chosenEffortRejection keeps the escape bytes of a model id off the terminal" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    const rejection = (try chosenEffortRejection(alloc, capabilities, .literal("xhigh"), "openai/evil\x1b[31mRED\x1b]0;t\x07")).?;
+    defer alloc.free(rejection);
+    try std.testing.expect(std.mem.findScalar(u8, rejection, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, rejection, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, rejection, "RED") != null);
 }
 
 test "chosenEffortRejection reports models without advertised efforts" {

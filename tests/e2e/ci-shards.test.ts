@@ -785,6 +785,39 @@ describe("parts of a split E2E file", () => {
   }, 120_000);
 });
 
+describe("TLA+ driver binary", () => {
+  test("the TLA+ drivers take their binary from FX_TLA_BIN, never from FX_BIN, which fx sets for every command", () => {
+    const repo = join(import.meta.dir, "..", "..");
+    const sources: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (/\.(ts|mjs|sh)$/.test(entry.name)) sources.push(path);
+      }
+    };
+    walk(join(repo, "tests", "tla"));
+
+    // A read of FX_BIN, or a value set for it, in a driver or its checker.
+    // FX_BIN alone in a driver is the constant from tests/evals/eval-helpers.ts.
+    const scriptUses = /\bFX_BIN=|\$\{?FX_BIN\b/;
+    const driverUses = /\b(?:process|Bun)\.env(?:\.FX_BIN\b|\[\s*["']FX_BIN["']\s*\])|\bFX_BIN\s*:|\bFX_BIN=/;
+    let reads = 0;
+    const found: string[] = [];
+    for (const path of sources) {
+      const source = readFileSync(path, "utf8");
+      const uses = path.endsWith(".sh") ? scriptUses : driverUses;
+      reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
+      source.split("\n").forEach((line, index) => {
+        if (uses.test(line)) found.push(`${relative(repo, path)}:${index + 1}`);
+      });
+    }
+    expect(reads).toBeGreaterThan(0);
+    expect(found).toEqual([]);
+  });
+});
+
 describe("CI E2E file runner (ci-run-files.sh)", () => {
   const runnerSource = join(import.meta.dir, "ci-run-files.sh");
   const helperSource = join(import.meta.dir, "ci-retry-filter.ts");

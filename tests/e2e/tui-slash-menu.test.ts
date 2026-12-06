@@ -1568,12 +1568,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.sendText('/rename "quoted title"');
       await s.waitForText('renamed to "quoted title"', 5_000);
       expect(await s.captureFullScrollback()).not.toContain('""quoted');
-      expect(await s.paneTitle()).toBe("fx / quoted title");
+      expect(await s.paneTitle()).toBe("quoted title");
 
       // Quotes with nothing inside are an empty title, not text to replace.
       await s.sendText('/rename ""');
       await s.waitForText("usage: /rename <title>", 5_000);
-      expect(await s.paneTitle()).toBe("fx / quoted title");
+      expect(await s.paneTitle()).toBe("quoted title");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
       await s.waitForText("title is too long (at most 240 bytes)", 5_000);
@@ -2161,13 +2161,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("generate the release notes");
       await session.waitForReplyAndTurnEnd("TITLE_RENAME_COMPLETE", 30_000);
       await session.waitForStableComposer();
-      await waitForPaneTitle(session, "fx / generate the release notes", 5_000);
+      await waitForPaneTitle(session, "generate the release notes", 5_000);
 
       // A rename replaces the tab title.
       await session.sendText("/rename deploy pipeline fix");
       await session.waitForText("renamed to \"deploy pipeline fix\"", 10_000);
       await session.waitForStableComposer();
-      await waitForPaneTitle(session, "fx / deploy pipeline fix", 5_000);
+      await waitForPaneTitle(session, "deploy pipeline fix", 5_000);
 
       await session.sendText("/quit");
       await session.waitForPane(() => session!.paneStatus().dead, 10_000);
@@ -2199,7 +2199,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         remainOnExit: true,
       });
       await session.waitForComposer(10_000);
-      await waitForPaneTitle(session, "fx / deploy pipeline fix", 5_000);
+      await waitForPaneTitle(session, "deploy pipeline fix", 5_000);
       expect(await session.captureFullScrollback()).toContain("TITLE_RENAME_COMPLETE");
 
       // A fresh session resets the tab to the build and current folder.

@@ -62,7 +62,7 @@
   { "file": "tui-keybindings.test.ts", "weight": 1 },
   { "file": "tui-mcp-deny-rules.test.ts", "weight": 6 },
   { "file": "tui-native-clear-recovery.test.ts", "weight": 38 },
-  { "file": "tui-permissions.test.ts", "weight": 70 },
+  { "file": "tui-permissions.test.ts", "weight": 82 },
   { "file": "tui-permissions-panel.test.ts", "weight": 32 },
   { "file": "tui-performance.test.ts", "weight": 5 },
   { "file": "tui-render-lab.test.ts", "weight": 39 },
