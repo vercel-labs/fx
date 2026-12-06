@@ -3760,7 +3760,7 @@ fn statusSnapshotFromStartupWithBuild(
         .effort = startup.effort,
         .provider = startup.provider,
         .auth = startup.auth,
-        .auth_help = startup.auth.missingHelp(.cli),
+        .auth_help = if (startup.auth_help) |help| help else startup.auth.missingHelp(.cli),
         .permission_mode = permissionModeForSnapshot(startup.permission_mode),
         .workspace_root = startup.workspace_root,
         .history_turns = 0,

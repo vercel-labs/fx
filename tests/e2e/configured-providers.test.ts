@@ -1047,6 +1047,21 @@ describe("configured providers", () => {
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 25000);
+
+  test("a settings connection whose bearer variable is unset names settings.json in fx ask and fx doctor", async () => {
+    const f = fixture();
+    try {
+      const env = { ...f.env, FX_TEST_PROVIDER_TOKEN: undefined, FX_PROVIDER: "remote", FX_MODEL: "remote-model" };
+      const help = "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.";
+      const ask = await runFx(["ask", "--no-save", "--provider", "remote", "--model", "remote-model", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(ask.code).toBe(1);
+      expect(ask.stderr).toBe(`fx ask: ${help}\n`);
+      expect(f.requests).toHaveLength(0);
+      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(doctor.stdout + doctor.stderr).toContain(help);
+      expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in ~/.fx/settings.json");
+    } finally { f.close(); }
+  }, 60000);
 });
 
 /// The model metadata of a fixture connection, to add fields to.
