@@ -6,6 +6,7 @@ const managed_execution = @import("../core/execution/managed_execution.zig");
 const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
+const provider_order = @import("../core/shared/provider_order.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
 const closer = @import("../core/agent/runtime/closer.zig");
@@ -574,7 +575,7 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
-        freeProviderOrder(self.alloc, self.provider_order);
+        provider_order.free(self.alloc, self.provider_order);
         if (self.review_model.len > 0) self.alloc.free(self.review_model);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -604,11 +605,6 @@ pub const ServerState = struct {
         self.configured_providers.deinit(self.alloc);
     }
 };
-
-fn freeProviderOrder(alloc: Allocator, order: []const []const u8) void {
-    for (order) |slug| alloc.free(slug);
-    if (order.len > 0) alloc.free(order);
-}
 
 fn credentialMatchesProvider(
     source: ?types.CredentialSource,
@@ -4274,7 +4270,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
     state.effort = startup.effort;
     state.first_call_tool_choice = startup.first_call_tool_choice;
-    freeProviderOrder(state.alloc, state.provider_order);
+    provider_order.free(state.alloc, state.provider_order);
     state.provider_order = startup.takeProviderOrder();
     state.provider_strict = startup.provider_strict;
     if (state.review_model.len > 0) state.alloc.free(state.review_model);
