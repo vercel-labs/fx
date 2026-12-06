@@ -2184,6 +2184,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.model = model;
         run_values.model = .{ .value = model, .source = .flag };
     }
+    // A session saved with no model (`session_codec.no_model`) runs only
+    // with one from a flag or FX_MODEL, as a new run with the same settings
+    // does: it stops here, before any request.
+    if (ctx.model.len == 0) return config_runtime.modelNotSelectedError(ctx.provider) orelse error.InvalidSessionFormat;
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
         run_values.effort = .{ .value = effort, .source = .flag };

@@ -60,9 +60,9 @@ pub const StartupState = struct {
     /// settings files name, else AI Gateway, with its model from the
     /// settings files or its own default. Never a flag, an environment
     /// value or `--config`, which a session keeps only as the run's choices
-    /// (`session_codec.runChoices`). A provider with neither, such as Codex
-    /// with no saved model, gives AI Gateway and its default, since a
-    /// session keeps a provider only with a model of that provider.
+    /// (`session_codec.runChoices`). A provider with neither, such as a
+    /// custom connection with no saved model, gives that provider and no
+    /// model (`session_codec.no_model`), never AI Gateway's default.
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
     /// The effort, Fast and Ultrafast a new session starts with: the
@@ -720,8 +720,13 @@ fn loadStartupStateWithKeychainRead(
         const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
         break :durable try alloc.dupe(u8, selection.model);
     } else null;
-    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
-        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    // A provider the settings name with no model, which fx has none of its
+    // own for, starts a new session with that provider and no model
+    // (`session_codec.no_model`): never with this run's FX_MODEL, and never
+    // on another provider (R4.7).
+    const seed_provider = detailed.profile_provider orelse .gateway;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
+        model_provider.ProviderSelection{ .provider = seed_provider, .model = "" };
     state.seed_provider = seed.provider;
     state.seed_model = try alloc.dupe(u8, seed.model);
     const seed_speeds: SeedSpeeds = .{

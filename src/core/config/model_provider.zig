@@ -110,6 +110,16 @@ pub const ProviderSelection = struct {
     model: []const u8,
 };
 
+/// Whether fx has a model of its own for `provider` when nothing names one:
+/// AI Gateway's default and Google's. Codex, Grok, and custom connections
+/// need a model from the settings, a flag, or `FX_MODEL`.
+pub fn hasDefaultModel(provider: ProviderId) bool {
+    return switch (provider) {
+        .gateway, .google => true,
+        .codex, .grok, .configured => false,
+    };
+}
+
 fn configured_with_name(value: []const u8) ProviderId {
     var result: ProviderId = .{ .configured = .{ .len = @intCast(value.len) } };
     @memcpy(result.configured.bytes[0..value.len], value);

@@ -426,12 +426,21 @@ pub fn selectProviderModel(
     const provider = provider_override orelse settings.provider orelse .gateway;
     const model = settings.models.get(provider) orelse switch (provider) {
         .gateway => default_model,
-        .codex => run_model orelse return error.CodexModelNotSelected,
-        .grok => run_model orelse return error.GrokModelNotSelected,
         .google => run_model orelse google_gemini_models.default_model,
-        .configured => run_model orelse return error.ConfiguredModelNotSelected,
+        .codex, .grok, .configured => run_model orelse return modelNotSelectedError(provider).?,
     };
     return .{ .provider = provider, .model = model };
+}
+
+/// Why a run on `provider` has no model when nothing names one, or null when
+/// fx has a model of its own for it (`model_provider.hasDefaultModel`).
+pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
+    if (model_provider.hasDefaultModel(provider)) return null;
+    return switch (provider) {
+        .codex => error.CodexModelNotSelected,
+        .grok => error.GrokModelNotSelected,
+        .gateway, .google, .configured => error.ConfiguredModelNotSelected,
+    };
 }
 
 /// What fx says about a provider name that isn't built in and isn't defined

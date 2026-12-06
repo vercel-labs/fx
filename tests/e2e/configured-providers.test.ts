@@ -3307,4 +3307,55 @@ describe("a custom connection as a run's choice", () => {
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
     } finally { f.close(); }
   }, 60_000);
+
+  // A new session keeps the settings' provider with no model when the
+  // settings name no model for it: never this run's FX_MODEL, and never AI
+  // Gateway (R4.7). A resume then acts as a new run with the same settings.
+  test("FX_MODEL under a settings provider with no saved model leaves a new session on that provider with no model, so a resume needs a model again", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ path: f.requests.at(-1)!.path, model: f.requests.at(-1)!.body?.model, authorization: f.requests.at(-1)!.authorization });
+      const notSelected = 'fx ask: no model is selected for this connection; save one under "models" in ~/.fx/settings.json, or set a model for this run with --model or FX_MODEL\n';
+      // The provider and model the session's newest `prefs` line saved.
+      const saved = () => {
+        const [id] = rootSessionIds(f.home);
+        const prefs = endedLogLines(f.home, id!).filter((line: any) => line.kind === "set" && line.key === "prefs");
+        const value = (prefs.at(-1) as any).value;
+        // A custom connection is saved by its name and its binding.
+        return { provider: value.provider?.name ?? value.provider, model: value.model };
+      };
+
+      const first = await ask(["first"], { FX_MODEL: "remote-model" });
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(saved()).toEqual({ provider: "remote", model: "" });
+      const sent = f.requests.length;
+
+      // With the same settings and no FX_MODEL, the resume stops as a new run does.
+      const bare = await ask(["--resume", "last", "second"]);
+      expect(bare.code).toBe(1);
+      expect(bare.stderr).toContain(notSelected);
+      // The default moves to local: the session still needs a model of its own provider.
+      f.settings.provider = "local";
+      f.save();
+      const moved = await ask(["--resume", "last", "third"]);
+      expect(moved.code).toBe(1);
+      expect(moved.stderr).toContain(notSelected);
+      // Neither sent anything, to any provider.
+      expect(f.requests.length).toBe(sent);
+
+      // With FX_MODEL again, the resume runs on the session's provider, and
+      // the session still keeps no model.
+      const again = await ask(["--resume", "last", "fourth"], { FX_MODEL: "remote-model" });
+      expect(again.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(saved()).toEqual({ provider: "remote", model: "" });
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
 });

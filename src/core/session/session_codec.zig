@@ -72,6 +72,13 @@ pub const ProviderModel = struct {
     model: []const u8,
 };
 
+/// The saved model of a new session whose provider the settings name with
+/// no model, where fx has none of its own (`model_provider.hasDefaultModel`),
+/// as a custom connection: the session keeps that provider, and neither an
+/// environment model nor another provider (R4.7). Its runs need a model from
+/// a flag or `FX_MODEL`, as a new run with the same settings does.
+pub const no_model: []const u8 = "";
+
 /// What a run's flags chose for its session. A session goes on with the
 /// provider, model, effort, Fast and Ultrafast it last ran with, so each
 /// field set here replaces the saved value on every host, and a later run
@@ -275,12 +282,12 @@ test "a run keeps only its flags, and a flagged provider only with a model of it
 
     // A flagged provider with no model of its own but FX_MODEL is not kept,
     // and the person is told so.
-    const no_model = runChoices(.{
+    const without_model = runChoices(.{
         .provider = .{ .value = .codex, .source = .flag },
         .model = .{ .value = env_model, .source = .env },
     });
-    try std.testing.expect(!no_model.any());
-    const not_kept = try no_model.provider_not_kept.?.text(std.testing.allocator);
+    try std.testing.expect(!without_model.any());
+    const not_kept = try without_model.provider_not_kept.?.text(std.testing.allocator);
     defer std.testing.allocator.free(not_kept);
     try std.testing.expectEqualStrings("--provider codex is not kept for this session: no codex model is set outside FX_MODEL", not_kept);
     const from_profile = try (ProviderNotKept{ .provider = .grok, .model_source = .profile }).text(std.testing.allocator);
@@ -437,11 +444,31 @@ pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessio
     else
         .gateway;
     const model = try requireString(object, if (legacy) "model_id" else "model");
-    try validateModel(model);
+    // Only a provider with no model of fx's own is saved with `no_model`.
+    if (model.len > 0 or model_provider.hasDefaultModel(provider)) try validateModel(model);
     const effort = types.ReasoningEffort.parse(try requireString(object, "effort")) orelse return error.InvalidDurableField;
     const fast_mode = try requireBool(object, "fast_mode");
     const ultrafast_mode = if (has_ultrafast_mode) try requireBool(object, "ultrafast_mode") else false;
     return .{ .provider = provider, .model = try alloc.dupe(u8, model), .effort = effort, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
+}
+
+test "only a provider with no model of fx's own is saved with no model" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "codex", "grok" }) |name| {
+        const json = try std.fmt.allocPrint(alloc, "{{\"provider\":\"{s}\",\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}}", .{name});
+        defer alloc.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+        var preferences = try parse_preferences(alloc, parsed.value);
+        defer preferences.deinit(alloc);
+        try std.testing.expectEqualStrings(no_model, preferences.model);
+    }
+    // AI Gateway and Google always have a model, so an empty one is damage.
+    for ([_][]const u8{ "{\"provider\":\"gateway\",\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}", "{\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}" }) |json| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidDurableField, parse_preferences(alloc, parsed.value));
+    }
 }
 
 test "legacy connection preferences decode through the shared state codec" {
