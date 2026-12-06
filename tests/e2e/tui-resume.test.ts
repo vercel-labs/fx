@@ -631,22 +631,36 @@ function findSemanticRowLines(
   observation: SemanticObservation,
 ): number[] {
   return lines.flatMap((line, index) =>
-    semanticCells(line)[0] === row.type && hasSemanticSymbol(line, row, observation) ? [index] : []
+    semanticCells(line)[0] !== "" && semanticTypeMatches(lines, index, row) &&
+      hasSemanticSymbol(line, row, observation) ? [index] : []
   );
 }
 
-// Joins a row's description with the lines it wraps onto, skipping the
-// full-transcript viewer chrome between captured pages.
-function wrappedSemanticDescription(lines: string[], index: number): string {
-  const parts = [semanticCells(lines[index]!).at(-1) ?? ""];
+// A streamed table takes its widths from its header and first rows, so a
+// later, longer type label can wrap in its column, at a space or inside a word.
+function semanticTypeMatches(lines: string[], index: number, row: SemanticRow): boolean {
+  const parts = wrappedSemanticCellParts(lines, index, 0);
+  return parts.join(" ") === row.type || parts.join("") === row.type;
+}
+
+// The text of one column of a row and of the lines it wraps onto, down to
+// the next border, skipping the full-transcript viewer chrome between
+// captured pages.
+function wrappedSemanticCellParts(lines: string[], index: number, column: number): string[] {
+  const parts = [semanticCells(lines[index]!).at(column) ?? ""];
   for (let next = index + 1; next < lines.length; next += 1) {
     const trimmed = lines[next]!.trim();
     if (!/^[│├└┌]/.test(trimmed)) continue;
     const cells = semanticCells(lines[next]!);
-    if (!trimmed.startsWith("│") || cells.length !== 3 || cells[0] !== "") break;
-    parts.push(cells[2]!);
+    if (!trimmed.startsWith("│") || cells.length !== 3) break;
+    parts.push(cells.at(column)!);
   }
-  return parts.filter((part) => part !== "").join(" ");
+  return parts.filter((part) => part !== "");
+}
+
+// Joins a row's description with the lines it wraps onto.
+function wrappedSemanticDescription(lines: string[], index: number): string {
+  return wrappedSemanticCellParts(lines, index, -1).join(" ");
 }
 
 function semanticRowHasDescription(lines: string[], index: number, row: SemanticRow): boolean {
@@ -877,6 +891,23 @@ test("wrapped semantic rows join descriptions across full-transcript pages", () 
   expect(wrappedSemanticDescription(lines, 2)).toBe("Text presentation");
   expect(semanticRowHasDescription(lines, 2, vs15)).toBe(true);
   expect(semanticHeaderColumns(lines)).toEqual([physicalBorderColumns(lines[0]!)]);
+});
+
+test("wrapped semantic rows join a type label that wraps in its column", () => {
+  const wide = SEMANTIC_TABLE_ROWS.find((row) => row.type === "Wide VS15")!;
+  const modifier = SEMANTIC_TABLE_ROWS.find((row) => row.type === "Modifier")!;
+  const lines = [
+    `  │ Wide   │ ${wide.symbol}     │ Wide text       │`,
+    "  │ VS15   │        │ presentation    │",
+    "  ├────────┼────────┼─────────────────┤",
+    `  │ Modifi │ ${modifier.symbol}     │ Skin tone       │`,
+    "  │ er     │        │                 │",
+    "  └────────┴────────┴─────────────────┘",
+  ];
+  expect(findSemanticRowLines(lines, wide, "replay")).toEqual([0]);
+  expect(wrappedSemanticDescription(lines, 0)).toBe("Wide text presentation");
+  expect(findSemanticRowLines(lines, modifier, "replay")).toEqual([3]);
+  expect(wrappedSemanticDescription(lines, 3)).toBe("Skin tone");
 });
 
 async function waitForChangedPane(

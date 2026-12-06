@@ -197,6 +197,18 @@ const OpenOrderedItem = struct {
     shift: usize,
 };
 
+/// The header row, the delimiter row, and the layout rows of a table.
+const table_layout_lines: usize = 2 + payload.layout_rows;
+
+const TablePiece = struct {
+    buf: std.ArrayList(u8) = .empty,
+    open: block_render.OpenRows,
+
+    fn deinit(self: *TablePiece, alloc: Allocator) void {
+        self.buf.deinit(alloc);
+    }
+};
+
 pub const MarkdownProcessor = struct {
     line_buf: std.ArrayList(u8) = .empty,
     /// The current line with its control sequences written as visible text.
@@ -209,6 +221,9 @@ pub const MarkdownProcessor = struct {
     /// Set for fenced blocks; null while inside an indented code block.
     code_fence: ?bp.CodeFence = null,
     in_pipe_block: bool = false,
+    /// Lines of the held table that earlier pieces delivered, the header and
+    /// delimiter rows included. Zero until the table's layout rows end.
+    table_lines_shown: usize = 0,
     pipe_last_line_has_lf: bool = false,
     active_blockquote: ?bp.BlockquotePrefix = null,
     active_definition: bool = false,
@@ -218,8 +233,6 @@ pub const MarkdownProcessor = struct {
     open_line_mode: inline_render.Mode = .committed,
     /// Preview clone only: the footnote whose last body line is still open.
     open_body_note: ?usize = null,
-    /// Preview clone only: the line index of a header row the preview completes while it is open.
-    open_pipe_row: ?usize = null,
     /// Preview clone only: set when an open-end rule changes the open line.
     open_end_fired: bool = false,
     /// Where new OSC 8 link ids come from. A preview points it at its own counter, so the shared counter never moves.
@@ -261,6 +274,7 @@ pub const MarkdownProcessor = struct {
         self.in_code_block = false;
         self.code_fence = null;
         self.in_pipe_block = false;
+        self.table_lines_shown = 0;
         self.pipe_last_line_has_lf = false;
         self.active_blockquote = null;
         self.active_definition = false;
@@ -276,6 +290,7 @@ pub const MarkdownProcessor = struct {
             .in_code_block = self.in_code_block,
             .code_fence = self.code_fence,
             .in_pipe_block = self.in_pipe_block,
+            .table_lines_shown = self.table_lines_shown,
             .pipe_last_line_has_lf = self.pipe_last_line_has_lf,
             .active_blockquote = self.active_blockquote,
             .active_definition = self.active_definition,
@@ -330,8 +345,7 @@ pub const MarkdownProcessor = struct {
             const held_bytes = preview.line_buf.items.len;
             // Held pipe rows decide from the whole open line whether a
             // delimiter row may still follow them, so they look before the cut.
-            const held_pipe_rows = preview.in_pipe_block;
-            if (held_pipe_rows) {
+            if (preview.in_pipe_block) {
                 // The header decides from the open line as it arrived, before
                 // a split character is dropped or a line of only block markers
                 // is hidden: `\xc3`, `###`, or `> ` is no delimiter row, and
@@ -339,16 +353,26 @@ pub const MarkdownProcessor = struct {
                 try completeOpenTableHeader(alloc, &preview, &result);
             }
             dropIncompleteUtf8(&preview.line_buf);
-            if (held_pipe_rows) hideBlockMarkersOnlyLine(&preview, &result);
+            if (preview.in_pipe_block) hideBlockMarkersOnlyLine(&preview, &result);
             const table_row = try opensTableRowSafe(alloc, &preview);
-            // The line handler ends held rows that the whole open line does
-            // not join, before it reads that line. The preview does the same,
-            // or the shorter decided part could still fit under the pipe
-            // buffer cap and join them.
-            if (preview.in_pipe_block and !table_row) try preview.finalizePipeBlock(alloc, &out, completions.table);
+            if (preview.in_pipe_block and bp.isValidTable(preview.pipe_buf.items) and
+                (table_row or preview.line_buf.items.len == 0))
+            {
+                // The table can still take rows. Only its pieces show it
+                // (`deliverEndedRows`), once its widths are fixed, so no row
+                // that shows ever changes (FXC-2779).
+                preview.hideOpenTable(table_row);
+                result.open_end_applied = true;
+            } else if (preview.in_pipe_block and !table_row) {
+                // The line handler ends held rows that the whole open line does
+                // not join, before it reads that line. The preview does the same,
+                // or the shorter decided part could still fit under the pipe
+                // buffer cap and join them.
+                try preview.finalizePipeBlock(alloc, &out, completions.table);
+            }
             // The open line shows only what later bytes cannot change, so no
-            // shown word changes its style or kind (FXC-2779). Table rows keep
-            // their own preview.
+            // shown word changes its style or kind (FXC-2779). A table row
+            // shows only once it ends.
             if (!table_row) {
                 preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
                 // What is left is decided, so it renders as committed text does.
@@ -356,10 +380,13 @@ pub const MarkdownProcessor = struct {
             }
             if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             hideBlockMarkersOnlyLine(&preview, &result);
-            // Only a line that can be a table header gets the guessed
-            // delimiter row. A cut line is prose, though its decided part
-            // could fit under the cap with a delimiter row after it.
-            if (!held_pipe_rows and table_row) try completeOpenTableHeader(alloc, &preview, &result);
+            // A line that can be a table header starts a table, which shows
+            // only once its widths are fixed. A cut line is prose, though its
+            // decided part could fit under the cap with a delimiter row after it.
+            if (table_row and preview.line_buf.items.len > 0) {
+                preview.line_buf.clearRetainingCapacity();
+                result.open_end_applied = true;
+            }
         }
         try preview.flushWithCompletions(alloc, &out, completions);
         try collector.appendPendingText(&out);
@@ -400,7 +427,6 @@ pub const MarkdownProcessor = struct {
     /// The held table rows that the stream has not finished. Committed text has none.
     fn openRows(self: *const MarkdownProcessor) block_render.OpenRows {
         if (!self.open_line_mode.isOpenEnd()) return .{};
-        if (self.open_pipe_row) |first| return .{ .first = first, .mode = self.open_line_mode };
         if (self.pipe_last_line_has_lf) return .{};
         const lines = std.mem.count(u8, self.pipe_buf.items, "\n");
         return .{ .first = lines -| 1, .mode = self.open_line_mode };
@@ -542,6 +568,7 @@ pub const MarkdownProcessor = struct {
                 try self.pipe_buf.appendSlice(alloc, line);
                 try self.pipe_buf.append(alloc, '\n');
                 self.pipe_last_line_has_lf = line_has_lf;
+                try self.deliverEndedRows(alloc, out, completions.table);
                 return;
             }
             try self.finalizePipeBlock(alloc, out, completions.table);
@@ -623,6 +650,7 @@ pub const MarkdownProcessor = struct {
             try self.pipe_buf.appendSlice(alloc, line);
             try self.pipe_buf.append(alloc, '\n');
             self.pipe_last_line_has_lf = line_has_lf;
+            try self.deliverEndedRows(alloc, out, completions.table);
             return;
         }
 
@@ -745,6 +773,64 @@ pub const MarkdownProcessor = struct {
         return 0;
     }
 
+    /// Delivers the rows of a table that have ended once its layout rows have
+    /// (`payload.layout_rows`), so they show at once and never change. The
+    /// piece leaves the table open; `finalizePipeBlock` closes it.
+    fn deliverEndedRows(
+        self: *MarkdownProcessor,
+        alloc: Allocator,
+        out: *std.ArrayList(u8),
+        completion: ?*const payload.TableCompletion,
+    ) !void {
+        const sink = completion orelse return;
+        if (!self.pipe_last_line_has_lf) return;
+        const lines = std.mem.count(u8, self.pipe_buf.items, "\n");
+        if (lines < table_layout_lines or lines <= self.table_lines_shown) return;
+        if (!bp.isValidTable(self.pipe_buf.items)) return;
+        var piece = try self.tablePiece(alloc);
+        defer piece.deinit(alloc);
+        const fs = self.footnoteSink();
+        var table = try block_render.parseTablePayloadWithFootnotes(alloc, piece.buf.items, &fs, self.link_ids, .{});
+        var delivered = false;
+        errdefer if (!delivered) table.deinit(alloc);
+        if (self.table_lines_shown > 0) table.first_row = @min(table.rows.len, 1 + payload.layout_rows);
+        table.closes = false;
+        try sink.deliver(sink.ctx, table, out);
+        delivered = true;
+        self.table_lines_shown = lines;
+    }
+
+    /// The lines of the held table a piece needs: the header, delimiter, and
+    /// layout rows, which decide the widths, then the lines no piece has
+    /// delivered yet. `open` names the same open rows as `openRows` does.
+    fn tablePiece(self: *const MarkdownProcessor, alloc: Allocator) !TablePiece {
+        var piece = TablePiece{ .open = self.openRows() };
+        errdefer piece.deinit(alloc);
+        const from = self.table_lines_shown;
+        var index: usize = 0;
+        var lines = std.mem.splitScalar(u8, self.pipe_buf.items, '\n');
+        while (lines.next()) |line| : (index += 1) {
+            if (lines.peek() == null and line.len == 0) break;
+            if (index >= table_layout_lines and index < from) continue;
+            try piece.buf.appendSlice(alloc, line);
+            try piece.buf.append(alloc, '\n');
+        }
+        if (from > table_layout_lines) {
+            if (piece.open.first) |first| piece.open.first = if (first >= from) first - (from - table_layout_lines) else null;
+        }
+        return piece;
+    }
+
+    /// Drops a preview's open table, and its open row when `open_row` is set,
+    /// so the preview shows nothing of it.
+    fn hideOpenTable(self: *MarkdownProcessor, open_row: bool) void {
+        self.pipe_buf.clearRetainingCapacity();
+        self.in_pipe_block = false;
+        self.table_lines_shown = 0;
+        self.pipe_last_line_has_lf = false;
+        if (open_row) self.line_buf.clearRetainingCapacity();
+    }
+
     fn finalizePipeBlock(
         self: *MarkdownProcessor,
         alloc: Allocator,
@@ -755,12 +841,16 @@ pub const MarkdownProcessor = struct {
         defer {
             self.pipe_buf.clearRetainingCapacity();
             self.in_pipe_block = false;
+            self.table_lines_shown = 0;
             self.pipe_last_line_has_lf = false;
         }
 
         if (bp.isValidTable(self.pipe_buf.items)) {
             if (completion) |sink| {
-                var table = try block_render.parseTablePayloadWithFootnotes(alloc, self.pipe_buf.items, &fs, self.link_ids, self.openRows());
+                var piece = try self.tablePiece(alloc);
+                defer piece.deinit(alloc);
+                var table = try block_render.parseTablePayloadWithFootnotes(alloc, piece.buf.items, &fs, self.link_ids, piece.open);
+                if (self.table_lines_shown > 0) table.first_row = @min(table.rows.len, 1 + payload.layout_rows);
                 var delivered = false;
                 errdefer if (!delivered) table.deinit(alloc);
                 try sink.deliver(sink.ctx, table, out);
@@ -1004,59 +1094,35 @@ const EventCollector = struct {
     }
 };
 
-/// A row that starts with a pipe and has no delimiter row yet is a table header
-/// the stream has not finished. The preview adds a display-only delimiter row
-/// with the same column count, so the header shows as a table and never as raw pipes.
+/// A held header row that starts with a pipe, with no delimiter row yet, is a
+/// table header the stream has not finished. The preview adds a display-only
+/// delimiter row with the same column count, so it knows the rows as a table,
+/// which it hides until its widths are fixed, and never shows them as raw pipes.
 fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result: *ProvisionalResult) !void {
-    if (preview.in_pipe_block) {
-        if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
-        const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
-        if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
-        const open = preview.line_buf.items;
-        if (!acceptsDelimiterNext(open)) return;
-        // The delimiter row still to come is at least the open line, and one
-        // more byte for each of a dash and a pipe that it does not have yet,
-        // since a delimiter row needs both (`bp.isSeparatorLine`). When that
-        // does not fit under the cap after this header, the commit can never
-        // make it a table. The open line holds only delimiter bytes, which
-        // escaping keeps as they are.
-        const missing_dash: usize = @intFromBool(std.mem.findScalar(u8, open, '-') == null);
-        const missing_pipe: usize = @intFromBool(std.mem.findScalar(u8, open, pipe_byte) == null);
-        const delimiter_bytes = open.len + missing_dash + missing_pipe;
-        if (!preview.pipeBlockHasRoom(delimiter_bytes)) return;
-        try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
-        preview.pipe_last_line_has_lf = true;
-        result.table_header_completed = true;
-        // The added row stands in for the delimiter row still arriving
-        // (`| :`), so that start shows nothing, or it would show as a body row.
-        if (preview.line_buf.items.len > 0) {
-            preview.line_buf.clearRetainingCapacity();
-            result.open_end_applied = true;
-        }
-        return;
-    }
-    // Escaping keeps spaces, tabs, and pipes, and every escape starts with a
-    // backslash, so a raw line that does not start with a pipe is no header
-    // either. Prose, most of a reply, stops here without a copy.
-    if (!startsWithPipe(preview.line_buf.items)) return;
-    // The held line is raw model text. It goes into the table as committed
-    // text does: terminal-safe first, so no escape sequence reaches a cell (R4.6).
-    preview.safe_line.clearRetainingCapacity();
-    try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
-    const open = preview.safe_line.items;
-    std.debug.assert(startsWithPipe(open));
-    if (bp.isSeparatorLine(open)) return;
-    // `opensTableRowSafe` found that a delimiter row after this line makes a
-    // table, which is why the caller guesses a header for it.
-    const columns = tableColumnCount(open);
-    try preview.pipe_buf.appendSlice(alloc, open);
-    try preview.pipe_buf.append(alloc, '\n');
-    preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
-    preview.line_buf.clearRetainingCapacity();
-    preview.in_pipe_block = true;
-    try appendDelimiterRow(alloc, &preview.pipe_buf, columns);
+    if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
+    const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
+    if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
+    const open = preview.line_buf.items;
+    if (!acceptsDelimiterNext(open)) return;
+    // The delimiter row still to come is at least the open line, and one
+    // more byte for each of a dash and a pipe that it does not have yet,
+    // since a delimiter row needs both (`bp.isSeparatorLine`). When that
+    // does not fit under the cap after this header, the commit can never
+    // make it a table. The open line holds only delimiter bytes, which
+    // escaping keeps as they are.
+    const missing_dash: usize = @intFromBool(std.mem.findScalar(u8, open, '-') == null);
+    const missing_pipe: usize = @intFromBool(std.mem.findScalar(u8, open, pipe_byte) == null);
+    const delimiter_bytes = open.len + missing_dash + missing_pipe;
+    if (!preview.pipeBlockHasRoom(delimiter_bytes)) return;
+    try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
     preview.pipe_last_line_has_lf = true;
     result.table_header_completed = true;
+    // The added row stands in for the delimiter row still arriving
+    // (`| :`), so that start shows nothing, or it would show as a body row.
+    if (preview.line_buf.items.len > 0) {
+        preview.line_buf.clearRetainingCapacity();
+        result.open_end_applied = true;
+    }
 }
 
 /// True when the committed path turns the open pipe row into a table once a
@@ -2129,6 +2195,28 @@ test "underscore emphasis renders in list, blockquote, and table cells" {
     try renderTablePayload(alloc, table, &out);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b[3mrow\x1b[23m") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b[1mcell\x1b[22m") != null);
+}
+
+test "a streamed table's pieces write their header once, as the whole table does" {
+    const alloc = std.testing.allocator;
+    const source = "| Name | Value |\n|------|-------|\n| alpha | 1 |\n| beta | 22 |\n| gamma | 333 |\n| d | 4 |\n| e | 5 |\n";
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var events: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &events);
+    try commitCollect(alloc, &processor, source, &events);
+    try commitCollect(alloc, &processor, null, &events);
+    try std.testing.expect(countTag(events.items, .table) > 1);
+    var pieces: std.ArrayList(u8) = .empty;
+    defer pieces.deinit(alloc);
+    for (events.items) |event| if (event == .table) try renderTablePayload(alloc, event.table, &pieces);
+
+    var whole = try parseTablePayload(alloc, source);
+    defer whole.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    try renderTablePayload(alloc, whole, &expected);
+    try std.testing.expectEqualStrings(expected.items, pieces.items);
 }
 
 test "underscore formatted bare URLs retain path underscores and matching closers" {
@@ -4965,6 +5053,16 @@ fn checkPreview(alloc: Allocator, processor: *const MarkdownProcessor, check: Pr
 }
 
 /// Everything the processor holds, so a preview that changes any of it fails.
+/// The held pipe lines that no table piece has delivered, which a preview that
+/// ends the table shows.
+fn undeliveredPipeLines(p: *const MarkdownProcessor) []const u8 {
+    var start: usize = 0;
+    for (0..p.table_lines_shown) |_| {
+        start = (std.mem.findScalarPos(u8, p.pipe_buf.items, start, '\n') orelse return "") + 1;
+    }
+    return p.pipe_buf.items[start..];
+}
+
 fn heldState(alloc: Allocator, p: *const MarkdownProcessor) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
@@ -5043,13 +5141,18 @@ fn expectNoRawMarks(plain: []const u8) !void {
 /// rule 4 hides, such as "1.", holds a digit but shows nothing.
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
+    const table_row = !p.in_code_block and try opensTableRowSafe(alloc, p);
+    // A table that can still take rows shows only through its pieces, once
+    // its widths are fixed, so the preview shows none of its held words.
+    const table_hidden = table_row or (p.in_pipe_block and p.line_buf.items.len == 0 and
+        (bp.isValidTable(p.pipe_buf.items) or isSingleHeaderLine(p.pipe_buf.items)));
     // Only the decided words of the open line show; the rest waits for later bytes.
-    const decided = if (p.in_code_block or try opensTableRowSafe(alloc, p))
+    const decided = if (p.in_code_block or table_row)
         p.line_buf.items
     else
         p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
-    const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
-    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
+    const open_line_hidden = table_row or (decided.len > 0 and opensWithBlockMarkersOnly(decided));
+    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, if (table_hidden) "" else undeliveredPipeLines(p), p.code_buf.items };
     for (parts) |held| {
         var i: usize = 0;
         while (i < held.len) {
@@ -5315,8 +5418,12 @@ fn expectPreviewShows(alloc: Allocator, case: DecidedCase) !void {
     var pushed: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &pushed);
     try commitCollect(alloc, &processor, case.open, &pushed);
+    // A reader sees what committed, such as a table's delivered pieces, then the preview.
+    const committed = try displayOf(alloc, pushed.items);
+    defer alloc.free(committed);
     var preview: std.ArrayList(u8) = .empty;
     defer preview.deinit(alloc);
+    try preview.appendSlice(alloc, committed);
     try renderPreviewDisplay(alloc, &processor, &preview);
 
     link_id_counter = 1;
@@ -6083,18 +6190,23 @@ test "an open marker line that gains text previews as text, not as a rule" {
     try std.testing.expectEqualStrings("w1\n", shown);
 }
 
-test "open table row shows its open marks as styled text" {
+test "an open table row shows nothing, not even its raw marks, until it ends" {
     const alloc = std.testing.allocator;
-    var processor = MarkdownProcessor{};
-    defer processor.deinit(alloc);
-    var committed: std.ArrayList(u8) = .empty;
-    defer committed.deinit(alloc);
-    try processor.push(alloc, "| a | b |\n|---|---|\n| c | **d", &committed);
-    var preview: std.ArrayList(u8) = .empty;
-    defer preview.deinit(alloc);
-    try renderPreviewDisplay(alloc, &processor, &preview);
-    try std.testing.expect(std.mem.find(u8, preview.items, "**") == null);
-    try expectPreviewHas(preview.items, ansi.bold_open ++ "d");
+    for ([_][]const u8{
+        "| a | b |\n|---|---|\n| c | **d",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| c | **d",
+    }) |source| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, source, &committed);
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderPreviewDisplay(alloc, &processor, &preview);
+        try std.testing.expect(std.mem.find(u8, preview.items, "**") == null);
+        try std.testing.expect(std.mem.find(u8, preview.items, "d") == null);
+    }
 }
 
 /// The list from a streamed reply that flashed as a table: two items whose
@@ -6133,22 +6245,41 @@ test "list items with pipes in inline code never preview as a table" {
     try std.testing.expectEqual(@as(usize, 0), cuts_with_table);
 }
 
-test "a header row that starts with a pipe previews as a table until a text row follows it" {
+test "a table previews only once no more rows can join it" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b"));
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n"));
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n| :"));
-    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n|---"));
+    // The widths are not fixed yet, so nothing of the table shows.
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| :"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n|---"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n|---|---|\n| 1 | 2 |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n|---|---|\n| 1 | 2 |\n| 3"));
+    // A text row after a header ends it as text.
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| c"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\nnext line"));
+    // A line that no row can be ends the table, so the whole table shows.
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n|---|---|\n| 1 | 2 |\nnext"));
 }
 
-test "an open table header with escape sequences previews them escaped" {
+test "an open table header with escape sequences never shows them raw" {
     const alloc = std.testing.allocator;
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
     const header = "| ColA | \x1b]8;;https://evil.example\x1b\\Click\x1b]8;;\x1b\\ | \x1b]0;title\x07\x1b[31mRED";
     try previewTail(alloc, header, &tail);
+    // An open table shows nothing until its widths are fixed.
+    try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .table));
+    for (tail.items) |event| {
+        if (event != .text) continue;
+        try std.testing.expect(std.mem.findScalar(u8, event.text, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, event.text, "evil.example") == null);
+    }
+    // Once a text line ends it, the table shows, and its cells keep the
+    // model's escapes as visible text.
+    deinitEventsFrom(alloc, &tail, 0);
+    const ended = try std.mem.concat(alloc, u8, &.{ header, "\n|---|---|---|\nnext" });
+    defer alloc.free(ended);
+    try previewTail(alloc, ended, &tail);
     try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
     for (tail.items) |event| {
         if (event != .table) continue;
@@ -6163,15 +6294,18 @@ test "an open table header with escape sequences previews them escaped" {
     }
 }
 
-test "the start of an aligned delimiter row under a header adds no body row" {
+test "the start of an aligned delimiter row under a header shows nothing" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "| Left | Center |\n| :", "| Left | Center |\n|:", "| Left | Center |\n| : |" }) |source| {
         var tail: std.ArrayList(Event) = .empty;
         defer deinitEvents(alloc, &tail);
         try previewTail(alloc, source, &tail);
-        try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
+        // The table shows only once its widths are fixed, and never as raw pipes.
+        try std.testing.expectEqual(@as(usize, 0), countTag(tail.items, .table));
         for (tail.items) |event| {
-            if (event == .table) try std.testing.expectEqual(@as(usize, 1), event.table.rows.len);
+            if (event != .text) continue;
+            try std.testing.expect(std.mem.find(u8, event.text, "Left") == null);
+            try std.testing.expect(std.mem.findScalar(u8, event.text, '|') == null);
         }
     }
 }
