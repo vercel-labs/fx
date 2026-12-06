@@ -49,20 +49,25 @@ pub fn disableShadowVt(shell: anytype) void {
 /// (`terminal_progress.keepalive_interval_ms`).
 pub const OwedKind = enum { event, terminal_progress };
 
-/// The bytes fx owes the terminal, in the order fx wrote them: what a busy
-/// terminal did not take yet. The one tty writer (`writeFrameBytes`,
-/// `writeControlBytes`) sends them from the front before any new byte, and a
-/// byte leaves the queue only by being written, so no byte is ever lost or
-/// sent out of order (`tests/tla/flow_ledger/FlowLedger.tla` OwedInOrder).
+/// The bytes fx owes the terminal, in the order fx wrote them: only what a
+/// busy terminal did not take. The one tty writer (`writeFrameBytes`,
+/// `writeControlBytes`) sends them from the front before any new byte and
+/// writes new bytes straight to the terminal; only their untaken rest is
+/// queued. A byte leaves the queue only by being written, so no byte is ever
+/// lost or sent out of order, and the queue drains as soon as the terminal
+/// takes bytes, with or without a frame (`drainOwedBytes`;
+/// `tests/tla/flow_ledger/OwedQueue.tla` OwedInOrder, OwedDrains).
 pub const OwedBytes = struct {
-    /// The queue holds a cut frame's cleanup (at most 48 bytes, and a new one
-    /// only after a frame byte went out, which needs an empty queue), one
-    /// progress report, and OSC 7501 and 7577 reports and lifecycle controls,
-    /// which fx writes only when what they report changes, not on a timer.
-    /// 16 KiB holds the largest status report (4 KiB) several times. A
-    /// control write that does not fit is not written at all, so a long
-    /// stall never leaves the terminal inside a sequence and never ends fx;
-    /// only a cleanup that does not fit ends fx.
+    /// The queue holds the untaken rest of at most one write that started on
+    /// an empty queue (a cut frame owes its cleanup instead, at most 48
+    /// bytes), then what fx wrote while it waited: one progress report, and
+    /// OSC 7501 and 7577 reports and lifecycle controls, which fx writes only
+    /// when what they report changes, not on a timer. 16 KiB holds the
+    /// largest status report (4 KiB) several times. A control write that
+    /// would not fit is not written at all, so a long stall never leaves the
+    /// terminal inside a sequence and never ends fx; only a cleanup that does
+    /// not fit ends fx. Frames, the approval screen included, never wait in
+    /// the queue.
     pub const capacity = 16 * 1024;
     const max_segments = 64;
 
@@ -87,15 +92,25 @@ pub const OwedBytes = struct {
     /// place of an older copy of its kind that has not started. False when
     /// `bytes` do not fit; the queue is then as it was.
     pub fn append(self: *OwedBytes, kind: OwedKind, bytes: []const u8) bool {
+        return self.appendSegment(kind, bytes, false);
+    }
+
+    /// Queues the untaken rest of a write whose first bytes went out: it
+    /// must finish, so no newer copy takes its place.
+    fn appendRest(self: *OwedBytes, kind: OwedKind, rest: []const u8) bool {
+        return self.appendSegment(kind, rest, true);
+    }
+
+    fn appendSegment(self: *OwedBytes, kind: OwedKind, bytes: []const u8, started: bool) bool {
         if (bytes.len == 0) return true;
-        const older = if (kind == .event) null else self.waitingCopy(kind);
+        const older = if (kind == .event or started) null else self.waitingCopy(kind);
         const freed = if (older) |index| self.segments[index].len else 0;
         if (bytes.len > capacity - (self.len - freed)) return false;
         if (older == null and self.segment_count == max_segments) return false;
         if (older) |index| self.remove(index);
         @memcpy(self.buf[self.len..][0..bytes.len], bytes);
         self.len += bytes.len;
-        self.segments[self.segment_count] = .{ .kind = kind, .len = bytes.len, .started = false };
+        self.segments[self.segment_count] = .{ .kind = kind, .len = bytes.len, .started = started };
         self.segment_count += 1;
         return true;
     }
@@ -205,8 +220,11 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
 pub const TestTty = struct {
     file: std.Io.File,
     budget: usize = std.math.maxInt(usize),
+    /// Every write fails with this error, as a terminal that went wrong does.
+    fail: ?anyerror = null,
 
     fn write(self: *TestTty, owed: []const u8, rest: []const u8) !usize {
+        if (self.fail) |err| return err;
         if (self.budget == 0) return error.WouldBlock;
         const from_owed = @min(self.budget, owed.len);
         const from_rest = @min(self.budget - from_owed, rest.len);
@@ -224,21 +242,59 @@ pub const ControlWrite = enum {
     /// The terminal took part or none of it; the rest goes out, whole and in
     /// order, before any later byte.
     owed,
-    /// It does not fit in the queue, so none of it went out.
+    /// It does not fit in the queue, so none of it went out; or, for a
+    /// sequence longer than the queue, its first bytes went out and CAN ended
+    /// it.
     dropped,
 };
 
 /// Writes a whole control sequence to the terminal, after the bytes it still
-/// owes. What a busy terminal does not take stays owed, so the sequence
-/// always reaches the terminal whole and in order and never leaves it inside
-/// an OSC that would swallow the next frame. A hang-up or a write error other
-/// than a terminal that would block is returned.
+/// owes: straight to the terminal when nothing is owed, and only the rest a
+/// busy terminal did not take is queued, so the sequence always reaches the
+/// terminal whole and in order and never leaves it inside an OSC that would
+/// swallow the next frame. A hang-up or a write error other than a terminal
+/// that would block is returned, and nothing of the sequence is queued then.
 pub fn writeControlBytes(shell: anytype, metrics: *Metrics, kind: OwedKind, bytes: []const u8) anyerror!ControlWrite {
-    if (!shell.terminal_owed.append(kind, bytes)) return .dropped;
-    return switch (writeFrameBytes(shell, metrics, "")) {
-        .complete => .written,
-        .partial => |partial| if (partial.err == error.WouldBlock) .owed else partial.err,
+    // A control write is no frame: it neither opens nor closes a frame cut.
+    const cut_open = shell.terminal_owed.frame_cut_open;
+    defer shell.terminal_owed.frame_cut_open = cut_open;
+    const accepted = switch (writeFrameBytes(shell, metrics, bytes)) {
+        .complete => return .written,
+        .partial => |partial| if (partial.err != error.WouldBlock) return partial.err else partial.accepted_bytes,
     };
+    if (accepted > 0) {
+        // The terminal is inside the sequence now: its rest goes first. It
+        // fits, since the queue was empty for its first bytes to go out; a
+        // sequence longer than the queue gets CAN, which ends it.
+        if (shell.terminal_owed.appendRest(kind, bytes[accepted..])) return .owed;
+        if (shell.terminal_owed.appendRest(.event, "\x18")) return .dropped;
+        return error.TerminalSyncRecoveryFailed;
+    }
+    return if (shell.terminal_owed.append(kind, bytes)) .owed else .dropped;
+}
+
+/// Writes what the terminal is owed, if it takes bytes now: no frame is
+/// needed for owed bytes to go out (`tests/tla/flow_ledger/OwedQueue.tla`
+/// OwedDrains). A hang-up or another write error stays for the next write to
+/// report.
+pub fn drainOwedBytes(shell: anytype, metrics: *Metrics) void {
+    if (shell.terminal_owed.len == 0 or !terminalTakesBytes(shell)) return;
+    switch (writeFrameBytes(shell, metrics, "")) {
+        .complete => {},
+        .partial => |partial| if (partial.err != error.WouldBlock) debug_trace.logf(
+            "terminal",
+            "owed bytes drain failed owed={d} err={s}",
+            .{ shell.terminal_owed.len, @errorName(partial.err) },
+        ),
+    }
+}
+
+/// The terminal to watch for room while a busy one holds back owed bytes,
+/// so the loop wakes to drain them; null otherwise, so an idle loop never
+/// polls a terminal that is always writable.
+pub fn owedOutputHandle(shell: anytype) ?std.posix.fd_t {
+    if (shell.terminal_owed.len == 0 or !shell.terminal_owed.would_block) return null;
+    return shell.stdout_file.handle;
 }
 
 /// Records the part of a frame the terminal took, and whether it stopped
@@ -784,4 +840,80 @@ test "a control sequence that does not fit in the queue is not written at all" {
     try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .event, &big));
     try std.testing.expectEqual(ControlWrite.dropped, try writeControlBytes(&shell, &metrics, .event, "\x1b]7501;state=working\x07"));
     try std.testing.expectEqual(big.len, shell.terminal_owed.len);
+}
+
+test "a control write longer than the queue goes straight to a terminal that takes it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    const big: [2 * OwedBytes.capacity]u8 = @splat('x');
+    try std.testing.expectEqual(ControlWrite.written, try writeControlBytes(&shell, &metrics, .event, &big));
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(u64, big.len), try file.length(std.testing.io));
+}
+
+test "only the rest a busy terminal did not take is queued, and it finishes before a newer report" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 3 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expectEqualStrings(";4;3\x07", shell.terminal_owed.pending());
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .terminal_progress, "\x1b]9;4;0\x07"));
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .terminal_progress, "\x1b]9;4;1\x07"));
+    try std.testing.expectEqualStrings(";4;3\x07\x1b]9;4;1\x07", shell.terminal_owed.pending());
+    // A write cut short on an idle terminal opens no frame cut.
+    try std.testing.expect(!shell.terminal_owed.frame_cut_open);
+}
+
+test "a control write that fails another way queues nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .fail = error.InputOutput };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    try std.testing.expectError(error.InputOutput, writeControlBytes(&shell, &metrics, .event, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.segment_count);
+}
+
+test "a queue of 64 segments refuses a 65th and stays as it was" {
+    var owed: OwedBytes = .{};
+    for (0..OwedBytes.max_segments) |_| try std.testing.expect(owed.append(.event, "\x07"));
+    try std.testing.expect(!owed.append(.event, "\x07"));
+    try std.testing.expectEqual(@as(usize, OwedBytes.max_segments), owed.segment_count);
+    try std.testing.expectEqual(@as(usize, OwedBytes.max_segments), owed.len);
+    // A progress report with no waiting copy needs a segment too.
+    try std.testing.expect(!owed.append(.terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expectEqual(@as(usize, OwedBytes.max_segments), owed.len);
+}
+
+test "owed bytes drain without a frame, and the loop watches the terminal only while it holds them back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 0 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    try std.testing.expect(owedOutputHandle(&shell) == null);
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .event, "\x07"));
+    try std.testing.expectEqual(file.handle, owedOutputHandle(&shell).?);
+
+    tty.budget = std.math.maxInt(usize);
+    drainOwedBytes(&shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expect(owedOutputHandle(&shell) == null);
+    var wire: [1]u8 = undefined;
+    _ = try file.readPositionalAll(std.testing.io, &wire, 0);
+    try std.testing.expectEqual(@as(u8, 0x07), wire[0]);
 }

@@ -190,7 +190,6 @@ const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
-const ui_title_status = @import("ui/terminal/title_status.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
@@ -670,7 +669,6 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     terminal_progress: ui_terminal_progress.Reporter = .{},
-    title_status: ui_title_status.Tracker = .{},
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -1443,10 +1441,9 @@ const App = struct {
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
-        // them again on resume (defer runs LIFO, so sync runs after invalidate).
+        // them again on resume.
         self.terminalTitle().clear();
         defer SessionAppRuntime.syncTerminalTitle(self, agents.screenAgentOf(self));
-        defer self.title_status.invalidate();
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
@@ -1549,6 +1546,11 @@ const App = struct {
                 .input_closed => return error.TerminalInputClosed,
             }
         }
+    }
+
+    pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.shell.owedOutputHandle();
     }
 
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {

@@ -845,7 +845,6 @@ test {
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/theme_protocol.zig");
-    _ = @import("ui/terminal/title_status.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

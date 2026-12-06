@@ -1125,15 +1125,18 @@ test "profile read failures name the limit or the cause instead of an error" {
 }
 
 test "profile parsing stays bounded on fuzzed settings and prompts" {
-    try std.testing.fuzz({}, fuzzProfileParse, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{}",
-            "{\"tools\": [\"read_file\"], \"prompt\": \"replace\"}",
-            "{\"mcp_servers\": [\"*\"], \"model\": \"openai/gpt-5\", \"effort\": \"low\"}",
-            "{\"tools\": 3, \"unknown\": null}",
-            "\xff\x00{",
-        }) ++ @import("fuzz_corpus").profile_parse.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each settings file with no prompt, a prompt, and a prompt that is not text.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Review the diff." }}, &.{.{ .bytes = "\xff\x00" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "{}",
+        "{\"tools\": [\"read_file\"], \"prompt\": \"replace\"}",
+        "{\"mcp_servers\": [\"*\"], \"model\": \"openai/gpt-5\", \"effort\": \"low\"}",
+        "{\"tools\": 3, \"unknown\": null}",
+        "\xff\x00{",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzProfileParse, &seeds);
+    try std.testing.fuzz({}, fuzzProfileParse, .{ .corpus = &(seeds ++ @import("fuzz_corpus").profile_parse.*) });
 }
 
 test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds" {
