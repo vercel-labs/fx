@@ -10,8 +10,8 @@ pub const FailureDiagnostics = struct {
     request_shape: ?[]u8 = null,
 
     pub fn deinit(self: *FailureDiagnostics, alloc: Allocator) void {
-        if (self.schema) |owned| alloc.free(owned);
-        if (self.request_shape) |owned| alloc.free(owned);
+        if (self.schema) |owned| secret.zeroAndFree(alloc, owned);
+        if (self.request_shape) |owned| secret.zeroAndFree(alloc, owned);
         self.* = .{};
     }
 
@@ -101,13 +101,23 @@ test "the size check and the diagnostics wipe their parse of an error body that 
     try std.testing.expect(!providerRejectedRequestSize(scan.allocator(), body));
     var diagnostics = collect(scan.allocator(), "{}", body);
     diagnostics.deinit(scan.allocator());
+    // A raw body that quotes the key in its schema fields gives a schema that
+    // holds it, and `deinit` wipes that too.
+    const schema_body =
+        \\{"error":{"message":"Invalid input","param":["prompt",0,"SECRET_MARK"],"received":"\u0053ECRET_MARK"}}
+    ;
+    var raw = collect(scan.allocator(), "{}", schema_body);
+    try std.testing.expectEqualStrings("path=prompt.0.SECRET_MARK received=SECRET_MARK", raw.schemaText());
+    raw.deinit(scan.allocator());
     try scan.expectWiped();
 }
 
 /// Returned diagnostics are owned by the caller and freed by calling `deinit`.
+/// Pass the masked error body: the schema copies names from it as they are.
 pub fn collect(alloc: Allocator, payload: []const u8, err_body: ?[]const u8) FailureDiagnostics {
-    // The body is read before its key is masked, so its parse goes back
-    // wiped. `Wiping` hands out `alloc`'s own blocks, which `deinit` frees.
+    // A caller that passes a raw body still leaves no unwiped copy: the parse
+    // goes back wiped, and `deinit` wipes the schema. `Wiping` hands out
+    // `alloc`'s own blocks.
     var wiping: secret.Wiping = .init(alloc);
     return .{
         .schema = if (err_body) |body| gateway_error_format.formatSchemaDiagnostic(wiping.allocator(), body) catch null else null,
