@@ -422,6 +422,7 @@ test {
     _ = @import("host/permissions/permission_targets.zig");
     _ = @import("host/permissions/permission_targets_twins.zig");
     _ = @import("host/permissions/review_admission_tests.zig");
+    _ = @import("host/permissions/review_record.zig");
     _ = @import("host/profiles/permission_mode_pins.zig");
     _ = @import("host/profiles/profile_cache_twins.zig");
     _ = @import("host/profiles/profile_loader.zig");
@@ -555,7 +556,6 @@ test {
     _ = @import("libfx/permissions/permission_prompter.zig");
     _ = @import("libfx/permissions/permission_request.zig");
     _ = @import("libfx/permissions/permissions.zig");
-    _ = @import("libfx/permissions/review_record.zig");
     _ = @import("libfx/permissions/review_retry.zig");
     _ = @import("libfx/permissions/session_permission_state.zig");
     _ = @import("libfx/profiles/profiles.zig");

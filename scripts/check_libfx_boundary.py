@@ -35,6 +35,10 @@ and the baseline only shrinks. An area whose imports all go through lib.zig is
 closed: a direct import into it fails even with a baseline line. Regenerate the
 baseline after a change that removes imports with --write-host-baseline.
 
+The roots also never reach the host-only files in HOST_ONLY, even through
+other files: fx's own binary hands them to the engine, as it hands the auto
+reviewer its review recorder, and the SDK builds do not.
+
 Run from the repository root: python3 -m scripts.check_libfx_boundary
 """
 
@@ -49,6 +53,10 @@ from pathlib import Path
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/", "src/core/cli/")
+# Host files that only fx's own binary uses, which the libfx roots never reach,
+# even through other files: each reads an FX_DEBUG_* switch or does other work
+# that only fx's own hosts hand the engine (plan row L18g-1).
+HOST_ONLY = ("src/host/permissions/review_record.zig",)
 LIB = "src/libfx/lib.zig"
 # The WebAssembly roots install the host's panic handler themselves; it
 # moves to src/bindings/wasm/ with them in L23.
@@ -311,9 +319,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{HOST_BASELINE}: {count} direct host imports")
         return 0
     found = crossings(args.repo)
+    host_only = crossings(args.repo, banned=HOST_ONLY)
     direct = direct_imports(args.repo)
     host = host_report(args.repo, closed)
-    if not found and not direct and not host.new and not host.stale and not host.closed:
+    if not found and not host_only and not direct and not host.new and not host.stale and not host.closed:
         return 0
     if found:
         print(
@@ -321,6 +330,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         for crossing in found:
+            print(f"  {crossing.source}:{crossing.line} imports {crossing.target}", file=sys.stderr)
+            print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
+    if host_only:
+        print(
+            f"libfx ({', '.join(ROOTS)}) may not reach fx's host-only files {', '.join(HOST_ONLY)}, even through other files:",
+            file=sys.stderr,
+        )
+        for crossing in host_only:
             print(f"  {crossing.source}:{crossing.line} imports {crossing.target}", file=sys.stderr)
             print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
     if direct:

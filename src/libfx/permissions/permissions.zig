@@ -16,7 +16,6 @@ pub const direct_command = @import("direct_command.zig");
 pub const permission_gate = @import("permission_gate.zig");
 pub const permission_prompter = @import("permission_prompter.zig");
 pub const permission_request = @import("permission_request.zig");
-pub const review_record = @import("review_record.zig");
 pub const review_retry = @import("review_retry.zig");
 pub const review_verdict = @import("review_verdict.zig");
 pub const call_permission = @import("call_permission.zig");

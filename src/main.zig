@@ -1,4 +1,5 @@
 const std = @import("std");
+const review_record = @import("host/permissions/review_record.zig");
 const image_snapshots = @import("builtins/image_snapshots.zig");
 const agents = @import("core/agents/agents.zig");
 const agent_prompts = @import("core/app/agent_prompts.zig");
@@ -5311,7 +5312,10 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // stops fx acp with SIGTERM does not count a crash.
     hooks_host.installClosingExitSignals(&hooks_host.surface_exit_signals);
     defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
-    return acp_server.run(alloc, cfg);
+    // fx's own binary saves its auto reviews under FX_DEBUG_REVIEW_RECORD=1; the SDK builds never do.
+    var served = cfg;
+    served.review_recorder = review_record.recorder;
+    return acp_server.run(alloc, served);
 }
 
 fn handleSigWinchNative(_: std.posix.SIG) callconv(.c) void {
@@ -6301,7 +6305,7 @@ test {
     _ = @import("core/execution/command_runner.zig");
     _ = @import("libfx/lib.zig").direct_command;
     _ = @import("host/permissions/auto_classifier.zig");
-    _ = @import("libfx/lib.zig").review_record;
+    _ = @import("host/permissions/review_record.zig");
     _ = @import("libfx/lib.zig").command_admission;
     _ = @import("libfx/lib.zig").mcp_tool_result;
     _ = @import("libfx/lib.zig").mcp_tool_search;

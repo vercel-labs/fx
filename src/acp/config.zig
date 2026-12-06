@@ -18,6 +18,9 @@ const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const types = @import("shared").types;
 
 pub const Config = struct {
+    /// Saves each auto review send: `fx acp` fills it with fx's own
+    /// recorder, and the SDK builds leave it empty.
+    review_recorder: ?@import("../host/permissions/auto_classifier.zig").ReviewRecorder = null,
     auth_mode: credentials.AuthMode = .local,
     default_model: []const u8,
     default_agent_step_limit: usize,

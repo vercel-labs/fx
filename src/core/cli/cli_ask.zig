@@ -1,4 +1,5 @@
 const std = @import("std");
+const review_record = @import("../../host/permissions/review_record.zig");
 const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -1266,6 +1267,7 @@ const AskContext = struct {
             });
         }
         var tc: tool_runtime.Context = .{
+            .review_recorder = review_record.recorder,
             .workspace_root = self.workspace_root,
             .sandbox_policy = self.sandbox_policy,
             .access_scope = self.workspace_access.scope(self.workspace_root),
@@ -1363,7 +1365,7 @@ const AskContext = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const provider = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        var classifier = permission_auto_classifier.Classifier.withProvider(provider, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -1372,6 +1374,8 @@ const AskContext = struct {
             .reviewer_model = self.reviewer_model,
             .cancel_flag = self.cancelFlag(),
         });
+        classifier.recorder = review_record.recorder;
+        return classifier;
     }
 
     fn agentStreamProvider(self: *const AskContext) agent_stream_provider.Provider {

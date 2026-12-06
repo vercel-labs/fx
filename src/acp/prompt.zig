@@ -697,6 +697,7 @@ const AcpContext = struct {
         const session = self.session;
         const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         var tc: tool_runtime.Context = .{
+            .review_recorder = self.host.cfg.review_recorder,
             .observer = self.observer,
             .workspace_root = session.workspace_root,
             .sandbox_policy = if (comptime !host_target.is_wasm) self.host.sandbox_policy else null,

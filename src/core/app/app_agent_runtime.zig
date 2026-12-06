@@ -1,4 +1,5 @@
 const std = @import("std");
+const review_record = @import("../../host/permissions/review_record.zig");
 const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const profiles = @import("../../host/profiles/profile_loader.zig");
@@ -477,6 +478,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 provider_set.Bundle.Capabilities{};
             var ctx: tool_runtime.Context = .{
+                .review_recorder = review_record.recorder,
                 .workspace_root = workspace.root,
                 .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
                 .access_scope = workspace.access_scope,

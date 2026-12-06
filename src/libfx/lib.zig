@@ -166,7 +166,6 @@ pub const direct_command = @import("permissions/permissions.zig").direct_command
 pub const permission_gate = @import("permissions/permissions.zig").permission_gate;
 pub const permission_request = @import("permissions/permissions.zig").permission_request;
 pub const permissions = @import("permissions/permissions.zig");
-pub const review_record = @import("permissions/permissions.zig").review_record;
 pub const session_permission_state = @import("permissions/permissions.zig").session_permission_state;
 pub const agent_execution_memory = @import("agent/agent.zig").runtime_execution_memory;
 pub const agent_lifecycle = @import("agent/agent.zig").runtime_lifecycle;

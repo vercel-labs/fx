@@ -262,6 +262,9 @@ pub const Context = struct {
     /// The MCP servers the toolbox menu lists.
     toolbox_mcp_servers: []const []const u8 = &.{},
     permission_reviewer_provider: ?permission_auto_classifier.Provider = null,
+    /// Saves each auto review send when the host turns that on: fx's own
+    /// binary fills it, the SDK builds leave it empty.
+    review_recorder: ?permission_auto_classifier.ReviewRecorder = null,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     web_fetch_runtime: ?*web_fetch_runtime.Runtime = null,
@@ -376,7 +379,7 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const provider = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        var classifier = permission_auto_classifier.Classifier.withProvider(provider, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -385,6 +388,8 @@ pub const Context = struct {
             .reviewer_model = self.reviewer_model,
             .cancel_flag = self.cancel_flag,
         });
+        classifier.recorder = self.review_recorder;
+        return classifier;
     }
 };
 
