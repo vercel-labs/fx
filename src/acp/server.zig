@@ -5117,7 +5117,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     try sessions.writeModeConfigOption(&out.writer, state.cfg.mode_registry, current_mode);
     if (sessions.effortConfigState(state)) |config| {
         try out.writer.writeAll(",");
-        try sessions.writeEffortConfigOption(&out.writer, config.efforts, config.current);
+        try sessions.writeEffortConfigOption(&out.writer, config.efforts, config.current, config.default_effort);
     }
     if (sessions.fastConfigState(state)) |current| {
         try out.writer.writeAll(",");
