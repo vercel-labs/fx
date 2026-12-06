@@ -11,6 +11,7 @@ const model_request_budget = @import("model_request_budget.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_search_policy = @import("web_search_policy.zig");
 const web_search_provider = @import("web_search_provider.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else
@@ -216,7 +217,7 @@ pub const Runtime = struct {
         request: web_search_contract.Request,
         cancel_flag: *std.atomic.Value(bool),
     ) !ExecutionOutput {
-        return self.executeWithProgress(alloc, request, cancel_flag, null, null);
+        return self.executeWithProgress(alloc, request, cancel_flag, .{}, null, null);
     }
 
     pub fn executeWithProgress(
@@ -224,6 +225,7 @@ pub const Runtime = struct {
         alloc: Allocator,
         input: web_search_contract.Request,
         cancel_flag: *std.atomic.Value(bool),
+        gateway_routing: model_capabilities.GatewayRouting,
         on_progress: ?web_search_contract.ProgressFn,
         progress_ctx: ?*anyopaque,
     ) !ExecutionOutput {
@@ -262,6 +264,7 @@ pub const Runtime = struct {
             .max_output_chars = self.policy.max_output_chars,
             .timeout_ms = self.policy.timeout_ms,
             .cancel_flag = cancel_flag,
+            .gateway_routing = gateway_routing,
         };
 
         const transport_started_at_ms = self.clock.now();
@@ -369,6 +372,7 @@ fn executeForDispatch(
         ctx.allocator,
         request,
         ctx.cancel_flag orelse &self.fallback_cancel_flag,
+        ctx.gateway_routing,
         if (ctx.on_web_search_progress != null) ProgressForwarder.onProgress else null,
         if (ctx.on_web_search_progress != null) @ptrCast(&progress_forwarder) else null,
     );

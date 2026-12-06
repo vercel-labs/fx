@@ -8888,15 +8888,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       const refusedUrl = "http://127.0.0.1/protocol/v1/prompt-turn";
       const deniedUrl = "https://agentclientprotocol.com/protocol/v1/slash-commands";
-      // URLs whose host a row cannot name, which web_fetch refuses too. Each
-      // row shows the URL redacted, never its user name or password.
+      // URLs whose host a row cannot name, which web_fetch refuses too. No
+      // URL reader reads each the same way, so its row shows none of it.
+      const unreadable = "Couldn't fetch [redacted URL]";
       const unnamedHosts = [
-        { url: "https://user:secret@/docs", row: "Couldn't fetch https://[redacted]@/docs" },
-        { url: "https://user:pa/ss@127.0.0.1/x", row: "Couldn't fetch https://[redacted]@127.0.0.1/x" },
-        { url: "https://user:pass?x@host/", row: "Couldn't fetch https://[redacted]@host/" },
-        { url: "user:secret@agentclientprotocol.com/docs", row: "Couldn't fetch [redacted]@agentclientprotocol.com/docs" },
-        { url: "https://evil.test\\@example.com/spoof", row: "Couldn't fetch https://[redacted]@example.com/spoof" },
-        { url: "file://srv/share/x", row: "Couldn't fetch file://srv/share/x" },
+        { url: "https://user:secret@/docs", row: unreadable },
+        { url: "https://user:pa/ss@127.0.0.1/x", row: unreadable },
+        { url: "https://user:pass?x@host/", row: unreadable },
+        { url: "user:secret@agentclientprotocol.com/docs", row: unreadable },
+        { url: "https://evil.test\\@example.com/spoof", row: unreadable },
+        { url: "file://srv/share/x", row: unreadable },
+        // The #4187 review's TUI form: an '@' before a port that is not a number.
+        { url: "https://user:pw@host:tok_test_T3/x", row: unreadable },
       ];
       // The search of the user's session, which starts with a straight quote.
       const query = '"url":"https://agentclientprotocol.com';
@@ -8976,7 +8979,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         for (const row of [refusedRow, deniedRow, searchRow, ...unnamedHosts.map((unnamed) => unnamed.row)]) {
           expect(rows.some((line) => line.slice(2) === clip(row))).toBe(true);
         }
-        expect(rows.filter((line) => /secret|user:|pa\/ss|pass/.test(line))).toEqual([]);
+        expect(rows.filter((line) => /secret|user:|pa\/ss|pass|tok_test_/.test(line))).toEqual([]);
         // No row repeats the search's own quotes in straight quotes or names
         // the search tool.
         expect(rows.filter((line) => line.includes('""') || line.includes("exa_search") || line.includes("saved output"))).toEqual([]);

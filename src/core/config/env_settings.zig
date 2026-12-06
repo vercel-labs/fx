@@ -9,8 +9,7 @@ const compactor = @import("../compactor/compactor.zig");
 const config_runtime = @import("config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const model_provider = @import("model_provider.zig");
-const settings_store = @import("settings_store.zig");
-const types = @import("../shared/types.zig");
+const provider_order = @import("../shared/provider_order.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -71,8 +70,8 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
     const getenv = io_mod.getenv;
 
     var model_provider_id = provider;
-    if (config_runtime.providerEnvOverride()) |raw| {
-        if (model_provider.parse(std.mem.trim(u8, raw, " \t\r\n"))) |parsed| {
+    if (config_runtime.providerEnvOverride()) |name| {
+        if (model_provider.parse(name)) |parsed| {
             model_provider_id = parsed;
             try list.append(arena, .{ .variable = "FX_PROVIDER", .key = "provider", .value = .{ .string = try arena.dupe(u8, parsed.label()) } });
         }
@@ -81,36 +80,31 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
         const key = try std.mem.concat(arena, u8, &.{ "models.", model_provider.NameKey.fromProvider(model_provider_id).label() });
         try list.append(arena, .{ .variable = "FX_MODEL", .key = key, .value = .{ .string = model } });
     }
-    if (config_runtime.ultrafastModeEnvOverride() catch null) |enabled| {
-        try list.append(arena, .{ .variable = "FX_ULTRAFAST", .key = "ultrafast_mode", .value = .{ .bool = enabled } });
+    switch (config_runtime.ultrafastModeEnvOverride()) {
+        .value => |enabled| try list.append(arena, .{ .variable = "FX_ULTRAFAST", .key = "ultrafast_mode", .value = .{ .bool = enabled } }),
+        .unset, .invalid => {},
     }
-    if (getenv("FX_REVIEW_MODEL")) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) {
-            if (settings_store.validateModel(trimmed)) |_| {
-                try list.append(arena, .{ .variable = "FX_REVIEW_MODEL", .key = "review_model", .value = .{ .string = trimmed } });
-            } else |_| {}
-        }
+    switch (config_runtime.reviewModelEnvOverride()) {
+        .model => |model| try list.append(arena, .{ .variable = "FX_REVIEW_MODEL", .key = "review_model", .value = .{ .string = model } }),
+        .unset, .invalid => {},
     }
     if (getenv("FX_PROVIDER_ORDER")) |raw| {
-        switch (config_runtime.parseProviderOrderList(arena, raw)) {
-            .ok => |maybe_order| if (maybe_order) |order| {
+        switch (try provider_order.parse(arena, raw)) {
+            .list => |order| {
                 var array: std.json.Array = .init(arena);
                 for (order) |slug| try array.append(.{ .string = slug });
                 try list.append(arena, .{ .variable = "FX_PROVIDER_ORDER", .key = "provider_order", .value = .{ .array = array } });
             },
-            .invalid => {},
+            .unset, .invalid => {},
         }
     }
-    if (getenv("FX_PROVIDER_STRICT")) |raw| {
-        if (config_runtime.parseEnvBool(std.mem.trim(u8, raw, " \t\r\n"))) |strict| {
-            try list.append(arena, .{ .variable = "FX_PROVIDER_STRICT", .key = "provider_strict", .value = .{ .bool = strict } });
-        }
+    switch (config_runtime.providerStrictEnvOverride()) {
+        .value => |strict| try list.append(arena, .{ .variable = "FX_PROVIDER_STRICT", .key = "provider_strict", .value = .{ .bool = strict } }),
+        .unset, .invalid => {},
     }
-    if (getenv("FX_PERMISSION_MODE")) |raw| {
-        if (types.PermissionMode.parse(raw)) |mode| {
-            try list.append(arena, .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode", .value = .{ .string = mode.label() } });
-        }
+    switch (config_runtime.permissionModeEnvOverride()) {
+        .mode => |mode| try list.append(arena, .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode", .value = .{ .string = mode.label() } }),
+        .unset, .invalid => {},
     }
     if (agent_steps.parseMaxAgentSteps(getenv("FX_MAX_AGENT_STEPS"))) |steps| {
         // fx accepts any usize, which can exceed a JSON integer.

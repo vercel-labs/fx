@@ -5,12 +5,11 @@ import dataclasses
 import json
 import os
 import pathlib
-import select
+import selectors
 import shlex
 import signal
 import subprocess
 import sys
-import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -22,7 +21,7 @@ from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_s
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
 # How long a write to the script's own stdout or stderr waits for room, when
-# that stream does not block (`_show`).
+# that stream does not block (`show`).
 SINK_WAIT_SECONDS = 30.0
 # How often such a wait looks whether the command got a signal. The signal's
 # handler only records it and wakes nothing that the wait watches.
@@ -93,16 +92,16 @@ class _BoundedCapture:
 
 
 def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    _show(sys.stdout, f"[pgso] {message}\n", give_up)
+    show(sys.stdout, f"[pgso] {message}\n", give_up)
 
 
-def _show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:
-    """Writes `text` to `sink`, the script's stdout or stderr, and flushes it.
-    A stream the script inherits can be set not to block, as `bun test`
-    leaves its pipe, so a write it cannot take now waits for room, up to
-    SINK_WAIT_SECONDS, and not once `give_up` says so, as it does once the
-    command got a signal and the script is ending. False when not all of
-    `text` got there."""
+def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:
+    """Writes `text` to `sink`, the script's stdout or stderr, and flushes it:
+    the one way a pgso script writes there. A stream the script inherits can
+    be set not to block, as `bun test` leaves its pipe, so a write it cannot
+    take now waits for room, up to SINK_WAIT_SECONDS, and not once `give_up`
+    says so, as it does once the command got a signal and the script is
+    ending. False when not all of `text` got there."""
     try:
         fd = sink.fileno()
     except (AttributeError, OSError, ValueError):
@@ -129,19 +128,28 @@ def _show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) ->
     return True
 
 
+def show_result(text: str) -> None:
+    """Writes `text`, a command's result, to stdout as `show` does, and
+    raises PgsoError when not all of it got there, so that a script whose
+    result was lost does not end as if it gave it."""
+    if not show(sys.stdout, text):
+        raise PgsoError(f"could not write the result to stdout: it took no more for {SINK_WAIT_SECONDS:g} s")
+
+
 def _writable(fd: int, deadline: float, give_up: Callable[[], bool] | None = None) -> bool:
     """Whether `fd` has room for a write before `deadline` passes, and before
     `give_up` says to stop, which it looks at every
     SINK_SIGNAL_RECHECK_SECONDS."""
-    while give_up is None or not give_up():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        if give_up is not None:
-            remaining = min(remaining, SINK_SIGNAL_RECHECK_SECONDS)
-        _, ready, _ = select.select([], [fd], [], remaining)
-        if ready:
-            return True
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_WRITE)
+        while give_up is None or not give_up():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if give_up is not None:
+                remaining = min(remaining, SINK_SIGNAL_RECHECK_SECONDS)
+            if selector.select(remaining):
+                return True
     return False
 
 
@@ -157,24 +165,21 @@ def hermetic_environment(home: pathlib.Path) -> dict[str, str]:
 
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
-    if threading.current_thread() is not threading.main_thread():
+    """Turns SIGINT and SIGTERM on the main thread into PgsoError for the
+    block. The handler tells each command that runs off the main thread
+    (`child_process.pass_on`), and puts the script's handlers back before it
+    raises, so a signal as the block ends leaves nothing swapped
+    (`child_process.Handlers`), and a second signal goes to the script's own
+    handler. Off the main thread it changes nothing."""
+
+    def cancel(signum: int, _frame: object) -> None:
+        child_process.pass_on(signum)
+        handlers.restore()
+        raise PgsoError(f"pipeline cancelled by {signal.Signals(signum).name}")
+
+    handlers = child_process.Handlers({signal.SIGINT: cancel, signal.SIGTERM: cancel})
+    with handlers:
         yield
-        return
-
-    handled = (signal.SIGINT, signal.SIGTERM)
-    previous = {item: signal.getsignal(item) for item in handled}
-
-    def cancel(signum, _frame) -> None:
-        name = signal.Signals(signum).name
-        raise PgsoError(f"pipeline cancelled by {name}")
-
-    try:
-        for item in handled:
-            signal.signal(item, cancel)
-        yield
-    finally:
-        for item, handler in previous.items():
-            signal.signal(item, handler)
 
 
 def _write_log(
@@ -217,20 +222,42 @@ def _write_log(
 
 class _Shown:
     """A take for `child_process.Child.read`: keeps each chunk of a command's
-    output in `capture` and shows it on `sink`."""
+    output in `capture` and shows it on `sink`. The Child calls it on the
+    block's own thread, the one that reads `capture` after."""
 
     def __init__(self, sink: TextIO, capture: _BoundedCapture, give_up: Callable[[], bool]) -> None:
         self.sink = sink
         self.capture = capture
-        # `_show`'s: a wait for room on `sink` ends once this says so.
+        # `show`'s: a wait for room on `sink` ends once this says so.
         self.give_up = give_up
         # Whether some output did not reach `sink`; the log keeps it all.
         self.dropped = False
 
     def __call__(self, chunk: str) -> None:
         self.capture.append(chunk)
-        if not _show(self.sink, chunk, self.give_up):
+        if not show(self.sink, chunk, self.give_up):
             self.dropped = True
+
+
+def _wait_for_command(child: child_process.Child, started: float, timeout_s: float, heartbeat: Callable[[float], None]) -> bool:
+    """Waits for the command to end within `timeout_s` seconds of `started`,
+    and calls `heartbeat` with the seconds it has run every
+    COMMAND_HEARTBEAT_SECONDS while it runs; whether it ran past its limit.
+    A heartbeat can take long, such as one that waits for room on a full
+    stdout, and leave the next one due at once: that wait is a look."""
+    deadline = started + timeout_s
+    next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            return True
+        if child.wait(max(min(deadline, next_heartbeat) - now, 0.0)):
+            return False
+        now = time.monotonic()
+        if next_heartbeat <= now < deadline:
+            heartbeat(now - started)
+            while next_heartbeat <= now:
+                next_heartbeat += COMMAND_HEARTBEAT_SECONDS
 
 
 def run_checked(
@@ -253,8 +280,10 @@ def run_checked(
     argv_tuple = tuple(os.fspath(argument) for argument in argv)
     if not argv_tuple:
         raise PgsoError("cannot run an empty command")
-    if timeout_s <= 0:
-        raise PgsoError("command timeout must be positive")
+    try:
+        child_process.check_time_limit(timeout_s)
+    except ValueError as error:
+        raise PgsoError(f"command timeout: {error}") from error
     capture_limit = MAX_CAPTURED_OUTPUT_CHARS if max_capture_chars is None else max_capture_chars
     if capture_limit <= 0:
         raise PgsoError("command capture limit must be positive")
@@ -265,10 +294,12 @@ def run_checked(
     stdout_capture = _BoundedCapture(capture_limit)
     stderr_capture = _BoundedCapture(capture_limit)
     cancelled_by: int | None = None
-    # The child owns the command's process group, its pipes, and the threads
-    # that read them, and ends them all on every way out of the block. A
-    # signal stops the command; the block logs it as cancelled, and leaving
-    # the block raises the signal again to the script's handler.
+    # The child owns the command's process group and its pipes, and ends them
+    # all on every way out of the block; it reads the output while this
+    # thread waits in it. A signal stops the command; the block logs it as
+    # cancelled, and leaving the block raises the signal again to the
+    # script's handler. Off the main thread, only the main thread's guard
+    # tells the child of a signal (`child_process.pass_on`).
     with contextlib.ExitStack() as owned:
         try:
             child = owned.enter_context(child_process.started(
@@ -310,25 +341,12 @@ def run_checked(
         stderr_shown = _Shown(sys.stderr, stderr_capture, signalled)
         child.read("stdout", stdout_shown)
         child.read("stderr", stderr_shown)
-        timed_out = False
-        deadline = started + timeout_s
-        next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                break
-            if child.wait(min(deadline, next_heartbeat) - now):
-                break
-            now = time.monotonic()
-            if next_heartbeat <= now < deadline:
-                emit_progress(
-                    f"command still running after {now - started:.1f}s: "
-                    f"{command_display} (log: {log_path})",
-                    signalled,
-                )
-                while next_heartbeat <= now:
-                    next_heartbeat += COMMAND_HEARTBEAT_SECONDS
+        timed_out = _wait_for_command(
+            child,
+            started,
+            timeout_s,
+            lambda seconds: emit_progress(f"command still running after {seconds:.1f}s: {command_display} (log: {log_path})", signalled),
+        )
         # What is left of the group, such as a grandchild that holds the
         # output pipes open, ends with the command, so the reads end too.
         child.finish()

@@ -161,7 +161,9 @@ fn contains(ids: []const []u8, model: []const u8) bool {
 /// after reaping it.
 pub const ProcessProbe = struct {
     name: []const u8,
-    /// What `spawn` runs. A queued check keeps it until a slot frees.
+    /// What `spawn` runs. A queued check keeps it until a slot frees, and
+    /// `spawn` drops it once it has tried the start, so `argv` may point
+    /// into a frame that ends after the start.
     argv: []const []const u8 = &.{},
     child: std.process.Child = undefined,
     /// The child's entry in the process door's list, which `spawn` sets
@@ -206,6 +208,8 @@ pub const ProcessProbe = struct {
     /// reader, go nowhere and are never read. A spawn that fails, or a child
     /// no task can wait for, is done at once with `spawn_error` set.
     fn spawn(self: *ProcessProbe, waiters: *std.Io.Group, environ_map: ?*const std.process.Environ.Map) void {
+        // The start copies `argv`, and nothing reads it after.
+        defer self.argv = &.{};
         // Before the first child exists, so a signal never ends doctor while
         // a child it started is left running.
         installStopHandler();
@@ -357,52 +361,32 @@ fn killGroup(pid: std.posix.pid_t) void {
 
 /// Stops every process `tree` lists, waits until each stop has landed, and
 /// lists the tree of the check `pid` again, until a listing finds no process
-/// it did not have. kill(2) only queues a SIGSTOP, so a process the check
-/// started outside its group, such as the MCP owner with the servers of the
-/// other checks still to start, can start one more after a listing that came
-/// before its stop landed; once every listed process has stopped, a listing
-/// that finds nothing new has found everything. Each round waits at most
-/// `stop_land_ms`, as `stopTrees` does, and after `max_stop_rounds` doctor
-/// kills what it has. Says whether a listing found nothing new.
+/// it did not have (`process_tree.Tracker.stopUntilNoneNew`). A process the
+/// check started outside its group, such as the MCP owner with the servers of
+/// the other checks still to start, can start one more after a listing that
+/// came before its stop landed. Each round waits at most `stop_land_ms`, as
+/// `stopTrees` does, and after `max_stop_rounds` doctor kills what it has.
+/// Says whether a listing found nothing new.
 fn stopUntilNoneNew(tree: *process_tree.Tracker, pid: std.posix.pid_t) StopRounds {
-    for (0..max_stop_rounds) |_| {
-        tree.stopAll();
-        if (builtin.is_test) if (test_after_stop) |hook| hook(pid);
-        const running = waitForStops(tree);
-        if (running > 0) debug_trace.logf("doctor", "check {d}: {d} of the processes it started had not stopped after {d} ms; listing them again anyway", .{ pid, running, stop_land_ms });
-        const known = tree.processes.items.len;
-        tree.refresh(pid) catch |err| debug_trace.logf("doctor", "check {d}: could not list the processes it started again err={s}", .{ pid, @errorName(err) });
-        if (builtin.is_test) if (test_after_relisting) |hook| hook(pid);
-        if (tree.processes.items.len == known) return .settled;
-    }
-    debug_trace.logf("doctor", "check {d}: what it started still started more after {d} stops; killing what doctor found", .{ pid, max_stop_rounds });
-    return .kept_growing;
+    var subject_buf: [32]u8 = undefined;
+    return tree.stopUntilNoneNew(pid, .{
+        .trace_scope = "doctor",
+        .subject = std.mem.print(&subject_buf, "check {d}", .{pid}) catch "check",
+        .max_rounds = max_stop_rounds,
+        .land_ms = stop_land_ms,
+        .after_stop = if (builtin.is_test) test_after_stop else null,
+        .after_relisting = if (builtin.is_test) test_after_relisting else null,
+        .stop_probe = if (builtin.is_test) test_stop_probe else null,
+    });
 }
 
-const StopRounds = enum { settled, kept_growing };
+const StopRounds = process_tree.Tracker.StopRounds;
 
 /// Waits, `stop_land_ms` at most, until every process `tree` lists has
 /// stopped, exited, or is gone, and returns how many still ran when it
-/// stopped waiting: 0 once every stop has landed. One whose state cannot be
-/// read counts as running.
+/// stopped waiting (`process_tree.Tracker.waitForStops`).
 fn waitForStops(tree: *const process_tree.Tracker) usize {
-    const limit = io_mod.milliTimestamp() + stop_land_ms;
-    while (true) {
-        var running: usize = 0;
-        for (tree.processes.items) |process| {
-            if (process.exited) continue;
-            if (!(processStopped(process.pid) catch false)) running += 1;
-        }
-        if (running == 0 or io_mod.milliTimestamp() >= limit) return running;
-        // Nothing tells doctor when a stop lands, so it looks again each
-        // millisecond, as `stopTrees` does.
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-}
-
-fn processStopped(pid: std.posix.pid_t) !bool {
-    if (builtin.is_test) if (test_stop_probe) |probe| return probe(pid);
-    return process_tree.processIsStopped(std.heap.c_allocator, pid);
+    return tree.waitForStops(stop_land_ms, if (builtin.is_test) test_stop_probe else null);
 }
 
 /// The signals that end doctor early. Each child is in its own group, so the
@@ -2389,13 +2373,14 @@ test "a process whose state cannot be read counts as running until the stop wait
     defer child.kill(io);
     var tree = try process_tree.Tracker.init(std.heap.c_allocator);
     defer tree.deinit();
-    // This test's own children, the sleep among them.
+    // This test's own children, the sleep among them, and the test's own
+    // process, their root, which the wait counts too.
     try tree.refresh(std.c.getpid());
-    var listed: usize = 0;
+    var listed: usize = 1;
     for (tree.processes.items) |process| {
         if (!process.exited) listed += 1;
     }
-    try std.testing.expect(listed > 0);
+    try std.testing.expect(listed > 1);
     defer test_stop_probe = null;
     test_stop_probe = &stoppedState;
     try std.testing.expectEqual(@as(usize, 0), waitForStops(&tree));
@@ -2403,6 +2388,72 @@ test "a process whose state cannot be read counts as running until the stop wait
     const started = io_mod.milliTimestamp();
     try std.testing.expectEqual(listed, waitForStops(&tree));
     try std.testing.expect(io_mod.milliTimestamp() - started >= stop_land_ms);
+}
+
+test "a probe keeps no argv once spawn has tried the start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var waiters: std.Io.Group = .init;
+    const cases = [_]struct { program: []const u8, starts: bool }{
+        .{ .program = "/bin/sh", .starts = true },
+        .{ .program = "/nonexistent/fx-doctor-probe", .starts = false },
+    };
+    for (cases) |case| {
+        // Each round's argv is gone after it, as a caller's stack argv is
+        // once its function returns.
+        const argv = [_][]const u8{ case.program, "-c", "exit 0" };
+        const probe = try ProcessProbe.create(alloc, "argv", &argv, null);
+        defer alloc.destroy(probe);
+        probe.spawn(&waiters, null);
+        _ = wait(io_mod.milliTimestamp() + 5_000, null, &.{probe}, &waiters, null, &terminal_open);
+        try std.testing.expectEqual(case.starts, probe.spawn_error == null);
+        try std.testing.expectEqual(@as(usize, 0), probe.argv.len);
+    }
+}
+
+test "a stop round whose stops have not all landed says how many in the trace, and one whose stops landed says nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    // A shell starts a sleep and writes a byte to a named pipe, so the tree
+    // has one process besides its root once the byte comes.
+    var ready_path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const ready_path = try std.mem.printSentinel(&ready_path_buf, "{s}/ready", .{dir}, 0);
+    if (fifo_c.mkfifo(ready_path, 0o600) != 0) return error.PipeFailed;
+    const ready = std.c.open(ready_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+    if (ready < 0) return error.PipeFailed;
+    defer _ = std.c.close(ready);
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30 & printf x > \"$1\"; wait", "sh", ready_path }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+    defer child.kill(io);
+    var fds = [_]std.posix.pollfd{.{ .fd = ready, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((try std.posix.poll(&fds, 5_000)) == 0) return error.TestShellNeverStarted;
+    const root = child.id.?;
+    var tree = try process_tree.Tracker.init(alloc);
+    defer tree.deinit();
+    // The rounds below stop the sleep; the kill ends it before the shell's.
+    defer _ = tree.signalAll(.KILL);
+    try tree.refresh(root);
+    try std.testing.expectEqual(@as(usize, 1), tree.processes.items.len);
+
+    try startTraceForTest(alloc, tmp);
+    defer debug_trace.resetForTest();
+    defer test_stop_probe = null;
+    test_stop_probe = &stoppedState;
+    try std.testing.expectEqual(StopRounds.settled, stopUntilNoneNew(&tree, root));
+    test_stop_probe = &unreadableState;
+    try std.testing.expectEqual(StopRounds.settled, stopUntilNoneNew(&tree, root));
+
+    const trace = try readTraceForTest(alloc, tmp);
+    defer alloc.free(trace);
+    var line_buf: [160]u8 = undefined;
+    // The shell, the root, and its sleep: neither reads as stopped.
+    const line = try std.mem.print(&line_buf, "check {d}: 2 of the processes it started had not stopped after {d} ms; listing them again anyway", .{ root, stop_land_ms });
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "had not stopped after"));
 }
 
 /// The forkers of round `round` that the second-round test's owner started,
@@ -2445,12 +2496,12 @@ fn landEveryRound(root: std.posix.pid_t) void {
 }
 
 /// Starts the late-stop tests' check with `script` for round `round`, with the
-/// round's named pipe in `moved_fd`, and waits for the owner's first byte.
+/// round's named pipe at `moved_path`.
 fn startLateCheck(alloc: Allocator, waiters: *std.Io.Group, dir: []const u8, script: []const u8, count_arg: []const u8, round: usize, moved_path: [:0]const u8) !*ProcessProbe {
     var round_buf: [16]u8 = undefined;
     const round_arg = try std.mem.print(&round_buf, "{d}", .{round});
-    const argv = try alloc.dupe([]const u8, &.{ "/usr/bin/perl", "-e", script, dir, count_arg, round_arg, moved_path });
-    const probe = try ProcessProbe.create(alloc, "late-owner", argv, null);
+    const argv = [_][]const u8{ "/usr/bin/perl", "-e", script, dir, count_arg, round_arg, moved_path };
+    const probe = try ProcessProbe.create(alloc, "late-owner", &argv, null);
     probe.spawn(waiters, null);
     return probe;
 }

@@ -460,6 +460,11 @@ pub const news_ms: i64 = 5000;
 /// transcript and on the server's screen alike.
 pub const sign_in_link_label = "Open the sign-in page";
 
+/// The most bytes of a waiting sign-in's address that fx draws as text, in
+/// the transcript and on the server's screen alike; a longer one ends in
+/// "...". The server sends the address, so this bounds what a frame draws.
+pub const max_sign_in_text_bytes: usize = 16 * 1024;
+
 /// The longest the status line waits for servers to finish starting.
 pub const startup_quiet_ms: i64 = 10_000;
 

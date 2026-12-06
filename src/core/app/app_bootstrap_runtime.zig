@@ -1265,6 +1265,11 @@ test "app_bootstrap_runtime applies interactive launch flag overrides" {
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expect(app.agent().effort.eql(types.ReasoningEffort.literal("low")));
+    // The first turn checks the launch effort, and runs at the configured one
+    // when the model does not list it. The seed keeps no such mark: each
+    // instance marks its own launch effort when it starts.
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("high")), app.agent().worker.agent_turn_settings.effort_if_unlisted);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), app.instances.seed.turn_settings.effort_if_unlisted);
     // Stored preferences keep the configured values; the flags stay per-launch.
     try std.testing.expect(capture.configured_effort.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expect(!capture.configured_fast_mode);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_env = @import("build_test_env.zig");
 
 const UpdateChannel = enum { stable, dev };
 
@@ -126,8 +127,7 @@ pub fn build(b: *std.Build) void {
         .root_module = exe.root_module,
         .filters = test_filters,
     });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-    withoutTmux(run_exe_tests);
+    const run_exe_tests = runTests(b, exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
     // Tests launch the installed fx binary, and the session boundary test
     // walks the source tree.
@@ -153,7 +153,7 @@ pub fn build(b: *std.Build) void {
     // The session manager's own tests, as fx compiles it (no hooks).
     const session_manager_tests = b.addTest(.{ .root_module = session_manager });
 
-    const run_session_manager_tests = b.addRunArtifact(session_manager_tests);
+    const run_session_manager_tests = runTests(b, session_manager_tests);
     // And with its fault and trace hooks, whose tests fx's build leaves out.
     const session_manager_hook_tests = b.addTest(.{
         .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
@@ -187,8 +187,8 @@ pub fn build(b: *std.Build) void {
         session_manager.addObject(tsan_mremap);
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
     }
-    const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
-    const run_session_manager_hook_surface_tests = b.addRunArtifact(session_manager_hook_surface_tests);
+    const run_session_manager_hook_tests = runTests(b, session_manager_hook_tests);
+    const run_session_manager_hook_surface_tests = runTests(b, session_manager_hook_surface_tests);
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
@@ -202,7 +202,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
+    test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);
+    test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("build_test_env.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) })).step);
 
     const fuzz_step = b.step(
         "fuzz",
@@ -279,7 +284,7 @@ pub fn build(b: *std.Build) void {
     const flight_recorder_lab_tests = b.addTest(.{
         .root_module = flight_recorder_lab.root_module,
     });
-    const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+    const run_flight_recorder_lab_tests = runTests(b, flight_recorder_lab_tests);
     test_step.dependOn(&run_flight_recorder_lab_tests.step);
     const test_flight_recorder_lab_step = b.step(
         "test-flight-recorder-lab",
@@ -355,7 +360,7 @@ pub fn build(b: *std.Build) void {
         "benchmark_exports",
         benchmark_exports_mod,
     );
-    const run_ui_activity_bench_tests = b.addRunArtifact(ui_activity_bench_tests);
+    const run_ui_activity_bench_tests = runTests(b, ui_activity_bench_tests);
     test_step.dependOn(&run_ui_activity_bench_tests.step);
     const test_ui_activity_bench_step = b.step(
         "test-ui-activity-benchmark",
@@ -407,9 +412,7 @@ pub fn build(b: *std.Build) void {
         "benchmark_exports",
         benchmark_exports_mod,
     );
-    const run_approval_review_bench_tests = b.addRunArtifact(
-        approval_review_bench_tests,
-    );
+    const run_approval_review_bench_tests = runTests(b, approval_review_bench_tests);
     test_step.dependOn(&run_approval_review_bench_tests.step);
     const test_approval_review_bench_step = b.step(
         "test-approval-review-benchmark",
@@ -459,6 +462,8 @@ pub fn build(b: *std.Build) void {
         );
         pgso_ir_step.dependOn(&missing_artifact.step);
     }
+
+    refuseTestRunsWithTmux(b);
 }
 
 fn addWasmArtifact(
@@ -952,19 +957,46 @@ fn addFuzzStep(
             .filters = binary.filters,
             .use_llvm = true,
         });
-        const run_tests = b.addRunArtifact(tests);
-        withoutTmux(run_tests);
-        step.dependOn(&run_tests.step);
+        step.dependOn(&runTests(b, tests).step);
     }
 }
 
-/// Runs fx's tests outside the developer's tmux: with no `TMUX` or
-/// `TMUX_PANE`, a tmux command a test runs cannot find the server the build
+/// Runs the test binary `tests` outside the developer's tmux, with the
+/// environment `build_test_env.zig` names: no `TMUX` or `TMUX_PANE`, and
+/// `TMUX_TMPDIR` the build's cache folder, so tmux puts any server a test or
+/// a program it starts reaches there and never finds the server the build
 /// was started in. `src/ui/tmux_command.zig` also gives every test call a
-/// private socket.
-fn withoutTmux(run: *std.Build.Step.Run) void {
-    run.removeEnvironmentVariable("TMUX");
-    run.removeEnvironmentVariable("TMUX_PANE");
+/// private socket. Every test run goes through here, and
+/// `refuseTestRunsWithTmux` stops the build at a test run that does not.
+fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tests);
+    for (test_env.removed) |name| run.removeEnvironmentVariable(name);
+    run.setEnvironmentVariable("TMUX_TMPDIR", test_env.tmux_tmpdir);
+    return run;
+}
+
+/// Stops the build, before any step runs, at a step that runs a test binary
+/// and did not come from `runTests`, so a test run added later cannot reach
+/// the developer's tmux. It reads every step that a top-level step depends
+/// on, so it finds such a run however the build reaches it.
+fn refuseTestRunsWithTmux(b: *std.Build) void {
+    var seen: std.ArrayList(*std.Build.Step) = .empty;
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    var refused: std.ArrayList(u8) = .empty;
+    for (b.top_level_steps.values()) |top| pending.append(b.allocator, &top.step) catch @panic("OOM");
+    while (pending.pop()) |step| {
+        if (std.mem.findScalar(*std.Build.Step, seen.items, step) != null) continue;
+        seen.append(b.allocator, step) catch @panic("OOM");
+        pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        const run = step.cast(std.Build.Step.Run) orelse continue;
+        const producer = run.producer orelse continue;
+        if (!producer.kind.isTest() or !test_env.keepsTmux(run.environ_map)) continue;
+        const root = if (producer.root_module.root_source_file) |path| path.getDisplayName() else producer.name;
+        refused.print(b.allocator, "\n  {s} ({s})", .{ step.name, root }) catch @panic("OOM");
+    }
+    if (refused.items.len != 0) {
+        std.process.fatal("build.zig: these steps run a test binary with the developer's tmux environment (TMUX, TMUX_PANE, TMUX_TMPDIR); make each with runTests:{s}", .{refused.items});
+    }
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

@@ -30,6 +30,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import pathlib
 import re
 import struct
@@ -39,7 +40,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from scripts import child_process
-from scripts.zig_imports import show_error
+from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
@@ -345,12 +346,16 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         STATUS_FAILURE: f"found an input that fails `{result['test']}`",
         STATUS_HANG: (
             f"found an input that hangs `{result['test']}`: a round ran past "
-            f"{int(result['round_timeout_seconds'])} seconds"
+            f"{int(result.get('round_timeout_seconds', 0))} seconds"
         ),
         STATUS_BUILD_ERROR: "could not build or start the fuzz target",
         STATUS_MISSING_TEST: (
             f"ran no fuzz test named `{result['test']}`, so the entry in "
             f"`{REGISTRY_PATH}` no longer matches a test"
+        ),
+        STATUS_ZERO_COVERAGE: (
+            f"ran `{result['test']}` with no coverage, so the fuzzer had "
+            "nothing to guide its search"
         ),
     }.get(status, "failed before it started fuzzing")
     lines = [
@@ -360,6 +365,8 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         f"- Commit: `{commit}`",
         f"- Rounds: {result['rounds']}",
     ]
+    if result.get("unreadable"):
+        lines.append("- Result: `result.json` in the artifact could not be read, so the run is reported as one that did not start.")
     reproducer = result.get("reproducer")
     if reproducer:
         lines += [
@@ -376,16 +383,52 @@ def issue_body(result: dict, run_url: str, commit: str) -> str:
         lines += [
             "- Reproducer: none of the recovered inputs reproduced it on replay. `fuzz.log` in the artifact has the failure.",
         ]
+    elif status == "setup" and not result.get("unreadable"):
+        # The run stopped before it wrote result.json; fuzz.log may or may not
+        # be there, but the workflow run's log has the output either way.
+        lines += ["", "The run wrote no `result.json`; the workflow run's log has the output."]
     else:
         lines += ["", "`fuzz.log` in the artifact has the output."]
     return "\n".join(lines) + "\n"
 
 
 def read_result(out_dir: pathlib.Path, target: str) -> dict:
+    """The run's `result.json`, or, when the run wrote none or one that
+    `issue_body` cannot read, the result of a run that did not start."""
+    not_started = {"target": target, "test": "", "status": "setup", "rounds": 0, "reproducer": None}
     path = out_dir / "result.json"
-    if path.is_file():
-        return json.loads(path.read_text())
-    return {"target": target, "test": "", "status": "setup", "rounds": 0, "reproducer": None}
+    if not path.is_file():
+        return not_started
+    try:
+        result = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        # A file that cannot be read, or not JSON, such as a file cut short
+        # or bytes that are not UTF-8.
+        result = None
+    if not _is_result(result):
+        return {**not_started, "unreadable": True}
+    return result
+
+
+def _is_result(value: object) -> bool:
+    """Whether `value` holds each field `issue_body` reads, with the type
+    `fuzz_target` writes."""
+    if not isinstance(value, dict):
+        return False
+    rounds = value.get("rounds")
+    timeout = value.get("round_timeout_seconds", 0)
+    reproducer = value.get("reproducer")
+    return (
+        all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
+        # JSON's true and false load as bool, which isinstance counts as int.
+        and isinstance(rounds, int)
+        and not isinstance(rounds, bool)
+        # JSON can hold NaN and Infinity, which int() refuses.
+        and isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and (reproducer is None or isinstance(reproducer, str))
+    )
 
 
 GhRunner = Callable[[Sequence[str], str | None], str]
@@ -400,6 +443,10 @@ def run_gh(args: Sequence[str], stdin: str | None) -> str:
         raise FuzzNightlyError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
     except OSError as error:
         raise FuzzNightlyError(f"cannot run gh {args[0]}: {error.strerror or error}") from None
+    except subprocess.CalledProcessError as error:
+        # main prints it through show_error, which makes gh's words safe.
+        reason = (error.stderr or "").strip()
+        raise FuzzNightlyError(f"gh {args[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
     return completed.stdout
 
 
@@ -411,7 +458,10 @@ def report(
     commit: str,
     gh: GhRunner = run_gh,
 ) -> str:
-    """Comments on the target's open issue, or opens one. Returns the action."""
+    """Comments on the target's open issue, or opens one. Returns the action.
+    A run that passed has nothing to report, so it touches no issue."""
+    if result["status"] == STATUS_OK:
+        return "nothing to report: the run passed"
     title = issue_title(result["target"])
     body = issue_body(result, run_url, commit)
     listed = gh(
@@ -442,7 +492,8 @@ def _run_debug_check(
         if not outcome.output.endswith("\n"):
             sys.stdout.write("\n")
     if status != STATUS_OK:
-        print(f"error: Debug fuzz check failed ({status}) for {target.name}", file=sys.stderr)
+        # The target's name comes from tests/fuzz/targets.json.
+        print(f"error: Debug fuzz check failed ({display(status)}) for {display(target.name)}", file=sys.stderr)
         return 1
     return 0
 
@@ -457,8 +508,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run = commands.add_parser("run", help="fuzz one target")
     run.add_argument("--target", required=True)
     run.add_argument("--out", required=True, type=pathlib.Path)
-    run.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS)
-    run.add_argument("--round-timeout-seconds", type=float, default=DEFAULT_ROUND_TIMEOUT_SECONDS)
+    run.add_argument("--budget-seconds", type=child_process.time_limit_option, default=DEFAULT_BUDGET_SECONDS)
+    run.add_argument("--round-timeout-seconds", type=child_process.time_limit_option, default=DEFAULT_ROUND_TIMEOUT_SECONDS)
 
     report_parser = commands.add_parser("report", help="open or update the target's issue")
     report_parser.add_argument("--target", required=True)

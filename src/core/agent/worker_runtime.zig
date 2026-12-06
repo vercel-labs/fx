@@ -4,6 +4,8 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const durable_model = @import("../shared/durable_model.zig");
@@ -16,6 +18,7 @@ const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
+const cancel_marker = @import("../session/cancel_marker.zig");
 const continuation = @import("../continuation/continuation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -104,8 +107,7 @@ pub const AgentTurnSettings = struct {
 
     /// Frees the lists of a copy from `clone` or `forChild`.
     pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
-        for (self.provider_order) |slug| if (slug.len > 0) alloc.free(slug);
-        if (self.provider_order.len > 0) alloc.free(self.provider_order);
+        provider_order.free(alloc, self.provider_order);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         self.provider_order = &.{};
         self.review_model = "";
@@ -164,6 +166,9 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
     .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
     .{ .field = "seed_model", .reason = "the model a new session starts with" },
+    .{ .field = "seed_effort", .reason = "the effort a new session saves, before the run's own values" },
+    .{ .field = "seed_fast_mode", .reason = "the Fast a new session saves, before the run's own values" },
+    .{ .field = "seed_ultrafast_mode", .reason = "the Ultrafast a new session saves, before the run's own values" },
     .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
@@ -226,10 +231,11 @@ const Misclassified = struct {
 };
 
 /// The first field of `Startup` that is neither a field of `AgentTurnSettings`
-/// nor listed in `outside`, or the first entry of `outside` with no reason,
-/// one that repeats an earlier entry, or one that names no field of `Startup`
-/// or one `AgentTurnSettings` carries; null when every field has exactly one
-/// place.
+/// nor listed in `outside`, or the first entry of `outside` that repeats an
+/// earlier entry, names no field of `Startup`, names one `AgentTurnSettings`
+/// carries, or gives no reason, only spaces; null when every field has
+/// exactly one place. An entry with more than one problem is named for the
+/// first of them in that order: an entry to remove needs no reason.
 fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
@@ -238,12 +244,12 @@ fn misclassifiedSetting(comptime Startup: type, comptime outside: []const Outsid
         } else return .{ .field = name, .problem = .unplaced };
     }
     for (outside, 0..) |entry, index| {
-        if (entry.reason.len == 0) return .{ .field = entry.field, .problem = .no_reason };
         for (outside[0..index]) |earlier| {
             if (std.mem.eql(u8, earlier.field, entry.field)) return .{ .field = entry.field, .problem = .repeated };
         }
         if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
         if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
+        if (std.mem.trim(u8, entry.reason, " \t\r\n").len == 0) return .{ .field = entry.field, .problem = .no_reason };
     }
     return null;
 }
@@ -810,9 +816,10 @@ pub const WorkerEvent = union(enum) {
     open_model_picker,
     open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
-    /// A turn checked the launch `--effort` against the model's levels and
-    /// runs at this effort, so the screen shows it as the session's.
-    launch_effort_settled: types.ReasoningEffort,
+    /// A turn checked the launch `--effort` against the model's levels: the
+    /// screen shows the effort it runs at as the session's, and the launch
+    /// drops a refused one.
+    launch_effort_settled: model_capabilities.SettledLaunchEffort,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
@@ -958,6 +965,17 @@ pub const WorkerRuntime = struct {
     /// it, so a turn's workspace captures, which watch it, stop only when the
     /// turn is cancelled (D98). Cleared as each turn starts.
     turn_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set only by the person's cancel of the running turn, or a parent's
+    /// cancel of a subagent's work (`noteDurableCancel`), never by a
+    /// shutdown, a close, or a session switch. The turn's session writes its
+    /// durable cancel mark once it is set (D108, `Session.watchCancel`), and
+    /// a close saves no clean record for the turn's request
+    /// (`AgentRuntimeDeps.cancel_intent`). Cleared as each turn starts.
+    cancel_intent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by the turn's session once its cancel mark is synced, so the
+    /// transcript may say "Cancelled" (`tests/tla/recovery/Resume.tla`
+    /// ShownCancelKept). Cleared as each turn starts.
+    cancel_mark_synced: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set when the user answers a request that waits for them; the request's
     /// recovery reads and clears it (`RequestRecovery.continue_flag`).
     recovery_continue_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1092,6 +1110,12 @@ pub const WorkerRuntime = struct {
     typed_turn_id: u64 = 0,
     pending_question_shared: ?OwnedQuestionBatch = null,
     pending_question_response: QuestionResponse = .pending,
+    /// The settings the next turns start with. Only this file reads or
+    /// changes them, under `worker_mutex`, because the worker thread changes
+    /// them while a turn runs (`settleLaunchEffort`); hosts use the locked
+    /// methods, such as `fastMode`, `turnSettingsCopy`, and the
+    /// `syncQueuedPrompt` setters. `scripts/check-turn-settings-boundary.sh`
+    /// refuses a read or write anywhere else.
     agent_turn_settings: AgentTurnSettings = .{},
     active_agent_turn_settings: ?AgentTurnSettings = null,
     active_turn_selection: ?ActiveTurnSelection = null,
@@ -1347,6 +1371,26 @@ pub const WorkerRuntime = struct {
                 null,
             ),
         );
+    }
+
+    /// The person cancelled the running turn, or a parent cancelled a
+    /// subagent's work: on top of the cancel itself, the turn's session
+    /// writes the cancel's durable mark. It only sets a flag and wakes the
+    /// session's cancel marker, one write(2), so the input thread never
+    /// waits on the disk (D108). The caller still asks for the cancel.
+    pub fn noteDurableCancel(self: *WorkerRuntime) void {
+        self.cancel_intent.store(true, .seq_cst);
+        cancel_marker.wake();
+    }
+
+    fn clearPersonCancel(self: *WorkerRuntime) void {
+        self.cancel_intent.store(false, .seq_cst);
+        self.cancel_mark_synced.store(false, .seq_cst);
+    }
+
+    /// The running turn's cancel mark is synced: "Cancelled" may show.
+    pub fn cancelMarkSynced(self: *const WorkerRuntime) bool {
+        return self.cancel_mark_synced.load(.seq_cst);
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -1818,6 +1862,7 @@ pub const WorkerRuntime = struct {
         }
         self.direct_steering_closed = false;
         self.turn_cancel_requested.store(false, .seq_cst);
+        self.clearPersonCancel();
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
@@ -1867,17 +1912,26 @@ pub const WorkerRuntime = struct {
 
     /// As `waitForPostOrNudge`, but returns null once `timeout` passes with
     /// nothing to report, so the caller can recheck a flag that a signal
-    /// handler sets and cannot wake this for.
+    /// handler sets and cannot wake this for. `worker_cond` is broadcast for
+    /// changes that report nothing here, such as permissions and turn state,
+    /// so the limit counts from this call, not from each wake.
     pub fn waitForPostOrNudgeTimeout(self: *WorkerRuntime, timeout: std.Io.Timeout) ?PostWake {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        while (self.queued_prompts.items.len == 0) {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        const PostOrNudge = struct {
+            worker: *const WorkerRuntime,
+            pub fn done(ready: @This()) bool {
+                const worker = ready.worker;
+                return worker.queued_prompts.items.len > 0 or worker.worker_stop_requested or
+                    worker.worker_cancel_requested.load(.seq_cst) or worker.mail_nudged;
+            }
+        };
+        const woke = cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, PostOrNudge{ .worker = self }) catch return .stopped;
+        if (!woke) return null;
+        if (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) return self.takeNudgeLocked();
-            self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout) catch |err| return switch (err) {
-                error.Timeout => null,
-                else => .stopped,
-            };
+            return self.takeNudgeLocked();
         }
         self.mail_nudged = false;
         self.yield_nudged = false;
@@ -3155,6 +3209,7 @@ pub const WorkerRuntime = struct {
         if (self.queued_context_compaction) |task| {
             self.queued_context_compaction = null;
             self.turn_cancel_requested.store(false, .seq_cst);
+            self.clearPersonCancel();
             self.worker_cancel_requested.store(false, .seq_cst);
             self.worker_processing = true;
             self.began_work = true;
@@ -3231,6 +3286,7 @@ pub const WorkerRuntime = struct {
         job.history = job_history;
         self.steering_cancel_turn_id = null;
         self.turn_cancel_requested.store(false, .seq_cst);
+        self.clearPersonCancel();
         self.worker_cancel_requested.store(false, .seq_cst);
         self.dropContinueSelectionLocked();
         self.worker_processing = true;
@@ -3304,6 +3360,7 @@ pub const WorkerRuntime = struct {
         if (self.worker_processing or self.worker_stop_requested) return false;
         self.direct_steering_closed = false;
         self.turn_cancel_requested.store(false, .seq_cst);
+        self.clearPersonCancel();
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
@@ -3794,6 +3851,36 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |*prompt| prompt.agent_settings.ultrafast_mode = enabled;
     }
 
+    /// Whether the next turns run in fast mode.
+    pub fn fastMode(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.fast_mode;
+    }
+
+    /// Whether the next turns ask for ultrafast mode.
+    pub fn ultrafastMode(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.ultrafast_mode;
+    }
+
+    /// A copy of the next turns' settings that owns its lists; the caller
+    /// frees it with `deinit`.
+    pub fn turnSettingsCopy(self: *WorkerRuntime, alloc: std.mem.Allocator) std.mem.Allocator.Error!AgentTurnSettings {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.clone(alloc);
+    }
+
+    /// A child run's settings made from this worker's next turns' settings
+    /// (`AgentTurnSettings.forChild`); the caller frees them with `deinit`.
+    pub fn childTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, child: AgentTurnSettings.Child) std.mem.Allocator.Error!AgentTurnSettings {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return AgentTurnSettings.forChild(alloc, self.agent_turn_settings, child);
+    }
+
     /// Gives the next turns an effort the person chose, which was checked
     /// against the model when it was chosen, so it replaces an unchecked
     /// launch effort with its mark.
@@ -3803,10 +3890,11 @@ pub const WorkerRuntime = struct {
 
     /// Gives the next turns a launch `--effort` that no turn checked yet:
     /// the turn that starts with it checks it against the model, and runs at
-    /// `if_unlisted` when the model does not list it, even when the two are
-    /// the same effort.
-    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: types.ReasoningEffort) void {
-        self.setQueuedPromptEffort(effort, if_unlisted);
+    /// `own`, the session's effort without the flag, when the model does not
+    /// list it, even when the two are the same effort. A launch effort that
+    /// needs no check is no mark (`model_capabilities.launchEffortMark`).
+    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, own: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, model_capabilities.launchEffortMark(effort, own));
     }
 
     /// A turn checked the launch effort and runs at `effort`, so the turns
@@ -4670,6 +4758,33 @@ fn recoveryContinuationAdmission(
     queued_count: usize,
 ) bool {
     return queued_count == 0 and !processing;
+}
+
+test "a person's cancel sets the flag the turn's session marks by, a shutdown never does, and the next turn starts without it (D108)" {
+    const alloc = std.testing.allocator;
+    var shut = WorkerRuntime{};
+    defer shut.deinit(alloc);
+    try std.testing.expect(shut.beginDirectProcessing(1));
+    shut.requestShutdown();
+    try std.testing.expect(shut.isCancelRequested());
+    try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
+    shut.finishProcessing();
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(1));
+    runtime.noteDurableCancel();
+    runtime.requestInteractiveCancel();
+    try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
+    // The turn's session sets this once the mark is synced.
+    runtime.cancel_mark_synced.store(true, .seq_cst);
+    try std.testing.expect(runtime.cancelMarkSynced());
+    runtime.finishProcessing();
+    // A flag set for an ended turn never marks the next one.
+    try std.testing.expect(runtime.beginDirectProcessing(2));
+    try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!runtime.cancelMarkSynced());
+    runtime.finishProcessing();
 }
 
 test "recovery continuation admission requires an empty idle worker" {
@@ -6211,7 +6326,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
-        .launch_effort_settled => |effort| .{ .launch_effort_settled = effort },
+        .launch_effort_settled => |settled| .{ .launch_effort_settled = settled },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
         .clear_route_recovery_status => .clear_route_recovery_status,
@@ -9715,6 +9830,12 @@ test "a launch effort rides with its mark until a turn settles it or the person 
     // not list it.
     runtime.syncQueuedPromptLaunchEffort(xhigh, xhigh);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), runtime.agent_turn_settings.effort_if_unlisted);
+
+    // Every model takes the default effort, so it needs no check.
+    runtime.syncQueuedPromptLaunchEffort(.auto, low);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, runtime.agent_turn_settings.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.agent_turn_settings.effort_if_unlisted);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.queued_prompts.items[0].agent_settings.effort_if_unlisted);
 }
 
 const EnqueueThreadState = struct {
@@ -9910,6 +10031,36 @@ test "the turn settings guard names an entry listed twice or with no reason" {
     try std.testing.expect(found_no_reason != null);
     try std.testing.expectEqualStrings("monitor", found_no_reason.?.field);
     try std.testing.expectEqualStrings("no_reason", @tagName(found_no_reason.?.problem));
+}
+
+test "the turn settings guard refuses a reason of spaces and names an entry to remove before its missing reason" {
+    const Classified = struct { fast_mode: bool, theme: u8, monitor: bool };
+    const Case = struct { outside: []const OutsideSetting, field: []const u8, problem: []const u8 };
+    const cases = [_]Case{
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = " \t\r\n" } },
+            .field = "monitor",
+            .problem = "no_reason",
+        },
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = "a host service" }, .{ .field = "gone_field", .reason = "" } },
+            .field = "gone_field",
+            .problem = "stale",
+        },
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = "a host service" }, .{ .field = "theme", .reason = "" } },
+            .field = "theme",
+            .problem = "repeated",
+        },
+    };
+    inline for (cases) |case| {
+        // Runtime copies, so a guard that finds nothing fails the check, not the build.
+        var found: ?Misclassified = comptime misclassifiedSetting(Classified, case.outside);
+        _ = &found;
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings(case.field, found.?.field);
+        try std.testing.expectEqualStrings(case.problem, @tagName(found.?.problem));
+    }
 }
 
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {
@@ -11684,6 +11835,22 @@ test "a cancelled restart takes back the nudge it made" {
     askRestartForTest(&runtime, &phase);
     cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
+}
+
+test "a wait for a post or a nudge counts its limit from the call, not from each wake" {
+    // `worker_cond` is broadcast for changes that report nothing to this
+    // wait, such as permissions, compaction, and turn state. Each such wake
+    // comes once the wait waits again. A limit counted from each wake would
+    // not run out while they come, so the wait would last until the waker
+    // gives up.
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.worker_cond, .mutex = &runtime.worker_mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(200)));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {

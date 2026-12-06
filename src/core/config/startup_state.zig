@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const agent_steps = @import("agent_steps.zig");
 const env_settings = @import("env_settings.zig");
 const config_runtime = @import("config_runtime.zig");
@@ -15,6 +16,7 @@ const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
+const model_capabilities = @import("model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const themes = @import("../themes/themes.zig");
@@ -60,11 +62,17 @@ pub const StartupState = struct {
     /// settings files name, else AI Gateway, with its model from the
     /// settings files or its own default. Never a flag, an environment
     /// value or `--config`, which a session keeps only as the run's choices
-    /// (`session_codec.runChoices`). A provider with neither, such as Codex
-    /// with no saved model, gives AI Gateway and its default, since a
-    /// session keeps a provider only with a model of that provider.
+    /// (`session_codec.runChoices`). A provider with neither, such as a
+    /// custom connection with no saved model, gives that provider and no
+    /// model (`session_codec.no_model`), never AI Gateway's default.
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
+    /// The effort, Fast and Ultrafast a new session starts with: the
+    /// settings files' alone, never this run's `--config` values, flags or
+    /// environment values, which a session keeps only as the run's choices.
+    seed_effort: types.ReasoningEffort = .auto,
+    seed_fast_mode: bool = false,
+    seed_ultrafast_mode: bool = false,
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -95,7 +103,7 @@ pub const StartupState = struct {
     effort: types.ReasoningEffort = .auto,
     /// The effort a turn uses instead of a launch `--effort` that the model
     /// does not list: the one the settings chose. Null without a launch
-    /// effort (`AgentTurnSettings.effort_if_unlisted`).
+    /// effort that names a level (`AgentTurnSettings.effort_if_unlisted`).
     effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Owned gateway provider slugs in preference order; empty leaves routing
     /// to the gateway.
@@ -156,10 +164,7 @@ pub const StartupState = struct {
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
-        if (self.provider_order.len > 0) {
-            for (self.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.provider_order);
-        }
+        provider_order.free(alloc, self.provider_order);
         self.permission_rules.deinit(alloc);
         if (self.config_diagnostics.len > 0) {
             for (self.config_diagnostics) |*diagnostic| diagnostic.deinit(alloc);
@@ -267,7 +272,7 @@ pub const StartupState = struct {
         if (effort) |value| {
             // The first turn checks it against the model's levels, also when
             // it equals the saved effort, since the person named it.
-            self.effort_if_unlisted = self.effort;
+            self.effort_if_unlisted = model_capabilities.launchEffortMark(value, self.effort);
             self.effort = value;
         }
         if (fast) |value| {
@@ -298,10 +303,7 @@ pub const StartupState = struct {
                 owned[index] = try alloc.dupe(u8, slug);
                 filled += 1;
             }
-            if (self.provider_order.len > 0) {
-                for (self.provider_order) |slug| alloc.free(@constCast(slug));
-                alloc.free(self.provider_order);
-            }
+            provider_order.free(alloc, self.provider_order);
             self.provider_order = owned;
         }
         if (strict) |value| self.provider_strict = value;
@@ -310,21 +312,6 @@ pub const StartupState = struct {
     pub fn takePermissionRules(self: *StartupState) types.PermissionRuleSet {
         const value = self.permission_rules;
         self.permission_rules = .{};
-        return value;
-    }
-
-    /// Moves the owned review-model override out; caller owns the bytes.
-    pub fn takeReviewModel(self: *StartupState) []u8 {
-        const value = self.review_model;
-        self.review_model = &.{};
-        return value;
-    }
-
-    /// Moves the owned gateway provider order out; caller owns the slice and
-    /// each slug.
-    pub fn takeProviderOrder(self: *StartupState) [][]const u8 {
-        const value = self.provider_order;
-        self.provider_order = &.{};
         return value;
     }
 
@@ -359,6 +346,9 @@ pub const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
+    /// The credential's missing help, naming the connection's mod or settings.json
+    /// (`auth_runtime.StatusSnapshot.missingHelpFor`). Null when a credential is set.
+    auth_help: ?[]u8 = null,
     provider: model_provider.ProviderId = .gateway,
     selected_model: []const u8,
     owned_selected_model: ?[]u8 = null,
@@ -377,6 +367,7 @@ pub const StartupStatus = struct {
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
         if (self.provider_endpoint) |endpoint| alloc.free(endpoint);
+        if (self.auth_help) |help| alloc.free(help);
         if (self.owned_selected_model) |model| alloc.free(model);
         self.auth.deinit(alloc);
         if (self.config_diagnostics.len > 0) {
@@ -590,9 +581,12 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
+    const auth_help = try auth_status.missingHelpFor(alloc, .cli, definitions.get(configured_selection.provider.label()));
+    errdefer if (auth_help) |help| alloc.free(help);
     const result = StartupStatus{
         .workspace_root = workspace_root,
         .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition| try alloc.dupe(u8, definition.base_url) else null,
+        .auth_help = auth_help,
         .provider = configured_selection.provider,
         .selected_model = selected_model.value,
         .owned_selected_model = selected_model.owned,
@@ -720,22 +714,31 @@ fn loadStartupStateWithKeychainRead(
         const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
         break :durable try alloc.dupe(u8, selection.model);
     } else null;
-    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
-        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    // A provider the settings name with no model, which fx has none of its
+    // own for, starts a new session with that provider and no model
+    // (`session_codec.no_model`): never with this run's FX_MODEL, and never
+    // on another provider (R4.7).
+    const seed_provider = detailed.profile_provider orelse .gateway;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
+        model_provider.ProviderSelection{ .provider = seed_provider, .model = "" };
     state.seed_provider = seed.provider;
     state.seed_model = try alloc.dupe(u8, seed.model);
+    const seed_speeds: SeedSpeeds = .{
+        .effort = detailed.settings.effort orelse .auto,
+        .fast_mode = detailed.settings.fast_mode,
+        .fast_mode_source = detailed.sources.fast_mode,
+        .fast_mode_model_bound = detailed.settings.fast_mode_model_bound,
+        .fast_mode_model_bound_source = detailed.sources.fast_mode_model_bound,
+        .ultrafast_mode = detailed.settings.ultrafast_mode orelse false,
+    };
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
     // potentially paid profile preference, or to sending past the providers
     // the person allowed, regardless of credential mode.
-    for (detailed.diagnostics) |diagnostic| switch (diagnostic.cause) {
-        .invalid_ultrafast_mode_override => return error.InvalidUltrafastOverride,
-        .invalid_provider_order_override => return error.InvalidProviderOrderOverride,
-        .invalid_provider_strict_override => return error.InvalidProviderStrictOverride,
-        .invalid_review_model_override => return error.InvalidReviewModelOverride,
-        else => {},
-    };
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
+    }
     // A rejected local profile cannot safely identify the destination of model data.
     if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
@@ -820,6 +823,9 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     try resolveSettings(alloc, &state, &detailed);
+    state.seed_effort = seed_speeds.effort;
+    state.seed_fast_mode = resolveStartupFastMode(state.model_source, seed_speeds.fast_mode, seed_speeds.fast_mode_source, seed_speeds.fast_mode_model_bound, seed_speeds.fast_mode_model_bound_source).enabled;
+    state.seed_ultrafast_mode = seed_speeds.ultrafast_mode;
 
     return state;
 }
@@ -828,6 +834,17 @@ fn loadStartupStateWithKeychainRead(
 /// overrides included. The session and `fx config get` both read settings
 /// through it, so the two can't disagree. Call it with `state.agent_step_limit`
 /// holding the default and `state.model_source` already set.
+/// The settings files' effort and speeds, read before a run's `--config`
+/// values join them (`StartupState.seed_effort`).
+const SeedSpeeds = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: ?bool,
+    fast_mode_source: config_runtime.ConfigSource,
+    fast_mode_model_bound: ?bool,
+    fast_mode_model_bound_source: config_runtime.ConfigSource,
+    ultrafast_mode: bool,
+};
+
 pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
     const settings = &detailed.settings;
     state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
@@ -937,11 +954,7 @@ fn resolveStartupFastMode(
     return .{ .enabled = false, .model_bound = false };
 }
 
-fn loadPermissionMode(configured: ?PermissionMode) PermissionMode {
-    const fallback = configured orelse default_permission_mode;
-    const mode = io_mod.getenv("FX_PERMISSION_MODE") orelse return fallback;
-    return config_runtime.parsePermissionMode(mode) orelse fallback;
-}
+const loadPermissionMode = config_runtime.resolvePermissionMode;
 
 /// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
 /// Long-running hosts read it when a session starts, so a mode saved by
@@ -1303,7 +1316,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
-test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL value fx cannot use" {
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL or FX_PERMISSION_MODE value fx cannot use" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1321,7 +1334,11 @@ test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODE
         .{ .key = "FX_PROVIDER_ORDER", .value = "a,b,c,d,e,f,g,h,i", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_PROVIDER_ORDER", .value = "Bad Slug", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_PROVIDER_STRICT", .value = "maybe", .err = error.InvalidProviderStrictOverride },
+        // Commas with no slug name no list, which provider_strict would send unrestricted.
+        .{ .key = "FX_PROVIDER_ORDER", .value = ",", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_ORDER", .value = " , , ", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
+        .{ .key = "FX_PERMISSION_MODE", .value = "ful-access", .err = error.InvalidPermissionModeOverride },
     };
     for (cases) |case| {
         try env.map.put(case.key, case.value);
@@ -1352,6 +1369,13 @@ test "a launch --effort marks the first turn's check, also when it equals the sa
     var none = StartupState{ .agent_step_limit = 0, .effort = xhigh };
     none.applyLaunchTurnOverrides(null, null, null);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), none.effort_if_unlisted);
+
+    // Every model takes the default effort, so its first turn waits for no
+    // catalog to check it.
+    var default = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    default.applyLaunchTurnOverrides(.auto, null, null);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, default.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), default.effort_if_unlisted);
 }
 
 test "host-managed startup skips every local credential source" {

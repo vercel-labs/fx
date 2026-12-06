@@ -16,6 +16,7 @@ const agent_steps = @import("core/config/agent_steps.zig");
 const host = @import("core/hosts/host.zig");
 const js_host_attachments = @import("core/hosts/js_host_attachments.zig");
 const io_mod = @import("core/shared/io.zig");
+const types = @import("core/shared/types.zig");
 const model_catalog = @import("core/gateway/model_catalog.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -186,11 +187,11 @@ fn fetchCredits(
     return .{};
 }
 
-/// Parses an FX_FAST or FX_ULTRAFAST host toggle: "true"/"1" enable the
-/// lane, "false"/"0" disable it, and anything else leaves the default in place.
+/// Reads an FX_FAST or FX_ULTRAFAST host toggle with the CLI's words
+/// (`types.parseEnvBool`). Blank text and any other text leave the default in
+/// place: the SDK writes only "true" or "false", and the settings loader,
+/// which reads FX_ULTRAFAST as well, refuses other text at ACP initialize.
 fn fastOverrideFromEnv(value: ?[]const u8) ?bool {
     const raw = value orelse return null;
-    if (std.ascii.eqlIgnoreCase(raw, "true") or std.mem.eql(u8, raw, "1")) return true;
-    if (std.ascii.eqlIgnoreCase(raw, "false") or std.mem.eql(u8, raw, "0")) return false;
-    return null;
+    return types.parseEnvBool(std.mem.trim(u8, raw, " \t\r\n"));
 }

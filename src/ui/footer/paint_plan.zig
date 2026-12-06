@@ -757,16 +757,19 @@ pub fn composeFooterFrame(
             }
         } else if (input.picker_kind == .mcp and ctx.mcp_host_menu.active()) {
             frame.loading_marker_visible = input.picker_rows > 0 and ctx.mcp_host_menu.showsLoading();
-            var menu_row_index: u16 = 0;
-            while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try mcp_host_menu_presentation.composeRow(
-                    alloc,
-                    ctx.mcp_host_menu,
-                    menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
-                );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+            // All at once, so a confirmation prepares its lines once a frame.
+            const menu_rows = try mcp_host_menu_presentation.composeRows(
+                alloc,
+                ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
         } else if (input.picker_kind == .help and ctx.help_menu.active) {
             var menu_row_index: u16 = 0;

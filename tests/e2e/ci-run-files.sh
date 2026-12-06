@@ -58,11 +58,18 @@ run_unit() {
 # sockets under the unit's TMUX_TMPDIR. -S names each socket, so no other
 # server is reached.
 reset_tmux() {
-  local socket
-  for socket in "$tmux_dir"/tmux-*/*; do
-    if [ -S "$socket" ]; then
-      tmux -S "$socket" kill-server 2>/dev/null || true
+  local folder socket
+  for folder in "$tmux_dir"/tmux-*; do
+    # A real folder and a real socket only: a link at either level could
+    # lead to a server outside the unit.
+    if [ ! -d "$folder" ] || [ -L "$folder" ]; then
+      continue
     fi
+    for socket in "$folder"/*; do
+      if [ -S "$socket" ] && [ ! -L "$socket" ]; then
+        tmux -S "$socket" kill-server 2>/dev/null || true
+      fi
+    done
   done
 }
 

@@ -459,8 +459,9 @@ pub const Dashboard = struct {
         };
     }
 
-    /// Waits for the fetch in flight, if any. For `fx usage` and tests.
-    pub fn waitForFetch(self: *Dashboard) void {
+    /// Waits for the fetch in flight, if any. Only this file's tests call it:
+    /// `fx usage` waits with `waitForFetchUnless`, which stops at a hang-up.
+    fn waitForFetch(self: *Dashboard) void {
         self.runQueuedFetch();
         self.joinWorker();
     }

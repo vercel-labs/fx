@@ -4,6 +4,7 @@ const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const fetch_args = @import("fetch_args.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const session_json = @import("../../core/session/session_json.zig");
@@ -185,7 +186,7 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     };
     defer target.deinit(ctx.allocator);
 
-    const display_url = try text_utils.redactUrlForDisplay(ctx.allocator, target.retrieval_url);
+    const display_url = try url_reader.displayAlloc(ctx.allocator, target.retrieval_url);
     defer ctx.allocator.free(display_url);
     emitProgress(ctx, .{ .fetching = display_url });
     const transport_started_at_ms = io_mod.milliTimestamp();
@@ -199,7 +200,7 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     return switch (result) {
         .success => |success| blk: {
             recordTargetHttpDiagnostic(transport_started_at_ms, @backingInt(success.status), success.body.len, "");
-            const success_display_url = try text_utils.redactUrlForDisplay(ctx.allocator, success.final_url);
+            const success_display_url = try url_reader.displayAlloc(ctx.allocator, success.final_url);
             defer ctx.allocator.free(success_display_url);
             emitProgress(ctx, .{ .converting = success_display_url });
             break :blk .{ .success = try convertSuccess(ctx.allocator, success) };
@@ -243,11 +244,11 @@ fn clampUsizeToU32(value: usize) u32 {
 }
 
 fn fetchFailureBody(alloc: Allocator, err: url_policy.Error, url: []const u8) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .string = display_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
         .{ .name = "error", .value = .{ .string = @errorName(err) } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
@@ -259,11 +260,11 @@ fn fetchFailureBody(alloc: Allocator, err: url_policy.Error, url: []const u8) to
 }
 
 fn transportFailureBody(alloc: Allocator, err: anyerror, url: []const u8) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .string = display_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
         .{ .name = "error", .value = .{ .string = @errorName(err) } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
@@ -282,14 +283,14 @@ fn fetchResultFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fai
 }
 
 fn nonSuccessFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Failure) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const preview_len = @min(failure.body.len, max_failure_body_preview_bytes);
     const preview = failure.body[0..preview_len];
     const safe_preview = if (text_utils.isModelSafeText(preview)) preview else "binary or non-utf8 response omitted";
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .string = display_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
         .{ .name = "status", .value = .{ .unsigned = @backingInt(failure.status.?) } },
         .{ .name = "body_preview", .value = .{ .string = safe_preview } },
         .{ .name = "body_truncated", .value = .{ .boolean = failure.body.len > preview_len } },
@@ -303,11 +304,11 @@ fn nonSuccessFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fail
 }
 
 fn unexpectedEncodingFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Failure) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .string = display_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
         .{ .name = "status", .value = .{ .unsigned = @backingInt(failure.status.?) } },
         .{ .name = "content_encoding", .value = .{ .string = failure.content_encoding.? } },
     };
@@ -320,14 +321,14 @@ fn unexpectedEncodingFailure(alloc: Allocator, url: []const u8, failure: http_fe
 }
 
 fn crossHostRedirectFailure(alloc: Allocator, url: []const u8, redirected_url: []const u8) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
-    const display_redirected_url = try text_utils.redactUrlForDisplay(alloc, redirected_url);
+    const display_redirected_url = try url_reader.displayAlloc(alloc, redirected_url);
     defer alloc.free(display_redirected_url);
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .string = display_url } },
-        .{ .name = "redirected_url", .value = .{ .string = display_redirected_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
+        .{ .name = "redirected_url", .value = .{ .shown_url = display_redirected_url } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "web_fetch",
@@ -338,11 +339,11 @@ fn crossHostRedirectFailure(alloc: Allocator, url: []const u8, redirected_url: [
 }
 
 fn convertedContentTooLargeFailure(alloc: Allocator, url: []const u8) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const details = [_]tool_result_errors.Detail{
         .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .string = display_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
         .{ .name = "max_converted_content_bytes", .value = .{ .unsigned = content.max_converted_content_bytes } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
@@ -354,10 +355,10 @@ fn convertedContentTooLargeFailure(alloc: Allocator, url: []const u8) tool_dispa
 }
 
 fn artifactStoreFailure(alloc: Allocator, url: []const u8, err: anyerror) tool_dispatch.DispatchError![]u8 {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, url);
+    const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const details = [_]tool_result_errors.Detail{
-        .{ .name = "url", .value = .{ .string = display_url } },
+        .{ .name = "url", .value = .{ .shown_url = display_url } },
         .{ .name = "error", .value = .{ .string = @errorName(err) } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
@@ -412,7 +413,7 @@ fn formatFetchOutput(alloc: Allocator, success: OutputView) ![]u8 {
 }
 
 fn writeOutputMetadata(alloc: Allocator, writer: *std.Io.Writer, success: OutputView) !void {
-    const display_url = try text_utils.redactUrlForDisplay(alloc, success.final_url);
+    const display_url = try url_reader.displayAlloc(alloc, success.final_url);
     defer alloc.free(display_url);
     try fmt_rt.print(
         writer,
@@ -444,7 +445,7 @@ fn formatAndReport(ctx: tool_dispatch.DispatchContext, success: OutputView, star
 }
 
 fn reportCompletion(ctx: tool_dispatch.DispatchContext, success: OutputView, started_at_ms: i64) void {
-    const display_url = text_utils.redactUrlForDisplay(ctx.allocator, success.final_url) catch return;
+    const display_url = url_reader.displayAlloc(ctx.allocator, success.final_url) catch return;
     defer ctx.allocator.free(display_url);
     var completion = types.WebFetchCompletion{
         .bytes = webFetchOutputBytes(success),
@@ -1259,6 +1260,36 @@ test "web_fetch failure details redact signed urls" {
 
     try std.testing.expect(std.mem.find(u8, body, "secret-value") == null);
     try std.testing.expect(std.mem.find(u8, body, "token=[redacted]") != null);
+}
+
+test "web_fetch failure details name the URL exactly as url_reader.writeDisplay shows it, tail included" {
+    const alloc = std.testing.allocator;
+    // The first is refused by the transport, the second by the URL policy.
+    for ([_][]const u8{
+        "https://example.com/p?a&token=tok_test_123&b=1#x&y",
+        "https://user:tok_test_123@example.com/p?q=zig",
+    }) |url| {
+        var transport = MockTransport{ .err = error.ConnectionRefused };
+        defer transport.deinit(alloc);
+        var result = try callUrl(alloc, url, &transport);
+        defer result.deinit(alloc);
+        const body = switch (result) {
+            .rich => return error.TestUnexpectedRichResult,
+            .failure => |value| value,
+            .success => return error.TestExpectedEqual,
+        };
+        const shown = try url_reader.displayAlloc(alloc, url);
+        defer alloc.free(shown);
+        errdefer std.debug.print("body: {s}\n", .{body});
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const details = parsed.value.object.get("error").?.object.get("details").?.object;
+        try std.testing.expectEqualStrings(shown, details.get("url").?.string);
+        try std.testing.expect(std.mem.find(u8, body, "tok_test_") == null);
+        // ACP's tool_call_update shows the first 200 bytes of a failure
+        // (`tool_call_presentation.toolUpdateContentText`), which hold the whole URL.
+        try std.testing.expect(std.mem.find(u8, body[0..@min(body.len, 200)], shown) != null);
+    }
 }
 
 test "web_fetch target request diagnostics contain no model usage" {

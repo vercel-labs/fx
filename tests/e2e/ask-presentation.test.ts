@@ -355,18 +355,42 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("[redacted]@");
     const shown = warnings[0]!.slice(
       warnings[0]!.indexOf("FX_GATEWAY_BASE_URL=") + "FX_GATEWAY_BASE_URL=".length,
       warnings[0]!.indexOf(" is ignored:"),
     );
-    expect(shown).toBe("http://[redacted]@127.0.0.1:8080");
+    // The '/' ends the authority, so "pa" reads as a port that is not a number, and no part of the value shows.
+    expect(shown).toBe("[redacted URL]");
     expect(result.stderr).not.toContain("user:pa");
     expect(result.stderr).not.toContain("pa/ss");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
-  // A `://` later in a password or a query is no scheme: the warning still hides everything up to the last `@`.
+  // The warning follows the one URL rule: user info and credential values are hidden, and the rest shows.
+  test("a FX_GATEWAY_BASE_URL warning shows its host, path, and plain query, and hides credential values", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1#sig=tok_test_W2"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toEqual([
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted]#sig=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(result.stderr).not.toContain("tok_test_");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // A `://` later in a password or a query is no scheme, so no URL reader finds one host and none of the value shows.
   test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -384,7 +408,7 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted]@example.com/v1?[redacted] is ignored:");
+    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
     expect(result.stderr).not.toContain("SECRET_ALPHA");
     expect(result.stderr).not.toContain("other.com");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
@@ -392,9 +416,10 @@ describe("fx ask presentation", () => {
 
   // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
   // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
-  for (const [name, path] of [
-    ["a CR LF", "/v1\r\nX-Injected: 1"],
-    ["a space", "/v1 x"],
+  // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads.
+  for (const [name, path, shownPath] of [
+    ["a CR LF", "/v1\r\nX-Injected: 1", null],
+    ["a space", "/v1 x", "/v1 x"],
   ] as const) {
     test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
       const root = createRoot();
@@ -413,7 +438,8 @@ describe("fx ask presentation", () => {
       expect(result.code).toBe(0);
       const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
       expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${gateway.baseUrl}/v1`);
+      const shown = shownPath === null ? "[redacted URL]" : `${gateway.baseUrl}${shownPath}`;
+      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
       expect(warnings[0]).toContain(" is ignored: it is not a valid URL. fx uses the default gateway;");
       expect(result.stderr).not.toContain("\r");
       expect(result.stderr.split("\n").some((line) => line.startsWith("X-Injected"))).toBe(false);
@@ -2953,4 +2979,61 @@ describe("fx ask shell startup files", () => {
     },
     TIMEOUT,
   );
+});
+
+describe("fx ask web_fetch URLs", () => {
+  // Each URL shows as the one URL reader shows it in every line fx ask writes: no user info, no credential value,
+  // and none of a URL no reader reads the same way.
+  const calls = [
+    { id: "fetch_tail", url: "https://example.com/p?a&token=tok_test_A1&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+    { id: "fetch_fragment", url: "https://example.com/cb#access_token=tok_test_A2&state=x", shown: "https://example.com/cb#access_token=[redacted]&state=x" },
+    { id: "fetch_user", url: "https://user:tok_test_A3@docs.example.org/p", shown: "https://[redacted]@docs.example.org/p" },
+    { id: "fetch_port", url: "https://user:pw@host:tok_test_A4/x", shown: "[redacted URL]" },
+    { id: "fetch_bracket", url: "https://[user:tok_test_A5]foo?x=@host/", shown: "[redacted URL]" },
+    { id: "fetch_plain", url: "https://example.com/docs?q=zig", shown: "https://example.com/docs?q=zig" },
+    { id: "fetch_user_query", url: "https://user:tok_test_123@example.com/p?q=zig", shown: "https://[redacted]@example.com/p?q=zig" },
+  ];
+
+  function fetchGateway() {
+    return startFakeGateway([
+      fakeGatewaySse([
+        ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "web_fetch", input: { url: call.url } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("FXC3024_ASK_DONE\n"),
+    ]);
+  }
+
+  function fetchRoot() {
+    const root = createRoot();
+    // A denied domain never reaches the network; web_fetch refuses the others before it sends anything.
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny" } } }));
+    return root;
+  }
+
+  test("fx ask --json and --stream-events name no secret of a fetch's URL in stdout or stderr", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = fetchGateway();
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      expect(result.stdout, mode).not.toContain("tok_test_");
+      expect(result.stderr, mode).not.toContain("tok_test_");
+      if (mode !== "--stream-events") continue;
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of calls) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
+        expect(start?.target, call.id).toBe(call.shown);
+        const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
+        expect(end, call.id).toBeDefined();
+        if (end.error !== undefined) expect(end.error, call.id).toContain(call.shown);
+      }
+    }
+  }, TIMEOUT * 2);
 });

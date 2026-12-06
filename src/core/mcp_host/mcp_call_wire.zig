@@ -400,16 +400,24 @@ test "fx mcp call's request and reply lines parse or are refused on fuzzed bytes
             callLine(nestedArguments(300)),
             callLine(nestedArguments(129)),
             "{\"v\":1,\"status\":\"ok\",\"bytes\":1234}",
+            "{\"v\":1,\"status\":\"failed\",\"too_large\":true,\"bytes\":42}",
             headerNested(65),
         }) ++ @import("fuzz_corpus").mcp_call_wire_lines.*),
     });
 }
 
+test "every saved input of the mcp_call_wire_lines fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_call_wire_lines, fuzz_wire_line_bytes);
+}
+
+/// The most bytes of a line the `mcp_call_wire_lines` fuzz target reads.
+const fuzz_wire_line_bytes = 4096;
+
 /// Whatever the bytes, `parseRequest` and `parseHeader` each return a value or refuse, and never panic.
 /// A call that parses keeps arguments that are a JSON object within the limit. A header that parses
-/// writes back to the same status, reason, and byte count.
+/// writes back to the same status, reason, byte count, and too-large mark.
 fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [fuzz_wire_line_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const line = buffer[0..len];
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -438,6 +446,7 @@ fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(header.status, again.status);
         try std.testing.expectEqual(header.reason, again.reason);
         try std.testing.expectEqual(header.bytes, again.bytes);
+        try std.testing.expectEqual(header.too_large, again.too_large);
     } else |err| switch (err) {
         error.MalformedReply, error.UnsupportedReply => {},
         error.OutOfMemory => return err,

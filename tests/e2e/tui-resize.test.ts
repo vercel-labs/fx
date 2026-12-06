@@ -32,8 +32,9 @@ import {
   tmuxArgv,
   tmuxAvailable,
   tmuxRawPasteFlags,
-  tmuxShell,
+  tmuxShellCommand,
   shellQuote,
+  shellWord,
 } from "./tmux-helpers";
 import {
   findActiveFileApprovalBlock,
@@ -1132,8 +1133,8 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
       "tmux_remain_on_exit=on",
       `minimum_history_lines=${MINIMUM_RESIZE_HISTORY_LINES}`,
       "1. /skills list",
-      `2. tmux resize-window 70x${shrinkRows}`,
-      "3. tmux resize-window 120x34",
+      `2. resize the window to 70x${shrinkRows}`,
+      "3. resize the window to 120x34",
       "4. wait for retained footer-only commit",
       "5. /skills list",
       "",
@@ -1333,9 +1334,9 @@ async function runRapidSkillResizeAttempt(
       `inter_resize_delay_ms=${delayMs}`,
       "tmux_size=120x34",
       "1. /skills list",
-      "2. tmux resize-window 70x24",
+      "2. resize the window to 70x24",
       `3. wait ${delayMs} ms`,
-      "4. tmux resize-window 120x34",
+      "4. resize the window to 120x34",
       "5. /skills list",
       "",
     ].join("\n"),
@@ -1489,7 +1490,7 @@ async function runRapidSkillResizeAttempt(
 describe.skipIf(SKIP)("tui: resize", () => {
   for (const mode of ["choose-tree", "copy-mode"] as const) {
     test(
-      `tmux ${mode} survives settled resize without auto closing`,
+      `tmux's ${mode} survives settled resize without auto closing`,
       async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-resize-${mode}-`)));
         tempDirs.push(root);
@@ -1535,7 +1536,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
               if (actual === expected) return;
               await Bun.sleep(10);
             }
-            throw new Error(`tmux ${value}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+            throw new Error(`tmux format ${value}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
           };
           const waitForSettledResize = (afterLine: number) =>
             waitForCommittedTraceAttempt(
@@ -2422,7 +2423,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "1. submit seed prompt",
           "2. submit effectful command prompt",
           "3. capture full scrollback",
-          "4. tmux resize-window 88x24",
+          "4. resize the window to 88x24",
           "5. capture full scrollback",
           "6. press Escape",
           "7. capture full scrollback",
@@ -4578,7 +4579,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           "  [ \"$attempt\" -ge 2000 ] && exit 124",
           "  sleep 0.005",
           "done",
-          `exec ${tmuxShell(session.server)} send-keys -t "$target" -H "$@"`,
+          `exec ${tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], session.server)}`,
         ].join("\n"),
         "inject-paste-start",
         "cursor_measure_requested protocol=private",
