@@ -1063,7 +1063,7 @@ fn expectCutAtCap(served: *TestServed, trace: *TestTrace, frame_bytes: usize) !v
     const text = try trace.read();
     defer alloc.free(text);
     if (!build_options.trace_log) return;
-    const line = try std.fmt.allocPrint(alloc, "event=follower_dropped session={s} connection=", .{served.v2.id()});
+    const line = try alloc.print("event=follower_dropped session={s} connection=", .{served.v2.id()});
     defer alloc.free(line);
     try std.testing.expect(std.mem.find(u8, text, line) != null);
     try std.testing.expect(std.mem.find(u8, text, "reason=outbox_full") != null);
