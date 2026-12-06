@@ -197,7 +197,7 @@ async function reachable(c: Case, observed: Observation): Promise<boolean> {
     "CONSTANTS",
     '    Runs = {"r1", "r2"}',
     '    Sigs = {"int", "hup"}',
-    ...["UseForwarder", "UseStopAll", "UseQuietForwarder", "UseListCheck", "UseLeaveCheck", "UseKillFirst", "UseWait", "KeepIgnored", "RestoreOwn"]
+    ...["UseForwarder", "UseStopAll", "UseQuietForwarder", "UseListCheck", "UseLeaveCheck", "UseKillFirst", "UseWait", "KeepIgnored", "RestoreOwn", "UseHangupDoor"]
       .map(name => `    ${name} = TRUE`),
     "INVARIANT NotObserved",
     "CHECK_DEADLOCK FALSE",

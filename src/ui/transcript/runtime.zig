@@ -13243,7 +13243,7 @@ pub const TranscriptRuntime = struct {
         };
         switch (result) {
             .written => {},
-            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress) }),
+            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d} owed_titles={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress), self.terminal_owed.count(.terminal_title) }),
             .dropped => debug_trace.logf(scope, label ++ " dropped bytes={d} owed_total={d}: the queue is full", .{ report.len, self.terminal_owed.len }),
         }
     }
@@ -13264,6 +13264,16 @@ pub const TranscriptRuntime = struct {
         report: []const u8,
     ) void {
         self.writeControlReport(metrics, .terminal_progress, report, "terminal", "progress");
+    }
+
+    /// Writes the terminal title (OSC 0) between frames; a newer title takes
+    /// the place of one still waiting whole on a busy terminal.
+    pub fn writeTerminalTitle(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        sequence: []const u8,
+    ) void {
+        self.writeControlReport(metrics, .terminal_title, sequence, "terminal", "title");
     }
 
     /// Writes an OSC 7577 report between frames, like the notification bell.

@@ -1,7 +1,7 @@
 //! Facts about Zig files, read with Zig's own parser, for the repository's
 //! Python checks. scripts/zig_facts.py builds and runs it:
 //!
-//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls]
+//!     zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings]
 //!
 //! LIST holds the paths of the files to read, relative to ROOT, each ended
 //! by a NUL byte. OUTPUT gets one JSON line for each path, in the same
@@ -20,7 +20,8 @@
 //!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
-//!      "code": HEX}                        only with --code
+//!      "code": HEX,                        only with --code
+//!      "strings": HEX}                     only with --strings
 //!
 //! `eql` holds each call of std.mem.eql, through any name the file gives
 //! std, std.mem, or std.mem.eql, with each value its arguments name: every
@@ -57,6 +58,8 @@
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
+//! `strings` is its other side for strings: the file with everything but
+//! its strings and multiline string lines blanked, comments too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
@@ -67,12 +70,13 @@ const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls]\n";
+const usage = "usage: zig run scripts/zig_facts.zig -- ROOT LIST OUTPUT [--code] [--calls] [--strings]\n";
 
 /// Which facts beyond the default ones a run reports.
 const Wanted = struct {
     code: bool = false,
     calls: bool = false,
+    strings: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -82,7 +86,13 @@ pub fn main(init: std.process.Init) !void {
     var wanted: Wanted = .{};
     var flags_known = args.len >= 4;
     if (flags_known) for (args[4..]) |flag| {
-        if (std.mem.eql(u8, flag, "--code")) wanted.code = true else if (std.mem.eql(u8, flag, "--calls")) wanted.calls = true else flags_known = false;
+        if (std.mem.eql(u8, flag, "--code")) {
+            wanted.code = true;
+        } else if (std.mem.eql(u8, flag, "--calls")) {
+            wanted.calls = true;
+        } else if (std.mem.eql(u8, flag, "--strings")) {
+            wanted.strings = true;
+        } else flags_known = false;
     };
     if (!flags_known) {
         var stderr_buffer: [256]u8 = undefined;
@@ -557,6 +567,10 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeAll(",\"code\":");
         try writeHex(out, try codeView(gpa, text));
     }
+    if (wanted.strings) {
+        try out.writeAll(",\"strings\":");
+        try writeHex(out, try stringsView(gpa, text));
+    }
     try out.writeAll("}\n");
 }
 
@@ -777,6 +791,24 @@ fn codeView(gpa: Allocator, text: [:0]const u8) Allocator.Error![]const u8 {
             .eof => break,
             .string_literal, .char_literal, .multiline_string_literal_line, .doc_comment, .container_doc_comment => {},
             else => @memcpy(view[token.loc.start..token.loc.end], text[token.loc.start..token.loc.end]),
+        }
+    }
+    return view;
+}
+
+/// The file with everything but its strings and multiline string lines
+/// blanked, as the tokenizer reads it: a comment is never a token, so it is
+/// blanked too.
+fn stringsView(gpa: Allocator, text: [:0]const u8) Allocator.Error![]const u8 {
+    const view = try gpa.alloc(u8, text.len);
+    for (text, view) |byte, *shown| shown.* = if (byte == '\n') '\n' else ' ';
+    var tokenizer = std.zig.Tokenizer.init(text);
+    while (true) {
+        const token = tokenizer.next();
+        switch (token.tag) {
+            .eof => break,
+            .string_literal, .multiline_string_literal_line => @memcpy(view[token.loc.start..token.loc.end], text[token.loc.start..token.loc.end]),
+            else => {},
         }
     }
     return view;

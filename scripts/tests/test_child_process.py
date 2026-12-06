@@ -23,6 +23,7 @@ import warnings
 from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
+from scripts.zig_imports import display
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -196,6 +197,19 @@ class ChildProcessTests(Scratch):
         with self.assertRaises(subprocess.CalledProcessError) as failed:
             child_process.run(["sh", "-c", "echo out; exit 4"], timeout_s=10, check=True)
         self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
+
+    def test_text_that_is_not_utf8_is_kept_and_shown_as_bytes(self) -> None:
+        # A reading thread that stops on the bytes would go to excepthook.
+        stopped: list[threading.ExceptHookArgs] = []
+        with mock.patch.object(threading, "excepthook", stopped.append):
+            done = child_process.run(["sh", "-c", r"printf 'out \376\n'; printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True)
+            named = child_process.run(["sh", "-c", r"printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True, errors="replace")
+        self.assertEqual([], stopped)
+        self.assertEqual(("out \udcfe\n", "bad \udcff byte\n"), (done.stdout, done.stderr))
+        self.assertEqual("bad \\xff byte", display(done.stderr.strip()))
+        # A caller that names its own `errors` keeps them.
+        self.assertEqual("bad \ufffd byte\n", named.stderr)
+
 
     def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
         # As `subprocess.run` refuses it.
@@ -800,6 +814,13 @@ class SnapshotTests(Scratch):
 
 
 class TimeLimitTests(Scratch):
+    def test_a_gh_whose_reason_is_not_utf8_keeps_it(self) -> None:
+        self.fake("gh", r"printf 'HTTP 401: Bad \377credentials\n' >&2; exit 4")
+        with self.assertRaises(fuzz_nightly.FuzzNightlyError) as raised:
+            fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 4: HTTP 401: Bad \udcffcredentials", str(raised.exception))
+        self.assertEqual("gh issue failed with status 4: HTTP 401: Bad \\xffcredentials", display(str(raised.exception)))
+
     def test_a_wait_and_a_stream_refuse_a_time_that_is_not_some_seconds(self) -> None:
         # The deep review of #4503 (follow-up 2).
         with child_process.started(["true"], stdout=subprocess.PIPE) as child:

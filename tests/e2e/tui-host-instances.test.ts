@@ -2938,6 +2938,36 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "/launch <profile> under fx --profile fits a saved effort the model does not list without a notice, as no launch --effort",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-saved-effort-")));
+      try {
+        writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
+        writeProfile(home, "plain", { description: "Sets no model or effort" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--profile first", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "xhigh" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_PROFILE");
+          await session.sendText("/launch plain");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "PLAIN_LAUNCH");
+          expect(await session.captureFullScrollback()).not.toContain("is not available for model");
+        });
+        expect(preferencesOf(requests, "FIRST_PROFILE")).toMatchObject({ model: "other/model", reasoning: "low" });
+        // The plain instance runs in the saved model at the saved xhigh,
+        // which its requests fit to high, the model's highest level, as a
+        // saved effort always does.
+        expect(preferencesOf(requests, "PLAIN_LAUNCH")).toMatchObject({ model: "openai/gpt-5", reasoning: "high" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a group started in profiles resumes in each profile's model and effort, not the run's --effort",
     async () => {
       const home = createIsolatedTestHome();

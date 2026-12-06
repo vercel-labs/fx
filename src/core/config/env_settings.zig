@@ -9,8 +9,8 @@ const compactor = @import("../compactor/compactor.zig");
 const config_runtime = @import("config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const model_provider = @import("model_provider.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const settings_store = @import("settings_store.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -93,13 +93,13 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
         }
     }
     if (getenv("FX_PROVIDER_ORDER")) |raw| {
-        switch (config_runtime.parseProviderOrderList(arena, raw)) {
-            .ok => |maybe_order| if (maybe_order) |order| {
+        switch (try provider_order.parse(arena, raw)) {
+            .list => |order| {
                 var array: std.json.Array = .init(arena);
                 for (order) |slug| try array.append(.{ .string = slug });
                 try list.append(arena, .{ .variable = "FX_PROVIDER_ORDER", .key = "provider_order", .value = .{ .array = array } });
             },
-            .invalid => {},
+            .unset, .invalid => {},
         }
     }
     if (getenv("FX_PROVIDER_STRICT")) |raw| {
@@ -107,10 +107,9 @@ pub fn collect(arena: Allocator, provider: model_provider.ProviderId) ![]Overrid
             try list.append(arena, .{ .variable = "FX_PROVIDER_STRICT", .key = "provider_strict", .value = .{ .bool = strict } });
         }
     }
-    if (getenv("FX_PERMISSION_MODE")) |raw| {
-        if (types.PermissionMode.parse(raw)) |mode| {
-            try list.append(arena, .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode", .value = .{ .string = mode.label() } });
-        }
+    switch (config_runtime.permissionModeEnvOverride()) {
+        .mode => |mode| try list.append(arena, .{ .variable = "FX_PERMISSION_MODE", .key = "permission_mode", .value = .{ .string = mode.label() } }),
+        .unset, .invalid => {},
     }
     if (agent_steps.parseMaxAgentSteps(getenv("FX_MAX_AGENT_STEPS"))) |steps| {
         // fx accepts any usize, which can exceed a JSON integer.

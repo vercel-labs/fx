@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 from scripts import child_process
+from scripts.pgso.model import PgsoError
 from scripts.pgso.qualify import MeasurementResult, measure_startup
 from scripts.zig_imports import show_error
 
@@ -34,7 +35,10 @@ def run(argv: list[str], timeout_s: float, **options: object) -> subprocess.Comp
     except OSError as error:
         raise ValueError(f"cannot run {argv[0]}: {error.strerror or error}") from None
     except subprocess.CalledProcessError as error:
-        reason = error.stderr.strip() if isinstance(error.stderr, str) else ""
+        # Text, or bytes when the caller did not ask for text; the reason is
+        # printed through show_error, which shows its odd bytes as \\xNN.
+        stderr = error.stderr.decode("utf-8", "surrogateescape") if isinstance(error.stderr, bytes) else (error.stderr or "")
+        reason = stderr.strip()
         raise ValueError(f"{argv[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
 
 
@@ -135,7 +139,11 @@ def main() -> None:
             if required not in details:
                 raise ValueError(f"unexpected {label} signature: missing {required}")
     manifest = compare_payloads(binaries["control"].read_bytes(), binaries["candidate"].read_bytes())
-    args.output.mkdir(parents=True, exist_ok=False)
+    try:
+        # Never over an earlier run's evidence.
+        args.output.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise ValueError(f"{args.output} already exists; remove it or choose another --output") from None
     manifest.update({
         "artifact_source_sha": args.source_sha,
         "driver_sha": query(["git", "rev-parse", "HEAD"], cwd=repo),
@@ -174,7 +182,8 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except ValueError as error:
-        # A refused binary or a tool that failed: its reason, not a traceback.
+    except (ValueError, PgsoError) as error:
+        # A refused binary, a tool that failed, or a binary that the startup
+        # measurement could not run: its reason, not a traceback.
         show_error("compare_signed_macos", error)
         sys.exit(1)

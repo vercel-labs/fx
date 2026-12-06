@@ -164,6 +164,9 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
     .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
     .{ .field = "seed_model", .reason = "the model a new session starts with" },
+    .{ .field = "seed_effort", .reason = "the effort a new session saves, before the run's own values" },
+    .{ .field = "seed_fast_mode", .reason = "the Fast a new session saves, before the run's own values" },
+    .{ .field = "seed_ultrafast_mode", .reason = "the Ultrafast a new session saves, before the run's own values" },
     .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
@@ -810,9 +813,10 @@ pub const WorkerEvent = union(enum) {
     open_model_picker,
     open_google_api_key_picker,
     semantic_notice: types.SemanticNotice,
-    /// A turn checked the launch `--effort` against the model's levels and
-    /// runs at this effort, so the screen shows it as the session's.
-    launch_effort_settled: types.ReasoningEffort,
+    /// A turn checked the launch `--effort` against the model's levels: the
+    /// screen shows the effort it runs at as the session's, and the launch
+    /// drops a refused one.
+    launch_effort_settled: model_capabilities.SettledLaunchEffort,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
@@ -3803,10 +3807,11 @@ pub const WorkerRuntime = struct {
 
     /// Gives the next turns a launch `--effort` that no turn checked yet:
     /// the turn that starts with it checks it against the model, and runs at
-    /// `if_unlisted` when the model does not list it, even when the two are
-    /// the same effort.
-    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, if_unlisted: types.ReasoningEffort) void {
-        self.setQueuedPromptEffort(effort, if_unlisted);
+    /// `own`, the session's effort without the flag, when the model does not
+    /// list it, even when the two are the same effort. A launch effort that
+    /// needs no check is no mark (`model_capabilities.launchEffortMark`).
+    pub fn syncQueuedPromptLaunchEffort(self: *WorkerRuntime, effort: types.ReasoningEffort, own: types.ReasoningEffort) void {
+        self.setQueuedPromptEffort(effort, model_capabilities.launchEffortMark(effort, own));
     }
 
     /// A turn checked the launch effort and runs at `effort`, so the turns
@@ -6211,7 +6216,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
-        .launch_effort_settled => |effort| .{ .launch_effort_settled = effort },
+        .launch_effort_settled => |settled| .{ .launch_effort_settled = settled },
         .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
         .route_recovery_status => |status| .{ .route_recovery_status = status },
         .clear_route_recovery_status => .clear_route_recovery_status,
@@ -9715,6 +9720,12 @@ test "a launch effort rides with its mark until a turn settles it or the person 
     // not list it.
     runtime.syncQueuedPromptLaunchEffort(xhigh, xhigh);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), runtime.agent_turn_settings.effort_if_unlisted);
+
+    // Every model takes the default effort, so it needs no check.
+    runtime.syncQueuedPromptLaunchEffort(.auto, low);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, runtime.agent_turn_settings.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.agent_turn_settings.effort_if_unlisted);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), runtime.queued_prompts.items[0].agent_settings.effort_if_unlisted);
 }
 
 const EnqueueThreadState = struct {

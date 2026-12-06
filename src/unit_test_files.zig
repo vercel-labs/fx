@@ -532,6 +532,7 @@ test {
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
+    _ = @import("core/shared/provider_order.zig");
     _ = @import("core/shared/recovery_prompt.zig");
     _ = @import("core/shared/repo_path.zig");
     _ = @import("core/shared/select_watch.zig");

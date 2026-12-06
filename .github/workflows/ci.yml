@@ -182,6 +182,9 @@ jobs:
       - name: Check session log writer boundary
         run: ./scripts/check-session-log-writer-boundary.sh
 
+      - name: Check gateway routing boundary
+        run: ./scripts/check-gateway-routing-boundary.sh
+
       - name: Check process door boundary
         run: ./scripts/check-process-door-boundary.sh
 
@@ -1763,6 +1766,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh

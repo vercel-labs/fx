@@ -38,8 +38,11 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
+  shellQuote,
   startFakeGateway,
   TITLE_GENERATION_MARKER,
+  TmuxSession,
+  tmuxAvailable,
   tokenPassCatalog,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
@@ -1032,8 +1035,10 @@ describe("cli: closed terminal", () => {
     "    while time.monotonic() < deadline:",
     "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
     "        if close_on_stdin and 0 in r:",
-    "            # The test asked to close the terminal now.",
+    "            # The test asked to close the terminal now; it hears when it is closed.",
     "            os.close(master)",
+    "            sys.stdout.write('PTY_CLOSED\\n')",
+    "            sys.stdout.flush()",
     "            break",
     "        if r:",
     "            try: chunk = os.read(watch_fd, 4096)",
@@ -2248,6 +2253,404 @@ describe("cli: closed terminal", () => {
         expect(await run).toEqual({ status: 129, stderr: "" });
       } finally {
         held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * Keeps one sign-out in `~/.fx/<file>`, as `pending_revocation.zig` writes
+   * it, with `entry`'s fields, and `dropped` sign-outs fx dropped before it
+   * could revoke them and has not told of yet. Returns the record's path.
+   */
+  function writeKeptSignOuts(home: string, file: string, entry: Record<string, string>, dropped = 0): string {
+    const fxDir = join(home, ".fx");
+    mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+    chmodSync(fxDir, 0o700);
+    const path = join(fxDir, file);
+    const record = { version: 1, entries: [{ saved_at_ms: Date.now() - 60_000, ...entry }], ...(dropped ? { dropped } : {}) };
+    writeFileSync(path, JSON.stringify(record) + "\n", { mode: 0o600 });
+    chmodSync(path, 0o600);
+    return path;
+  }
+
+  /**
+   * Runs `fx <argv>` on a terminal against a local fake that holds the first
+   * request to `heldPath`, closes the terminal once that request arrives, and
+   * expects a quiet 129. Returns every path the fake was asked for, in order.
+   */
+  async function expectQuietExitWhileHeld(opts: {
+    argv: string[];
+    cwd: string;
+    heldPath: string;
+    env: (base: string) => Record<string, string | undefined>;
+    setup?: (base: string) => void;
+  }): Promise<string[]> {
+    const held = settleable();
+    const asked = settleable();
+    const paths: string[] = [];
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        if (path === opts.heldPath) {
+          // The request waits while the terminal closes.
+          asked.settle();
+          await held.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const base = `http://127.0.0.1:${fake.port}`;
+    try {
+      opts.setup?.(base);
+      const run = runInPty({
+        mode: "wait_needle",
+        argv: opts.argv,
+        cwd: opts.cwd,
+        needle: "NEVER-PRINTED",
+        stdinDevNull: true,
+        closeWhen: asked.promise,
+        env: opts.env(base),
+      });
+      const first = await Promise.race([asked.promise.then(() => "held"), run.then(() => "exit")]);
+      expect(first).toBe("held");
+      expect(await run).toEqual({ status: 129, stderr: "" });
+      return paths;
+    } finally {
+      held.settle();
+      fake.stop(true);
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login vercel whose terminal closes while a kept sign-out's revocation hangs exits 129 and keeps it",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-pty-kept-hangup-")));
+      try {
+        let kept = "";
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["login", "vercel"],
+          cwd: home,
+          heldPath: "/.well-known/openid-configuration",
+          setup: (base) => {
+            const tokens = { refresh_token: "kept-refresh-token", access_token: "kept-access-token", issuer: base, client_id: "test-client" };
+            kept = writeKeptSignOuts(home, "auth-revocations.json", tokens, 2);
+          },
+          env: (base) => ({ ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined, FX_OAUTH_CLIENT_ID: "test-client" }),
+        });
+        // The kept sign-out's issuer lookup, and no sign-in after it.
+        expect(paths).toEqual(["/.well-known/openid-configuration"]);
+        const record = JSON.parse(readFileSync(kept, "utf8"));
+        expect(record.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-refresh-token"]);
+        // Nobody was told of the dropped sign-outs, so the next retry still tells.
+        expect(record.dropped).toBe(2);
+        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /** Points the Codex, Grok, and Google sign-in addresses at the local fake `base`. */
+  function localSubscriptionEnv(home: string, base: string): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      ...NO_GATEWAY_AUTH,
+      FX_TEST_CHATGPT_ISSUER_URL: base,
+      FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+      FX_TEST_CHATGPT_REVOKE_URL: `${base}/revoke`,
+      FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+      FX_TEST_GROK_ISSUER_URL: base,
+      FX_TEST_GROK_TOKEN_URL: `${base}/token`,
+      FX_TEST_GROK_REVOKE_URL: `${base}/revoke`,
+      FX_TEST_GOOGLE_REVOKE_URL: `${base}/revoke`,
+    };
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx provider codex whose terminal closes while a kept sign-out's revocation hangs exits 129 and keeps it",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-pty-kept-hangup-")));
+      try {
+        const kept = writeKeptSignOuts(home, "chatgpt-revocations.json", { refresh_token: "kept-codex-refresh" });
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["provider", "codex"],
+          cwd: home,
+          heldPath: "/revoke",
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        // No sign-in starts after the hang-up.
+        expect(paths).toEqual(["/revoke"]);
+        expect(readFileSync(kept, "utf8")).toContain("kept-codex-refresh");
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
+        expect(settings.provider).not.toBe("codex");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx provider codex whose terminal closes just before its model list returns exits 129 quietly",
+    async () => {
+      // The gate of #4566: the watch polls stdout every 50 ms, so a list that
+      // returned in that window after the hang-up printed an activation error
+      // and exited 1. The list here returns the moment the terminal is closed.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-pty-list-race-")));
+      const asked = settleable();
+      const held = settleable();
+      const claims = Buffer.from(JSON.stringify({
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_race" },
+      })).toString("base64url");
+      const fake = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (new URL(request.url).pathname === "/models") {
+            asked.settle();
+            await held.promise;
+            // A list fx cannot read: on main this reaches the error path.
+            return Response.json({ models: [{ slug: "gpt-race", visibility: "list" }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${fake.port}`;
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "chatgpt-auth.json"), JSON.stringify({
+          version: 1,
+          access_token: `header.${claims}.signature`,
+          refresh_token: "codex-refresh",
+          expires_at_ms: Date.now() + 3_600_000,
+          account_id: "acct_codex_race",
+        }), { mode: 0o600 });
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["provider", "codex"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: asked.promise,
+          onPtyClosed: () => held.settle(),
+          env: localSubscriptionEnv(home, base),
+        });
+        const first = await Promise.race([asked.promise.then(() => "models"), run.then(() => "exit")]);
+        expect(first).toBe("models");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
+        expect(settings.provider).not.toBe("codex");
+      } finally {
+        held.settle();
+        fake.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout whose terminal closes while its revocation hangs exits 129 and keeps the sign-out",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-pty-hangup-")));
+      try {
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["logout"],
+          cwd: home,
+          heldPath: "/.well-known/openid-configuration",
+          setup: (base) => writeSeededFxAuth(home, "team_old", base),
+          env: (base) => ({ ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined }),
+        });
+        expect(paths).toEqual(["/.well-known/openid-configuration"]);
+        // The login is removed first; its unconfirmed sign-out stays kept for a later retry.
+        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+        expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("seeded-refresh-token");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const { provider, writeLogin, login, kept, token } of [
+    { provider: "codex", writeLogin: writeChatGptLogin, login: "chatgpt-auth.json", kept: "chatgpt-revocations.json", token: "chatgpt-refresh" },
+    { provider: "grok", writeLogin: writeGrokLogin, login: "grok-auth.json", kept: "grok-revocations.json", token: "grok-refresh" },
+  ]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx logout ${provider} whose terminal closes while its revocation hangs exits 129 and keeps the sign-out`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), `fx-logout-${provider}-pty-hangup-`)));
+        try {
+          writeLogin(home);
+          const paths = await expectQuietExitWhileHeld({
+            argv: ["logout", provider],
+            cwd: home,
+            heldPath: "/revoke",
+            env: (base) => localSubscriptionEnv(home, base),
+          });
+          expect(paths).toEqual(["/revoke"]);
+          expect(existsSync(join(home, ".fx", login))).toBe(false);
+          expect(readFileSync(join(home, ".fx", kept), "utf8")).toContain(token);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout google whose terminal closes while a kept sign-out's revocation hangs exits 129 and keeps it",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-google-pty-kept-hangup-")));
+      try {
+        turnOnGoogle(home);
+        const kept = writeKeptSignOuts(home, "google-revocations.json", { refresh_token: "kept-google-refresh" });
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["logout", "google"],
+          cwd: home,
+          heldPath: "/revoke",
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths).toEqual(["/revoke"]);
+        expect(readFileSync(kept, "utf8")).toContain("kept-google-refresh");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx slack install whose terminal closes while its setup request hangs exits 129 and saves nothing",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-slack-pty-hangup-")));
+      try {
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["slack", "install"],
+          cwd: home,
+          heldPath: "/api/slack/install/config",
+          env: (base) => ({ ...localSubscriptionEnv(home, base), FX_TEST_SLACK_ORIGIN: base }),
+        });
+        expect(paths).toEqual(["/api/slack/install/config"]);
+        expect(existsSync(join(home, ".fx", "slack", "installation.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout whose terminal closes while a kept sign-out's revocation hangs exits 129 and keeps it",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-pty-kept-")));
+      try {
+        let kept = "";
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          heldPath: "/revoke",
+          setup: (base) => {
+            kept = writeKeptSignOuts(home, "mcp-revocations.json", {
+              refresh_token: "kept-mcp-refresh",
+              token_type_hint: "refresh_token",
+              revocation_endpoint: `${base}/revoke`,
+              client_id: "fx-mcp-test-client",
+              client_auth: "none",
+              server_url: `${base}/mcp`,
+            }, 2);
+            writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+            writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "http", url: `${base}/mcp` } } }));
+          },
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths.filter((path) => path === "/revoke")).toEqual(["/revoke"]);
+        const record = JSON.parse(readFileSync(kept, "utf8"));
+        expect(record.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-mcp-refresh"]);
+        // Nobody was told of the dropped sign-outs, so the next retry still tells.
+        expect(record.dropped).toBe(2);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx doctor whose terminal closes while MCP server checks run exits 129 and leaves no server running",
+    async () => {
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-doctor-pty-mcp-")));
+      const pids = join(home, "pids");
+      mkdirSync(pids);
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      // More servers than doctor checks at once, so some wait their turn.
+      const servers: Record<string, unknown> = {};
+      for (let index = 1; index <= 6; index++) {
+        const pid = join(pids, `s${index}`);
+        // Each server writes its PID, then waits and never answers.
+        servers[`s${index}`] = { command: ["/bin/sh", "-c", `echo $$ > '${pid}.tmp' && mv '${pid}.tmp' '${pid}.pid'; exec /bin/sleep 600`] };
+      }
+      writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
+      const childStarted = new Promise<void>((resolve) => {
+        const watcher = watch(pids, () => {
+          if (!readdirSync(pids).some((name) => name.endsWith(".pid"))) return;
+          watcher.close();
+          resolve();
+        });
+      });
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname === "/models") {
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["doctor"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: childStarted,
+          // Far past the helper's wait after the close, so only the
+          // hang-up can end doctor's wait in time.
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined, FX_TEST_DOCTOR_DEADLINE_MS: "60000" },
+        });
+        const first = await Promise.race([childStarted.then(() => "server"), run.then(() => "exit")]);
+        expect(first).toBe("server");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        const started = readdirSync(pids).filter((name) => name.endsWith(".pid"));
+        expect(started.length).toBeGreaterThan(0);
+        // Doctor stopped and reaped every server it started before it exited.
+        for (const name of started) {
+          const pid = Number(readFileSync(join(pids, name), "utf8").trim());
+          expect(() => process.kill(pid, 0)).toThrow();
+        }
+      } finally {
         vercel.stop(true);
         rmSync(home, { recursive: true, force: true });
       }
@@ -9609,6 +10012,59 @@ describe("cli: ask success", () => {
       }
     },
     90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask in a terminal writes a refused --effort on its own line, whole, not joined to the banner",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-tty-effort-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const model = "openai/three-levels";
+      const gateway = startFakeGateway([], {
+        models: [{
+          id: model,
+          type: "language",
+          owned_by: "openai",
+          tags: ["reasoning", "tool-use"],
+          context_window: 400_000,
+          max_tokens: 64_000,
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        }],
+      });
+      let session: TmuxSession | undefined;
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(join(home, ".fx", "settings.json"), `${JSON.stringify({ model, auto_upgrade: false })}\n`);
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ask --auto --effort xhigh first`,
+          cwd: realpathSync(workspace),
+          width: 120,
+          // The pane keeps its rows after fx ends, so they can be read.
+          remainOnExit: true,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-tty-effort-key",
+            VERCEL_OIDC_TOKEN: "",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+        });
+        await session.waitForText("(available: low, medium, high)", 30_000);
+        const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
+        // The refusal starts its own row and fits it whole, so no banner text
+        // runs into it and the screen's edge cuts nothing.
+        expect(lines).toContain(`fx ask: Reasoning effort "xhigh" is not available for model "${model}" (available: low, medium, high)`);
+        expect(gateway.requests).toHaveLength(0);
+      } finally {
+        await session?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   // GPT-6 loses the whole prompt cache when the request's own `reasoning`

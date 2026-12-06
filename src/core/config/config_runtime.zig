@@ -9,6 +9,7 @@ const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -274,12 +275,13 @@ pub const ConfigDiagnosticCause = enum {
     invalid_shortcuts,
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
+    /// An `FX_*` variable holds a value startup refuses, one cause for each
+    /// `types.RefusedEnvOverride`, named after it (`refusedCause`).
     invalid_ultrafast_mode_override,
-    /// `FX_PROVIDER_ORDER`, `FX_PROVIDER_STRICT` or `FX_REVIEW_MODEL` holds a
-    /// value fx refuses, as it refuses the same value in a settings file.
     invalid_provider_order_override,
     invalid_provider_strict_override,
     invalid_review_model_override,
+    invalid_permission_mode_override,
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
@@ -314,6 +316,15 @@ pub const ConfigDiagnostic = struct {
         };
     }
 
+    /// The `FX_*` override this diagnostic refuses, or null when it is about
+    /// something else, such as a settings file.
+    pub fn refusedEnvOverride(self: ConfigDiagnostic) ?types.RefusedEnvOverride {
+        inline for (comptime std.enums.values(types.RefusedEnvOverride)) |override| {
+            if (self.cause == comptime refusedCause(override)) return override;
+        }
+        return null;
+    }
+
     pub fn deinit(self: *ConfigDiagnostic, alloc: Allocator) void {
         if (self.setting_key) |key| alloc.free(key);
         if (self.recovery_path) |path| alloc.free(path);
@@ -321,6 +332,13 @@ pub const ConfigDiagnostic = struct {
         self.* = undefined;
     }
 };
+
+/// The diagnostic cause that records a refused `FX_*` override.
+fn refusedCause(override: types.RefusedEnvOverride) ConfigDiagnosticCause {
+    return switch (override) {
+        inline else => |known| @field(ConfigDiagnosticCause, "invalid_" ++ @tagName(known) ++ "_override"),
+    };
+}
 
 pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
     if (diagnostic.cause == .reserved_provider_id) {
@@ -354,13 +372,7 @@ pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnos
             .{max_skill_symlink_authorities},
         );
     }
-    switch (diagnostic.cause) {
-        .invalid_ultrafast_mode_override => try writer.writeAll("; FX_ULTRAFAST must be a boolean value"),
-        .invalid_provider_order_override => try writer.writeAll("; " ++ types.provider_order_override_rule),
-        .invalid_provider_strict_override => try writer.writeAll("; " ++ types.provider_strict_override_rule),
-        .invalid_review_model_override => try writer.writeAll("; " ++ types.review_model_override_rule),
-        else => {},
-    }
+    if (diagnostic.refusedEnvOverride()) |override| try writer.print("; {s}", .{override.rule()});
 }
 
 /// Upper bound on profile `skill_symlink_authorities` entries.
@@ -435,12 +447,21 @@ pub fn selectProviderModel(
     const provider = provider_override orelse settings.provider orelse .gateway;
     const model = settings.models.get(provider) orelse switch (provider) {
         .gateway => default_model,
-        .codex => run_model orelse return error.CodexModelNotSelected,
-        .grok => run_model orelse return error.GrokModelNotSelected,
         .google => run_model orelse google_gemini_models.default_model,
-        .configured => run_model orelse return error.ConfiguredModelNotSelected,
+        .codex, .grok, .configured => run_model orelse return modelNotSelectedError(provider).?,
     };
     return .{ .provider = provider, .model = model };
+}
+
+/// Why a run on `provider` has no model when nothing names one, or null when
+/// fx has a model of its own for it (`model_provider.hasDefaultModel`).
+pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
+    if (model_provider.hasDefaultModel(provider)) return null;
+    return switch (provider) {
+        .codex => error.CodexModelNotSelected,
+        .grok => error.GrokModelNotSelected,
+        .gateway, .google, .configured => error.ConfiguredModelNotSelected,
+    };
 }
 
 /// What fx says about a provider name that isn't built in and isn't defined
@@ -1175,22 +1196,20 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             ),
         };
     }
-    const refused = try applyEnvSettingOverrides(alloc, &settings);
-    inline for (.{
-        .{ refused.provider_order, ConfigDiagnosticCause.invalid_provider_order_override },
-        .{ refused.provider_strict, ConfigDiagnosticCause.invalid_provider_strict_override },
-        .{ refused.review_model, ConfigDiagnosticCause.invalid_review_model_override },
-    }) |entry| {
-        if (entry[0]) try diagnostics.append(alloc, .{ .layer = .user, .cause = entry[1] });
-    }
+    var refused = try applyEnvSettingOverrides(alloc, &settings);
     const ultrafast_mode_env_override = ultrafastModeEnvOverride() catch |err| blk: {
-        try diagnostics.append(alloc, .{
-            .layer = .user,
-            .cause = .invalid_ultrafast_mode_override,
-        });
+        refused.insert(.ultrafast_mode);
         debug_trace.logf("config", "invalid FX_ULTRAFAST value err={t}", .{err});
         break :blk null;
     };
+    if (permissionModeEnvOverride() == .invalid) {
+        debug_trace.logf("config", "refusing invalid FX_PERMISSION_MODE value", .{});
+        refused.insert(.permission_mode);
+    }
+    var refused_overrides = refused.iterator();
+    while (refused_overrides.next()) |override| {
+        try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
+    }
     if (comptime !build_options.libfx) {
         if (try net_proxy.ignoredProxyNote(alloc, io_mod.getenv)) |text| {
             errdefer alloc.free(text);
@@ -1229,43 +1248,6 @@ const ParsedAdditionalDirectories = struct {
     canonical: [][]u8,
     sources: [][]u8,
 };
-
-pub const ProviderOrderParse = union(enum) {
-    /// Owned slice; null when the input held no slugs. Caller frees each slug
-    /// and the slice.
-    ok: ?[][]const u8,
-    invalid,
-};
-
-/// Parses a comma-separated gateway provider list ("azure, anthropic") into
-/// validated, deduplicated slugs. Caller owns the returned memory.
-pub fn parseProviderOrderList(alloc: Allocator, raw: []const u8) ProviderOrderParse {
-    const result = parseProviderOrderListInner(alloc, raw) catch return .invalid;
-    return .{ .ok = result };
-}
-
-fn parseProviderOrderListInner(alloc: Allocator, raw: []const u8) !?[][]const u8 {
-    var slugs: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (slugs.items) |slug| alloc.free(@constCast(slug));
-        slugs.deinit(alloc);
-    }
-    var tokenizer = std.mem.tokenizeScalar(u8, raw, ',');
-    while (tokenizer.next()) |token| {
-        const slug = std.mem.trim(u8, token, " \t\r\n");
-        if (slug.len == 0) continue;
-        if (!settings_store.validateProviderSlug(slug)) return error.InvalidProviderSlug;
-        if (slugs.items.len >= settings_store.max_provider_order_entries) return error.TooManyProviderSlugs;
-        for (slugs.items) |existing| {
-            if (std.mem.eql(u8, existing, slug)) return error.DuplicateProviderSlug;
-        }
-        const owned = try alloc.dupe(u8, slug);
-        errdefer alloc.free(@constCast(owned));
-        try slugs.append(alloc, owned);
-    }
-    if (slugs.items.len == 0) return null;
-    return try slugs.toOwnedSlice(alloc);
-}
 
 pub const UltrafastModeEnvError = error{InvalidUltrafastMode};
 
@@ -1584,6 +1566,36 @@ pub fn ensureStateLayout(paths: Paths) !void {
 
 pub fn parsePermissionMode(raw: []const u8) ?types.PermissionMode {
     return types.PermissionMode.parse(raw);
+}
+
+pub const PermissionModeEnv = union(enum) {
+    /// Absent or blank.
+    unset,
+    mode: types.PermissionMode,
+    /// A value that names no mode, which startup refuses
+    /// (`types.RefusedEnvOverride.permission_mode`).
+    invalid,
+};
+
+/// `FX_PERMISSION_MODE`, trimmed. Every reader of the variable goes through
+/// it, so the loader refuses exactly the values the session would not use.
+pub fn permissionModeEnvOverride() PermissionModeEnv {
+    const raw = io_mod.getenv("FX_PERMISSION_MODE") orelse return .unset;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .unset;
+    const mode = parsePermissionMode(trimmed) orelse return .invalid;
+    return .{ .mode = mode };
+}
+
+/// The permission mode a run uses: `FX_PERMISSION_MODE`, else `configured`,
+/// the saved mode, else the default. Startup refuses an `FX_PERMISSION_MODE`
+/// that names no mode, so only a diagnostic command, such as `fx status` or
+/// `fx doctor`, goes past one to the saved mode.
+pub fn resolvePermissionMode(configured: ?types.PermissionMode) types.PermissionMode {
+    return switch (permissionModeEnvOverride()) {
+        .mode => |mode| mode,
+        .unset, .invalid => configured orelse default_permission_mode,
+    };
 }
 
 pub fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
@@ -2003,40 +2015,24 @@ pub const SettingOverride = struct {
     value: std.json.Value,
 };
 
-/// Applies one run's `--config` values as the top settings layer, above every
-/// settings file. Flags and FX_* variables are resolved later, so they still
-/// win, as they do over the files. A later override for a key replaces an
-/// earlier one. Nothing is saved.
-/// The `FX_*` setting overrides whose value fx refuses. Such a value never
-/// applies, and the loader records each as a diagnostic, which startup
-/// refuses: a routing value fx cannot use must not turn into no restriction
-/// without the person knowing.
-pub const RefusedEnvOverrides = struct {
-    provider_order: bool = false,
-    provider_strict: bool = false,
-    review_model: bool = false,
-};
-
 /// The `FX_*` overrides the loader applies to merged settings:
 /// `FX_PROVIDER_ORDER`, `FX_PROVIDER_STRICT`, and `FX_REVIEW_MODEL`. They beat
 /// every settings layer, including `fx ask --config`, so
-/// `applySettingOverrides` runs them again after its merge.
-pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !RefusedEnvOverrides {
-    var refused: RefusedEnvOverrides = .{};
+/// `applySettingOverrides` runs them again after its merge. A value fx cannot
+/// use never applies; the set it returns names each one, and the loader
+/// records it for startup to refuse.
+fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !std.EnumSet(types.RefusedEnvOverride) {
+    var refused: std.EnumSet(types.RefusedEnvOverride) = .empty;
     if (io_mod.getenv("FX_PROVIDER_ORDER")) |order_override| {
-        switch (parseProviderOrderList(alloc, order_override)) {
-            .ok => |maybe_order| {
-                if (maybe_order) |order| {
-                    if (settings.provider_order) |old| {
-                        for (old) |slug| alloc.free(@constCast(slug));
-                        alloc.free(old);
-                    }
-                    settings.provider_order = order;
-                }
+        switch (try provider_order.parse(alloc, order_override)) {
+            .unset => {},
+            .list => |order| {
+                if (settings.provider_order) |old| provider_order.free(alloc, old);
+                settings.provider_order = order;
             },
             .invalid => {
                 debug_trace.logf("config", "refusing invalid FX_PROVIDER_ORDER value", .{});
-                refused.provider_order = true;
+                refused.insert(.provider_order);
             },
         }
     }
@@ -2046,7 +2042,7 @@ pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !RefusedE
             settings.provider_strict = strict;
         } else if (trimmed.len > 0) {
             debug_trace.logf("config", "refusing invalid FX_PROVIDER_STRICT value", .{});
-            refused.provider_strict = true;
+            refused.insert(.provider_strict);
         }
     }
     if (io_mod.getenv("FX_REVIEW_MODEL")) |review_override| {
@@ -2057,13 +2053,17 @@ pub fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !RefusedE
                 settings.review_model = try alloc.dupe(u8, trimmed);
             } else |_| {
                 debug_trace.logf("config", "refusing invalid FX_REVIEW_MODEL value", .{});
-                refused.review_model = true;
+                refused.insert(.review_model);
             }
         }
     }
     return refused;
 }
 
+/// Applies one run's `--config` values as the top settings layer, above every
+/// settings file. Flags and FX_* variables are resolved later, so they still
+/// win, as they do over the files. A later override for a key replaces an
+/// earlier one. Nothing is saved.
 pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: []const SettingOverride) !void {
     if (overrides.len == 0) return;
     var arena: std.heap.ArenaAllocator = .init(alloc);
@@ -2668,25 +2668,14 @@ fn printableInto(buffer: []u8, text: []const u8) []u8 {
 
 fn parseProjectSafeFields(settings: *Settings, alloc: Allocator, root: std.json.Value) !void {
     if (root.object.get("provider_order")) |order_value| {
-        if (order_value != .array) return error.InvalidProviderOrderType;
-        const items = order_value.array.items;
         // An empty array explicitly clears an inherited routing list.
-        if (items.len > settings_store.max_provider_order_entries) {
-            return error.InvalidProviderOrderValue;
-        }
+        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
+        const items = order_value.array.items;
         var order = try alloc.alloc([]const u8, items.len);
         errdefer alloc.free(order);
         var filled: usize = 0;
         errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
         for (items, 0..) |item, index| {
-            if (item != .string or !settings_store.validateProviderSlug(item.string)) {
-                return error.InvalidProviderOrderValue;
-            }
-            for (items[0..index]) |previous| {
-                if (previous == .string and std.mem.eql(u8, item.string, previous.string)) {
-                    return error.InvalidProviderOrderValue;
-                }
-            }
             order[index] = try alloc.dupe(u8, item.string);
             filled += 1;
         }
@@ -3261,51 +3250,6 @@ test "provider routing empty list clears an inherited order" {
 
     const order = settings.provider_order orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(usize, 0), order.len);
-}
-
-test "parseProviderOrderList validates trims and deduplicates slugs" {
-    const alloc = std.testing.allocator;
-
-    const parsed = parseProviderOrderList(alloc, " azure, anthropic ,bedrock");
-    const order = switch (parsed) {
-        .ok => |maybe| maybe orelse return error.TestExpectedEqual,
-        .invalid => return error.TestExpectedEqual,
-    };
-    defer {
-        for (order) |slug| alloc.free(@constCast(slug));
-        alloc.free(order);
-    }
-    try std.testing.expectEqual(@as(usize, 3), order.len);
-    try std.testing.expectEqualStrings("azure", order[0]);
-    try std.testing.expectEqualStrings("bedrock", order[2]);
-
-    // Mixed-case gateway slugs like vertexAnthropic are valid.
-    const mixed = parseProviderOrderList(alloc, "vertexAnthropic,claudeaws");
-    const mixed_order = switch (mixed) {
-        .ok => |maybe| maybe orelse return error.TestExpectedEqual,
-        .invalid => return error.TestExpectedEqual,
-    };
-    defer {
-        for (mixed_order) |slug| alloc.free(@constCast(slug));
-        alloc.free(mixed_order);
-    }
-    try std.testing.expectEqualStrings("vertexAnthropic", mixed_order[0]);
-
-    switch (parseProviderOrderList(alloc, "azure,Bad Slug")) {
-        .ok => |maybe| {
-            if (maybe) |value| {
-                for (value) |slug| alloc.free(@constCast(slug));
-                alloc.free(value);
-            }
-            return error.TestExpectedEqual;
-        },
-        .invalid => {},
-    }
-    try std.testing.expect(parseProviderOrderList(alloc, "azure,azure") == .invalid);
-    switch (parseProviderOrderList(alloc, "  ")) {
-        .ok => |maybe| try std.testing.expect(maybe == null),
-        .invalid => return error.TestExpectedEqual,
-    }
 }
 
 test "parseEnvBool accepts common boolean spellings" {
@@ -5952,6 +5896,57 @@ test "FX_ULTRAFAST overrides the profile and diagnoses malformed values" {
     try std.testing.expect(diagnosed);
 }
 
+test "parseEnvBool reads every word types.env_bool_words lists" {
+    var words = std.mem.splitSequence(u8, types.env_bool_words, ", ");
+    var count: usize = 0;
+    while (words.next()) |listed| : (count += 1) {
+        const word = if (std.mem.startsWith(u8, listed, "or ")) listed["or ".len..] else listed;
+        try std.testing.expect(parseEnvBool(word) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 8), count);
+}
+
+/// The refused overrides a load's diagnostics name, in order.
+fn refusedOverridesForTest(diagnostics: []const ConfigDiagnostic) std.EnumSet(types.RefusedEnvOverride) {
+    var refused: std.EnumSet(types.RefusedEnvOverride) = .empty;
+    for (diagnostics) |diagnostic| if (diagnostic.refusedEnvOverride()) |override| refused.insert(override);
+    return refused;
+}
+
+test "FX_PROVIDER_ORDER with commas and no slug, and a mistyped FX_PERMISSION_MODE, are refused; blank or padded values are not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider_order\":[\"azure\"],\"permission_mode\":\"full-access\"}\n");
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    for ([_][]const u8{ ",", ",,,", " , , " }) |order| {
+        try home.map.put("FX_PROVIDER_ORDER", order);
+        try home.map.put("FX_PERMISSION_MODE", "ful-access");
+        var refused = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer refused.deinit(alloc);
+        try std.testing.expectEqualStrings("azure", refused.settings.provider_order.?[0]);
+        const named = refusedOverridesForTest(refused.diagnostics);
+        try std.testing.expect(named.contains(.provider_order) and named.contains(.permission_mode));
+        try std.testing.expectEqual(@as(usize, 2), named.count());
+    }
+
+    try home.map.put("FX_PROVIDER_ORDER", "  ");
+    try home.map.put("FX_PERMISSION_MODE", " ask \t");
+    var accepted = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer accepted.deinit(alloc);
+    try std.testing.expectEqualStrings("azure", accepted.settings.provider_order.?[0]);
+    try std.testing.expectEqual(@as(usize, 0), refusedOverridesForTest(accepted.diagnostics).count());
+    try std.testing.expectEqual(PermissionModeEnv{ .mode = .ask }, permissionModeEnvOverride());
+}
+
 test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never applies and is diagnosed" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5987,7 +5982,7 @@ test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never a
     var detail: std.Io.Writer.Allocating = .init(alloc);
     defer detail.deinit();
     try writeDiagnosticMetadata(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
-    try std.testing.expectEqualStrings("; " ++ types.provider_order_override_rule, detail.written());
+    try std.testing.expectEqualStrings("; " ++ comptime types.RefusedEnvOverride.provider_order.rule(), detail.written());
 }
 
 test "FX_REVIEW_MODEL takes a model id with spaces around it, and its rule does not say spaces are refused" {
@@ -6009,7 +6004,7 @@ test "FX_REVIEW_MODEL takes a model id with spaces around it, and its rule does 
     try std.testing.expectEqualStrings("openai/review", loaded.settings.review_model.?);
     for (loaded.diagnostics) |diagnostic| try std.testing.expect(diagnostic.cause != .invalid_review_model_override);
     // fx shows the rule when it refuses a value, so it names only what fx refuses.
-    try std.testing.expect(std.mem.find(u8, types.review_model_override_rule, "space") == null);
+    try std.testing.expect(std.mem.find(u8, types.RefusedEnvOverride.review_model.rule(), "space") == null);
 }
 
 /// Whether `parseSettingsValueForLayer` accepts `json` as a whole file.

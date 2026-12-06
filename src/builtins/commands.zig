@@ -293,15 +293,15 @@ const builtin_providers = provider_catalog.provider_names;
 /// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
 
+/// What a run's choice flags add for a command that saves them as its
+/// session's choices (`session_codec.RunChoices`); routing flags stay per run.
+const saved_choice = ", and keep it for the session's later runs";
+
 /// The flags that shape an agent run, the same on every command that runs the
 /// agent: `fx ask`, `fx pr`, `fx issue`, and `fx acp`. `scope` names what they
 /// shape, such as "this request". `src/core/cli/agent_run_flags.zig` parses
 /// them. `fx acp` leaves out the provider-order flags, because ACP sessions
 /// don't apply gateway provider routing.
-/// What a run's choice flags add for a command that saves them as its
-/// session's choices (`session_codec.RunChoices`); routing flags stay per run.
-const saved_choice = ", and keep it for the session's later runs";
-
 fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
     const all = [_]command_specs.OptionDoc{
         .{ .flag = "--permission-mode <mode>", .description = "Set the permission mode for " ++ scope ++ ": ask, auto, or full-access", .values = &permission_modes },
