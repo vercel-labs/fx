@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandResult, display_text, hermetic_environment, run_checked, show, show_result
 from scripts.zig_imports import display
 
 
@@ -903,7 +903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         show_result("".join(f"{line}\n" for line in lines))
     except PgsoError as error:
-        show(sys.stderr, f"{display(str(error))}\n")
+        show(sys.stderr, f"{display_text(str(error))}\n")
         return 1
     return 0
 
