@@ -956,7 +956,13 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         full_second
     else
         scanToolStatusLine(text, first.next, continuation_width - marker.len);
-    const second_text = text[first.next..second.end];
+    // When the marker follows, the sequences at the row's end, before a
+    // space or a line break that the cut leaves out, are for the text after
+    // it, so they stay out too.
+    const second_text = if (second_fits)
+        text[first.next..second.end]
+    else
+        display_width.withoutTrailingSequences(text[first.next..second.end]);
     var link = try appendToolStatusRowBreak(alloc, &out, text[0..first.end], continuation_indent);
     // A row that the marker fills has no text for the link.
     if (second_text.len == 0) link = null;
@@ -4459,14 +4465,26 @@ test "a tool status line cut inside a word leaves the sequences before the cut t
 
 test "tool status preview leaves the sequences of the text it cuts out of its marker" {
     const alloc = std.testing.allocator;
-    const sources = [_][]const u8{
-        "first\naaaaaa\x1b[7mbbbbbbbb",
-        "first\naaaaaa\x1b]8;;https://example.com\x1b\\bbbbbbbb\x1b]8;;\x1b\\",
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // A style and a link that open at the cut.
+        .{ .text = "first\naaaaaa\x1b[7mbbbbbbbb", .want = "first\n  aaaaaa...\x1b[0m" },
+        .{
+            .text = "first\naaaaaa\x1b]8;;https://example.com\x1b\\bbbbbbbb\x1b]8;;\x1b\\",
+            .want = "first\n  aaaaaa...\x1b[0m",
+        },
+        // A style that opens before the space or the line break where the
+        // cut ends the row.
+        .{ .text = "first\naaaa\x1b[7m bbbbb cc", .want = "first\n  aaaa...\x1b[0m" },
+        .{ .text = "first\nsecond\x1b[1m\nthird", .want = "first\n  second...\x1b[0m" },
+        // A zero-width mark after the sequences goes out with them, as in
+        // `display_width.cutPrefixIgnoringAnsi`.
+        .{ .text = "first\naaaaaa\x1b[7m\u{0301}bbbbbbbb", .want = "first\n  aaaaaa...\x1b[0m" },
     };
-    for (sources) |source| {
-        const out = try formatToolStatusPreview(alloc, source, 11);
+    for (cases) |case| {
+        const out = try formatToolStatusPreview(alloc, case.text, 11);
         defer alloc.free(out);
-        try std.testing.expectEqualStrings("first\n  aaaaaa...\x1b[0m", out);
+        try std.testing.expectEqualStrings(case.want, out);
     }
 }
 
