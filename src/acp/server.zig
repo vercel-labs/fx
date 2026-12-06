@@ -28,7 +28,6 @@ const startup_state = @import("../core/config/startup_state.zig");
 const skill_loading = @import("../core/skills/skill_loading.zig");
 const settings_catalog = @import("../core/config/settings_catalog.zig");
 const setting_change = @import("../core/config/setting_change.zig");
-const compactor = @import("../core/compactor/compactor.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
