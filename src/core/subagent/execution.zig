@@ -276,6 +276,8 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     hosted.waiting.reset();
     const Releaser = struct {
         fn run(target: *HostedRelease) void {
+            // A timeout lets go anyway: by then the waiter's own, shorter
+            // limit has failed the test, and the release lets it end.
             target.waiting.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
             target.release();
         }
