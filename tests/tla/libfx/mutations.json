@@ -166,6 +166,14 @@
       "breaks": "The MCP core writes a trace step to a sink of its own instead of the writer its owner handed in.",
       "change": "CoreTraceStep records the sink as \"core\" instead of \"host\" (only when Bug is core_owns_trace)",
       "expect": "TraceThroughSocket"
+    },
+    {
+      "id": "engine_reads_snapshot",
+      "config": "sockets-mutation-engine-reads-snapshot.cfg",
+      "others": "sockets-mutation-engine-reads-snapshot-others.cfg",
+      "breaks": "The engine loads, writes or deletes an image snapshot itself instead of calling the host's snapshot functions through the socket.",
+      "change": "LoadVerifiedSnapshot, SaveSessionSnapshot and DeleteUnreferencedSnapshots record the hand as \"engine\" instead of \"host\" (only when Bug is engine_reads_snapshot)",
+      "expect": "ImagesThroughSocket"
     }
   ]
 }
