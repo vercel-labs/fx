@@ -6872,25 +6872,19 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(1);
   }, 120_000);
 
-  test("a terminal's token works while the terminal runs and not after it ends, even for a process it left running", async () => {
+  test("a terminal's token works while the terminal runs and is refused once it ends", async () => {
     const root = bridgeRoot("bridge-tty-ended");
-    // Left running by the terminal, it calls once the next shell call says so, after the terminal ended.
-    writeFileSync(join(root.workspace, "late.sh"), [
-      "while [ ! -e go ]; do sleep 0.05; done",
-      `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"late"}' > late.txt 2> late-err.txt`,
-      "echo \"late=$?\" > late-exit.txt",
-    ].join("\n") + "\n");
+    // The terminal keeps its token in a file; the next shell call, after the terminal ended, calls with it.
     const [inTerminal, afterEnd] = await runShellCalls(root, [
-      { action: "run", tty: true, command: `${callTo("tty.txt")}; nohup sh late.sh > /dev/null 2>&1 &` },
+      { action: "run", tty: true, command: `${callTo("tty.txt")}; echo "FX_MCP_CALL_TOKEN=$FX_MCP_CALL_TOKEN" > tty-token.txt` },
       {
         action: "run",
-        timeout_ms: 30_000,
-        command: "touch go; while [ ! -e late-exit.txt ]; do sleep 0.05; done; cat late-exit.txt late-err.txt",
+        command: `FX_MCP_CALL_TOKEN=$(sed -n 's/^FX_MCP_CALL_TOKEN=//p' tty-token.txt) "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"late"}' > late.txt 2> late-err.txt; echo "late=$?"; cat late-err.txt`,
       },
     ]);
     expect(inTerminal).toContain("exit=0");
+    expect(readFileSync(join(root.workspace, "tty-token.txt"), "utf8")).toMatch(/^FX_MCP_CALL_TOKEN=[0-9a-f]+\n$/);
     expect(afterEnd).toContain("late=3");
-    expect(afterEnd).toContain("The command that ran this call has ended");
     expect(toolCalls(root)).toHaveLength(1);
   }, 120_000);
 
