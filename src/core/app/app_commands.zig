@@ -368,11 +368,7 @@ fn writeWorkspaceSnapshot(
 
 fn requestResumeExit(app: anytype) void {
     const App = @TypeOf(app.*);
-    const agent = agents.screenAgentOf(app);
-    // `/quit` cancels the running turn first, as Esc does, and its log keeps
-    // the cancel (D108, `tests/tla/recovery/Resume.tla` Quit).
-    if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
-    app_session_runtime.Runtime(App).requestResumeHandoff(agent);
+    app_session_runtime.Runtime(App).requestResumeHandoff(agents.screenAgentOf(app));
     app.should_exit = true;
 }
 

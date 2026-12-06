@@ -17,6 +17,9 @@
 //   (`FX_TEST_CANCEL_MARK_SYNCED`), `kill -9` ends fx, and the next launch
 //   ends the turn as cancelled and sends nothing.
 //
+// /quit is not a cancel: one more run holds the request, types /quit, and
+// checks that the log has no mark and the next launch continues the turn.
+//
 //   bun test ./tests/tla/drivers/tui_close/cancel_mark.test.ts
 //
 // Needs tmux, Java with tla2tools.jar, and a built fx (FX_BIN or
@@ -156,9 +159,9 @@ async function kinds(run: Run): Promise<string[]> {
 }
 
 // The next launch opens the session and asks it to continue its stopped
-// turn, as an editor does after a restart. A cancelled turn has nothing to
-// continue, so no request goes out again.
-async function nextLaunchSendsNothing(run: Run) {
+// turn, as an editor does after a restart. It returns the requests the
+// prompt has sent in all, and the next launch's error, if any.
+async function nextLaunch(run: Run): Promise<{ requests: number; error: string | null }> {
   const saved = await targetModule("saved-sessions.ts");
   const id = saved.onlySessionId(run.home);
   const proc = spawn(binary, ["acp"], { cwd: run.workspace, env: testEnvironment(run.env), stdio: ["pipe", "pipe", "pipe"] });
@@ -188,15 +191,20 @@ async function nextLaunchSendsNothing(run: Run) {
     expect((await within(response(2), "session/load")).error).toBeUndefined();
     send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: id, prompt: [], _meta: { fx: { continueRecovery: true } } } });
     const answer = await within(response(3), "the next launch's answer");
-    expect({ rule: "ShownCancelKept", requests: run.requests(), error: answer.error?.message ?? null }).toEqual({
-      rule: "ShownCancelKept",
-      requests: 1,
-      error: "No interrupted turn to resume",
-    });
+    return { requests: run.requests(), error: answer.error?.message ?? null };
   } finally {
     proc.stdin!.end();
     await within(exited, "the next fx acp to end");
   }
+}
+
+// A cancelled turn has nothing to continue, so no request goes out again.
+async function nextLaunchSendsNothing(run: Run) {
+  expect({ rule: "ShownCancelKept", ...(await nextLaunch(run)) }).toEqual({
+    rule: "ShownCancelKept",
+    requests: 1,
+    error: "No interrupted turn to resume",
+  });
 }
 
 function keep(run: Run, name: string, log: string) {
@@ -250,6 +258,42 @@ test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a cl
       closing: false,
     });
     await nextLaunchSendsNothing(run);
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// /quit is a close, as a closed window is, not a cancel: the running turn is
+// saved with no mark, and the next launch continues it
+// (`tests/tla/session_manager/system-design.md` D108, "Not a cancel").
+test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark, and the next launch continues the turn", async () => {
+  const run = await startRun("quit", false);
+  let session: any = null;
+  try {
+    const helpers = await targetHelpers();
+    session = await helpers.TmuxSession.create({
+      cmd: shellQuote(binary),
+      cwd: run.workspace,
+      env: run.env,
+      stderrPath: join(run.root, "stderr.log"),
+      width: 100,
+      height: 32,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(run.prompt);
+    await within(run.held, "the prompt's held request");
+    const pid = session.processPid();
+    await session.sendText("/quit");
+    await processGone(pid);
+    await session.kill();
+    session = null;
+    const log = await logOf(run);
+    keep(run, "quit", log);
+    expect({ step: "ExitUser", marked: (await kinds(run)).includes("turn_cancelling") }).toEqual({ step: "ExitUser", marked: false });
+    expect({ rule: "QuitKeepsTurn", ...(await nextLaunch(run)) }).toEqual({ rule: "QuitKeepsTurn", requests: 2, error: null });
     expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();

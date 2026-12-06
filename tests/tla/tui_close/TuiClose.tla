@@ -65,8 +65,7 @@ CONSTANTS
     Ideal     \* TRUE: the closer is one step and the loop never blocks
 
 Designs == {"current", "a", "b"}
-Bugs == {"none", "no_tty", "int_uninstall", "no_once", "cancel", "no_guard", "early_uninstall", "minimal_handler",
-         "quit_saves_clean"}
+Bugs == {"none", "no_tty", "int_uninstall", "no_once", "cancel", "no_guard", "early_uninstall", "minimal_handler"}
 
 ASSUME Design \in Designs /\ Bug \in Bugs /\ Ideal \in BOOLEAN
 
@@ -81,9 +80,7 @@ VARIABLES
     tty,         \* "cooked" or "raw"
     screen,      \* "normal" or "alt"
     req,         \* "none" or "running": a model request in flight
-    rec,         \* "none", "clean": the request's saved record, or "cancel": the
-                 \* cancel's mark the close saved for a request the quit
-                 \* cancelled (D108), with no clean record
+    rec,         \* "none" or "clean": the request's saved record
     closing,     \* the closer has started and has not finished
     closeRuns,   \* closer runs started in this process
     closeSig,    \* the signal the closer runs for
@@ -93,14 +90,11 @@ VARIABLES
     loopBlocked, \* design b: the loop cannot take the request now
     endCause,    \* "none", "signal", "graceful_sig", "user", "error"
     sigWithReq,  \* a request was in flight when the exit saved or ended
-    cut,         \* a SIGINT ended fx while the normal shutdown was running
-    quitCancel   \* the user's quit cancelled the running request: its log
-                 \* keeps the cancel's mark (D108), so a close saves no clean
-                 \* record for it
+    cut          \* a SIGINT ended fx while the normal shutdown was running
 
 vars == <<phase, setup, closerUp, handled, intDisp, tty, screen, req, rec,
           closing, closeRuns, closeSig, stage, minimal, exitWanted, loopBlocked,
-          endCause, sigWithReq, cut, quitCancel>>
+          endCause, sigWithReq, cut>>
 
 -----------------------------------------------------------------------------
 (* Definitions.                                                            *)
@@ -109,12 +103,6 @@ Alive == phase \in {"setup", "run", "shut", "errshut"}
 
 \* Whether the closer restores the found tty mode before it re-raises.
 RestoresTty == Design \in {"a", "b"} /\ Bug # "no_tty"
-
-\* What a close saves for the request in flight: its record marked clean, so
-\* the next launch continues it, or, for a request the user's quit
-\* cancelled, the cancel's mark and no clean record, so no launch continues
-\* it (D108). quit_saves_clean plants a close that saves it clean.
-Saved == IF quitCancel /\ Bug # "quit_saves_clean" THEN "cancel" ELSE "clean"
 
 \* What a SIGINT does now. A graceful request is only for the loop; the
 \* loop's own shutdown ignores SIGINT through the guard.
@@ -142,7 +130,6 @@ Init ==
     /\ stage = "none" /\ minimal = FALSE
     /\ exitWanted = FALSE /\ loopBlocked = FALSE
     /\ endCause = "none" /\ sigWithReq = FALSE /\ cut = FALSE
-    /\ quitCancel = FALSE
 
 TypeOK ==
     /\ phase \in {"setup", "run", "shut", "errshut", "ended"}
@@ -150,7 +137,7 @@ TypeOK ==
     /\ closerUp \in BOOLEAN /\ handled \in BOOLEAN
     /\ intDisp \in {"default", "ign", "closer", "graceful"}
     /\ tty \in {"cooked", "raw"} /\ screen \in {"normal", "alt"}
-    /\ req \in {"none", "running"} /\ rec \in {"none", "clean", "cancel"}
+    /\ req \in {"none", "running"} /\ rec \in {"none", "clean"}
     /\ closing \in BOOLEAN /\ closeRuns \in 0..2
     /\ closeSig \in {"none", "INT", "TERM", "HUP"}
     /\ stage \in {"none", "release", "release_modes", "release_tty", "persist", "release_uninst", "done"}
@@ -158,7 +145,6 @@ TypeOK ==
     /\ exitWanted \in BOOLEAN /\ loopBlocked \in BOOLEAN
     /\ endCause \in {"none", "signal", "graceful_sig", "user", "error"}
     /\ sigWithReq \in BOOLEAN /\ cut \in BOOLEAN
-    /\ quitCancel \in BOOLEAN
 
 -----------------------------------------------------------------------------
 (* Startup. The current design runs raw mode before its handlers exist (the *)
@@ -173,7 +159,6 @@ EarlyInstall ==
     /\ intDisp' = IF Design = "a" THEN "closer" ELSE "graceful"
     /\ UNCHANGED <<phase, tty, screen, req, rec, closing, closeRuns, closeSig,
                    stage, minimal, exitWanted, loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* Raw mode on: current first, then (after its window) its handlers; a and b
 \* after their handlers.
@@ -189,7 +174,6 @@ RawOn ==
     /\ UNCHANGED <<closerUp, handled, intDisp, screen, req, rec, closing,
                    closeRuns, closeSig, stage, minimal, exitWanted, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* Current design: its close handlers go in after raw mode.
 CurrentInstall ==
@@ -200,7 +184,6 @@ CurrentInstall ==
     /\ handled' = TRUE
     /\ UNCHANGED <<intDisp, tty, screen, req, rec, closing, closeRuns, closeSig,
                    stage, minimal, exitWanted, loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 -----------------------------------------------------------------------------
 (* The event loop: screens and requests.                                   *)
@@ -211,28 +194,27 @@ OpenAlt ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, req, rec,
                    closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
+
 CloseAlt ==
     /\ phase = "run" /\ screen = "alt" /\ ~closing
     /\ screen' = "normal"
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, req, rec,
                    closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
+
 StartReq ==
     /\ phase = "run" /\ req = "none" /\ ~closing
     /\ req' = "running"
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, rec,
                    closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
+
 FinishReq ==
     /\ phase = "run" /\ req = "running"
     /\ req' = "none" /\ rec' = "none"
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen,
                    closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* The loop stops taking requests for a while (design b's graceful path
 \* waits for it). Only in the non-ideal runs.
@@ -242,14 +224,13 @@ Block ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, req,
                    rec, closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
+
 Unblock ==
     /\ ~Ideal /\ loopBlocked
     /\ loopBlocked' = FALSE
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, req,
                    rec, closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 -----------------------------------------------------------------------------
 (* Signals. Each one takes its route from SIGINT's disposition and the     *)
@@ -270,7 +251,6 @@ SigKill(s) ==
     /\ screen' = IF s \in {"TERM", "HUP"} /\ minimal THEN "normal" ELSE screen
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, req, rec,
                    closing, closeRuns, closeSig, stage, minimal, exitWanted, loopBlocked>>
-    /\ UNCHANGED quitCancel
 
 \* The closer as one step: the in-handler fallback, or Ideal.
 CloseNow(s) ==
@@ -278,7 +258,7 @@ CloseNow(s) ==
     /\ ClosesOn(s)
     /\ (Ideal \/ ~closerUp)
     /\ closeRuns' = closeRuns + 1
-    /\ rec' = IF req = "running" THEN Saved ELSE rec
+    /\ rec' = IF req = "running" THEN "clean" ELSE rec
     /\ sigWithReq' = (req = "running")
     /\ tty' = IF RestoresTty THEN "cooked" ELSE tty
     /\ screen' = "normal"
@@ -288,7 +268,6 @@ CloseNow(s) ==
     /\ cut' = (cut \/ (s = "INT" /\ phase = "shut"))
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, req, closing, stage,
                    minimal, exitWanted, loopBlocked>>
-    /\ UNCHANGED quitCancel
 
 \* The closer's first step, with the thread running: the main thread may act
 \* until CloseFinish. A second close signal is absorbed while it runs, except
@@ -302,11 +281,11 @@ CloseStart(s) ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, req,
                    rec, stage, minimal, exitWanted, loopBlocked, endCause, sigWithReq,
                    cut>>
-    /\ UNCHANGED quitCancel
+
 CloseFinish ==
     /\ closing
     /\ closing' = FALSE
-    /\ rec' = IF req = "running" THEN Saved ELSE rec
+    /\ rec' = IF req = "running" THEN "clean" ELSE rec
     /\ sigWithReq' = (req = "running")
     /\ tty' = IF RestoresTty THEN "cooked" ELSE tty
     /\ screen' = "normal"
@@ -315,7 +294,6 @@ CloseFinish ==
     /\ cut' = (cut \/ (closeSig = "INT" /\ phase = "shut"))
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, req, closeRuns, closeSig,
                    stage, minimal, exitWanted, loopBlocked>>
-    /\ UNCHANGED quitCancel
 
 \* Design b: a graceful SIGINT while the loop runs asks it to exit. A second
 \* SIGINT before the loop acts takes the closer route (IntDo).
@@ -325,7 +303,6 @@ GracefulInt ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, req,
                    rec, closing, closeRuns, closeSig, stage, minimal, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* The loop reads the request, saves the request in flight clean (except the
 \* planted defect cancel), and starts the normal shutdown with the guard on.
@@ -336,11 +313,10 @@ LoopExit ==
     /\ intDisp' = IF Bug = "no_guard" THEN intDisp ELSE "ign"
     /\ endCause' = "graceful_sig"
     /\ sigWithReq' = (req = "running")
-    /\ rec' = IF req = "running" /\ Bug # "cancel" THEN Saved ELSE rec
+    /\ rec' = IF req = "running" /\ Bug # "cancel" THEN "clean" ELSE rec
     /\ req' = "none"
     /\ UNCHANGED <<setup, closerUp, handled, tty, screen, closing, closeRuns,
                    closeSig, minimal, loopBlocked, cut>>
-    /\ UNCHANGED quitCancel
 
 -----------------------------------------------------------------------------
 (* Exits by the program itself.                                            *)
@@ -352,8 +328,6 @@ ExitUser ==
     /\ phase' = "shut" /\ stage' = "release"
     /\ intDisp' = IF Bug = "no_guard" THEN intDisp ELSE "ign"
     /\ endCause' = "user"
-    \* /exit, or a Ctrl-C that cancels the turn first: the person's cancel.
-    /\ quitCancel' = (req = "running")
     /\ UNCHANGED <<setup, closerUp, handled, tty, screen, req, rec, closing,
                    closeRuns, closeSig, minimal, exitWanted, loopBlocked, sigWithReq,
                    cut>>
@@ -367,7 +341,6 @@ RunError ==
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, tty, screen, rec, closing,
                    closeRuns, closeSig, minimal, exitWanted, loopBlocked, sigWithReq,
                    cut>>
-    /\ UNCHANGED quitCancel
 
 \* Step 1 of releaseTerminal (leaveAlternateScreens).
 ReleaseAlt ==
@@ -377,7 +350,6 @@ ReleaseAlt ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, req, rec,
                    closing, closeRuns, closeSig, minimal, exitWanted, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* Current code & planted defects (early_uninstall, minimal_handler) remove the
 \* close handlers BEFORE disableRawMode turns raw mode off.
@@ -391,7 +363,6 @@ UninstallBeforeRaw ==
     /\ UNCHANGED <<phase, setup, closerUp, tty, screen, req, rec, closing,
                    closeRuns, closeSig, exitWanted, loopBlocked, endCause,
                    sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* normalExitRestoreSequence + disableRawMode: restores cooked tty.
 DisableRaw ==
@@ -404,7 +375,6 @@ DisableRaw ==
     /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, screen, req, rec,
                    closing, closeRuns, closeSig, exitWanted, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* Persist (shutdownForProcessExit): finishes stopping/settling any active
 \* request; user /exit cancels it once Persist finishes, whereas a TERM/HUP
@@ -412,15 +382,11 @@ DisableRaw ==
 Persist ==
     /\ phase \in {"shut", "errshut"} /\ stage = "persist" /\ ~closing
     /\ req' = "none"
-    \* The session's own close writes the mark of a turn the quit cancelled
-    \* (`Session.close`, D108).
-    /\ rec' = IF req = "running" /\ quitCancel THEN "cancel" ELSE rec
     /\ stage' = IF Design \in {"a", "b"} /\ Bug \notin {"early_uninstall", "minimal_handler"}
                 THEN "release_uninst" ELSE "done"
-    /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen,
+    /\ UNCHANGED <<phase, setup, closerUp, handled, intDisp, tty, screen, rec,
                    closing, closeRuns, closeSig, minimal, exitWanted, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 \* Design a & b: uninstall close handlers AFTER tty is cooked and persistence finished.
 UninstallAfterPersist ==
@@ -431,14 +397,13 @@ UninstallAfterPersist ==
     /\ UNCHANGED <<phase, setup, closerUp, tty, screen, req, rec, closing,
                    closeRuns, closeSig, minimal, exitWanted, loopBlocked,
                    endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
+
 Finish ==
     /\ phase \in {"shut", "errshut"} /\ stage = "done" /\ ~closing
     /\ phase' = "ended"
     /\ UNCHANGED <<setup, closerUp, handled, intDisp, tty, screen, req, rec,
                    closing, closeRuns, closeSig, stage, minimal, exitWanted,
                    loopBlocked, endCause, sigWithReq, cut>>
-    /\ UNCHANGED quitCancel
 
 Done == phase = "ended" /\ UNCHANGED vars
 
@@ -466,12 +431,7 @@ NormalTtyRestored ==
         => tty = "cooked"
 
 CloseSavesRequest ==
-    (endCause \in {"signal", "graceful_sig"} /\ sigWithReq) => rec = Saved
-
-\* A request the user's quit cancelled never gets a clean record: its
-\* cancel's mark decides the next launch (`tests/tla/recovery/HeadlessClose.tla`
-\* NoCleanAfterCancel, `tests/tla/recovery/Resume.tla` Quit).
-QuitSavesNoClean == quitCancel => rec # "clean"
+    (endCause \in {"signal", "graceful_sig"} /\ sigWithReq) => rec = "clean"
 
 ShutdownNotCut == ~cut
 

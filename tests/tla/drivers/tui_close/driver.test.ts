@@ -34,7 +34,7 @@ const PHASE_PROMPT = (sig: string, phase: string) => `Close ${sig} during ${phas
 type Model = Record<string, any>;
 type Edge = { from: string; to: string; label: string };
 type Phase = (typeof PHASES)[number];
-type Observed = { tty: "cooked" | "raw"; screen: "normal" | "alt"; rec: "clean" | "cancel" | "none"; endCause: "signal" | "other"; status: number | null };
+type Observed = { tty: "cooked" | "raw"; screen: "normal" | "alt"; rec: "clean" | "none"; endCause: "signal" | "other"; status: number | null };
 
 // The model states that a real run can be put into: either the steady event
 // loop (run + ready) or the shutdown window held before disableRawMode
@@ -193,22 +193,6 @@ function lastRecordClean(home: string, saved: any): boolean {
   return last;
 }
 
-// Whether the newest turn of a saved session carries the cancel's mark
-// (`turn_cancelling`, D108), which a close writes for a turn the user's quit
-// cancelled, in place of a clean record (TuiClose.tla `Saved`).
-function lastTurnCancelling(home: string, saved: any): boolean {
-  let marked = false;
-  if (!existsSync(saved.storeRoot(home))) return false;
-  for (const id of saved.savedSessionIds(home)) {
-    const text = readFileSync(join(saved.sessionDir(home, id), "log.jsonl"), "utf8");
-    for (const entry of saved.parseEndedJsonlLines(text)) {
-      if (entry.kind === "turn_started") marked = false;
-      if (entry.kind === "turn_cancelling") marked = true;
-    }
-  }
-  return marked;
-}
-
 // One real run: fx under a wrapper that records the tty mode and the exit status
 // once fx has ended. The pane stays open so the screen can be read afterwards.
 async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Promise<Observed & { ttyText: string }> {
@@ -311,7 +295,7 @@ async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Pro
     const ttyText = readFileSync(ttyAfter, "utf8");
     const tty = enabledTtyFlags(ttyText).length === 3 ? "cooked" : "raw";
     const screen = alternateScreenOn(session) ? "alt" : "normal";
-    const rec = lastRecordClean(home, saved) ? "clean" : lastTurnCancelling(home, saved) ? "cancel" : "none";
+    const rec = lastRecordClean(home, saved) ? "clean" : "none";
     const status = Number(readFileSync(statusPath, "utf8").trim());
     return { tty, screen, rec, endCause: status === 128 + SIGNUM[sig]! ? "signal" : "other", status, ttyText };
   } finally {
@@ -395,7 +379,7 @@ test.skipIf(!isTmux())("every reachable close of design-a is run or listed, and 
     const observed: Observed = {
       tty: s.tty === "cooked" ? "cooked" : "raw",
       screen: s.screen === "alt" ? "alt" : "normal",
-      rec: s.rec === "clean" || s.rec === "cancel" ? s.rec : "none",
+      rec: s.rec === "clean" ? "clean" : "none",
       endCause: s.endCause === "signal" ? "signal" : "other",
       status: null,
     };
