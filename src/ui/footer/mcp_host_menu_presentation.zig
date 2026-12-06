@@ -711,9 +711,10 @@ const Confirm = struct {
     }
 };
 
-/// `raw` as a row draws it (`row_text.appendTerminalSafeSingleLine`): control
-/// bytes, invalid UTF-8 and non-printing characters as visible escapes, and
-/// each run of whitespace as one space. Drawing it again changes nothing.
+/// `raw` terminal safe, as `row_text.appendTerminalSafeSingleLine` encodes it
+/// but whole, with no byte limit: control bytes, invalid UTF-8 and
+/// non-printing characters as visible escapes, and each run of whitespace as
+/// one space. The rows draw it as it is (`drawnRow`).
 fn drawnText(alloc: Allocator, raw: []const u8) ![]const u8 {
     const encoded = try text_utils.encodeTerminalSafeInline(alloc, raw, std.math.maxInt(usize));
     return encoded.bytes;
@@ -793,10 +794,27 @@ fn confirmRowFrom(alloc: Allocator, arena: Allocator, p: Projection, lines: []co
     if (index > lines.len) return .empty;
     const line = lines[index - 1];
     return switch (line.style) {
-        .question => row_text.composeTextRow(alloc, line.text, width, ui_render.subtitle_style, 2),
-        .detail => row_text.composeTextRow(alloc, line.text, width, ui_render.dim_style, 2),
-        .target => row_text.composeTextRow(alloc, line.text, width, "", 4),
+        .question => drawnRow(alloc, line.text, width, ui_render.subtitle_style, 2),
+        .detail => drawnRow(alloc, line.text, width, ui_render.dim_style, 2),
+        .target => drawnRow(alloc, line.text, width, "", 4),
     };
+}
+
+/// One confirmation line, indented. The line is drawn text already
+/// (`drawnText`), wrapped to its row, so it is drawn as it is: encoding it
+/// again as untrusted text (`row_text.composeTextRow`) would cut it at that
+/// encoder's byte limit, and a line that fits its columns can pass that limit
+/// with zero-width characters, which hid the command after them behind
+/// "...". Only below 20 columns, where a line is wider than its row, does it
+/// end in "…".
+fn drawnRow(alloc: Allocator, text: []const u8, width: u16, style: []const u8, indent: usize) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, style);
+    if (indent > 0) try row.appendNTimes(alloc, ' ', @min(indent, width));
+    try row_text.appendSingleLineEllipsized(alloc, &row, text, @as(usize, width) -| indent);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 /// Remove and Reject ask on the server's own screen, on the choice's row, so
@@ -1408,6 +1426,54 @@ test "an approval wraps a target as it draws it, so control bytes or bidi overri
         try testing.expect(std.mem.find(u8, flat, case.payload) != null);
         // Every escape is whole: a wrap inside a word never splits one.
         try testing.expectEqual(case.escapes, std.mem.count(u8, lines, case.escape));
+    }
+}
+
+test "an approval draws every target line whole, however many bytes its zero-width characters take" {
+    // From #4542's deep review: 30 combining marks on each of 68 letters fit
+    // a 120-column row in 68 columns but take more than 4096 bytes, and the
+    // row drew its line again as untrusted text, which cut it at 4096 bytes
+    // behind "..." and hid the command after the marks; Enter ran it. Tag
+    // characters draw nothing either, so they show as escapes.
+    // The line break before it draws as a space, where a line can wrap.
+    const payload = "/tmp/fx-4542-pwn'";
+    const Case = struct { target: []const u8, kept: []const u8, count: usize };
+    const cases = [_]Case{
+        .{ .target = "sh -c '#" ++ text_utils.repeat("a" ++ text_utils.repeat("\u{0301}", 30), 68) ++ "\ntouch /tmp/fx-4542-pwn'", .kept = "\u{0301}", .count = 68 * 30 },
+        .{ .target = "sh -c '#" ++ text_utils.repeat("x" ++ text_utils.repeat("\u{e0020}", 16), 63) ++ "\ntouch /tmp/fx-4542-pwn'", .kept = "\\u{e0020}", .count = 63 * 16 },
+    };
+    for (cases) |case| {
+        var proj = testStatus("proj", .waiting_for_approval);
+        proj.source = .workspace;
+        proj.transport = .stdio;
+        const rows = [_]menu.Row{.{ .status = proj, .target = case.target }};
+        for ([_]u16{ 80, 120 }) |width| {
+            const p = testApproval(&rows);
+            try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+            const count = try menuRowCount(testing.allocator, p, width, 200);
+            const drawn = try composeRows(testing.allocator, p, width, count);
+            defer {
+                for (drawn) |*row| row.deinit(testing.allocator);
+                testing.allocator.free(drawn);
+            }
+            // The target's rows, joined where they wrap.
+            var target: std.ArrayList(u8) = .empty;
+            defer target.deinit(testing.allocator);
+            for (drawn) |row| {
+                try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+                try testing.expect(std.mem.find(u8, row.items, "hidden") == null);
+                // Each row goes through the engine, as the footer draws it.
+                var grid = try vt_emulator.Grid.init(testing.allocator, width, 1);
+                defer grid.deinit();
+                try grid.feed(row.items);
+                if (std.mem.startsWith(u8, row.items, "    ")) try target.appendSlice(testing.allocator, row.items[4 .. row.items.len - ui_render.reset_style.len]);
+            }
+            try testing.expect(std.mem.find(u8, target.items, "...") == null);
+            try testing.expect(std.mem.find(u8, target.items, "…") == null);
+            try testing.expectEqual(case.count, std.mem.count(u8, target.items, case.kept));
+            try testing.expect(std.mem.find(u8, target.items, "touch") != null);
+            try testing.expect(std.mem.endsWith(u8, target.items, payload));
+        }
     }
 }
 
