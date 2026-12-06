@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -340,4 +341,36 @@ describe("tui: direct-write audit", () => {
     // Each name used and each rule used: nothing to report.
     expect(unusedRuleFindings([listed, single], new Set([listed, single]), new Map([[listed, new Set(["a", "b", "c"])]]))).toEqual({ rules: [], names: [] });
   });
+
+  test("fails the repository audit on a stale name in a rule's list, and on no other finding", () => {
+    // The repository's own sources and rules, in a folder of their own whose
+    // rules a test can change; the audit checks unused rules and names only
+    // against its own repository.
+    const root = mkdtempSync(join(tmpdir(), "fx-direct-write-stale-name-"));
+    try {
+      symlinkSync(join(repoRoot, "src"), join(root, "src"));
+      const lab = join(root, "tests", "e2e", "render-lab");
+      mkdirSync(lab, { recursive: true });
+      writeFileSync(join(lab, "audit-direct-writes.ts"), readFileSync(auditScript));
+      const rules = readFileSync(join(import.meta.dir, "render-lab", "direct-write-rules.ts"), "utf8");
+      const audit = () => spawnSync("bun", [join(lab, "audit-direct-writes.ts"), "--repo-root", root], { cwd: root, encoding: "utf8" });
+
+      writeFileSync(join(lab, "direct-write-rules.ts"), rules);
+      const kept = audit();
+      expect(kept.stderr).toBe("");
+      expect(kept.status).toBe(0);
+
+      const stale = rules.replace('"(?:query|requestResize)CursorPosition"', '"(?:query|requestResize|requestStale)CursorPosition"');
+      expect(stale).not.toBe(rules);
+      writeFileSync(join(lab, "direct-write-rules.ts"), stale);
+      const failed = audit();
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain("unused_direct_write_rule_name src/ui/shell_runtime.zig function=requestStaleCursorPosition\n");
+      expect(failed.stderr).toContain("direct-write audit found 1 rule name(s) that classify no site");
+      expect(failed.stderr).not.toContain("unused_direct_write_rule ");
+      expect(failed.stderr).not.toContain("unclassified_direct_write");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
