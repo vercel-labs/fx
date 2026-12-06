@@ -15,6 +15,7 @@ const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
+const model_capabilities = @import("model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const themes = @import("../themes/themes.zig");
@@ -95,7 +96,7 @@ pub const StartupState = struct {
     effort: types.ReasoningEffort = .auto,
     /// The effort a turn uses instead of a launch `--effort` that the model
     /// does not list: the one the settings chose. Null without a launch
-    /// effort (`AgentTurnSettings.effort_if_unlisted`).
+    /// effort that names a level (`AgentTurnSettings.effort_if_unlisted`).
     effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Owned gateway provider slugs in preference order; empty leaves routing
     /// to the gateway.
@@ -267,7 +268,7 @@ pub const StartupState = struct {
         if (effort) |value| {
             // The first turn checks it against the model's levels, also when
             // it equals the saved effort, since the person named it.
-            self.effort_if_unlisted = self.effort;
+            self.effort_if_unlisted = model_capabilities.launchEffortMark(value, self.effort);
             self.effort = value;
         }
         if (fast) |value| {
@@ -1314,6 +1315,13 @@ test "a launch --effort marks the first turn's check, also when it equals the sa
     var none = StartupState{ .agent_step_limit = 0, .effort = xhigh };
     none.applyLaunchTurnOverrides(null, null, null);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), none.effort_if_unlisted);
+
+    // Every model takes the default effort, so its first turn waits for no
+    // catalog to check it.
+    var default = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    default.applyLaunchTurnOverrides(.auto, null, null);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, default.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), default.effort_if_unlisted);
 }
 
 test "host-managed startup skips every local credential source" {

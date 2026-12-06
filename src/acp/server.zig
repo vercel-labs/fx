@@ -4428,7 +4428,7 @@ fn startupChecksReadCatalog(state: *const ServerState) bool {
     if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
     const raw = state.cfg.effort_override orelse return false;
     const effort = types.ReasoningEffort.parse(raw) orelse return false;
-    return !effort.isDefault();
+    return model_capabilities.effortNeedsCatalog(effort);
 }
 
 /// The catalog request for the server's own credential.
@@ -4474,7 +4474,7 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
 /// false after writing the rejection response.
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
     state.effort = effort;
-    if (effort.isDefault()) return true;
+    if (!model_capabilities.effortNeedsCatalog(effort)) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
@@ -4491,7 +4491,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     // A failed catalog lookup cannot name the supported set, so the effort
     // stands (`model_capabilities.effortVerdict`); the turn-time capability
     // check remains the backstop.
-    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.state != .failed, effort, state.selected_model) catch {
+    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.catalogEntries() != null, effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",

@@ -3029,10 +3029,13 @@ fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: sessi
 /// before any request and before the session records the prompt. Caller
 /// owns the text.
 fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
-    if (effort.isDefault()) return null;
+    if (!model_capabilities.effortNeedsCatalog(effort)) return null;
     // A cancelled resolve ends the run before its first request anyway.
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
-    return switch (try model_capabilities.effortVerdict(alloc, capabilities, ctx.capability_resolver.state != .failed, effort, ctx.model)) {
+    // Only a catalog that answered names the model's levels; a provider with
+    // no catalog leaves the resolver idle, and the effort stands.
+    const catalog_read = ctx.capability_resolver.catalogEntries() != null;
+    return switch (try model_capabilities.effortVerdict(alloc, capabilities, catalog_read, effort, ctx.model)) {
         .listed, .catalog_unread => null,
         .unlisted => |reason| reason,
     };

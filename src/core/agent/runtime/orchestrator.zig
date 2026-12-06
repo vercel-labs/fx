@@ -7821,7 +7821,7 @@ fn requiresResolvedRequestCapabilities(
     return has_images or
         available.context_window == null or
         (vision_policy_needs_capabilities and available.image_input_support == .unknown) or
-        (!effort.isDefault() and !model_capabilities.reasoningEffortSupported(available, effort)) or
+        !model_capabilities.reasoningEffortSupported(available, effort) or
         (fast_mode and !available.supports_fast_mode) or
         (takes_effort_updates and available.reasoning_efforts.len == 0);
 }
@@ -8557,6 +8557,9 @@ fn processQueuedPromptInner(
     // The one point where a turn starts: a launch effort meets the model's
     // levels here, before the turn's first request, whatever started the
     // turn. Text typed into a running turn joins it and never comes here.
+    // Its read of the model's capabilities, after one bounded wait for the
+    // catalog, is the one the turn's requests use.
+    var launch_read: ?model_capabilities.Capabilities = null;
     if (config.effort_if_unlisted) |if_unlisted| launch_effort: {
         const read_fn = deps.read_capabilities_for_launch_effort orelse break :launch_effort;
         const read = read: while (true) {
@@ -8567,6 +8570,7 @@ fn processQueuedPromptInner(
                 return;
             };
         };
+        launch_read = read.capabilities;
         const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, config.effort, job.model);
         // The session's effort can be unlisted too, such as one equal to the
         // launch effort, so the notice names the level its requests fit to.
@@ -8588,20 +8592,20 @@ fn processQueuedPromptInner(
             });
         }
         config.effort_if_unlisted = null;
-        if (deps.settle_launch_effort) |settle| settle(deps.ctx, config.effort);
+        if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = config.effort, .refused = verdict == .unlisted });
     }
 
     const vision_fallback_available = config.provider_capabilities.vision_fallback and
         deps.tool_registry.lookup("vision") != null;
-    var request_capabilities = deps.available_model_capabilities(deps.ctx, job.model);
-    if (config.ultrafast_mode or requiresResolvedRequestCapabilities(
+    var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
+    if (launch_read == null and (config.ultrafast_mode or requiresResolvedRequestCapabilities(
         job.images.len > 0 or job.authorized_image_catalog.len > 0,
         vision_fallback_available,
         config.effort,
         config.fast_mode,
         deps.agent_stream_provider.effortUpdates(job.model),
         request_capabilities,
-    )) {
+    ))) {
         resolve_capabilities: while (true) {
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
