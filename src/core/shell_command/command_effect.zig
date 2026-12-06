@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
 const packed_words = @import("../shared/packed_words.zig");
@@ -122,8 +123,9 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     return false;
 }
 
-/// `fx session current`, with `--json` and `--tail <1-1000>` in any order:
-/// it reads the session the command runs in and changes nothing.
+/// `fx session current`, with `--json` and `--tail` counts from 1 to
+/// `session_tail_max_turns` in any order: it reads the session the command
+/// runs in and changes nothing.
 fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
     if (words.len < 2 or
         !std.mem.eql(u8, words[0].value, "session") or
@@ -150,9 +152,10 @@ fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
     return true;
 }
 
-/// A turn count that `fx session --tail` takes: a whole number from 1 to 1000.
+/// A turn count that `fx session --tail` takes: a whole number from 1 to
+/// `session_tail_max_turns`.
 fn isTailCount(value: []const u8) bool {
-    if (!boundedDecimal(value, 1000)) return false;
+    if (!boundedDecimal(value, builtin_commands.session_tail_max_turns)) return false;
     // Only digits are left, so a count of 0 is all zeros.
     return std.mem.trimStart(u8, value, "0").len > 0;
 }
@@ -425,6 +428,9 @@ test "fx session current runs in auto mode without review, and no other fx comma
         "fx session current --tail 3",
         "fx session current --tail=3 --json",
         "fx session current --json --tail 1000",
+        // fx reads 01 as 1.
+        "fx session current --tail 01",
+        "fx session current --tail 3 --tail 5",
         "fx session current 2>&1",
         "git status && fx session current",
     }) |command| {
@@ -445,7 +451,17 @@ test "fx session current runs in auto mode without review, and no other fx comma
         "fx session current --tail 0",
         "fx session current --tail=0",
         "fx session current --tail 000 --json",
+        // fx checks every --tail it is given, so one it refuses is enough.
+        "fx session current --tail 3 --tail 0",
+        "fx session current --tail 3 --tail 1001",
+        "fx session current --tail +1",
+        "fx session current --tail -1",
+        "fx session current --tail=-1",
         "fx session current --id x",
+        // An environment or a profile of another session is not the one the
+        // command runs in.
+        "FX_SESSION_ID=x fx session current",
+        "fx --fx-home /tmp/x session current",
         "fx ask hi",
         "\"$FX_BIN\" session current",
         "./fx session current",
@@ -454,6 +470,8 @@ test "fx session current runs in auto mode without review, and no other fx comma
     }) |command| {
         try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
     }
+    // A command run in the background is never review-free.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session current", true));
 }
 
 const LsSymlinkSemantics = enum {
@@ -2643,11 +2661,11 @@ test "shell parity: fx runs every review-free command form as sh, dash, bash, an
 /// Program words that start a generated stage, weighted toward commands fx
 /// runs without review.
 const parity_stage_starts = [_][]const u8{
-    "node -v",  "which",   "git status",   "git remote -v", "git worktree list", "git fetch",
-    "git diff", "git log", "npm install",  "npm test",      "npm run",           "npm ci",
-    "bun test", "bun run", "pnpm install", "pnpm run",      "yarn run",          "zig build",
-    "pwd",      "ls",      "wc -l",        "cat",           "head -n 3",         "tail",
-    "grep",     "printf",
+    "node -v",  "which",   "git status",         "git remote -v", "git worktree list", "git fetch",
+    "git diff", "git log", "npm install",        "npm test",      "npm run",           "npm ci",
+    "bun test", "bun run", "pnpm install",       "pnpm run",      "yarn run",          "zig build",
+    "pwd",      "ls",      "wc -l",              "cat",           "head -n 3",         "tail",
+    "grep",     "printf",  "fx session current",
 };
 
 /// Pieces of generated words. None contains `/` or a builtin's name, so a
@@ -2660,7 +2678,8 @@ const parity_fragments = [_][]const u8{
     "<",       ">>",    "2>",     ";",     "$x",    "${x}", "`x`",  "$(x)",
     "*",       "?",     "[a]",    "~",     "{a,b}", "(x)",  "!",    "!x",
     "%",       "^",     ",",      ":",     "@",     "+",    "\t",   "\u{e9}",
-    "\u{a0}",  "\x1b",  "\\&\\&", "\\&",   "^x",    "x#",   "x##",
+    "\u{a0}",  "\x1b",  "\\&\\&", "\\&",   "^x",    "x#",   "x##",  "--json",
+    "--tail=", "3",     "--tail",
 };
 
 fn writeParityCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
