@@ -5740,6 +5740,68 @@ test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails
     try std.testing.expectEqualStrings("call_unknown", try pendingToolCallId(&ctx, alloc, call));
 }
 
+/// Changes a session's permission mode as `session/set_mode` does, under
+/// `subagent_authority_mutex`, back and forth until told to stop.
+const PermissionModeChanger = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    changes: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PermissionModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            {
+                self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+                self.session.permission_mode = if (ask) .ask else .auto;
+            }
+            _ = self.changes.fetchAdd(1, .seq_cst);
+        }
+    }
+};
+
+test "a turn with no captured permission mode reads the session's mode under the lock that session/set_mode writes it under" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    // With no mode captured at the turn's start, permissionMode() reads the
+    // session's mode now, while session/set_mode can change it on another thread.
+    try std.testing.expectEqual(@as(?PermissionMode, null), ctx.captured_permission_mode);
+
+    var changer = PermissionModeChanger{ .host = state.host, .session = session };
+    const thread = try std.Thread.spawn(.{}, PermissionModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    while (changer.changes.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    // The reads overlap the changes until both modes were seen. Without the lock,
+    // TSan reports the race between them (c3a2abe796).
+    var saw_ask = false;
+    var saw_auto = false;
+    const deadline = io_mod.milliTimestamp() + 5_000;
+    while (!(saw_ask and saw_auto) and io_mod.milliTimestamp() < deadline) {
+        switch (ctx.permissionMode()) {
+            .ask => saw_ask = true,
+            .auto => saw_auto = true,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(saw_ask and saw_auto);
+}
+
 test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announced" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
