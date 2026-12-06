@@ -72,6 +72,8 @@ pub const ResolvedFileMutationTargets = struct {
     traversal_directories: []const TraversalDirectory,
     items: []const ResolvedPermissionTarget,
     owns_memory: bool = true,
+    /// The target is one of the person's control files (`core/control_files`).
+    control_file: bool = false,
 
     pub fn deinit(self: *ResolvedFileMutationTargets, alloc: std.mem.Allocator) void {
         if (!self.owns_memory) return;
@@ -624,6 +626,8 @@ pub const FileExecutionAuthorization = struct {
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
     edit_failure_detail: EditFailureDetail = .plain,
+    /// The target is one of the person's control files, so only a person's answer lets the change run.
+    control_file: bool = false,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

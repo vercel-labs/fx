@@ -1,0 +1,38 @@
+%% ControlGuard.tla, for one control file, as the person sees it. Drawn from the
+%% design config's state graph (TLC -dump dot,actionlabels on a reduced config:
+%% one surface, one write, no crash).
+%% Left out: the person's own step in this fx (/trust, /mod: accepted at once,
+%% under the writer lock, and a step on the mod links keeps the store trees'
+%% digests), slow storage, the put-back's retries (planned again in the same
+%% window, at most 3 times, then held), and the writer claim of the record,
+%% which RecordWriter.tla models.
+%% Rule break of today's fx (current-today.cfg), shortest path from the start:
+%%   AsYouAccepted -> (a turn starts, a tool step runs and writes the file)
+%%   ChangedByAgent -> (a load reads it) AgentGrantHonored.
+%% The planted bugs and the rules each mutant leaves out are listed in check.sh.
+stateDiagram-v2
+    [*] --> AsYouAccepted
+    AsYouAccepted: As you accepted it
+    ChangedByAgent: Changed while the agent was working (not checked yet)
+    PutBack: Put back - notice names the changed copy in held/
+    Held: Not loaded - fx has only a digest (a mod store tree, or after a crash)
+    ChangedOutside: Changed outside this session (between turns, or since the last run)
+    WaitingForYou: Question at turn start - Keep it?
+    IgnoredThisRun: Ignored for this run (fx ask notice)
+    AgentGrantHonored: RULE BROKEN NoAgentGrantHonored (current-today)
+
+    AsYouAccepted --> ChangedByAgent: the agent's step, its background job, a nested fx, or your second window writes it while the agent works
+    AsYouAccepted --> ChangedOutside: your editor, your other fx, or an escaped process writes it between turns
+    ChangedByAgent --> PutBack: fx checks after the step, before a load, or when the last agent child ends
+    ChangedByAgent --> Held: fx checks before the mod loads, and the store tree changed
+    ChangedByAgent --> ChangedOutside: fx crashes, or exits before it checks (no clean exit)
+    PutBack --> AsYouAccepted: the put-back lands
+    ChangedOutside --> AsYouAccepted: it only takes access away (taken at once), or the last exit was clean
+    ChangedOutside --> WaitingForYou: TUI or ACP, it widens, or it removes a guard after a crash
+    ChangedOutside --> IgnoredThisRun: fx ask, the same changes
+    WaitingForYou --> AsYouAccepted: you keep your own change
+    WaitingForYou --> PutBack: you put it back
+    WaitingForYou --> Held: you put it back, and fx has no copy to restore
+    Held --> WaitingForYou: the next turn starts (TUI)
+    IgnoredThisRun --> ChangedOutside: fx exits; the file still differs, so the exit is not clean
+    ChangedByAgent --> AgentGrantHonored: today, with no guard, a load reads it

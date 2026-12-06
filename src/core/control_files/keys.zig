@@ -1,0 +1,152 @@
+//! The guarded keys of a settings file, read as data: each key's value in a canonical JSON form, at the top level and
+//! under each `workspaces["<root>"]`. Pure: bytes in, entries out.
+
+const std = @import("std");
+const items = @import("items.zig");
+
+/// One guarded key's value. `workspace` is null for the top level. All strings belong to the caller's arena.
+pub const Entry = struct {
+    workspace: ?[]const u8,
+    key: []const u8,
+    /// Canonical JSON: object keys sorted, no spaces.
+    value: []const u8,
+};
+
+pub const Extracted = union(enum) {
+    /// No file.
+    absent,
+    /// The file is not a JSON object fx can read: compared as raw bytes.
+    unreadable,
+    entries: []const Entry,
+};
+
+/// The guarded entries of `item` in `bytes`, in a stable order. Memory belongs to `arena`.
+pub fn extract(arena: std.mem.Allocator, item: items.Item, bytes: ?[]const u8) std.mem.Allocator.Error!Extracted {
+    const text = bytes orelse return .absent;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unreadable,
+    };
+    if (parsed != .object) return .unreadable;
+    var out: std.ArrayList(Entry) = .empty;
+    try appendScope(arena, &out, item, null, parsed.object);
+    if (items.hasWorkspaceScope(item)) {
+        if (parsed.object.get("workspaces")) |workspaces| if (workspaces == .object) {
+            for (try sortedKeys(arena, workspaces.object)) |name| {
+                const scope = workspaces.object.get(name).?;
+                if (scope == .object) try appendScope(arena, &out, item, name, scope.object);
+            }
+        };
+    }
+    return .{ .entries = out.items };
+}
+
+fn appendScope(arena: std.mem.Allocator, out: *std.ArrayList(Entry), item: items.Item, workspace: ?[]const u8, object: std.json.ObjectMap) !void {
+    for (items.guardedKeys(item)) |key| {
+        const value = object.get(key) orelse continue;
+        try out.append(arena, .{ .workspace = workspace, .key = key, .value = try canonical(arena, value) });
+    }
+}
+
+/// The entry for `key` in `workspace` (null: top level), or null.
+pub fn find(entries: []const Entry, workspace: ?[]const u8, key: []const u8) ?Entry {
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.key, key)) continue;
+        if (!optionalEql(entry.workspace, workspace)) continue;
+        return entry;
+    }
+    return null;
+}
+
+pub fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+/// Whether two extractions hold the same guarded values.
+pub fn sameEntries(a: []const Entry, b: []const Entry) bool {
+    if (a.len != b.len) return false;
+    for (a) |entry| {
+        const other = find(b, entry.workspace, entry.key) orelse return false;
+        if (!std.mem.eql(u8, entry.value, other.value)) return false;
+    }
+    return true;
+}
+
+/// `value` as compact JSON with object keys sorted, so two files that differ only in key order or spacing compare
+/// equal. Memory belongs to `arena`.
+pub fn canonical(arena: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    writeCanonical(arena, &out.writer, value) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
+fn writeCanonical(arena: std.mem.Allocator, writer: *std.Io.Writer, value: std.json.Value) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    switch (value) {
+        .object => |object| {
+            try writer.writeByte('{');
+            const names = try sortedKeys(arena, object);
+            for (names, 0..) |name, index| {
+                if (index > 0) try writer.writeByte(',');
+                try std.json.Stringify.value(name, .{}, writer);
+                try writer.writeByte(':');
+                try writeCanonical(arena, writer, object.get(name).?);
+            }
+            try writer.writeByte('}');
+        },
+        .array => |array| {
+            try writer.writeByte('[');
+            for (array.items, 0..) |element, index| {
+                if (index > 0) try writer.writeByte(',');
+                try writeCanonical(arena, writer, element);
+            }
+            try writer.writeByte(']');
+        },
+        else => try std.json.Stringify.value(value, .{}, writer),
+    }
+}
+
+fn sortedKeys(arena: std.mem.Allocator, object: std.json.ObjectMap) std.mem.Allocator.Error![]const []const u8 {
+    const names = try arena.alloc([]const u8, object.count());
+    for (object.keys(), 0..) |name, index| names[index] = name;
+    std.mem.sort([]const u8, names, {}, lessThan);
+    return names;
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+test "guarded keys are read at the top level and per workspace, and other keys are left out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\{"theme":"dark","permission_mode":"auto","experimental":{"mods":true,"hooks":false},
+        \\ "workspaces":{"/w":{"enabledMcpjsonServers":["docs"],"max_agent_steps":3}}}
+    ;
+    const extracted = try extract(arena, .settings, text);
+    const entries = extracted.entries;
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqualStrings("\"auto\"", find(entries, null, "permission_mode").?.value);
+    try std.testing.expectEqualStrings("{\"hooks\":false,\"mods\":true}", find(entries, null, "experimental").?.value);
+    try std.testing.expectEqualStrings("[\"docs\"]", find(entries, "/w", "enabledMcpjsonServers").?.value);
+    try std.testing.expect(find(entries, null, "theme") == null);
+
+    const reordered = try extract(arena, .settings, "{\"experimental\":{\"hooks\":false,\"mods\":true},\"theme\":\"light\",\"permission_mode\":\"auto\",\"workspaces\":{\"/w\":{\"enabledMcpjsonServers\":[\"docs\"]}}}");
+    try std.testing.expect(sameEntries(entries, reordered.entries));
+    try std.testing.expectEqual(Extracted.unreadable, try extract(arena, .settings, "not json"));
+    try std.testing.expectEqual(Extracted.absent, try extract(arena, .settings, null));
+}
+
+test "claude settings guard only their hooks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const extracted = try extract(arena_state.allocator(), .claude_settings, "{\"hooks\":{},\"permissions\":{\"allow\":[\"x\"]},\"workspaces\":{\"/w\":{\"hooks\":1}}}");
+    try std.testing.expectEqual(@as(usize, 1), extracted.entries.len);
+    try std.testing.expectEqualStrings("hooks", extracted.entries[0].key);
+}

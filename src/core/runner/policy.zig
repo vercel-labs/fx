@@ -20,6 +20,7 @@ const sha256 = @import("sha256.zig");
 const setup_host = @import("setup_host.zig");
 const vercel = @import("vercel/vercel.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -423,15 +424,7 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     defer sandbox.close();
 
     const config_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "config.json" });
-    var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
-        if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
-    };
-    defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
-    };
+    const text = (try readConfigText(self, arena, &sandbox, config_path)) orelse return;
 
     var diagnostic: config.Diagnostic = .{};
     const parsed = config.parse(arena, text, home, &diagnostic) catch |err| {
@@ -454,6 +447,35 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     for (parsed.profiles, 0..) |profile, index| profiles[index] = .{ .name = profile.name, .args = profile.args };
     self.profiles = profiles;
     try prepare(self.provider, fx_home, &sandbox, path_env, parsed);
+}
+
+/// The config's text, or null when there is none. While a change to the file made outside fx's steps is held or waits
+/// for the person, the control-file guard gives the text the person accepted, so the rules never come from the
+/// changed file.
+fn readConfigText(self: *Policy, arena: Allocator, sandbox: *io_mod.VerifiedDir, config_path: []const u8) Allocator.Error!?[]const u8 {
+    control_files.checkBeforeLoad();
+    switch (try control_files.acceptedBytes(arena, .sandbox)) {
+        .disk => {},
+        .absent => {
+            debug_trace.logf("sandbox", "event=config_held effect=accepted_state_has_no_config", .{});
+            return null;
+        },
+        .bytes => |bytes| {
+            debug_trace.logf("sandbox", "event=config_held effect=accepted_rules_used", .{});
+            return bytes;
+        },
+    }
+    var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
+        if (err == error.FileNotFound) return null;
+        try invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
+        return null;
+    };
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
+        return null;
+    };
 }
 
 /// Creates the state folder and finds the provider. A problem here leaves the

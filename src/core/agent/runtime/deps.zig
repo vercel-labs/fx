@@ -18,6 +18,7 @@ const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
+const control_files = @import("../../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -430,6 +431,12 @@ pub const AgentRuntimeDeps = struct {
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
+    /// Shows a control-file guard notice under topic `control_file`, with its fields for `fx ask --json`. Null: the
+    /// text goes out as a warning notice.
+    push_control_file_notice: ?*const fn (ctx: *anyopaque, notice: control_files.Notice) anyerror!void = null,
+    /// Asks the person, through the host's permission prompt, whether to keep a change to a control file made
+    /// outside fx's steps. Null where no person answers, as in `fx ask`: the guard then holds the change.
+    ask_control_file: ?*const fn (ctx: *anyopaque, alloc: Allocator, question: control_files.Question) anyerror!bool = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has
@@ -505,6 +512,12 @@ pub const AgentRuntimeDeps = struct {
     pub fn pushHookNotice(self: *const AgentRuntimeDeps, tone: HookNoticeTone, text: []const u8) !void {
         if (self.push_hook_notice) |push| return push(self.ctx, tone, text);
         return self.push_system_notice(self.ctx, text);
+    }
+
+    pub fn pushControlFileNotice(self: *const AgentRuntimeDeps, notice: control_files.Notice) !void {
+        if (self.push_control_file_notice) |push| return push(self.ctx, notice);
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "control_file", .tone = .warning, .body = notice.text });
+        return self.push_system_notice(self.ctx, notice.text);
     }
 
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {

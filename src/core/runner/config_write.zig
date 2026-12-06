@@ -13,6 +13,7 @@ const io_mod = @import("../shared/io.zig");
 const local_time = @import("../shared/local_time.zig");
 const remote_slot = @import("remote_slot.zig");
 const setup = @import("setup.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 /// How long the write waits for `config.lock`, the same limit as V2 (spec U9).
 pub const lock_wait_ms: u64 = 60 * 1000;
@@ -158,6 +159,8 @@ fn writeUnderLock(
     _ = config.parse(arena, bytes, paths.home, &check) catch return failed(.write_failed);
 
     io_mod.durableReplaceVerified(arena, sandbox, config_name, bytes) catch return failed(.write_failed);
+    // The person confirmed this destination in setup, so the written file is the accepted one.
+    control_files.accept(.sandbox);
     removeStaleTemps(sandbox, temp_prefix, now_s);
     return .written;
 }

@@ -318,6 +318,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig"),
         ),
     ),
+    "control-files": (
+        FrontDoor("src/core/control_files", "control_files.zig", "Only src/core/control_files/control_files.zig may be imported from outside the control-file guard:"),
+        OwnImports(
+            "src/core/control_files",
+            "The control-file guard may import only shared basics; the files' owners hand their writers in through start:",
+            names=frozenset({"std", "builtin"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("io", "debug_trace", "process_group", "profile_paths", "text_utils"))
+            + ("src/core/hosts/target.zig", "src/core/execution/darwin_pidinfo.zig"),
+        ),
+    ),
     "continuation": (
         FrontDoor("src/core/continuation", "continuation.zig", "Only src/core/continuation/continuation.zig may be imported from outside the continuation module:"),
         OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),

@@ -5,6 +5,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
+const control_files = @import("../control_files/control_files.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -229,7 +230,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
         defer alloc.free(trust_file);
         _ = try builder.watch(trust_file, statStamp(trust_file) orelse .missing);
 
-        if (trust.load(alloc, trust_file)) |loaded| {
+        if (loadGuardedTrust(alloc, trust_file)) |loaded| {
             store = loaded;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -283,13 +284,29 @@ pub fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, index: usiz
     const home = snapshot.home orelse return .waits_for_trust;
     const trust_file = try trust.path(alloc, home);
     defer alloc.free(trust_file);
-    var store = trust.load(alloc, trust_file) catch |err| switch (err) {
+    var store = loadGuardedTrust(alloc, trust_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .waits_for_trust,
     };
     defer store.deinit(alloc);
     const folder_trusted = store.isFolderTrusted(snapshot.workspace_root);
     return trust.decide(&store, hook_file.owner(), folder_trusted, hook_file.source(snapshot.workspace_root), now);
+}
+
+/// The trust store the hooks may use: the trust file on disk, or the one the person accepted while a change of it is
+/// held. The control-file guard checks first, so a change the agent made is put back before a hook reads it
+/// (`tests/tla/control_files/ControlGuard.tla` NoAgentGrantHonored).
+fn loadGuardedTrust(alloc: std.mem.Allocator, trust_file: []const u8) trust.LoadError!trust.Store {
+    control_files.checkBeforeLoad();
+    const accepted = control_files.acceptedBytes(alloc, .hooks_trust) catch return error.OutOfMemory;
+    return switch (accepted) {
+        .disk => trust.load(alloc, trust_file),
+        .absent => .{},
+        .bytes => |bytes| blk: {
+            defer alloc.free(bytes);
+            break :blk trust.parse(alloc, bytes);
+        },
+    };
 }
 
 /// The hash of the hooks of `layer` in the file at `file_path` as it is now, read as `file_layer`. Null when the file

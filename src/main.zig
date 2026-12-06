@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
 const hooks_host = @import("core/hooks_host/hooks_host.zig");
+const control_files = @import("core/control_files/control_files.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -125,6 +126,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
+const app_control_files_runtime = @import("core/app/app_control_files_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
@@ -772,6 +774,8 @@ const App = struct {
     mcp: app_mcp_runtime.State = .{},
     /// What the last `/trust` listed, for `/trust yes` (app_folder_trust_runtime.zig).
     folder_trust: app_folder_trust_runtime.State = .{},
+    /// The control-file check while an agent process lives between steps (app_control_files_runtime.zig).
+    control_files_idle: app_control_files_runtime.State = .{},
     /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
     hook_job: app_hook_job_runtime.State = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
@@ -1347,6 +1351,9 @@ const App = struct {
             // hook processes still running, such as a SessionEnd hook from /new (R3.9).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
+            // The idle check uses the guard, so it ends before the guard does.
+            self.control_files_idle.deinit();
+            control_files.stop();
         }
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
@@ -1471,6 +1478,9 @@ const App = struct {
             // The check holds the hook runtime, so it ends first (cancel, then join).
             self.hook_gate.deinit();
             if (self.user_hooks) |*rt| rt.deinit();
+            // The idle check uses the guard, so it ends before the guard does.
+            self.control_files_idle.deinit();
+            control_files.stop();
         }
 
         self.auth.deinit(self.alloc);
@@ -3929,6 +3939,7 @@ const App = struct {
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
+        if (try app_control_files_runtime.tick(self, &self.control_files_idle)) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

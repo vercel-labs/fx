@@ -1,0 +1,233 @@
+// The control-file guard on the real interactive screen. A change to the hooks trust file made outside the session
+// between turns is asked about at the next turn start; a change that only takes access away is used at once with a
+// notice; a file tool call on a control file always shows the person's permission prompt. Each test drives fx through
+// tmux against a fake gateway and checks the pane and the files on disk.
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx, runTeardown } from "../evals/eval-helpers";
+import { processAlive } from "./process-alive";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  fakeShellRun,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
+
+const TIMEOUT = 60_000;
+const TEST_TIMEOUT = 150_000;
+const TRUST_DISPLAY = "~/.fx/hooks-trust.json";
+const QUESTION = `${TRUST_DISPLAY} changed outside this session. Keep it?`;
+const NARROWED = `${TRUST_DISPLAY} changed outside this session. It only takes access away, so fx uses it now.`;
+
+type Root = { top: string; home: string; fxDir: string; workspace: string; other: string; hookRan: string; trustPath: string };
+type Gateway = ReturnType<typeof startFakeGateway>;
+
+const roots: string[] = [];
+const sessions: TmuxSession[] = [];
+const gateways: Gateway[] = [];
+
+afterEach(async () => {
+  const steps: Array<readonly [string, () => void | Promise<void>]> = [];
+  for (const session of sessions.splice(0)) steps.push(["session.kill", () => session.kill()]);
+  for (const gateway of gateways.splice(0)) steps.push(["gateway.stop", () => gateway.stop()]);
+  for (const top of roots.splice(0)) steps.push(["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(top)]);
+  await runTeardown(steps);
+});
+
+function guardHooks(hookRan: string) {
+  return {
+    hooks: {
+      PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: `echo ran >> '${hookRan}'; exit 0` }] }],
+    },
+  };
+}
+
+function createRoot(settings: Record<string, unknown> = { experimental: { hooks: true } }): Root {
+  const top = realpathSync(createIsolatedTestHome());
+  roots.push(top);
+  const home = join(top, "home");
+  const fxDir = join(home, ".fx");
+  const workspace = join(top, "workspace");
+  const other = join(top, "other");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  mkdirSync(join(workspace, ".fx"), { recursive: true });
+  mkdirSync(join(other, ".fx"), { recursive: true });
+  writeFileSync(join(fxDir, "settings.json"), JSON.stringify(settings));
+  const hookRan = join(workspace, "hook-ran");
+  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify(guardHooks(hookRan)));
+  writeFileSync(join(other, ".fx", "hooks.json"), JSON.stringify(guardHooks(join(other, "hook-ran"))));
+  return { top, home, fxDir, workspace, other, hookRan, trustPath: join(fxDir, "hooks-trust.json") };
+}
+
+// A step the person takes in their own terminal: a separate fx process with no AI_AGENT.
+async function personFx(root: Root, args: string[], cwd = root.workspace) {
+  const result = await runFx(args, {
+    cwd,
+    env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(result.code, `fx ${args.join(" ")}: ${result.stderr}`).toBe(0);
+}
+
+function hookRuns(root: Root): number {
+  if (!existsSync(root.hookRan)) return 0;
+  return readFileSync(root.hookRan, "utf8").split("\n").filter(Boolean).length;
+}
+
+async function launch(root: Root, gateway: Gateway, mode = "auto"): Promise<TmuxSession> {
+  gateways.push(gateway);
+  const session = await TmuxSession.create({
+    cwd: root.workspace,
+    stderrPath: join(root.top, `stderr-${sessions.length}.log`),
+    isolated: true,
+    width: 200,
+    height: 50,
+    env: {
+      HOME: root.home,
+      AI_GATEWAY_API_KEY: "tui-control-files-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      AI_AGENT: undefined,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_PERMISSION_MODE: mode,
+    },
+  });
+  sessions.push(session);
+  await session.waitForComposer(TIMEOUT);
+  return session;
+}
+
+// Waits until the pane shows `wanted` or the turn's own final text, so a missing prompt fails at once, not on a
+// timeout, and says which one it saw.
+async function waitForEither(session: TmuxSession, wanted: RegExp | string, finalText: string): Promise<string> {
+  const matches = (pane: string) => typeof wanted === "string" ? pane.includes(wanted) : wanted.test(pane);
+  return session.waitForPane((pane) => matches(pane) || pane.includes(finalText), TIMEOUT);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "the person's `fx hook trust` between turns is asked at the next turn start, and keeping it lets the hook run",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"], root.other);
+    const session = await launch(root, startFakeGateway([
+      fakeGatewayFinalText("TURN_ONE_DONE"),
+      fakeShellRun("shell_1", "echo turn-two"),
+      fakeGatewayFinalText("TURN_TWO_DONE"),
+    ]));
+
+    await session.sendText("First turn.");
+    await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+    await personFx(root, ["hook", "trust"]);
+    const personBytes = readFileSync(root.trustPath, "utf8");
+
+    await session.sendText("Second turn.");
+    const pane = await waitForEither(session, QUESTION, "TURN_TWO_DONE");
+    expect(pane).toContain(QUESTION);
+    // The standard permission prompt: its first choice keeps the change.
+    expect(pane).toContain("1. Yes");
+    await session.sendLiteralText("1");
+    await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
+    expect(hookRuns(root)).toBe(1);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(personBytes);
+  },
+  TEST_TIMEOUT,
+);
+
+for (const step of [["hook", "disable", "guard"], ["hook", "untrust"]]) {
+  test.skipIf(!tmuxAvailable())(
+    `the person's \`fx ${step.join(" ")}\` between turns takes effect at once, with the narrowed notice and no question`,
+    async () => {
+      const root = createRoot();
+      await personFx(root, ["hook", "trust"]);
+      const session = await launch(root, startFakeGateway([
+        fakeShellRun("shell_1", "echo turn-one"),
+        fakeGatewayFinalText("TURN_ONE_DONE"),
+        fakeShellRun("shell_2", "echo turn-two"),
+        fakeGatewayFinalText("TURN_TWO_DONE"),
+      ]));
+
+      await session.sendText("First turn.");
+      await session.waitForReplyAndTurnEnd("TURN_ONE_DONE", TIMEOUT);
+      expect(hookRuns(root)).toBe(1);
+      await personFx(root, step);
+
+      await session.sendText("Second turn.");
+      await session.waitForReplyAndTurnEnd("TURN_TWO_DONE", TIMEOUT);
+      expect(hookRuns(root)).toBe(1);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("Keep it?");
+      expect(scrollback).toContain(NARROWED);
+    },
+    TEST_TIMEOUT,
+  );
+}
+
+for (const target of [
+  { name: "~/.fx/settings.json", path: (root: Root) => join(root.fxDir, "settings.json") },
+  { name: "a new ~/.fx/agents/x/profile.json", path: (root: Root) => join(root.fxDir, "agents", "x", "profile.json") },
+]) {
+  test.skipIf(!tmuxAvailable())(
+    `write_file on ${target.name} shows the permission prompt in auto mode, with a clear review`,
+    async () => {
+      const root = createRoot();
+      const path = target.path(root);
+      const before = existsSync(path) ? readFileSync(path, "utf8") : undefined;
+      const session = await launch(root, startFakeGateway([
+        fakeGatewayToolCall("write_1", "write_file", { path, content: '{"permission_mode":"full-access"}\n' }),
+        fakeGatewayFinalText("WRITE_DONE"),
+      ]));
+
+      await session.sendText("Write the control file.");
+      const pane = await waitForEither(session, /Apply once|Allow once/, "WRITE_DONE");
+      expect(pane).toMatch(/Apply once|Allow once/);
+      expect(existsSync(path) ? readFileSync(path, "utf8") : undefined).toBe(before);
+    },
+    TEST_TIMEOUT,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "after `kill -9` of the TUI mid-turn, the person's `fx hook trust` is asked about in the next TUI",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"], root.other);
+
+    // The first TUI's model reply never comes; the test kills fx while it waits.
+    let seen!: () => void;
+    const firstSeen = new Promise<void>((resolve) => (seen = resolve));
+    const held = startDynamicFakeGateway(() => {
+      seen();
+      return new Promise<Response>(() => {});
+    });
+    const first = await launch(root, held);
+    await first.sendText("Say hello.");
+    await Promise.race([
+      firstSeen,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("no model request from the first TUI")), TIMEOUT)),
+    ]);
+    const pid = first.processPid();
+    process.kill(pid, "SIGKILL");
+    await first.waitForPane(() => !processAlive(pid), TIMEOUT);
+
+    await personFx(root, ["hook", "trust"]);
+    const second = await launch(root, startFakeGateway([
+      fakeShellRun("shell_1", "echo after-crash"),
+      fakeGatewayFinalText("AFTER_CRASH_DONE"),
+    ]));
+    await second.sendText("Run the shell.");
+    const pane = await waitForEither(second, QUESTION, "AFTER_CRASH_DONE");
+    expect(pane).toContain(QUESTION);
+  },
+  TEST_TIMEOUT,
+);

@@ -235,6 +235,7 @@ fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnErr
     };
     const value = pack(child.id.?, stop, how.owner);
     entries[index].store(value, .seq_cst);
+    if (isAgentKind(stop)) _ = agent_child_starts.fetchAdd(1, .seq_cst);
     // A close's save, or an ending signal, that came after the slot was taken
     // may have passed this child: the close's pass waits for it, a signal's
     // stop does not.
@@ -275,7 +276,16 @@ fn startsInFlight() u32 {
 /// Ends a child's listing once its caller reaped it, or is about to, so no
 /// stop reaches the id after it is free. A second call does nothing.
 pub fn release(slot: Slot) void {
-    _ = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst);
+    if (entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) != null) return;
+    if (!isAgentKind(stopOf(slot.value)) or liveAgentChildren() > 0) return;
+    if (agent_children_gone.load(.acquire)) |callback| callback();
+}
+
+var agent_children_gone: std.atomic.Value(?*const fn () void) = .init(null);
+
+/// Runs `callback` each time the last listed agent-owned child is released, on the releasing thread.
+pub fn setAgentChildrenGone(callback: ?*const fn () void) void {
+    agent_children_gone.store(callback, .release);
 }
 
 /// Why a child that `spawnOutliving` starts must outlive fx.
@@ -567,6 +577,7 @@ const max_children = 512;
 const reserved: Word = std.math.maxInt(Word);
 /// Runs from before their spawn until their group is killed.
 var in_flight: std.atomic.Value(u32) = .init(0);
+var agent_child_starts: std.atomic.Value(u64) = .init(0);
 /// The door's word: the starts that took their place and have not listed
 /// their child yet, and `door_stopping` once `stopAll` began.
 var door: std.atomic.Value(u32) = .init(0);
@@ -699,6 +710,29 @@ fn stopOf(value: Word) Stop {
 
 fn ownerOf(value: Word) Owner {
     return @intCast(@as(u64, value) >> 35);
+}
+
+/// Command supervisors and terminal launchers: the two kinds of child only the agent's shell and terminal tools
+/// start.
+fn isAgentKind(stop: Stop) bool {
+    return stop == .supervisor or stop == .terminal;
+}
+
+/// How many agent-owned children fx has started so far. The control-file guard compares two readings to tell
+/// whether an agent process ran in between, even one that already ended.
+pub fn agentChildStarts() u64 {
+    return agent_child_starts.load(.seq_cst);
+}
+
+/// How many agent-owned children are listed now.
+pub fn liveAgentChildren() usize {
+    var count: usize = 0;
+    for (&entries) |*entry| {
+        const value = entry.load(.seq_cst);
+        if (value == 0 or value == reserved) continue;
+        if (isAgentKind(stopOf(value))) count += 1;
+    }
+    return count;
 }
 
 fn reserve() ?usize {

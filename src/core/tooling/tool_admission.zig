@@ -27,6 +27,7 @@ const terminal_managed_observer = @import("../terminal/managed_observer.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
+const control_files = @import("../control_files/control_files.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -591,6 +592,8 @@ fn preflightPreparedFileMutation(
     var input_owned = true;
     defer if (input_owned) input.deinit(arena);
     var targets = prepared.takeTargets();
+    // A control file takes a person's answer in every mode, full access too, and no saved approval stands in.
+    const control_file = targets.control_file;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -616,7 +619,7 @@ fn preflightPreparedFileMutation(
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
     // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
-    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks;
+    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or control_file;
     const read_requires_prompt =
         request.permission_mode != .yolo and
         try fileMutationEqualityDisclosureRequiresPrompt(
@@ -634,6 +637,7 @@ fn preflightPreparedFileMutation(
         // A failed edit here returns before any prompt or review, so it may
         // quote the file only when reading it needs neither.
         .edit_failure_detail = if (read_requires_prompt) .plain else .file_lines,
+        .control_file = control_file,
     };
     const state_may_decide = if (request.session_permission_state) |state|
         state.rules.items.len > 0
@@ -673,8 +677,8 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval.
-                if (!request.hook_asks) {
+                // A hook that asks for a person does not accept a saved approval, and a control file does not.
+                if (!request.hook_asks and !control_file) {
                     input_owned = false;
                     policy_targets_owned = false;
                     return .{ .allowed = authorization };
@@ -684,7 +688,7 @@ fn preflightPreparedFileMutation(
         };
     }
     // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
-    const prompt_required = request.hook_asks or if (file_mutation_contract.preparedMutationIsNoop(
+    const prompt_required = request.hook_asks or control_file or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
         equality_prompt_required
@@ -1656,6 +1660,16 @@ fn resolveFileMutationPreflightAdmission(
             .execution_authority = .{ .file_mutation = authorization },
         } },
         .permission_required, .prompt => |authorization| blk: {
+            // Only a person changes a control file: no hook, bypass, or review answers for them, and where no
+            // person answers the change does not run.
+            if (authorization.control_file) {
+                const person_answers = if (input.permission_prompter) |prompter| prompter.person_answers else false;
+                if (person_answers) break :blk .{ .prompt = .{ .authorization = authorization } };
+                break :blk .{ .resolved = .{ .tool_failure = try control_files.noPersonRefusal(
+                    arena,
+                    authorization.policy_targets.canonical_target_path,
+                ) } };
+            }
             // A hook that asks for a person takes the prompt, not the automatic bypass or review.
             if (hookPermissionOf(input) == .ask) break :blk .{ .prompt = .{
                 .authorization = authorization,
@@ -2543,8 +2557,12 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
-            // A user's PermissionRequest hook answers in place of a person when it can.
-            if (permissionRequestVerdictOf(input, arena, call, request_view.label)) |verdict| {
+            // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
+            const hook_verdict = if (authorization.control_file)
+                null
+            else
+                permissionRequestVerdictOf(input, arena, call, request_view.label);
+            if (hook_verdict) |verdict| {
                 const hooked: command_admission.PermissionOutcome = switch (verdict) {
                     .allow => allow: {
                         // Like a person's Allow once, the hook's allow records only the exact targets.

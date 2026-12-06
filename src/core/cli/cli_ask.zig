@@ -38,6 +38,8 @@ const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_files = @import("../control_files/control_files.zig");
+const control_file_writers = @import("../config/control_file_writers.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -368,6 +370,9 @@ const JsonNotice = struct {
     topic: []const u8,
     tone: []const u8,
     text: []u8,
+    /// Owned. More members of the notice's JSON object, each after a comma, such as a control-file notice's `file`,
+    /// `action`, `keys`, and `held_copy`. Null for every other notice.
+    extra: ?[]u8 = null,
 };
 
 /// The notices a run showed, kept for `fx ask --json`. Each text is cut to
@@ -381,6 +386,11 @@ const JsonNoticeLog = struct {
     dropped: usize = 0,
 
     pub fn record(self: *JsonNoticeLog, alloc: Allocator, topic: []const u8, tone: []const u8, text: []const u8) void {
+        self.recordWithExtra(alloc, topic, tone, text, null);
+    }
+
+    /// `record` with `extra`, the notice's other JSON members, copied.
+    pub fn recordWithExtra(self: *JsonNoticeLog, alloc: Allocator, topic: []const u8, tone: []const u8, text: []const u8, extra: ?[]const u8) void {
         if (self.items.items.len >= max_count) {
             self.dropped += 1;
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: the {d}-notice limit is full", .{ topic, max_count });
@@ -395,8 +405,15 @@ const JsonNoticeLog = struct {
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its copy could not be made", .{topic});
             return;
         };
-        self.items.append(alloc, .{ .topic = topic, .tone = tone, .text = owned }) catch {
+        const owned_extra = if (extra) |members| alloc.dupe(u8, members) catch {
             alloc.free(owned);
+            self.dropped += 1;
+            debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its copy could not be made", .{topic});
+            return;
+        } else null;
+        self.items.append(alloc, .{ .topic = topic, .tone = tone, .text = owned, .extra = owned_extra }) catch {
+            alloc.free(owned);
+            if (owned_extra) |members| alloc.free(members);
             self.dropped += 1;
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its list could not grow", .{topic});
         };
@@ -409,7 +426,10 @@ const JsonNoticeLog = struct {
 };
 
 fn freeJsonNoticeTexts(alloc: Allocator, notices: []const JsonNotice) void {
-    for (notices) |notice| alloc.free(notice.text);
+    for (notices) |notice| {
+        alloc.free(notice.text);
+        if (notice.extra) |members| alloc.free(members);
+    }
 }
 
 /// Copies notices into a result, which then owns the copies.
@@ -422,7 +442,9 @@ fn dupeJsonNotices(alloc: Allocator, notices: []const JsonNotice) ![]JsonNotice 
         alloc.free(out);
     }
     for (notices, 0..) |notice, i| {
-        out[i] = .{ .topic = notice.topic, .tone = notice.tone, .text = try alloc.dupe(u8, notice.text) };
+        const text = try alloc.dupe(u8, notice.text);
+        errdefer alloc.free(text);
+        out[i] = .{ .topic = notice.topic, .tone = notice.tone, .text = text, .extra = if (notice.extra) |members| try alloc.dupe(u8, members) else null };
         copied += 1;
     }
     return out;
@@ -978,6 +1000,7 @@ const AskContext = struct {
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (self.user_hooks) |*rt| rt.deinit();
+        control_files.stop();
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -2135,6 +2158,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         break :blk null;
     };
     if (comptime !host_target.is_wasm) {
+        control_files.start(std.heap.c_allocator, .ask, control_file_writers.writers(), null);
         if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
     }
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
@@ -2898,6 +2922,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
         .push_hook_notice = pushHookNotice,
+        .push_control_file_notice = pushControlFileNotice,
         .push_context_notice = pushContextNotice,
         .push_session_notice = pushSessionNotice,
         .push_route_recovery_status = pushRouteRecoveryStatus,
@@ -4502,6 +4527,39 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
     try writeNoticeLine(ctx, text);
 }
 
+fn pushControlFileNotice(raw_ctx: *anyopaque, notice: control_files.Notice) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // Every control-file notice is a warning, a narrowing too: a file the person relies on changed.
+    const tone: types.NoticeTone = .warning;
+    if (ctx.output_mode.capturesJson()) {
+        var members: std.Io.Writer.Allocating = .init(ctx.alloc);
+        defer members.deinit();
+        try writeControlFileMembers(&members.writer, notice);
+        ctx.notice_log.recordWithExtra(ctx.alloc, "control_file", @tagName(tone), notice.text, members.written());
+    }
+    if (ctx.presenter) |presenter| return presenter.pushNotice(.{ .topic = "control_file", .tone = tone, .body = notice.text });
+    try writeNoticeLine(ctx, notice.text);
+}
+
+/// The control-file notice's own JSON members: `file`, `action`, then `keys` and `held_copy` when it has them.
+fn writeControlFileMembers(writer: *std.Io.Writer, notice: control_files.Notice) !void {
+    try writer.writeAll(",\"file\":");
+    try text_utils.writeJsonCompact(notice.file, writer);
+    try writer.print(",\"action\":\"{s}\"", .{@tagName(notice.action)});
+    if (notice.keys.len > 0) {
+        try writer.writeAll(",\"keys\":[");
+        for (notice.keys, 0..) |key, index| {
+            if (index > 0) try writer.writeByte(',');
+            try text_utils.writeJsonCompact(key, writer);
+        }
+        try writer.writeByte(']');
+    }
+    if (notice.held_copy) |path| {
+        try writer.writeAll(",\"held_copy\":");
+        try text_utils.writeJsonCompact(path, writer);
+    }
+}
+
 /// Keeps a copy of a notice for `fx ask --json`. The notice still prints on stderr either way.
 fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []const u8) void {
     if (!ctx.output_mode.capturesJson()) return;
@@ -5476,6 +5534,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         try text_utils.writeJsonCompact(notice.tone, writer);
         try writer.writeAll(",\"text\":");
         try text_utils.writeJsonCompact(notice.text, writer);
+        if (notice.extra) |members| try writer.writeAll(members);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');

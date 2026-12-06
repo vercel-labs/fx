@@ -10,6 +10,7 @@ const elicitation = @import("../mcp/elicitation.zig");
 const runtime_mod = @import("runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const model = @import("model.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -40,6 +41,21 @@ pub const Extras = struct {
     /// (`Host.reload`) and is returned, unless no server is left.
     reuse: ?*Host = null,
 };
+
+/// Whether a `LoadFn` may read the MCP config from disk now: false while a change to `~/.fx/mcp.json`, or to the MCP
+/// approvals in `~/.fx/settings.json`, was made outside fx's steps and is held or waits for the person. A load that
+/// may not read keeps the servers that run now.
+pub fn configMayLoad() bool {
+    control_files.checkBeforeLoad();
+    return !configHeld();
+}
+
+/// Whether the last `configMayLoad` refusal still stands, without a new check: an owner that keeps a config stamp
+/// forgets it then, so its next refresh loads again once the person answered.
+pub fn configHeld() bool {
+    // The TUI refreshes MCP on the UI thread, so this never waits on a running check (`RULES.md` R2.1).
+    return !control_files.mayLoadNow(.mcp) or !control_files.mayLoadNow(.settings);
+}
 
 /// Loads the host for a workspace, or null when there is no home folder or no
 /// server is configured.

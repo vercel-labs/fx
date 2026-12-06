@@ -8,6 +8,8 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+const control_files = @import("../core/control_files/control_files.zig");
+const control_file_writers = @import("../core/config/control_file_writers.zig");
 const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
@@ -587,6 +589,7 @@ pub const ServerState = struct {
         self.lifecycle_runtime.deinit();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.deinit();
+            control_files.stop();
         }
         self.host_tools.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
@@ -4150,6 +4153,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
             break :blk null;
         };
+        control_files.start(std.heap.c_allocator, .acp, control_file_writers.writers(), state.cfg.home_override);
     }
 
     if (state.selected_model.len > 0) state.alloc.free(state.selected_model);

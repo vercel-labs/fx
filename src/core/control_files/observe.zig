@@ -1,0 +1,257 @@
+//! Reads one control file, or one tree of them, from disk as a list of entries that the guard compares and puts back.
+//! The only I/O of the guard's reading side. A path is never followed through a symlink: a link where a file belongs
+//! is an entry of its own kind, so it can never stand in for the file.
+
+const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+const items = @import("items.zig");
+
+/// What fx found at one path, cheap to compare: a change of any field means the content may have changed.
+pub const StatKey = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+    ctime: std.Io.Timestamp,
+    kind: std.Io.File.Kind,
+};
+
+pub const EntryKind = enum { file, link, other };
+
+/// One path of an item. All strings belong to the observation's arena.
+pub const Entry = struct {
+    /// The path under the item's root: empty for a single file, `<name>/profile.json`, or a mod link's name.
+    rel: []const u8,
+    kind: EntryKind,
+    /// A file's bytes or a link's target. Empty for `other`.
+    bytes: []const u8,
+    stat: StatKey,
+};
+
+/// One item as fx read it. Owns its memory; free it with deinit.
+pub const Observation = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []const Entry = &.{},
+    /// The folder of a tree item, for a cheap check of added and removed entries.
+    root_stat: ?StatKey = null,
+    /// fx could not read all of it (too big, too many entries, unreadable): never accepted as it is.
+    complete: bool = true,
+
+    pub fn deinit(self: *Observation) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn single(self: *const Observation) ?Entry {
+        return if (self.entries.len == 1 and self.entries[0].rel.len == 0) self.entries[0] else null;
+    }
+
+    /// The bytes of a single regular file, or null when there is none.
+    pub fn fileBytes(self: *const Observation) ?[]const u8 {
+        const entry = self.single() orelse return null;
+        return if (entry.kind == .file) entry.bytes else null;
+    }
+};
+
+pub fn statKey(stat: std.Io.File.Stat) StatKey {
+    return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime, .kind = stat.kind };
+}
+
+/// The stat of `path` without following a link, or null when nothing is there.
+pub fn lstat(path: []const u8) ?StatKey {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch return null;
+    return statKey(stat);
+}
+
+/// Reads `item` at `item_path`. The caller frees the observation.
+pub fn read(gpa: std.mem.Allocator, item: items.Item, item_path: []const u8) std.mem.Allocator.Error!Observation {
+    var observation: Observation = .{ .arena = .init(gpa) };
+    errdefer observation.arena.deinit();
+    const arena = observation.arena.allocator();
+    var entries: std.ArrayList(Entry) = .empty;
+    switch (items.spec(item).kind) {
+        .whole_file, .keys => {
+            if (try readEntry(arena, item_path, "")) |entry| try entries.append(arena, entry);
+        },
+        .agents => {
+            observation.root_stat = lstat(item_path);
+            observation.complete = try readProfiles(arena, item_path, &entries);
+        },
+        .mods => {
+            observation.root_stat = lstat(item_path);
+            observation.complete = try readModLinks(arena, item_path, &entries);
+        },
+    }
+    for (entries.items) |entry| {
+        if (entry.kind == .other and entry.stat.size > items.max_file_bytes) observation.complete = false;
+    }
+    observation.entries = entries.items;
+    return observation;
+}
+
+/// The entry at `root/rel`, or null when nothing is there.
+fn readEntry(arena: std.mem.Allocator, root: []const u8, rel: []const u8) std.mem.Allocator.Error!?Entry {
+    const full = if (rel.len == 0) root else try std.Io.Dir.path.join(arena, &.{ root, rel });
+    const key = lstat(full) orelse return null;
+    const rel_copy = try arena.dupe(u8, rel);
+    switch (key.kind) {
+        .file => {
+            if (key.size > items.max_file_bytes) return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
+            const bytes = readRegular(arena, full) orelse return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
+            return .{ .rel = rel_copy, .kind = .file, .bytes = bytes, .stat = key };
+        },
+        .sym_link => {
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const target_len = std.Io.Dir.cwd().readLink(io_mod.getIo(), full, &buffer) catch return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key };
+            return .{ .rel = rel_copy, .kind = .link, .bytes = try arena.dupe(u8, buffer[0..target_len]), .stat = key };
+        },
+        else => return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key },
+    }
+}
+
+fn readRegular(arena: std.mem.Allocator, full: []const u8) ?[]const u8 {
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), full, .no_follow) catch return null;
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(arena, &file, items.max_file_bytes + 1) catch null;
+}
+
+fn readProfiles(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayList(Entry)) std.mem.Allocator.Error!bool {
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false }) catch return true;
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var iterator = dir.iterate();
+    while (iterator.next(io) catch return false) |entry| {
+        if (names.items.len >= items.max_profiles) return false;
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThan);
+    for (names.items) |name| {
+        // The profile's own folder, so a file added inside it moves a stat fx checks.
+        if (try readEntry(arena, root, name)) |folder| try entries.append(arena, folder);
+        for (items.profile_files) |file_name| {
+            const rel = try std.Io.Dir.path.join(arena, &.{ name, file_name });
+            if (try readEntry(arena, root, rel)) |entry| try entries.append(arena, entry);
+        }
+    }
+    return true;
+}
+
+/// The enabled and disabled mod links (`<name>`, `<name>.off`). The store's own folders, which start with a dot, are
+/// fx's bookkeeping and are left out.
+fn readModLinks(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayList(Entry)) std.mem.Allocator.Error!bool {
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false }) catch return true;
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var iterator = dir.iterate();
+    while (iterator.next(io) catch return false) |entry| {
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (names.items.len >= items.max_mod_links) return false;
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThan);
+    for (names.items) |name| {
+        if (try readModLink(arena, root, name)) |entry| try entries.append(arena, entry);
+    }
+    return true;
+}
+
+/// The mod link `root/name`. A link into the store also holds a digest of the tree it points to, after a newline, so a
+/// file changed inside the tree changes the entry too (`tests/tla/control_files/ControlGuard.tla` mutant-stop-no-compare).
+pub fn readModLink(arena: std.mem.Allocator, root: []const u8, name: []const u8) std.mem.Allocator.Error!?Entry {
+    var entry = (try readEntry(arena, root, name)) orelse return null;
+    if (entry.kind != .link or !isStoreTarget(entry.bytes)) return entry;
+    const tree = try std.Io.Dir.path.join(arena, &.{ root, entry.bytes });
+    const digest = try treeDigest(arena, tree);
+    entry.bytes = try arena.print("{s}\n{s}", .{ entry.bytes, &std.fmt.bytesToHex(digest, .lower) });
+    return entry;
+}
+
+fn isStoreTarget(target: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, ".store/")) return false;
+    var parts = std.mem.splitScalar(u8, target, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
+
+/// The most entries a tree's digest reads; past them the digest says so, and the tree counts as changed whenever its
+/// first entries do.
+const max_tree_entries: usize = 50_000;
+
+/// A digest of every path under `tree`, in name order, with its kind, inode, size, change and modify times, and a
+/// link's target: one `lstat` per entry, no file read (6.8). A write to a file moves its ctime, which no user can set
+/// back. A tree fx cannot open has the digest of nothing.
+fn treeDigest(arena: std.mem.Allocator, tree: []const u8) std.mem.Allocator.Error![32]u8 {
+    const io = io_mod.getIo();
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var dir = std.Io.Dir.cwd().openDir(io, tree, .{ .iterate = true, .follow_symlinks = false }) catch return hasher.finalResult();
+    defer dir.close(io);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        if (paths.items.len >= max_tree_entries) {
+            hasher.update("too many entries");
+            break;
+        }
+        try paths.append(arena, try arena.dupe(u8, entry.path));
+    }
+    std.mem.sort([]const u8, paths.items, {}, lessThan);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (paths.items) |rel| {
+        hasher.update(rel);
+        hasher.update("\x00");
+        const full = try std.Io.Dir.path.join(arena, &.{ tree, rel });
+        const key = lstat(full) orelse continue;
+        hasher.update(@tagName(key.kind));
+        hasher.update(std.mem.asBytes(&key.inode));
+        hasher.update(std.mem.asBytes(&key.size));
+        hasher.update(std.mem.asBytes(&key.mtime.nanoseconds));
+        hasher.update(std.mem.asBytes(&key.ctime.nanoseconds));
+        if (key.kind == .sym_link) {
+            const target_len = std.Io.Dir.cwd().readLink(io, full, &buffer) catch continue;
+            hasher.update(buffer[0..target_len]);
+        }
+    }
+    return hasher.finalResult();
+}
+
+fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Whether two observations hold the same entries, kinds and bytes.
+pub fn sameContent(a: []const Entry, b: []const Entry) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left.rel, right.rel)) return false;
+        if (left.kind != right.kind) return false;
+        if (!std.mem.eql(u8, left.bytes, right.bytes)) return false;
+    }
+    return true;
+}
+
+/// Whether nothing at the item's paths moved since `before`, so its content cannot have changed: the cheap check
+/// that runs first on every check.
+pub fn unchangedSince(item: items.Item, item_path: []const u8, before: *const Observation) bool {
+    switch (items.spec(item).kind) {
+        .whole_file, .keys => {
+            const now = lstat(item_path);
+            const entry = before.single();
+            if (now == null) return entry == null;
+            const accepted = entry orelse return false;
+            return std.meta.eql(now.?, accepted.stat);
+        },
+        .agents, .mods => {
+            if (!std.meta.eql(lstat(item_path), before.root_stat)) return false;
+            if (items.spec(item).kind == .mods) return true;
+            // A profile's files can change without its folder: stat each.
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            for (before.entries) |entry| {
+                const full = std.mem.print(&buffer, "{s}/{s}", .{ item_path, entry.rel }) catch return false;
+                if (!std.meta.eql(lstat(full), entry.stat)) return false;
+            }
+            return true;
+        },
+    }
+}

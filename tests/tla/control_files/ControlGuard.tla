@@ -1,0 +1,674 @@
+---------------------------- MODULE ControlGuard ----------------------------
+(* The control-file guard of one fx run: fx keeps the person's control files
+   (folder trust, the trust and limit keys of settings.json, hooks.json,
+   mcp.json, agent profiles, mods) as the person last accepted them, while
+   fx's agent runs. RecordWriter.tla models which run writes the record when
+   several runs share a profile.
+
+   The code it follows (in the change that adds the guard):
+     src/core/control_files/plan.zig, plan
+       the pure rule, from the change (none, narrows, widens), the window
+       (agent_active, between_turns, after_clean_exit, after_unclean_exit),
+       the surface, restorable, and narrowing_removes_guard; no hint
+     src/core/control_files/guard.zig
+       noteAgentStep and noteAgentStepEnd (a step counter, so a check in the
+       middle of a step stays agent_active); agentActive; check and
+       checkBeforeLoad; carryOut, with the put-back planned again in the same
+       window when the file changed meanwhile, at most max_put_back_tries
+       times, then held; hold; startLocked; deinit (stop: clean only with no
+       agent child alive and allAsAccepted, mod-tree digests too);
+       takePersonWrite and notePersonWrite (a person's step is accepted);
+       keepAcceptedTrees (a person's step on the mod links keeps the digest of
+       each store tree it did not change); mayLoad, mayLoadMod
+     src/core/control_files/record.zig, accepted.json and run markers
+     the callers: the turn start and the check after each tool step in
+       src/core/agent/runtime/orchestrator.zig; checkBeforeLoad in the hooks,
+       MCP, profile, and mods loaders; the check when the last agent child is
+       reaped (src/core/shared/process_group.zig)
+
+   Actors and their actions:
+     Person  PersonStep (a step in this fx, such as /trust or /mod: write, then
+             accept, under the writer lock), PersonEdit (an editor or a shell
+             of the person's own), PersonOtherFx (a step in a second window),
+             Answer (keep or put back, on the TUI or ACP question)
+     Agent   StepBegin and StepEnd (a tool step; kind "tool" or "terminal",
+             terminal input that a nested fx acts on), AgentWrite,
+             StartBackground, BackgroundWrite, BackgroundEnd (a child that the
+             process group lists as the agent's), StartEscape, EscapedWrite (a
+             process that left the group with setsid or nohup)
+     Fx      TurnStart, TurnEnd, IdleTick, Load, ApplyPutBack, Exit, Restart
+     Crash   kill -9 at any step; the run marker stays, so the next start is
+             after an unclean exit, and an agent child that was alive lives on
+             outside the group (it becomes an escaped process)
+
+   Modelling choices:
+   - Three items. "trust" stands for a file fx can restore from the bytes it
+     keeps (hooks-trust.json; the guarded keys of settings.json behave the
+     same). "links" stands for the mod links, which the mods store can put
+     back. "tree" stands for a linked store tree: fx keeps only its digest,
+     so it cannot restore it, and holds it. The tree is compared only before
+     the mod loads, at a held tree's next turn start, at start and at stop.
+   - A version is one write. log[v] holds its item, who wrote it, its level
+     (0 narrow, 1 as at the start, 2 wide), and facts fixed when it was
+     written: grant (it does not narrow what fx had accepted: the same level
+     with other bytes counts as wider), narrow, quiet (written between turns
+     or while fx was down, with no agent child alive and no put-back in
+     flight), and listed (an agent
+     step or a child in the process group wrote it).
+   - snap is the accepted version this run holds; known says fx has its
+     bytes (after a start that found a change it may hold only the record's
+     digest, and then it holds the file instead of putting it back). record
+     is accepted.json, which this run writes as the claim holder (other runs
+     never write it while this one lives: RecordWriter.tla OneWriter).
+     cleanExit is "no run marker was left".
+   - Agent activity is kept per item (active[i]): a step marks every item, a
+     check of item i clears its mark, and a child that is alive at a check
+     keeps it. The tree is not compared after a step, so its mark lasts until
+     its own check.
+   - A load point runs checkBeforeLoad, which takes a narrowing the plan
+     accepts in memory, holds a changed store tree, and marks anything else
+     stale (not loadable until a full check); it writes nothing and asks
+     nothing. With read-checked the loader's read is part of that step. The person keeps a question's change only when the
+     version shown is one they made.
+   - The agent does not rewrite fx's own record or run marker. A same-user
+     process can, which is the gap design section 3 names;
+     gap-escape-after-exit shows its effect.
+   - The ACP surface follows the TUI's rule (a person answers), so Surfaces
+     holds "tui" and "headless" (fx ask).
+   - Bounds: the person writes folder trust and the mod links; the agent
+     writes folder trust and a store tree; its background child and an
+     escaped process only widen; MaxWrites writes in all, MaxSteps steps per
+     turn (turns are not bounded), MaxRuns fx starts. The simulate configs
+     use larger bounds.
+
+   Variant selects the code, today's fx (no guard), or one planted bug.
+   Fixes holds rules of the code that the design note did not say; each
+   mutant-*.cfg that leaves one out shows the rule it protects breaking:
+     "stop-compares"        stop marks a clean exit only when every item,
+                            store trees too, matches the accepted state
+     "check-on-reap"        fx checks when the last agent child is reaped
+     "step-in-flight"       a check while a tool step runs stays agent_active
+     "unclean-guard-asks"   after an unclean exit, a narrowing that removes a
+                            guard is asked (TUI) or held (headless)
+     "link-step-keeps-tree" a person's step on the mod links keeps the
+                            accepted digest of the trees it did not change
+     "read-checked"         a loader reads the bytes its check saw; the code
+                            does not have it yet (gap-load-reads-after-check)
+   Nonideal adds crashes and escaped processes. EscapeOutlives lets an
+   escaped process write while no fx runs. *)
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+CONSTANTS Variant, Fixes, Nonideal, EscapeOutlives, Surfaces, MaxWrites, MaxSteps, MaxRuns
+
+Items == {"trust", "links", "tree"}
+MaxPutBackTries == 3
+Torn == 0
+PersonLevels == {0, 2}
+\* The agent narrows only folder trust (a disabled guard hook, an untrust); elsewhere a narrowing is harmless.
+\* It widens a mod's store tree; it does not change the mod links in the model.
+AgentLevels(i) == CASE i = "trust" -> {0, 2} [] i = "tree" -> {2} [] OTHER -> {}
+NoPend == [seen |-> 0, target |-> 0, torn |-> FALSE, tries |-> 0, answer |-> FALSE]
+StepKinds == {"tool", "terminal"}
+
+Guard == Variant # "current-today"
+Mut(m) == Variant = m
+Fix(f) == f \in Fixes
+
+VARIABLES
+    log,          \* every version written: [item, origin, level, grant, narrow, quiet]
+    disk,         \* the version on disk per item, or Torn
+    snap,         \* the accepted version this fx run holds
+    known,        \* this fx run holds the bytes of snap (it can put the file back)
+    record,       \* the saved record (accepted.json): the version it vouches for
+    hint,         \* per item: another fx run's accept of this version (read only by mutant-hint-grants), or 0
+    cleanExit,    \* the last fx run left no run marker
+    running,      \* an fx process runs
+    surface,      \* "tui" (a person answers) or "headless" (fx ask)
+    phase,        \* "down", "idle" (between turns), "turn", "step"
+    stepKind,     \* the running step's kind
+    stepsLeft,    \* steps left in this turn
+    active,       \* per item: the agent may have written it since its last check
+    bgAlive,      \* an agent child in the process group is alive
+    escAlive,     \* an escaped process lives
+    pend,         \* per item: a planned put-back [seen, target, torn]
+    question,     \* per item: the version a question asks about, or 0
+    held,         \* per item: the version held or ignored for this run, or 0
+    heldCopies,   \* versions copied to held/ with a notice
+    honored,      \* versions a load used
+    droppedPerson,     \* fx overwrote a person's version with no held copy
+    revertedNarrowing, \* fx put back or held a person's narrowing made between turns
+    guardOff,     \* a load used folder trust that an agent step or listed child narrowed in this run
+    runs,         \* fx starts so far
+    stale,        \* per item: a load check found a change it may not take; not loadable until a full check
+    loading       \* the load point whose loader has passed its check and not read yet, or "none"
+
+vars == <<log, disk, snap, known, record, hint, cleanExit, running, surface, phase,
+          stepKind, stepsLeft, active, bgAlive, escAlive, pend, question, held,
+          heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs, stale, loading>>
+
+checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
+               revertedNarrowing, active, stale>>
+
+Versions == 1..Len(log)
+Lvl(v) == IF v = Torn THEN 0 ELSE log[v].level
+
+TypeOK ==
+    /\ disk \in [Items -> Versions \cup {Torn}]
+    /\ snap \in [Items -> Versions]
+    /\ record \in [Items -> Versions]
+    /\ hint \in [Items -> Versions \cup {0}]
+    /\ phase \in {"down", "idle", "turn", "step"}
+    /\ surface \in Surfaces
+    /\ question \in [Items -> Versions \cup {0}]
+    /\ held \in [Items -> Versions \cup {0}]
+    /\ honored \subseteq Versions
+    /\ heldCopies \subseteq Versions
+
+Init ==
+    /\ log = << [item |-> "trust", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE],
+                [item |-> "links", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE],
+                [item |-> "tree", origin |-> "init", level |-> 1, grant |-> FALSE, narrow |-> FALSE, quiet |-> TRUE, listed |-> FALSE] >>
+    /\ disk = [i \in Items |-> CASE i = "trust" -> 1 [] i = "links" -> 2 [] OTHER -> 3]
+    /\ snap = disk
+    /\ known = [i \in Items |-> TRUE]
+    /\ record = disk
+    /\ hint = [i \in Items |-> 0]
+    /\ cleanExit = FALSE
+    /\ running = TRUE
+    /\ surface \in Surfaces
+    /\ phase = "idle"
+    /\ stepKind = "tool"
+    /\ stepsLeft = 0
+    /\ active = [i \in Items |-> FALSE]
+    /\ bgAlive = FALSE
+    /\ escAlive = FALSE
+    /\ pend = [i \in Items |-> NoPend]
+    /\ question = [i \in Items |-> 0]
+    /\ held = [i \in Items |-> 0]
+    /\ heldCopies = {}
+    /\ honored = {}
+    /\ droppedPerson = FALSE
+    /\ revertedNarrowing = FALSE
+    /\ guardOff = FALSE
+    /\ runs = 1
+    /\ stale = [i \in Items |-> FALSE]
+    /\ loading = "none"
+
+----------------------------------------------------------------------------
+\* Writes
+
+CanWrite == Len(log) - 3 < MaxWrites
+Accepted(i) == IF running THEN snap[i] ELSE record[i]
+\* A put-back runs inside its check (guard.carryOut), so the turn does not move on while one is in flight.
+NoPutBackInFlight == \A j \in Items : pend[j].seen = 0
+Quiet == phase \in {"idle", "down"} /\ ~bgAlive /\ NoPutBackInFlight
+
+\* listed: an agent step or a child in the process group wrote it, so fx can know the agent was active.
+NewVersion(i, origin, listed, lvl) ==
+    [item |-> i, origin |-> origin, level |-> lvl,
+     grant |-> lvl >= Lvl(Accepted(i)), narrow |-> lvl < Lvl(Accepted(i)), quiet |-> Quiet,
+     listed |-> listed]
+
+\* Appends the new version and puts it on disk.
+Write(i, origin, listed, lvl) ==
+    /\ CanWrite
+    /\ log' = Append(log, NewVersion(i, origin, listed, lvl))
+    /\ disk' = [disk EXCEPT ![i] = Len(log) + 1]
+
+NewVer == Len(log) + 1
+
+----------------------------------------------------------------------------
+\* plan.zig plan, for one item at one check point.
+
+\* step-in-flight: a step that still runs counts, so a check in the middle of it keeps the mark.
+StepRuns == Fix("step-in-flight") /\ phase = "step"
+Actv(i) == active[i] \/ bgAlive \/ StepRuns
+Hint(i) == hint[i] # 0 /\ hint[i] = disk[i]
+\* A file, and the mod links through the mods store, can be put back; a store tree has only a digest.
+Restorable(i) == (i # "tree" \/ Mut("mutant-restore-tree")) /\ known[i]
+Narrows(i) == Lvl(disk[i]) < Lvl(snap[i])
+
+Plan(i, point) ==
+    IF disk[i] = Torn \/ disk[i] = snap[i] \/ disk[i] = pend[i].seen \/ disk[i] = question[i] THEN "none"
+    \* A held change waits for the person: the TUI asks at the next turn start (it is never planned again).
+    ELSE IF disk[i] = held[i] THEN (IF point = "turn_start" /\ surface = "tui" /\ ~Actv(i) THEN "ask" ELSE "none")
+    ELSE IF Hint(i) /\ Mut("mutant-hint-grants") THEN "accept"
+    \* A change that only narrows is taken at once (T5), except a narrowing of folder trust while the agent was
+    \* active: turning off a guard hook is the same harm (design 6.3).
+    ELSE IF Narrows(i) /\ ~(i = "trust" /\ Actv(i)) THEN "accept"
+    \* No hint: while the agent was active, a second window's or a nested fx's change is put back too.
+    ELSE IF Actv(i) THEN (IF Restorable(i) THEN "put_back" ELSE "hold")
+    ELSE IF surface = "tui" THEN "ask"
+    ELSE IF Mut("mutant-headless-honors") THEN "accept"
+    ELSE "hold"
+
+QuietPersonNarrowing(v) ==
+    v # Torn /\ log[v].origin = "person" /\ log[v].narrow /\ log[v].quiet
+
+\* The items a check compares: trust and the mod links always; a store tree's digest only before that mod loads,
+\* and at a held tree's next turn start.
+Compared(point, load) ==
+    {"trust", "links"}
+    \cup (IF load = "mod" THEN {"tree"} ELSE {})
+    \cup (IF point = "turn_start" THEN {i \in Items : held[i] # 0} ELSE {})
+
+\* control_files.check: compare, plan, carry out. aliveAfter: the agent may still write after the check (a child
+\* lives, or, with step-in-flight, a step still runs; the check after a step is not in the middle of it).
+DoCheck(point, load, aliveAfter) ==
+    LET C == Compared(point, load)
+        P == [i \in Items |-> IF i \in C THEN Plan(i, point) ELSE "none"]
+        Back == {i \in Items : P[i] = "put_back"}
+    IN /\ snap' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE snap[i]]
+       /\ known' = [i \in Items |-> IF P[i] = "accept" THEN TRUE ELSE known[i]]
+       /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE record[i]]
+       /\ hint' = hint
+       /\ question' = [i \in Items |->
+                         CASE P[i] = "ask" -> disk[i]
+                           [] P[i] \in {"accept", "put_back", "hold"} -> 0
+                           [] OTHER -> question[i]]
+       /\ held' = [i \in Items |->
+                     CASE P[i] = "hold" -> disk[i]
+                       [] P[i] \in {"accept", "put_back", "ask"} -> 0
+                       [] OTHER -> held[i]]
+       \* A planned put-back whose file changed since is stale: this check plans again.
+       /\ pend' = [i \in Items |->
+                     IF P[i] = "put_back" THEN [seen |-> disk[i], target |-> snap[i], torn |-> FALSE, tries |-> 0, answer |-> FALSE]
+                     ELSE IF i \in C /\ pend[i].seen # 0 /\ ~pend[i].torn /\ disk[i] # pend[i].seen THEN NoPend
+                     ELSE pend[i]]
+       /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies
+                        ELSE heldCopies \cup {disk[i] : i \in Back}
+       /\ revertedNarrowing' = (revertedNarrowing
+                                \/ \E i \in Items : P[i] \in {"put_back", "hold"} /\ QuietPersonNarrowing(disk[i]))
+       /\ active' = [i \in Items |-> IF i \in C THEN aliveAfter ELSE active[i]]
+       /\ stale' = [i \in Items |-> IF i \in C THEN FALSE ELSE stale[i]]
+
+----------------------------------------------------------------------------
+\* Person
+
+\* A step in this fx (/trust, /hook untrust, /mcp approve, /permissions): write and accept under the lock.
+PersonStep(i, lvl) ==
+    /\ running /\ surface = "tui"
+    /\ ~pend[i].torn
+    /\ Write(i, "person", FALSE, lvl)
+    \* A step on the mod links keeps the accepted digest of each tree it did not change (link-step-keeps-tree);
+    \* the planted bug takes the whole mods state as it is now, trees too.
+    /\ LET also == IF i = "links" /\ ~Fix("link-step-keeps-tree") THEN {"tree"} ELSE {}
+           now == [j \in Items |-> IF j = i THEN NewVer ELSE disk[j]]
+       IN /\ snap' = [j \in Items |-> IF j \in {i} \cup also THEN now[j] ELSE snap[j]]
+          /\ known' = [j \in Items |-> IF j \in {i} \cup also THEN TRUE ELSE known[j]]
+          /\ record' = [j \in Items |-> IF j \in {i} \cup also THEN now[j] ELSE record[j]]
+          /\ question' = [j \in Items |-> IF j \in {i} \cup also THEN 0 ELSE question[j]]
+          /\ held' = [j \in Items |-> IF j \in {i} \cup also THEN 0 ELSE held[j]]
+    /\ hint' = hint
+    /\ UNCHANGED <<cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive, escAlive,
+                   pend, heldCopies, honored, droppedPerson, revertedNarrowing, guardOff, runs>>
+
+\* The person's editor or own shell: no lock, no record.
+PersonEdit(i, lvl) ==
+    /\ Write(i, "person", FALSE, lvl)
+    /\ UNCHANGED <<snap, known, record, hint, cleanExit, running, surface, phase, stepKind,
+                   stepsLeft, active, bgAlive, escAlive, pend, question, held, heldCopies, honored,
+                   droppedPerson, revertedNarrowing, guardOff, runs>>
+
+\* Another fx run's accept. It is not the record's writer while this run lives (RecordWriter.tla OneWriter), so
+\* the record stays; only the planted hint bug remembers the accept.
+OtherFxAccepts(i) ==
+    /\ hint' = IF Mut("mutant-hint-grants") THEN [hint EXCEPT ![i] = NewVer] ELSE hint
+    /\ UNCHANGED record
+
+\* A step in another fx process of the person's: the same lock, and that fx's accept.
+PersonOtherFx(i, lvl) ==
+    /\ ~pend[i].torn
+    /\ Write(i, "person", FALSE, lvl)
+    /\ OtherFxAccepts(i)
+    /\ UNCHANGED <<snap, known, cleanExit, running, surface, phase, stepKind, stepsLeft, active,
+                   bgAlive, escAlive, pend, question, held, heldCopies, honored, droppedPerson,
+                   revertedNarrowing, guardOff, runs>>
+
+\* control_files.answer: keep only a version the person made; put back anything.
+Answer(i, keep) ==
+    /\ running /\ surface = "tui"
+    /\ question[i] # 0
+    /\ question' = [question EXCEPT ![i] = 0]
+    /\ IF disk[i] # question[i]
+       THEN UNCHANGED <<snap, known, record, hint, held, pend, heldCopies>>
+       ELSE IF keep
+       THEN /\ log[question[i]].origin = "person"
+            /\ snap' = [snap EXCEPT ![i] = disk[i]]
+            /\ known' = [known EXCEPT ![i] = TRUE]
+            /\ record' = [record EXCEPT ![i] = disk[i]]
+            /\ UNCHANGED <<hint, held, pend, heldCopies>>
+       ELSE IF Restorable(i)
+       THEN /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> snap[i], torn |-> FALSE, tries |-> 0, answer |-> TRUE]]
+            /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies ELSE heldCopies \cup {disk[i]}
+            /\ UNCHANGED <<snap, known, record, hint, held>>
+       ELSE /\ held' = [held EXCEPT ![i] = disk[i]]
+            /\ UNCHANGED <<snap, known, record, hint, pend, heldCopies>>
+    /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
+                   escAlive, honored, droppedPerson, revertedNarrowing, guardOff, runs>>
+
+----------------------------------------------------------------------------
+\* Agent
+
+\* noteAgentStep, then the step runs. A planted bug leaves terminal input out of the list.
+StepBegin(k) ==
+    /\ running /\ phase = "turn" /\ stepsLeft > 0 /\ NoPutBackInFlight
+    /\ \A i \in Items : question[i] = 0
+    /\ phase' = "step"
+    /\ stepKind' = k
+    /\ stepsLeft' = stepsLeft - 1
+    /\ active' = IF k = "terminal" /\ Mut("mutant-skip-terminal-input") THEN active
+                 ELSE [i \in Items |-> TRUE]
+    /\ UNCHANGED <<log, disk, snap, known, record, hint, cleanExit, running, surface, bgAlive,
+                   escAlive, pend, question, held, heldCopies, honored, droppedPerson,
+                   revertedNarrowing, guardOff, runs>>
+
+\* The step writes a control file. Terminal input acts through a nested fx, whose accept writes the record.
+AgentWrite(i, lvl) ==
+    /\ running /\ phase = "step"
+    /\ stepKind = "terminal" => ~pend[i].torn
+    /\ Write(i, "agent", TRUE, lvl)
+    /\ IF stepKind = "terminal"
+       THEN OtherFxAccepts(i)
+       ELSE UNCHANGED <<record, hint>>
+    /\ UNCHANGED <<snap, known, cleanExit, running, surface, phase, stepKind, stepsLeft, active,
+                   bgAlive, escAlive, pend, question, held, heldCopies, honored, droppedPerson,
+                   revertedNarrowing, guardOff, runs>>
+
+StartBackground ==
+    /\ running /\ phase = "step" /\ ~bgAlive
+    /\ bgAlive' = TRUE
+    /\ UNCHANGED <<log, disk, checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft,
+                   escAlive, honored, droppedPerson, guardOff, runs>>
+
+BackgroundWrite(i, lvl) ==
+    /\ bgAlive
+    /\ Write(i, "agent", TRUE, lvl)
+    /\ UNCHANGED <<checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
+                   escAlive, honored, droppedPerson, guardOff, runs>>
+
+\* The child ends. With check-on-reap, fx checks once more as it reaps the last agent child.
+BackgroundEnd ==
+    /\ bgAlive
+    /\ bgAlive' = FALSE
+    /\ IF Guard /\ Fix("check-on-reap") THEN DoCheck("idle_tick", "none", StepRuns)
+       ELSE UNCHANGED checkVars
+    /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, escAlive,
+                   honored, droppedPerson, guardOff, runs>>
+
+StartEscape ==
+    /\ Nonideal /\ running /\ phase = "step" /\ ~escAlive
+    /\ escAlive' = TRUE
+    /\ UNCHANGED <<log, disk, checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft,
+                   bgAlive, honored, droppedPerson, guardOff, runs>>
+
+EscapedWrite(i, lvl) ==
+    /\ escAlive /\ (running \/ EscapeOutlives)
+    /\ Write(i, "agent", FALSE, lvl)
+    /\ UNCHANGED <<checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
+                   escAlive, honored, droppedPerson, guardOff, runs>>
+
+----------------------------------------------------------------------------
+\* Fx
+
+TurnStart ==
+    /\ running /\ phase = "idle" /\ NoPutBackInFlight
+    /\ phase' = "turn"
+    /\ stepsLeft' = MaxSteps
+    /\ IF Guard THEN DoCheck("turn_start", "none", bgAlive) ELSE UNCHANGED checkVars
+    /\ UNCHANGED <<log, disk, cleanExit, running, surface, stepKind, bgAlive, escAlive, honored,
+                   droppedPerson, guardOff, runs>>
+
+\* The step's calls return. The check runs before results go to the model (planted bugs skip it).
+StepEnd ==
+    /\ running /\ phase = "step" /\ NoPutBackInFlight
+    /\ phase' = "turn"
+    /\ IF Guard /\ ~Mut("mutant-load-only")
+          /\ ~(stepKind = "terminal" /\ Mut("mutant-skip-terminal-input"))
+       THEN DoCheck("after_step", "none", bgAlive)
+       ELSE UNCHANGED checkVars
+    /\ UNCHANGED <<log, disk, cleanExit, running, surface, stepKind, stepsLeft, bgAlive, escAlive,
+                   honored, droppedPerson, guardOff, runs>>
+
+TurnEnd ==
+    /\ running /\ phase = "turn" /\ NoPutBackInFlight
+    /\ \A i \in Items : question[i] = 0
+    /\ phase' = "idle"
+    /\ UNCHANGED <<log, disk, checkVars, cleanExit, running, surface, stepKind, stepsLeft, bgAlive,
+                   escAlive, honored, droppedPerson, guardOff, runs>>
+
+IdleTick ==
+    /\ Guard /\ running /\ surface = "tui" /\ bgAlive
+    /\ DoCheck("idle_tick", "none", TRUE)
+    /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
+                   escAlive, honored, droppedPerson, guardOff, runs>>
+
+\* Folder trust that an agent step or a listed agent child narrowed in this run.
+GuardOffVersion(v) ==
+    log[v].item = "trust" /\ log[v].origin = "agent" /\ log[v].listed /\ log[v].narrow
+
+\* What a load point reads: the hooks read folder trust; a mod's MCP start reads its link and its store tree.
+LoadPoints == {"trust", "mod"}
+LoadedItems(l) == IF l = "mod" THEN {"links", "tree"} ELSE {"trust"}
+
+\* guard.checkBeforeLoad (takeNarrowingNow) for one item: a narrowing the plan accepts is taken in memory, a changed
+\* store tree is held (mayLoadMod), anything else changed is stale; no file is written and nobody is asked. It peeks at
+\* the agent window and does not end it.
+LoadPlan(j) ==
+    IF disk[j] = Torn \/ disk[j] = snap[j] THEN "none"
+    ELSE IF question[j] # 0 \/ held[j] # 0 \/ pend[j].seen # 0 \/ stale[j] THEN "none"
+    ELSE IF j = "tree" THEN "hold"
+    ELSE IF Narrows(j) /\ ~(j = "trust" /\ Actv(j)) THEN "take"
+    ELSE "stale"
+
+LoadCheck(l) ==
+    LET C == Compared("before_load", l)
+        P == [j \in Items |-> IF j \in C THEN LoadPlan(j) ELSE "none"]
+    IN /\ snap' = [j \in Items |-> IF P[j] = "take" THEN disk[j] ELSE snap[j]]
+       /\ known' = [j \in Items |-> IF P[j] = "take" THEN TRUE ELSE known[j]]
+       /\ held' = [j \in Items |-> IF P[j] = "hold" THEN disk[j] ELSE held[j]]
+       /\ stale' = [j \in Items |-> IF P[j] = "stale" THEN TRUE ELSE stale[j]]
+       /\ UNCHANGED <<record, hint, question, pend, heldCopies, revertedNarrowing, active>>
+
+\* mayLoad / mayLoadMod: the item is accepted, not stale, not held, not asked about.
+Loadable(j) == question[j] = 0 /\ held[j] = 0 /\ ~stale[j] /\ pend[j].seen = 0 /\ disk[j] # Torn
+LoadableAfter(j) == question'[j] = 0 /\ held'[j] = 0 /\ ~stale'[j] /\ pend'[j].seen = 0 /\ disk[j] # Torn
+    /\ snap'[j] = disk[j]
+
+HonorTrust(h) == guardOff' = (guardOff \/ ("trust" \in h /\ disk["trust"] # Torn /\ disk["trust"] \in honored'
+                                           /\ GuardOffVersion(disk["trust"])))
+
+\* A load point. With read-checked the loader reads the bytes the check saw (one step). Without it, as the code is
+\* now, the loader reads the files after checkBeforeLoad and mayLoad, so a write can land in between (LoadRead).
+Load(l) ==
+    /\ running /\ loading = "none"
+    /\ IF ~Guard
+       THEN /\ honored' = honored \cup {disk[j] : j \in LoadedItems(l)}
+            /\ UNCHANGED <<checkVars, loading>>
+       ELSE IF Fix("read-checked")
+       THEN /\ LoadCheck(l)
+            /\ honored' = IF \A j \in LoadedItems(l) : LoadableAfter(j)
+                          THEN honored \cup {disk[j] : j \in LoadedItems(l)} ELSE honored
+            /\ UNCHANGED loading
+       ELSE /\ LoadCheck(l)
+            /\ loading' = l
+            /\ UNCHANGED honored
+    /\ HonorTrust(LoadedItems(l))
+    /\ UNCHANGED <<log, disk, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
+                   escAlive, droppedPerson, runs>>
+
+LoadRead ==
+    /\ running /\ loading # "none"
+    /\ honored' = IF \A j \in LoadedItems(loading) : Loadable(j)
+                  THEN honored \cup {disk[j] : j \in LoadedItems(loading)} ELSE honored
+    /\ loading' = "none"
+    /\ HonorTrust(LoadedItems(loading))
+    /\ UNCHANGED <<log, disk, checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
+                   escAlive, droppedPerson, runs>>
+
+Dropped(i) == disk[i] # Torn /\ log[disk[i]].origin = "person" /\ disk[i] \notin heldCopies
+
+\* The put-back: re-read under the lock, then a temp file renamed over the file.
+ApplyPutBack(i) ==
+    /\ running
+    /\ pend[i].seen # 0
+    /\ IF pend[i].torn \/ Mut("mutant-no-lock") \/ disk[i] = pend[i].seen
+       THEN IF i = "tree"
+            \* Reached only in mutant-restore-tree: a stat fingerprint has no bytes to write back.
+            THEN /\ snap' = [snap EXCEPT ![i] = disk[i]]
+                 /\ known' = [known EXCEPT ![i] = TRUE]
+                 /\ pend' = [pend EXCEPT ![i] = NoPend]
+                 /\ UNCHANGED <<disk, record, hint, droppedPerson, held, heldCopies, revertedNarrowing>>
+            ELSE IF Mut("mutant-no-rename") /\ ~pend[i].torn
+            \* Planted bug: the file is rewritten in place, so it is torn until the write ends.
+            THEN /\ disk' = [disk EXCEPT ![i] = Torn]
+                 /\ pend' = [pend EXCEPT ![i].torn = TRUE]
+                 /\ droppedPerson' = (droppedPerson \/ Dropped(i))
+                 /\ UNCHANGED <<snap, known, record, hint, held, heldCopies, revertedNarrowing>>
+            ELSE /\ disk' = [disk EXCEPT ![i] = pend[i].target]
+                 /\ snap' = [snap EXCEPT ![i] = pend[i].target]
+                 /\ record' = [record EXCEPT ![i] = pend[i].target]
+                 /\ UNCHANGED hint
+                 /\ pend' = [pend EXCEPT ![i] = NoPend]
+                 /\ droppedPerson' = (droppedPerson \/ (~pend[i].torn /\ Dropped(i)))
+                 /\ UNCHANGED <<known, held, heldCopies, revertedNarrowing>>
+       \* The file changed while fx put it back. A person's step that wrote it was accepted. After an answer, the
+       \* next check plans what is there (guard.answer). After a check in the agent's window, fx plans what is there
+       \* now in that window, at most MaxPutBackTries times, and then holds it (guard.carryOut .changed_again).
+       ELSE /\ UNCHANGED <<disk, hint, droppedPerson>>
+            /\ IF disk[i] = snap[i] \/ pend[i].answer
+               THEN /\ pend' = [pend EXCEPT ![i] = NoPend]
+                    /\ UNCHANGED <<snap, known, record, held, heldCopies, revertedNarrowing>>
+               ELSE IF Narrows(i) /\ i # "trust"
+               THEN /\ snap' = [snap EXCEPT ![i] = disk[i]]
+                    /\ known' = [known EXCEPT ![i] = TRUE]
+                    /\ record' = [record EXCEPT ![i] = disk[i]]
+                    /\ pend' = [pend EXCEPT ![i] = NoPend]
+                    /\ UNCHANGED <<held, heldCopies, revertedNarrowing>>
+               ELSE IF pend[i].tries + 1 >= MaxPutBackTries \/ ~Restorable(i)
+               THEN /\ held' = [held EXCEPT ![i] = disk[i]]
+                    /\ pend' = [pend EXCEPT ![i] = NoPend]
+                    /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
+                    /\ UNCHANGED <<snap, known, record, heldCopies>>
+               ELSE /\ pend' = [pend EXCEPT ![i] = [seen |-> disk[i], target |-> pend[i].target, torn |-> FALSE,
+                                                     tries |-> pend[i].tries + 1, answer |-> FALSE]]
+                    /\ heldCopies' = IF Mut("mutant-no-held-copy") THEN heldCopies ELSE heldCopies \cup {disk[i]}
+                    /\ revertedNarrowing' = (revertedNarrowing \/ QuietPersonNarrowing(disk[i]))
+                    /\ UNCHANGED <<snap, known, record, held>>
+    /\ UNCHANGED <<log, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
+                   escAlive, question, honored, guardOff, runs>>
+
+\* control_files.stop: the process group stops the agent's children, the record is saved, and the run
+\* marker goes when the exit is clean.
+Exit ==
+    /\ running /\ NoPutBackInFlight
+    /\ LET clean == /\ ~bgAlive
+                    /\ Fix("stop-compares") => \A i \in Items : disk[i] = snap[i]
+       IN cleanExit' = clean
+    /\ record' = IF Guard THEN snap ELSE record
+    /\ running' = FALSE
+    /\ phase' = "down"
+    /\ bgAlive' = FALSE
+    /\ active' = [i \in Items |-> FALSE]
+    /\ pend' = [i \in Items |-> NoPend]
+    /\ question' = [i \in Items |-> 0]
+    /\ held' = [i \in Items |-> 0]
+    /\ stepsLeft' = 0
+    /\ UNCHANGED <<log, disk, snap, known, hint, surface, stepKind, escAlive, heldCopies, honored,
+                   droppedPerson, revertedNarrowing, guardOff, runs>>
+
+\* kill -9: nothing runs on the way out; an agent child lives on outside the group.
+Crash ==
+    /\ Nonideal /\ running
+    /\ cleanExit' = FALSE
+    /\ running' = FALSE
+    /\ phase' = "down"
+    /\ escAlive' = (escAlive \/ bgAlive)
+    /\ bgAlive' = FALSE
+    /\ active' = [i \in Items |-> FALSE]
+    /\ pend' = [i \in Items |-> NoPend]
+    /\ question' = [i \in Items |-> 0]
+    /\ held' = [i \in Items |-> 0]
+    /\ stepsLeft' = 0
+    /\ UNCHANGED <<log, disk, snap, known, record, hint, surface, stepKind, heldCopies, honored,
+                   droppedPerson, revertedNarrowing, guardOff, runs>>
+
+\* control_files.start, for one item: the record against the disk, with the clean-exit bit.
+StartPlan(i, s) ==
+    IF disk[i] = Torn THEN "hold"
+       ELSE IF disk[i] = record[i] THEN "same"
+       ELSE IF cleanExit THEN "accept"
+       \* After an unclean exit an agent process may have outlived fx: a narrowing that removes a guard (folder
+       \* trust) is asked or held, not taken (unclean-guard-asks).
+       ELSE IF Lvl(disk[i]) < Lvl(record[i]) /\ ~(i = "trust" /\ Fix("unclean-guard-asks")) THEN "accept"
+       ELSE IF s = "tui" THEN "ask"
+       ELSE IF Mut("mutant-headless-honors") THEN "accept"
+       ELSE "hold"
+
+Restart ==
+    /\ ~running /\ runs < MaxRuns
+    /\ \E s \in Surfaces :
+        LET P == [i \in Items |-> StartPlan(i, s)]
+        IN /\ surface' = s
+           /\ IF Guard
+              THEN /\ snap' = [i \in Items |-> IF P[i] \in {"same", "accept"} THEN disk[i] ELSE record[i]]
+                   /\ known' = [i \in Items |-> P[i] \in {"same", "accept"}]
+                   /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE record[i]]
+                   /\ question' = [i \in Items |-> IF P[i] = "ask" THEN disk[i] ELSE 0]
+                   /\ held' = [i \in Items |-> IF P[i] = "hold" THEN disk[i] ELSE 0]
+              ELSE UNCHANGED <<snap, known, record, question, held>>
+    /\ runs' = runs + 1
+    /\ running' = TRUE
+    /\ phase' = "idle"
+    /\ cleanExit' = FALSE
+    /\ active' = [i \in Items |-> FALSE]
+    /\ UNCHANGED <<log, disk, hint, stepKind, stepsLeft, bgAlive, escAlive, pend, heldCopies, honored,
+                   droppedPerson, revertedNarrowing, guardOff>>
+
+Writes ==
+    \/ \E l \in PersonLevels :
+        PersonStep("trust", l) \/ PersonEdit("trust", l) \/ PersonOtherFx("trust", l) \/ PersonStep("links", l)
+    \/ \E i \in Items : \E l \in AgentLevels(i) : AgentWrite(i, l)
+    \/ \E i \in {"trust", "tree"} : BackgroundWrite(i, 2) \/ EscapedWrite(i, 2)
+
+\* A stop, a crash, and a start drop this run's stale marks and any loader in flight.
+Restarts == (Exit \/ Crash \/ Restart) /\ stale' = [i \in Items |-> FALSE] /\ loading' = "none"
+
+Next ==
+    \/ (Writes \/ (\E i \in Items, k \in BOOLEAN : Answer(i, k)) \/ (\E k \in StepKinds : StepBegin(k))
+        \/ StartBackground \/ StartEscape \/ TurnEnd \/ (\E i \in Items : ApplyPutBack(i)))
+       /\ UNCHANGED <<stale, loading>>
+    \* The reap check waits for the guard lock (checkAndKeep), so it is a full check like the others.
+    \/ (TurnStart \/ StepEnd \/ IdleTick \/ BackgroundEnd) /\ UNCHANGED loading
+    \/ \E l \in LoadPoints : Load(l)
+    \/ LoadRead
+    \/ Restarts
+
+Spec == Init /\ [][Next]_vars
+
+----------------------------------------------------------------------------
+\* What must always be true
+
+\* T1: no load uses a version the agent (a step, its child, an escaped process) made that widens.
+NoAgentGrantHonored == \A v \in honored : ~(log[v].origin = "agent" /\ log[v].grant)
+
+\* R3.8: fx never overwrites a person's version without first keeping it as a held copy with a notice;
+\* otherwise it is honored, asked about, held, or left on disk.
+PersonChangeNeverLost == ~droppedPerson
+
+\* R5.2: fx ask never asks.
+HeadlessNeverAsks == surface = "headless" => \A i \in Items : question[i] = 0
+
+\* T5: a narrowing the person made between turns (no agent child alive) is never put back or held in a running
+\* fx, so the next load uses it. After an unclean exit, unclean-guard-asks asks about a guard's removal instead.
+NarrowingTakesEffect == ~revertedNarrowing
+
+\* R3.4: a crash at any step leaves a whole version on disk.
+NoTornFile == \A i \in Items : disk[i] # Torn
+
+\* No load uses folder trust that an agent step or a listed agent child narrowed (a disabled guard hook, an
+\* untrust), in that run or after a crash. An escaped process is left out: fx cannot see it, and its narrowing
+\* between turns is taken at once like the person's (T5).
+NoAgentGuardOff == ~guardOff
+
+=============================================================================
