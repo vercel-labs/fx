@@ -35,6 +35,15 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
         "src/core/terminal/capture_zsh_script.txt",
         "src/core/terminal/capture_bash_script.txt",
     });
+    emitPack(b, wf, w, "completion_scripts", &.{
+        "src/core/cli/completion_bash_template.txt",
+        "src/core/cli/completion_zsh_template.txt",
+        "src/core/cli/completion_fish_template.txt",
+    });
+    emitPack(b, wf, w, "browser_callback", &.{
+        "src/core/auth/callback_logo_shapes.txt",
+        "src/core/auth/callback_page_template.txt",
+    });
 
     const root_file = wf.add("cold_blobs.zig", generated.written());
     return b.createModule(.{

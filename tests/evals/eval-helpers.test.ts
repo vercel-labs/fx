@@ -14,8 +14,12 @@ import {
   cleanupIsolatedTestHome,
   createEvalHome,
   createIsolatedTestHome,
+  CREDENTIAL_ENV_KEYS,
+  DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   fxChildEnv,
+  fxEnvChanges,
+  fxPaneEnvArgs,
   runEval,
   runTeardown,
   runTeardownSync,
@@ -37,6 +41,40 @@ describe("eval helpers", () => {
     expect(fxChildEnv({ FX_SOUND: "1" }, { inherited: loud }).FX_SOUND).toBe("1");
     expect(fxChildEnv({ FX_SOUND: undefined }, { inherited: loud }).FX_SOUND).toBeUndefined();
     expect(fxChildEnv({}, { inherited: {} }).FX_SOUND).toBe("0");
+  });
+
+  test("fxEnvChanges removes the listed names, mutes sound, and lets the caller set or remove any name", () => {
+    const plain = fxEnvChanges();
+    expect(plain.set).toEqual({ FX_SOUND: "0" });
+    expect(new Set(plain.unset)).toEqual(new Set(DEFAULT_UNSET_ENV_KEYS));
+
+    const own = fxEnvChanges({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x", FX_HOME: undefined });
+    expect(own.set).toEqual({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x" });
+    expect(own.unset).not.toContain("AI_GATEWAY_API_KEY");
+    expect(own.unset).toContain("FX_HOME");
+
+    const silent = fxEnvChanges({ FX_SOUND: undefined });
+    expect(silent.set).toEqual({});
+    expect(silent.unset).toContain("FX_SOUND");
+
+    const kept = fxEnvChanges({}, { keepCredentials: true });
+    for (const key of CREDENTIAL_ENV_KEYS) expect(kept.unset).not.toContain(key);
+    expect(kept.unset).toContain("FX_TEST_GATEWAY_CHAT_URL");
+  });
+
+  test("fxPaneEnvArgs gives a pane's command the same changes, each quoted for the shell", () => {
+    const note = `it's "quoted" $HOME; echo gone`;
+    const args = fxPaneEnvArgs({ NOTE: note, FX_SOUND: undefined });
+    expect(args).toContain(`'NOTE=it'\\''s "quoted" $HOME; echo gone'`);
+    expect(args.filter((arg) => arg === "-u")).toHaveLength(DEFAULT_UNSET_ENV_KEYS.length + 1);
+    expect(fxPaneEnvArgs()).toContain("'FX_SOUND=0'");
+
+    // The words, read by a shell, give the pane exactly those changes.
+    const show = 'printf "%s|%s|%s|%s" "${FX_SOUND-unset}" "${FX_HOME-unset}" "$NOTE" "$KEEP"';
+    const result = Bun.spawnSync(["/bin/sh", "-c", `exec env ${args.join(" ")} /bin/sh -c '${show}'`], {
+      env: { FX_SOUND: "max", FX_HOME: "/tmp/stale-home", KEEP: "kept", PATH: process.env.PATH ?? "" },
+    });
+    expect(result.stdout.toString()).toBe(`unset|unset|${note}|kept`);
   });
 
   test("passes the selected eval model to fx through FX_MODEL", () => {

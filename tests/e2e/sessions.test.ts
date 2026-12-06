@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -6715,6 +6715,33 @@ test("fx session current reads the session a command of fx's agent runs in, and 
   }
 }, TIMEOUT * 3);
 
+test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+  const fixture = createFixture("fx-v2-current-auto-");
+  const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+    if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+    return run("current-read", "fx session current --json");
+  }, { classifierDecision: "clear" });
+  try {
+    // The agent's bare `fx` is this build, as a person's is the fx they run.
+    const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+    const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+    const read = shellOutput(bodies, "current-read");
+    expect(read).toBeDefined();
+    expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+    const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+    expect(reviewed.some((body: string) => body.includes("fx session current"))).toBe(false);
+    expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";
   // The reviewer's line as fx wrote it, and with the user's request and its
@@ -6782,12 +6809,43 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
         return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
       });
       expect(frames).toHaveLength(0);
+      // An ACP client hears it when it loads the session: as agent text after
+      // the history, or as a Session Notice when it shows notices. One that
+      // resumes without the history and shows no notices gets none, which
+      // would be a stray message. No open asks a model.
+      const text = notice.slice("fx ask: ".length, -1);
+      const clients: { capabilities: object; method: string; kind: string | null }[] = [
+        { capabilities: {}, method: "session/load", kind: "agent_message_chunk" },
+        { capabilities: { session: { notices: {} } }, method: "session/load", kind: "notice" },
+        { capabilities: {}, method: "session/resume", kind: null },
+      ];
+      for (const { capabilities, method, kind } of clients) {
+        const requests = gateway.requests.length;
+        const client = new AcpRpc(fixture, gateway);
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities });
+          expect(initialized.error).toBeUndefined();
+          await client.ok(method, { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+          const told = client.updates.filter((update) => JSON.stringify(update.update ?? {}).includes("can't read what this session's log saved"));
+          expect(told.map((update) => update.update.sessionUpdate)).toEqual(kept || kind === null ? [] : [kind]);
+          if (!kept && kind === "agent_message_chunk") {
+            expect(told[0].update.content.text.trim()).toBe(text);
+            const before = client.updates.slice(0, client.updates.indexOf(told[0]));
+            expect(before.some((update) => update.update?.sessionUpdate === "user_message_chunk")).toBe(true);
+          }
+          if (!kept && kind === "notice") expect(told[0].update.title).toBe(text);
+          expect(gateway.requests.length).toBe(requests);
+          expect(await client.close()).toBe(0);
+        } finally {
+          await client.kill();
+        }
+      }
     } finally {
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-}, TIMEOUT * 15);
+}, TIMEOUT * 20);
 
 test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its workspace, title and model each as

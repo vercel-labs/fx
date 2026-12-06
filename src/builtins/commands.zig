@@ -154,17 +154,17 @@ const session_fork_option_docs = [_]command_specs.OptionDoc{
     json_option,
 };
 
-const acp_option_docs = agentRunOptions("sessions this server starts", .without_provider_order) ++ [_]command_specs.OptionDoc{
+const acp_option_docs = agentRunOptions("sessions this server starts", "", .without_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--log-file <path>", .description = "Write ACP logs to a file" },
 };
 
 pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>]";
 
-const pr_option_docs = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const pr_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted pull request via the GitHub CLI" },
 };
 
-const issue_options = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const issue_options = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted issue via the GitHub CLI" },
 };
 
@@ -293,20 +293,24 @@ const ProviderOrder = enum { with_provider_order, without_provider_order };
 /// shape, such as "this request". `src/core/cli/agent_run_flags.zig` parses
 /// them. `fx acp` leaves out the provider-order flags, because ACP sessions
 /// don't apply gateway provider routing.
-fn agentRunOptions(comptime scope: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
+/// What a run's choice flags add for a command that saves them as its
+/// session's choices (`session_codec.RunChoices`); routing flags stay per run.
+const saved_choice = ", and keep it for the session's later runs";
+
+fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
     const all = [_]command_specs.OptionDoc{
         .{ .flag = "--permission-mode <mode>", .description = "Set the permission mode for " ++ scope ++ ": ask, auto, or full-access", .values = &permission_modes },
         .{ .flag = "--ask", .description = "Ask before each action that needs permission" },
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)", .values = &builtin_providers },
-        .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
-        .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
-        .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
-        .{ .flag = "--no-fast", .description = "Disable Fast mode for " ++ scope },
-        .{ .flag = "--ultrafast", .description = "Request Ultrafast mode for " ++ scope ++ " when the model supports it" },
-        .{ .flag = "--no-ultrafast", .description = "Disable Ultrafast mode for " ++ scope },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ kept, .values = &builtin_providers },
+        .{ .flag = "--model <id>", .description = "Override the model for " ++ scope ++ kept },
+        .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope ++ kept },
+        .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" ++ kept },
+        .{ .flag = "--no-fast", .description = "Disable Fast mode for " ++ scope ++ kept },
+        .{ .flag = "--ultrafast", .description = "Request Ultrafast mode for " ++ scope ++ " when the model supports it" ++ kept },
+        .{ .flag = "--no-ultrafast", .description = "Disable Ultrafast mode for " ++ scope ++ kept },
         .{ .flag = "--provider-order <a,b,...>", .description = "Prefer these gateway providers in order for " ++ scope },
         .{ .flag = "--provider-strict", .description = "Restrict " ++ scope ++ " to only the providers in --provider-order" },
         .{ .flag = "--no-provider-strict", .description = "Clear the provider restriction for " ++ scope },
@@ -318,7 +322,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
 const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
-const ask_option_docs = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const ask_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--image PATH", .description = "Attach an image file; repeat for multiple images" },
     .{ .flag = "--system TEXT", .description = "Replace the built-in system prompt for this request" },
     json_option,

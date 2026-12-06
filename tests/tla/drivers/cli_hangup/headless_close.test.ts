@@ -17,7 +17,7 @@
 //
 //   bun test ./tests/tla/drivers/cli_hangup/headless_close.test.ts
 //
-// Needs tmux, Java with tla2tools.jar, and a built fx (FX_BIN or
+// Needs tmux, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or
 // zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";

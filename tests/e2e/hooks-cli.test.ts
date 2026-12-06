@@ -73,10 +73,7 @@ function testArgs(...extra: string[]): string[] {
 // Starts fx with the test's profile and workspace, without waiting for it, so a test can signal fx while it runs.
 // `ignoreInt` starts fx through `sh`, which ignores SIGINT before it runs fx, as a shell does for a background job.
 function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = {}): ChildProcess {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(fxChildEnv({ ...root.env, NO_COLOR: "1", FX_SOUND: "0" }))) {
-    if (value !== undefined) env[key] = value;
-  }
+  const env = fxChildEnv({ ...root.env, NO_COLOR: "1" });
   if (options.ignoreInt) {
     return nodeSpawn("/bin/sh", ["-c", 'trap "" INT; exec "$0" "$@"', FX_BIN, ...args], {
       cwd: root.workspace,

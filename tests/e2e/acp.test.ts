@@ -1273,7 +1273,8 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
   const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "alpha-token" };
   let client: AcpClient | undefined;
   try {
-    const saved = await runFx(["ask", "--json", "saved target"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: targetProvider } });
+    // A session keeps a --provider flag; FX_PROVIDER applies to one run.
+    const saved = await runFx(["ask", "--json", "--provider", targetProvider, "saved target"], { cwd: fixture.workspace, env });
     if (saved.code !== 0) throw new Error(saved.stdout + saved.stderr);
     const targetId = JSON.parse(saved.stdout).session_id;
     fixture.requests.length = 0;

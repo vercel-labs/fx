@@ -9,6 +9,7 @@ const diff_mod = @import("../output/diff.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const model_provider = @import("../config/model_provider.zig");
 const permissions = @import("permissions.zig");
 const review_record = @import("review_record.zig");
 const review_retry = @import("review_retry.zig");
@@ -1845,9 +1846,15 @@ pub const Classifier = struct {
         return .{};
     }
 
-    pub fn withProvider(provider: Provider, provider_input: ProviderInput) Classifier {
+    /// Reviews on `reviewer`, the reviewer of `owner`. When `owner` does not
+    /// take the sign-in in `provider_input`, a stand-in makes each review
+    /// unavailable before any request (R4.2, R4.8).
+    pub fn withProvider(owner: model_provider.ProviderId, reviewer: Provider, provider_input: ProviderInput) Classifier {
         return .{
-            .provider = provider,
+            .provider = if (model_provider.authorizesCredential(owner, provider_input.credential_source))
+                reviewer
+            else
+                sign_in_not_for_provider_reviewer,
             .provider_input = provider_input,
         };
     }
@@ -1891,6 +1898,32 @@ pub const Classifier = struct {
         };
     }
 };
+
+/// The outcome for a reviewer of `owner` that gets a sign-in `owner` does
+/// not take: unavailable, which never approves (R4.2), and sent nowhere
+/// (R4.8). Null when `owner` takes `source`. A reviewer calls this before
+/// any request, so a caller that skips `Classifier.withProvider` is held too.
+pub fn refusedSignIn(owner: model_provider.ProviderId, source: ?types.CredentialSource) ?ParseOutcome {
+    if (model_provider.authorizesCredential(owner, source)) return null;
+    return refuseSignIn(source);
+}
+
+const sign_in_not_for_provider_reviewer: Provider = .{ .review_fn = reviewSignInNotForProvider };
+
+fn reviewSignInNotForProvider(
+    _: ?*anyopaque,
+    _: std.mem.Allocator,
+    input: ProviderInput,
+    _: ReviewRequest,
+) anyerror!ParseOutcome {
+    return refuseSignIn(input.credential_source);
+}
+
+/// The trace names only the sign-in's kind, never the credential.
+fn refuseSignIn(source: ?types.CredentialSource) ParseOutcome {
+    debug_trace.logf("permission", "event=auto_review_refused reason=sign_in_not_for_provider source={?t}", .{source});
+    return .{ .invalid = .provider_context_missing };
+}
 
 const max_action_field_bytes: usize = 64 * 1024;
 const max_review_evidence_bytes: usize = max_action_field_bytes;
@@ -2934,15 +2967,23 @@ test "automatic reviewer classifier routes through the registered provider" {
     };
 
     var state = State{};
-    const classifier = Classifier.withProvider(.{
+    const classifier = Classifier.withProvider(.gateway, .{
         .context = @ptrCast(&state),
         .review_fn = State.review,
     }, .{
         .credential = "test-key",
+        .credential_source = .ai_gateway_api_key,
         .tenant = "team_1",
         .endpoint = "https://example.test/chat",
     });
-    const outcome = try classifier.review(std.testing.allocator, .{
+    const outcome = try classifier.review(std.testing.allocator, signInTestRequest());
+
+    try std.testing.expectEqual(std.meta.Tag(ParseOutcome).invalid, std.meta.activeTag(outcome));
+    try std.testing.expect(state.saw_input);
+}
+
+fn signInTestRequest() ReviewRequest {
+    return .{
         .review_turn = .{
             .model = "openai/gpt-5",
             .pending_assistant = .{ .role = .assistant },
@@ -2954,10 +2995,68 @@ test "automatic reviewer classifier routes through the registered provider" {
             .tool_name = "run_command",
             .arguments_json = "{}",
         } },
-    });
+    };
+}
 
-    try std.testing.expectEqual(std.meta.Tag(ParseOutcome).invalid, std.meta.activeTag(outcome));
-    try std.testing.expect(state.saw_input);
+const CountingReviewer = struct {
+    calls: usize = 0,
+
+    fn provider(self: *CountingReviewer) Provider {
+        return .{ .context = @ptrCast(self), .review_fn = review };
+    }
+
+    fn review(raw: ?*anyopaque, _: std.mem.Allocator, _: ProviderInput, _: ReviewRequest) anyerror!ParseOutcome {
+        const self: *CountingReviewer = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        // Not the stand-in's answer, and nothing to free.
+        return .evidence_incomplete;
+    }
+};
+
+test "a classifier never hands its reviewer a sign-in the reviewer's provider does not take" {
+    const alloc = std.testing.allocator;
+    var trace = try TraceFile.start(alloc);
+    defer trace.finish();
+
+    var reviewer = CountingReviewer{};
+    const mismatched = Classifier.withProvider(.gateway, reviewer.provider(), .{
+        .credential = "tok_test_chatgpt",
+        .credential_source = .chatgpt_subscription,
+    });
+    try std.testing.expectEqual(ParseOutcome{ .invalid = .provider_context_missing }, try mismatched.review(alloc, signInTestRequest()));
+    try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+
+    // Each sign-in the provider takes still reaches its reviewer: its own,
+    // one the host manages, and a custom connection's, with or without a key.
+    var registry = try @import("../config/configured_provider.zig").Registry.parse_json(alloc, "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://localhost:11434/v1\",\"auth\":{\"type\":\"none\"}}}");
+    defer registry.deinit(alloc);
+    const keyless = try model_provider.parse("local").?.bind(registry);
+    const accepted = [_]struct { owner: model_provider.ProviderId, input: ProviderInput }{
+        .{ .owner = .gateway, .input = .{ .credential = "tok_test_123", .credential_source = .ai_gateway_api_key } },
+        .{ .owner = .gateway, .input = .{ .credential_source = .host_managed } },
+        .{ .owner = .codex, .input = .{ .credential = "tok_test_chatgpt", .credential_source = .chatgpt_subscription } },
+        .{ .owner = keyless, .input = .{ .credential_source = .configured } },
+    };
+    for (accepted, 1..) |case, expected_calls| {
+        const outcome = try Classifier.withProvider(case.owner, reviewer.provider(), case.input).review(alloc, signInTestRequest());
+        try std.testing.expect(outcome == .evidence_incomplete);
+        try std.testing.expectEqual(expected_calls, reviewer.calls);
+    }
+
+    // The refusal is traced when a review is asked for, by the sign-in's
+    // kind only.
+    const text = try trace.readAll();
+    defer alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "event=auto_review_refused reason=sign_in_not_for_provider source=chatgpt_subscription"));
+    try std.testing.expect(std.mem.find(u8, text, "tok_test") == null);
+}
+
+test "a reviewer refuses at its own entry a sign-in its provider does not take" {
+    try std.testing.expectEqual(ParseOutcome{ .invalid = .provider_context_missing }, refusedSignIn(.gateway, .chatgpt_subscription).?);
+    try std.testing.expectEqual(ParseOutcome{ .invalid = .provider_context_missing }, refusedSignIn(.grok, .chatgpt_subscription).?);
+    try std.testing.expectEqual(ParseOutcome{ .invalid = .provider_context_missing }, refusedSignIn(.gateway, null).?);
+    try std.testing.expect(refusedSignIn(.gateway, .fx_login) == null);
+    try std.testing.expect(refusedSignIn(.codex, .host_managed) == null);
 }
 
 test "automatic review policy matches the tested provider-neutral artifact" {

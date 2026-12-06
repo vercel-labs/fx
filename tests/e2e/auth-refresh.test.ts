@@ -2001,7 +2001,9 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
     const codex = startFakeSubscription("codex", "unused-refreshed-access-token", async () => {});
     try {
       writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "fresh"), String(Date.now() + 3_600_000));
-      const first = bunSpawnFx(["ask", "--json", "hello"], {
+      // The session keeps the flags; the fake's FX_PROVIDER and FX_MODEL
+      // apply to this run alone.
+      const first = bunSpawnFx(["ask", "--json", "--provider", "codex", "--model", "gpt-5.4-mini", "hello"], {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
