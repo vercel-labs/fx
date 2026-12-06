@@ -255,7 +255,20 @@ pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
 /// does not reach the marker. When the whole text fits, it is the prefix.
 pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return "";
+    return cutPrefix(text, max_width, .keep);
+}
 
+/// `text` without the sequences at its end, and the zero-width marks right
+/// after them, for a piece of a longer text that a marker follows: an opener
+/// there is for the text after the piece.
+pub fn withoutTrailingSequences(text: []const u8) []const u8 {
+    return cutPrefix(text, std.math.maxInt(usize), .drop);
+}
+
+/// The prefix of `text` that fits in `max_width` columns, without the
+/// sequences of the first unit that does not fit. When every unit fits,
+/// `tail` says whether the sequences after the last one stay.
+fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }) []const u8 {
     var width: usize = 0;
     var cut: usize = 0;
     while (cut < text.len) {
@@ -271,7 +284,7 @@ pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []cons
             if (marks_end == unit_start) break;
             unit_start = marks_end;
         }
-        if (unit_start >= text.len) return text;
+        if (unit_start >= text.len) return if (tail == .keep) text else text[0..cut];
         const unit = displayUnitAt(text, unit_start);
         if (unit.byte_len == 0 or unit.cell_width > max_width - width) break;
         width += unit.cell_width;
@@ -843,6 +856,18 @@ test "cutPrefixIgnoringAnsi leaves out the sequences of the unit that does not f
     // A text that fits keeps its end.
     try std.testing.expectEqualStrings("ab\x1b[0m", cutPrefixIgnoringAnsi("ab\x1b[0m", 2));
     try std.testing.expectEqualStrings("", cutPrefixIgnoringAnsi("\x1b[31mhello", 0));
+}
+
+test "withoutTrailingSequences leaves out the sequences after the last drawn unit" {
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b[1m"));
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b]8;;file:///x\x1b\\"));
+    // A mark right after those sequences goes with them.
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b[1m\u{0301}"));
+    try std.testing.expectEqualStrings("", withoutTrailingSequences("\x1b[1m"));
+    // Sequences before a drawn unit, and a mark right after one, stay.
+    try std.testing.expectEqualStrings("a\x1b[1mb", withoutTrailingSequences("a\x1b[1mb"));
+    try std.testing.expectEqualStrings("a\u{0301}", withoutTrailingSequences("a\u{0301}"));
+    try std.testing.expectEqualStrings("", withoutTrailingSequences(""));
 }
 
 test "prefixByWidthIgnoringAnsi returns empty on zero budget" {

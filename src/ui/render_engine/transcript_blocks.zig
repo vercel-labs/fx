@@ -979,7 +979,9 @@ pub fn formatCompactCommandStatus(
             alloc.dupe(u8, line);
     }
 
-    const prefix = display_width.cutPrefixIgnoringAnsi(line, cols - 1);
+    // When the first line fits, the marker stands for the lines after it, so
+    // the sequences at the line's end, which are for those lines, stay out.
+    const prefix = display_width.withoutTrailingSequences(display_width.cutPrefixIgnoringAnsi(line, cols - 1));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
@@ -1893,7 +1895,10 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
 /// drop the closes of the styles and links that part opens, so the line
 /// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
 fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    // The sequences right before the first character that does not fit are
+    // for the text the cut leaves out, so they stay out: an opener there would
+    // only open a link or a style for the closes below.
+    const prefix = display_width.cutPrefixIgnoringAnsi(text, width);
     var style: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
     const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
@@ -4510,6 +4515,21 @@ test "compact tool status closes a link that its cut leaves open before the mark
             .text = "\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbbbbbbbbb",
             .want = "\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bb\u{2026}\x1b[0m",
         },
+        // The first line fits, and the marker stands for the next lines, so a
+        // style or a link that opens at the first line's end, for them, stays out.
+        .{
+            .text = "ab\x1b[1m\ncd",
+            .want = "ab\u{2026}",
+        },
+        .{
+            .text = "ab\x1b]8;;https://example.com\x1b\\\ncd\x1b]8;;\x1b\\",
+            .want = "ab\u{2026}",
+        },
+        // A link that the first line leaves open still closes first.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\ab\ncd",
+            .want = "\x1b]8;;https://example.com\x1b\\ab\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
     };
     for (cases) |case| {
         const out = try formatCompactCommandStatus(alloc, case.text, 6);
@@ -6576,6 +6596,28 @@ test "renderTableForTranscript closes the styles and links of every line at ever
             defer alloc.free(out);
             try expectLinesClose(out);
         }
+    }
+}
+
+test "a table field line cut right where a style or a link opens leaves it out" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // The opener is for the text the cut leaves out, so neither it nor a
+        // close for it is written.
+        .{ .text = "ab\x1b[1mcd\x1b[22m", .want = "ab\n" },
+        .{ .text = "ab" ++ link ++ "cd" ++ notice_osc8_close, .want = "ab\n" },
+        // A cut inside the link still closes it.
+        .{ .text = link ++ "abcd" ++ notice_osc8_close, .want = link ++ "ab" ++ notice_osc8_close ++ "\n" },
+        // A line that fits keeps its closes.
+        .{ .text = "\x1b[1mab\x1b[22m", .want = "\x1b[1mab\x1b[22m\x1b[0m\n" },
+    };
+    for (cases) |case| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try appendCutLine(alloc, &out, case.text, 2);
+        try std.testing.expectEqualStrings(case.want, out.items);
     }
 }
 
