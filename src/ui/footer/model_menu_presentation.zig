@@ -538,6 +538,7 @@ fn loadedCatalogStatusText(state: model_cache_runtime.ModelMenuCatalogState) ?[]
             .authenticated_credential_rejected => "Your Gateway credential was rejected; using the public model catalog.",
             .chatgpt_subscription => "Codex models require an authenticated Codex catalog.",
             .grok_subscription => "Grok models require an authenticated Grok catalog.",
+            .gateway_endpoint_unavailable => "The gateway endpoint is selected but unavailable; fx sent no catalog request.",
         };
     }
     if (state.access_level == .authenticated) {
@@ -553,6 +554,7 @@ fn loadedCatalogStatusText(state: model_cache_runtime.ModelMenuCatalogState) ?[]
             .google_subscription => "Using your Google AI Ultra plan",
             .host_managed => "Provider catalog: authentication is managed by the host.",
             .configured => "Provider catalog: models from profile settings.",
+            .gateway_endpoint => "Gateway catalog: authenticated with the gateway endpoint key.",
         };
     }
     return null;

@@ -427,6 +427,9 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .result_allocator = alloc,
         .call = call,
         .authority = .ordinary,
+        // No key: the tool context keeps its own credential, and a request
+        // that read this lease would go nowhere.
+        .credential = .{ .direct = .{ .route = .unavailable } },
         .permission_mode = exec_ctx.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
         .current_turn_messages = exec_ctx.current_turn_messages,

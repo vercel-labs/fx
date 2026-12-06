@@ -205,7 +205,7 @@ test "host Grok stream returns the error body of a rejected request" {
 test "host Grok stream masks the token a refusal quotes, plain and JSON-escaped" {
     const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
     const alloc = std.testing.allocator;
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription, .route = .public } };
     for ([_][]const u8{
         "{\"error\":\"token SECRET_MARK was refused\"}",
         "{\"error\":\"token \\u0053ECRET_MARK was refused\"}",
@@ -232,7 +232,7 @@ test "host Grok stream refuses a Gateway credential and a header-unsafe model wi
     var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();
     var context = Context{ .transport = fake.transport() };
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key, .route = .public } };
     try std.testing.expectError(
         error.GrokSubscriptionCredentialRequired,
         provider(&context).stream(std.testing.allocator, fake.request(lease)),

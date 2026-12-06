@@ -94,6 +94,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
     };
     return .{
         .review_turn = .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "gemini-4-hydrogen",
             .pending_assistant = pending,
             .target_call_id = "call_review",
@@ -110,6 +111,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
 
 fn testInput(reviewer_model: []const u8) permission_auto_classifier.ProviderInput {
     return .{
+        .route = .public,
         .credential = "test-key",
         .credential_source = .gemini_api_key,
         .reviewer_model = reviewer_model,

@@ -985,7 +985,7 @@ test "stream provider accepts one typed request and emits ordered neutral events
         .context = &fake,
         .stream_fn = Fake.stream,
     }).stream(std.testing.allocator, .{
-        .credential = .{ .direct = .{ .secret_bytes = "key" } },
+        .credential = .{ .direct = .{ .secret_bytes = "key", .route = .public } },
         .model = "model",
         .retry_count = 1,
         .instructions = &instructions,
@@ -1103,7 +1103,7 @@ test "stream provider rejects system messages in conversation before delegation"
         .context = &fake,
         .stream_fn = Fake.stream,
     }).stream(std.testing.allocator, .{
-        .credential = .{ .direct = .{ .secret_bytes = "key" } },
+        .credential = .{ .direct = .{ .secret_bytes = "key", .route = .public } },
         .model = "model",
         .retry_count = 1,
         .messages = &messages,

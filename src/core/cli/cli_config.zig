@@ -435,7 +435,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"provider"}, .hint = "use fx provider <name>" },
         .{ .keys = &.{"permission_mode"}, .hint = "use /permissions in a session, or --permission-mode for one run" },
         .{ .keys = &.{"permission"}, .hint = "use /permissions in a session" },
-        .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
+        .{ .keys = &.{ "credential_source", "gateway_endpoint" }, .hint = "use fx login" },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
         .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
@@ -683,13 +683,13 @@ pub const resolved_keys = [_][]const u8{
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = [_][]const u8{
-    "$schema",                    "additional_directories", "codex_model",
-    "context_limits",             "credential_source",      "disabledMcpjsonServers",
-    "enableAllProjectMcpServers", "enabledMcpjsonServers",  "fast_mode_model_bound",
-    "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "shortcuts",
-    "skill_symlink_authorities",  "tool_placement",         "workspaces",
-    "yolo_acknowledged",
+    "$schema",                    "additional_directories",    "codex_model",
+    "context_limits",             "credential_source",         "disabledMcpjsonServers",
+    "enableAllProjectMcpServers", "enabledMcpjsonServers",     "fast_mode_model_bound",
+    "gateway_endpoint",           "grok_model",                "model",
+    "models",                     "permission",                "providers",
+    "shortcuts",                  "skill_symlink_authorities", "tool_placement",
+    "workspaces",                 "yolo_acknowledged",
 };
 
 /// The value a run uses for `key`, read from a state that

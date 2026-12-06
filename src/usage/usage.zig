@@ -21,10 +21,14 @@ pub const Period = view.Period;
 pub const View = view.View;
 pub const Scope = report.Scope;
 
+/// Where a sign-in's AI Gateway requests go.
+pub const Gateway = cache.Gateway;
+
 /// Which service a request goes to; fx resolves the origin.
-pub const Service = enum {
-    /// `ai-gateway.vercel.sh` (`/v1/report`).
-    gateway,
+pub const Service = union(enum) {
+    /// `ai-gateway.vercel.sh` (`/v1/report`), or the gateway the sign-in's
+    /// route names.
+    gateway: Gateway,
     /// `api.vercel.com` (`/ai-gateway/usage-report`).
     vercel_api,
     /// `chatgpt.com` (`/backend-api/wham/usage`).
@@ -79,6 +83,9 @@ pub const Renewal = struct {
     rejected: []const u8,
     team: ?[]const u8,
     account_id: ?[]const u8,
+    /// Where the refused fetch went. A gateway endpoint key is renewed only
+    /// at this address.
+    gateway: Gateway,
 };
 
 /// The sign-in `/usage` reads with. The bearer is borrowed only for the call
@@ -96,6 +103,8 @@ pub const Credential = struct {
     /// Who the numbers belong to, shown in the heading, e.g.
     /// `acme-design-tools-platform (fx login)`. Never a secret.
     label: []const u8 = "",
+    /// Where AI Gateway requests for this sign-in go. Part of its identity.
+    gateway: Gateway,
 };
 
 /// Why usage cannot be shown at all.
@@ -240,6 +249,7 @@ const Session = struct {
     team: ?[]u8,
     label: []u8,
     account_id: ?[]u8 = null,
+    gateway: Gateway,
 
     fn deinit(self: *Session, gpa: Allocator) void {
         std.crypto.secureZero(u8, self.bearer);
@@ -535,7 +545,7 @@ pub const Dashboard = struct {
             self.dropSessionLocked(.no_team);
             return;
         }
-        const identity = cache.identityOf(c.scope, c.subject, team);
+        const identity = cache.identityOf(c.scope, c.subject, team, c.gateway);
         if (self.session) |*s| {
             if (std.mem.eql(u8, &s.identity, &identity)) {
                 // Same person; take the fresher token.
@@ -570,6 +580,7 @@ pub const Dashboard = struct {
             .team = team_copy,
             .label = label,
             .account_id = account_copy,
+            .gateway = c.gateway,
         };
         self.unavailable = null;
         self.failure = null;
@@ -801,6 +812,7 @@ const Job = struct {
     bearer: []u8,
     team: ?[]u8,
     account_id: ?[]u8,
+    gateway: Gateway,
     plan: policy.Plan,
     started_ms: i64,
     /// The token the provider refused, once `bearer` holds its renewal.
@@ -817,6 +829,7 @@ const Job = struct {
             .bearer = bearer,
             .team = team,
             .account_id = if (s.account_id) |a| try gpa.dupe(u8, a) else null,
+            .gateway = s.gateway,
             .plan = plan,
             .started_ms = now,
         };
@@ -844,6 +857,7 @@ const Job = struct {
             .rejected = self.bearer,
             .team = self.team,
             .account_id = self.account_id,
+            .gateway = self.gateway,
         }) orelse return false;
         self.rejected = self.bearer;
         self.bearer = fresh;
@@ -981,7 +995,7 @@ fn fetchRows(run: *Run, range: [2]i64) error{Stop}![]const report.ModelRow {
     var path_buf: [256]u8 = undefined;
     const path = report.reportPath(&path_buf, job.scope, range[0], range[1]) catch return run.fail(.{ .failed = .bad_response });
     const body = try get(run, .{
-        .service = .gateway,
+        .service = .{ .gateway = job.gateway },
         .path = path,
         .bearer = job.bearer,
         .team = if (job.scope == .member) job.team else null,
@@ -1156,6 +1170,8 @@ const FakeGateway = struct {
     path_lens: [16]usize = undefined,
     teams: [16]bool = undefined,
     accounts: [16]bool = undefined,
+    /// Where the last AI Gateway request went.
+    last_gateway: ?Gateway = null,
     count: usize = 0,
     /// While set, every request waits, so a test can keep a fetch in flight.
     held: std.atomic.Value(bool) = .init(false),
@@ -1266,6 +1282,10 @@ const FakeGateway = struct {
         if (self.fail_match) |needle| if (std.mem.find(u8, request.path, needle) != null) {
             return .{ .status = self.fail_status, .body = try alloc.dupe(u8, "{}") };
         };
+        switch (request.service) {
+            .gateway => |gateway| self.last_gateway = gateway,
+            .vercel_api, .chatgpt, .grok => {},
+        }
         if (self.refused_bearer) |refused| if (std.mem.eql(u8, request.bearer, refused)) {
             self.refusals += 1;
             return .{ .status = 401, .body = try alloc.dupe(u8, "{}") };
@@ -1296,8 +1316,8 @@ const FakeGateway = struct {
     }
 };
 
-const member: Credential = .{ .scope = .member, .bearer = "vca_token", .team = "team_1", .subject = "acct_1", .label = "team-one (fx login)" };
-const api_key: Credential = .{ .scope = .api_key, .bearer = "vck_key", .team = null, .subject = "vck_key" };
+const member: Credential = .{ .scope = .member, .bearer = "vca_token", .team = "team_1", .subject = "acct_1", .label = "team-one (fx login)", .gateway = .public };
+const api_key: Credential = .{ .scope = .api_key, .bearer = "vck_key", .team = null, .subject = "vck_key", .gateway = .public };
 
 fn testHome(tmp: *std.testing.TmpDir) ![:0]u8 {
     try tmp.dir.createDir(testing.io, ".fx", .fromMode(0o700));
@@ -1429,7 +1449,7 @@ test "a stop during the budget request cancels the fetch, which stores nothing" 
 
 test "a stop during a Codex activity or breakdown request cancels the fetch, which stores nothing" {
     if (builtin.single_threaded) return error.SkipZigTest;
-    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .gateway = .public };
     // The limits answered before each; the activity answered before the breakdown.
     const cases = [_]struct { held: []const u8, answered: usize }{
         .{ .held = codex.profile_path, .answered = 1 },
@@ -1460,7 +1480,7 @@ test "a stop during the Grok settings request cancels the fetch, which stores no
     var gateway: FakeGateway = .{ .cancel_match = grok.settings_path };
     var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
     defer dashboard.deinit();
-    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7", .gateway = .public };
 
     stopDuringHeldRequest(&gateway, &dashboard, xai);
     // The billing answered; the settings were cancelled.
@@ -1469,8 +1489,8 @@ test "a stop during the Grok settings request cancels the fetch, which stores no
 }
 
 test "an extra request that fails with no cancel keeps the rest of the fetch and stores it" {
-    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
-    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .gateway = .public };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7", .gateway = .public };
     const cases = [_]struct { credential: Credential, failing: []const u8, requests: usize }{
         .{ .credential = member, .failing = "/ai-gateway/usage-report", .requests = 4 },
         .{ .credential = chatgpt, .failing = codex.profile_path, .requests = 3 },
@@ -1680,7 +1700,7 @@ test "a Codex sign-in reads its plan's limits from ChatGPT" {
     var gateway: FakeGateway = .{};
     var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
     defer dashboard.deinit();
-    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)" };
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)", .gateway = .public };
 
     dashboard.open(chatgpt);
     dashboard.waitForFetch();
@@ -1747,7 +1767,7 @@ test "a failed Codex activity request keeps the limits and the stored activity" 
     var gateway: FakeGateway = .{};
     var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
     defer dashboard.deinit();
-    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .gateway = .public };
 
     dashboard.open(chatgpt);
     dashboard.waitForFetch();
@@ -1773,7 +1793,7 @@ test "a Grok sign-in reads its plan's billing and name from the Grok proxy" {
     var gateway: FakeGateway = .{};
     var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
     defer dashboard.deinit();
-    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7", .label = "grok (xAI)" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7", .label = "grok (xAI)", .gateway = .public };
 
     dashboard.open(xai);
     dashboard.waitForFetch();
@@ -1974,7 +1994,7 @@ test "another sign-in never shows the previous one's numbers" {
     dashboard.waitForFetch();
 
     dashboard.close();
-    dashboard.open(.{ .scope = .member, .bearer = "vca_other", .team = "team_1", .subject = "acct_2" });
+    dashboard.open(.{ .scope = .member, .bearer = "vca_other", .team = "team_1", .subject = "acct_2", .gateway = .public });
     var other = try dashboard.snapshot(testing.allocator);
     defer other.deinit();
     try testing.expectEqual(@as(usize, 0), other.of(.today).models.len);
@@ -1987,7 +2007,7 @@ test "another sign-in never shows the previous one's numbers" {
     try testing.expectEqual(Status{ .unavailable = .no_gateway_sign_in }, none.status);
     try testing.expectEqual(@as(usize, 0), none.of(.month).models.len);
 
-    dashboard.open(.{ .scope = .member, .bearer = "vca_token", .team = null, .subject = "acct_1" });
+    dashboard.open(.{ .scope = .member, .bearer = "vca_token", .team = null, .subject = "acct_1", .gateway = .public });
     var no_team = try dashboard.snapshot(testing.allocator);
     defer no_team.deinit();
     try testing.expectEqual(Status{ .unavailable = .no_team }, no_team.status);
@@ -1997,6 +2017,42 @@ test "another sign-in never shows the previous one's numbers" {
     defer elsewhere.deinit();
     try testing.expectEqual(Status{ .unavailable = .unsupported_provider }, elsewhere.status);
     try testing.expectEqual(@as(usize, 0), elsewhere.of(.month).models.len);
+}
+
+test "one key at another gateway address is another sign-in, and the first one's late numbers are not shown" {
+    const gateway_route = @import("../core/shared/gateway_route.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{};
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    var at_a = api_key;
+    at_a.gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8787") };
+    var at_b = api_key;
+    at_b.gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8788") };
+    var buf: [gateway_route.max_url_bytes]u8 = undefined;
+
+    gateway.held.store(true, .release);
+    dashboard.open(at_a);
+    dashboard.close();
+    // The same key bytes at another address: a new identity, not a token swap.
+    dashboard.open(at_b);
+    gateway.held.store(false, .release);
+    dashboard.waitForFetch();
+    try testing.expectEqualStrings("http://127.0.0.1:8787", gateway.last_gateway.?.endpoint.copyTo(&buf));
+    var shown = try dashboard.snapshot(testing.allocator);
+    defer shown.deinit();
+    try testing.expectEqual(@as(usize, 0), shown.of(.today).models.len);
+
+    dashboard.tick();
+    dashboard.waitForFetch();
+    try testing.expectEqualStrings("http://127.0.0.1:8788", gateway.last_gateway.?.endpoint.copyTo(&buf));
+    var fetched = try dashboard.snapshot(testing.allocator);
+    defer fetched.deinit();
+    try testing.expect(fetched.of(.today).models.len > 0);
 }
 
 test "a clock corrected backward does not freeze /usage" {
@@ -2052,7 +2108,7 @@ test "an unreadable cache file keeps the finished days on screen and in the file
     dashboard.waitForFetch();
 
     // Something else (garbage, or another fx version's schema) replaces the file.
-    const identity = cache.identityOf(.api_key, api_key.subject, "");
+    const identity = cache.identityOf(.api_key, api_key.subject, "", .public);
     var name_buf: [128]u8 = undefined;
     const name = try std.mem.print(&name_buf, ".fx/{s}/{s}.json", .{ cache.dir_name, &identity });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "{\"schema_version\":3}" });
@@ -2110,7 +2166,7 @@ test "a dashboard never shows less than it had when the file goes back" {
     dashboard.waitForFetch();
 
     // A store that started over from an unreadable file left an older entry.
-    const identity = cache.identityOf(.api_key, api_key.subject, "");
+    const identity = cache.identityOf(.api_key, api_key.subject, "", .public);
     const older = try cache.encode(testing.allocator, identity, .{
         .today = .{ .day = report.utcDay(gateway.now_ms), .at_ms = gateway.now_ms - std.time.ms_per_hour, .models = &.{} },
     });
@@ -2139,7 +2195,7 @@ test "a provider switch fetches the new sign-in at once, and r works for it" {
     // Seconds later the provider changes and /usage opens again.
     dashboard.close();
     gateway.now_ms += 5 * std.time.ms_per_s;
-    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)" };
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)", .gateway = .public };
     const before_switch = gateway.count;
     dashboard.open(chatgpt);
     dashboard.waitForFetch();
@@ -2167,7 +2223,7 @@ test "a sign-in that arrives during another's fetch gets its fetch when that one
     gateway.held.store(true, .release);
     dashboard.open(member);
 
-    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)" };
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)", .gateway = .public };
     dashboard.close();
     dashboard.open(chatgpt);
     gateway.held.store(false, .release);
@@ -2302,7 +2358,7 @@ test "a partial result stays in memory only and is not written to the cache file
     dashboard.open(api_key);
     while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
 
-    const identity = cache.identityOf(.api_key, api_key.subject, "");
+    const identity = cache.identityOf(.api_key, api_key.subject, "", .public);
     // While 7d is pending, today is in memory only: nothing is stored on disk yet.
     if (cache.read(testing.allocator, testing.io, tmp.dir, identity)) |*on_disk| {
         var owned = on_disk.*;
@@ -2589,7 +2645,7 @@ test "1875_U1: uncached in-memory 7d from yesterday stays visible across UTC mid
 }
 
 test "1875_U2: Codex shows limits while profile waits, then profile while breakdown waits" {
-    const codex_cred: Credential = .{ .scope = .codex, .bearer = "cgpt_tok", .team = null, .subject = "acct_1", .account_id = "acct_1" };
+    const codex_cred: Credential = .{ .scope = .codex, .bearer = "cgpt_tok", .team = null, .subject = "acct_1", .account_id = "acct_1", .gateway = .public };
 
     {
         var tmp = testing.tmpDir(.{});
@@ -2669,7 +2725,7 @@ test "1875_U3: Grok shows billing while settings waits" {
         dashboard.deinit();
     }
 
-    const grok_cred: Credential = .{ .scope = .grok, .bearer = "grok_tok", .team = null, .subject = "grok_1", .account_id = "grok_1" };
+    const grok_cred: Credential = .{ .scope = .grok, .bearer = "grok_tok", .team = null, .subject = "grok_1", .account_id = "grok_1", .gateway = .public };
     dashboard.open(grok_cred);
     while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
 
@@ -3046,7 +3102,7 @@ test "2125_U1: reloadEntryLocked filters future-day disk cache when self.entry i
     try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
     var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
     defer dot_fx_dir.close(testing.io);
-    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const identity = cache.identityOf(.api_key, api_key.bearer, "", .public);
     const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 4, .total_cost = 12.5 } }};
     const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
     var stored = try cache.store(testing.allocator, testing.io, dot_fx_dir, identity, .{
@@ -3097,7 +3153,7 @@ test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered 
     defer base_alloc.free(dot_fx);
     var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
     defer dot_fx_dir.close(testing.io);
-    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const identity = cache.identityOf(.api_key, api_key.bearer, "", .public);
     const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 6, .total_cost = 22.5 } }};
     const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
     var stored = try cache.store(base_alloc, testing.io, dot_fx_dir, identity, .{
@@ -3152,6 +3208,7 @@ test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered 
         .team = null,
         .label = try base_alloc.dupe(u8, "test"),
         .account_id = null,
+        .gateway = .public,
     };
     var null_failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
     null_dash.gpa = null_failing.allocator();

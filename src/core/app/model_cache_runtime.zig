@@ -141,6 +141,7 @@ const OwnedCatalogAccess = struct {
                             .credential = credential,
                             .team_context = team_context,
                             .account_id = account_id,
+                            .route = authenticated.route,
                         },
                     },
                 };
@@ -1498,7 +1499,7 @@ fn modelIdListContains(ids: []const []u8, needle: []const u8) bool {
 }
 
 fn authenticatedCatalogAccess(credential: []const u8, team_context: ?[]const u8) credentials.CatalogAccess {
-    return credentials.catalogAccessForCredential(.ai_gateway_api_key, credential, team_context);
+    return credentials.catalogAccessForCredential(.ai_gateway_api_key, credential, team_context, .public);
 }
 
 fn testCatalog(alloc: Allocator, model_id: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
@@ -2084,8 +2085,8 @@ test "model cache fetches with the stored token of a shared sign-in and never re
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    const access = credentials.catalogAccessForCredential(.fx_login, "launch-token", "team-a");
-    const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a" };
+    const access = credentials.catalogAccessForCredential(.fx_login, "launch-token", "team-a", .public);
+    const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a", .route = .public };
 
     // Another fx process refreshed the login after this one read it.
     {
@@ -2236,7 +2237,7 @@ test "model cache refetches effective access across auth and team changes" {
     const public_access: credentials.CatalogAccess = .{ .public_only = .no_credential };
     const team_a_access = authenticatedCatalogAccess("team-key", "team_a");
     const team_b_access = authenticatedCatalogAccess("team-key", "team_b");
-    const fx_login_access = credentials.catalogAccessForCredential(.fx_login, "login-token", "ignored-team");
+    const fx_login_access = credentials.catalogAccessForCredential(.fx_login, "login-token", "ignored-team", .public);
     const cases = [_]struct { access: credentials.CatalogAccess, model_id: []const u8 }{
         .{ .access = public_access, .model_id = "public/original" },
         .{ .access = team_a_access, .model_id = "private/team-a" },
@@ -2287,7 +2288,7 @@ test "model cache reloads a ready authenticated catalog after fx login access do
         var private_provider = AuthChangeCatalog{ .model_id = "private/team-model" };
         runtime.startWarmup(
             private_provider.provider(),
-            credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123"),
+            credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123", .public),
             .activity,
         );
         try waitForWarmup(&runtime);
@@ -2376,6 +2377,7 @@ test "model cache access owns Grok account identity with its credential" {
         "copied-secret",
         null,
         "acct_grok",
+        .public,
     );
     for (0..2) |fail_index| {
         var failing = std.testing.FailingAllocator.init(
@@ -3068,7 +3070,7 @@ test "model menu keeps sanitized display name while selecting raw model id" {
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, true, .google);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null, .public), &entries, true, .google);
     try runtime.openMenu();
 
     try std.testing.expect(runtime.menu.shows_display_names);
@@ -3095,7 +3097,7 @@ test "model menu shows no Ultrafast badge for a catalog entry adopted under a no
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null, .public), &entries, false, .google);
     try runtime.openMenu();
 
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
@@ -3114,7 +3116,7 @@ test "model menu hides catalog display names and searches only ids when shows_di
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null, .public), &entries, false, .gateway);
     try runtime.openMenu();
 
     try std.testing.expect(!runtime.menu.shows_display_names);

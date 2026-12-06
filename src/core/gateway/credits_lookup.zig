@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const secret = @import("../auth/secret.zig");
+const types = @import("../shared/types.zig");
 const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
@@ -134,6 +135,7 @@ const Task = struct {
     provider: gateway_provider.CreditsProvider,
     credential: ?[]u8,
     credential_source: ?credentials.Source,
+    route: types.GatewayRoute,
     tenant: ?[]u8,
     renewal: ?Renewal,
     renewal_account_id: ?[]u8,
@@ -167,6 +169,7 @@ const Task = struct {
             .provider = provider,
             .credential = credential,
             .credential_source = input.credential_source,
+            .route = input.route,
             .tenant = tenant,
             .renewal = renewal,
             .renewal_account_id = account_id,
@@ -188,6 +191,7 @@ const Task = struct {
                 .if_needed,
                 self.renewal_account_id,
                 null,
+                self.route,
             ) catch |err| {
                 // A cancel is no renewal failure: the lookup ends with no message.
                 if (err == error.Cancelled) {
@@ -212,6 +216,7 @@ const Task = struct {
         self.result.snapshot = self.provider.fetch(alloc, .{
             .credential = credential,
             .credential_source = self.credential_source,
+            .route = self.route,
             .tenant = tenant,
             .cancel_flag = &self.cancel,
         });
@@ -263,6 +268,7 @@ test "credits lookup hands over its finished snapshot once" {
 
     var credential = "credential".*;
     try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{
+        .route = .public,
         .credential = &credential,
         .tenant = "tenant",
     }, null, 0));
@@ -285,14 +291,14 @@ test "credits lookup reports busy while one runs" {
     var lookup: Lookup = .{};
     defer lookup.deinit();
 
-    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
-    try std.testing.expectEqual(Start.busy, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, null, 0));
+    try std.testing.expectEqual(Start.busy, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, null, 0));
 
     fake.release();
     var result = takeWhenDone(&lookup);
     result.deinit();
     try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.seq_cst));
-    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, null, 0));
 }
 
 test "credits lookup wakes a waiter when it finishes, and a wait with none running returns at once" {
@@ -306,7 +312,7 @@ test "credits lookup wakes a waiter when it finishes, and a wait with none runni
     try lookup.awaitFinish(lookup.wakeCount(), wait_ms);
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < @divTrunc(wait_ms, 2));
 
-    _ = try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0);
+    _ = try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, null, 0);
     const seen = lookup.wakeCount();
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fake, &lookup.task.?.sleepers, 2 * wait_ms });
     started_ms = io_mod.awakeMilliTimestamp();
@@ -324,7 +330,7 @@ test "credits lookup at exit is cancelled and left running instead of waited for
     var fake: HeldCredits = .{ .ignores_cancel = true };
     var lookup: Lookup = .{};
 
-    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, null, 0));
     while (fake.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
     const task = lookup.task.?;
     lookup.leaveForExit();
@@ -343,7 +349,7 @@ test "credits lookup shutdown cancels a stalled fetch and waits for it" {
     var fake: HeldCredits = .{};
     var lookup: Lookup = .{};
 
-    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, null, 0));
     while (fake.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
     lookup.deinit();
 
@@ -387,7 +393,7 @@ test "credits lookup ends a cancelled sign-in renewal as a cancel, with no failu
     var fake: HeldCredits = .{};
     var lookup: Lookup = .{};
     defer lookup.deinit();
-    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, .{
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, .{
         .transport = CancelledRenewal.provider,
         .source = .fx_login,
         .account_id = null,
@@ -447,7 +453,7 @@ test "credits lookup deinit ends a renewal that stalls before its send as a canc
     var fake: HeldCredits = .{};
     var renewal: StallBeforeRenewalSend = .{};
     var lookup: Lookup = .{};
-    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, .{
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .route = .public, .credential = null, .tenant = null }, .{
         .transport = renewal.provider(),
         .source = .fx_login,
         .account_id = null,

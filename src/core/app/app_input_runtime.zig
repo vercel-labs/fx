@@ -7989,7 +7989,7 @@ test "a model preset shortcut reads the preset model's capabilities once" {
         .name = try alloc.dupe(u8, "Preset One"),
         .model_type = try alloc.dupe(u8, "language"),
     });
-    app.model_cache.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+    app.model_cache.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null, .public), &entries, false, .gateway);
 
     const model = "acme/preset-1";
     var preset: shortcut_rules.Preset = .{

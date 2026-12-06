@@ -537,6 +537,7 @@ pub fn Bindings(comptime App: type) type {
             mode: auth_runtime.CredentialRefreshMode,
             expected_account_id: ?[]const u8,
             rejected_token: ?[]const u8,
+            route: types.GatewayRoute,
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
@@ -551,6 +552,7 @@ pub fn Bindings(comptime App: type) type {
                 mode,
                 expected_account_id,
                 rejected_token,
+                route,
             )) orelse return null;
             var owns_refreshed = true;
             defer if (owns_refreshed) refreshed.deinit(std.heap.c_allocator);
@@ -1574,6 +1576,7 @@ pub fn Bindings(comptime App: type) type {
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
                             .configured => "Check the connection's auth in ~/.fx/settings.json.",
+                            .gateway_endpoint => "Check gateway_endpoint in your fx settings and its key file to repair this source.",
                         },
                     },
                 )

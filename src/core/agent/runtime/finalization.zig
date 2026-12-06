@@ -591,6 +591,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     var summary = TurnSummaryAccumulator.init(0, "hello");
     var trace: PromptFinishTrace = .{ .ctx = .{} };
     const job: QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .turn_id = 7,
         .input_id = 88,

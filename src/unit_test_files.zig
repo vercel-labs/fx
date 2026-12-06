@@ -247,6 +247,8 @@ test {
     _ = @import("core/gateway/token_pass_check.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/gateway/token_pass_team.zig");
+    _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
+    _ = @import("core/gateway_endpoint/key_file.zig");
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
@@ -504,6 +506,7 @@ test {
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/gateway_route.zig");
     _ = @import("core/shared/history_range.zig");
     _ = @import("core/shared/hold_marker.zig");
     _ = @import("core/shared/http_pool.zig");

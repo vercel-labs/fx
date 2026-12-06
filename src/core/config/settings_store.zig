@@ -149,6 +149,9 @@ pub const UserSettingsPatch = struct {
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
     shortcut: ?ShortcutPatch = null,
+    /// Removes the whole `gateway_endpoint` object. The key file it names is
+    /// left in place: fx never deletes one.
+    clear_gateway_endpoint: bool = false,
     /// Removes a plain setting, such as `fast_mode` or `status_line.context`,
     /// so it falls back to its default. Distinct from the fields above, where
     /// null means "leave unchanged".
@@ -193,6 +196,7 @@ pub const UserSettingsPatch = struct {
             self.experimental_google == null and
             self.tool_placement == null and
             self.shortcut == null and
+            !self.clear_gateway_endpoint and
             self.remove == null;
     }
 };
@@ -253,6 +257,8 @@ pub const CommittedSettings = struct {
     cleanup: LegacyCleanup = .{},
     permission_rules_removed: usize = 0,
     authority_reduced: bool = false,
+    /// This commit removed the `gateway_endpoint` object.
+    gateway_endpoint_removed: bool = false,
 };
 
 pub const CommitOutcome = union(enum) {
@@ -298,6 +304,8 @@ const PatchApplication = struct {
     legacy_fields_removed: usize = 0,
     legacy_workspaces_changed: usize = 0,
     migration_fields: u16 = 0,
+    /// The change removed the `gateway_endpoint` object.
+    gateway_endpoint_cleared: bool = false,
 };
 
 const UserPreferenceField = enum(u4) {
@@ -741,6 +749,7 @@ pub const Store = struct {
                 },
                 .permission_rules_removed = application.permission_rules_removed,
                 .authority_reduced = application.authority_reduced,
+                .gateway_endpoint_removed = application.gateway_endpoint_cleared,
             } };
         }
         return error.SettingsConcurrentModification;
@@ -1414,6 +1423,11 @@ fn applyUserPatchToRoot(
     if (patch.clear_credential_source and root.object.contains("credential_source")) {
         _ = root.object.orderedRemove("credential_source");
         application.changed = true;
+    }
+    if (patch.clear_gateway_endpoint and root.object.contains("gateway_endpoint")) {
+        _ = root.object.orderedRemove("gateway_endpoint");
+        application.changed = true;
+        application.gateway_endpoint_cleared = true;
     }
     if (patch.yolo_acknowledged) |value| application.changed = try putBool(arena, &root.object, "yolo_acknowledged", value) or application.changed;
     if (patch.effort) |value| application.changed = try putString(arena, &root.object, "effort", value.label()) or application.changed;
@@ -5115,4 +5129,30 @@ test "a set and an unset name one chord whatever its spelling" {
         .action_json = "\"/model\"",
         .check = acceptShortcuts,
     } }));
+}
+
+test "clearing the gateway endpoint removes the object and leaves its key file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"mine.key\"}}\n");
+    try writeStoreFixture(tmp.dir, "home/.fx/mine.key", "vck_key");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .clear_gateway_endpoint = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome.committed.gateway_endpoint_removed);
+    _ = try tmp.dir.statFile(io_mod.getIo(), "home/.fx/mine.key", .{});
+    const bytes = try tmp.dir.readFileAlloc(io_mod.getIo(), "home/.fx/settings.json", alloc, .limited(4096));
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "gateway_endpoint\":") == null);
+
+    // Nothing left to remove is no change.
+    var again = try store.applyUserPatch(alloc, .{ .clear_gateway_endpoint = true });
+    defer again.deinit(alloc);
+    try std.testing.expect(again == .unchanged);
 }

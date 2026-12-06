@@ -37,6 +37,7 @@ const runtime_profile = @import("../../hosts/runtime_profile.zig");
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
+const gateway_endpoint = @import("../../gateway_endpoint/gateway_endpoint.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
@@ -5036,6 +5037,7 @@ fn recoveryCredentialAuthorityMatches(
     checkpoint: session_codec.RecoveryCheckpoint,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
+    route: types.GatewayRoute,
 ) bool {
     const expected_source = checkpoint.authority.credential_source orelse return false;
     const expected_identity = checkpoint.authority.credential_identity orelse return false;
@@ -5044,6 +5046,7 @@ fn recoveryCredentialAuthorityMatches(
     const current_identity = credential_authority.derive(
         current_source,
         account_id,
+        route,
     ) orelse return false;
     return expected_identity.eql(current_identity);
 }
@@ -5052,21 +5055,70 @@ fn shouldRejectRecoveryAuthority(
     checkpoint: session_codec.RecoveryCheckpoint,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
+    route: types.GatewayRoute,
 ) bool {
     if (checkpoint.disposition == .history_only) return true;
-    const provider_may_have_received_request = checkpoint.outstanding_reservation or
+    // A gateway endpoint is bound to its address, so an interrupted request
+    // never resumes against another one, sent or not.
+    const endpoint_bound = checkpoint.authority.credential_source == .gateway_endpoint or source == .gateway_endpoint;
+    const provider_may_have_received_request = endpoint_bound or checkpoint.outstanding_reservation or
         checkpoint.consumed_provider_attempts > 0;
     return provider_may_have_received_request and !recoveryCredentialAuthorityMatches(
         checkpoint,
         source,
         account_id,
+        route,
     );
+}
+
+test "a gateway endpoint checkpoint resumes only at the chat URL it was made for, sent or not" {
+    const route = struct {
+        fn at(origin: []const u8, overrides: types.gateway_route.Overrides) !types.GatewayRoute {
+            return .{ .endpoint = try types.gateway_route.resolve(origin, overrides) };
+        }
+    };
+    const saved = try route.at("http://127.0.0.1:8787", .{});
+    var checkpoint = session_codec.RecoveryCheckpoint{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("continue") },
+        .assistant_source = @constCast("partial"),
+        .cause = .response_interrupted,
+        .action = .continuing_response,
+        .authority = .{
+            .provider = .gateway,
+            .model = @constCast("zai/glm-5.2"),
+            .credential_source = .gateway_endpoint,
+            .credential_identity = credential_authority.derive(.gateway_endpoint, null, saved),
+        },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .outstanding_reservation = false,
+        .consumed_provider_attempts = 0,
+    };
+    // Nothing changed, or the key rotated at the same address.
+    try std.testing.expect(!shouldRejectRecoveryAuthority(checkpoint, .gateway_endpoint, null, saved));
+    // Another address, though the request was never sent.
+    try std.testing.expect(shouldRejectRecoveryAuthority(checkpoint, .gateway_endpoint, null, try route.at("http://127.0.0.1:8788", .{})));
+    // The saved address moved while the same chat override stayed in force.
+    const chat = "http://127.0.0.1:9000/chat";
+    checkpoint.authority.credential_identity = credential_authority.derive(.gateway_endpoint, null, try route.at("http://127.0.0.1:1", .{ .chat_url = chat }));
+    try std.testing.expect(!shouldRejectRecoveryAuthority(checkpoint, .gateway_endpoint, null, try route.at("http://127.0.0.1:2", .{ .chat_url = chat })));
+    // The source changed to or from the endpoint.
+    try std.testing.expect(shouldRejectRecoveryAuthority(checkpoint, .ai_gateway_api_key, null, .public));
+    var api_key_checkpoint = checkpoint;
+    api_key_checkpoint.authority.credential_source = .ai_gateway_api_key;
+    api_key_checkpoint.authority.credential_identity = credential_authority.derive(.ai_gateway_api_key, null, .public);
+    try std.testing.expect(shouldRejectRecoveryAuthority(api_key_checkpoint, .gateway_endpoint, null, saved));
+    // Other sources keep the unsent exception.
+    try std.testing.expect(!shouldRejectRecoveryAuthority(api_key_checkpoint, .stored_key, null, .public));
 }
 
 test "potentially sent recovery rejects missing or changed credential authority" {
     const identity = credential_authority.derive(
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ).?;
     const checkpoint = session_codec.RecoveryCheckpoint{
         .turn_id = 1,
@@ -5089,11 +5141,13 @@ test "potentially sent recovery rejects missing or changed credential authority"
         checkpoint,
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ));
     try std.testing.expect(shouldRejectRecoveryAuthority(
         checkpoint,
         .chatgpt_subscription,
         "acct_2",
+        .public,
     ));
 
     var legacy = checkpoint;
@@ -5103,21 +5157,25 @@ test "potentially sent recovery rejects missing or changed credential authority"
         legacy,
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ));
     legacy.authority.credential_source = .ai_gateway_api_key;
     legacy.authority.credential_identity = credential_authority.derive(
         .ai_gateway_api_key,
         null,
+        .public,
     );
     try std.testing.expect(!shouldRejectRecoveryAuthority(
         legacy,
         .ai_gateway_api_key,
         null,
+        .public,
     ));
     try std.testing.expect(shouldRejectRecoveryAuthority(
         legacy,
         .stored_key,
         null,
+        .public,
     ));
     legacy.authority.credential_source = null;
     legacy.authority.credential_identity = null;
@@ -5126,10 +5184,11 @@ test "potentially sent recovery rejects missing or changed credential authority"
         legacy,
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ));
     legacy.disposition = .history_only;
-    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, .chatgpt_subscription, "acct_1"));
-    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, null, null));
+    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, .chatgpt_subscription, "acct_1", .public));
+    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, null, null, .public));
 }
 
 /// Saved as `max_provider_attempts` in the recovery checkpoint. Attempts no
@@ -5267,6 +5326,7 @@ const CacheWarmingRequest = struct {
     agent_trace: agent_stream_provider.AgentTrace,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
+    route: types.GatewayRoute,
     account_id: ?[]const u8,
     gateway_team: ?[]const u8,
     started_ms: i64,
@@ -5291,6 +5351,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
+        .route = request.route,
         .account_id = request.account_id,
         .gateway_team = request.gateway_team,
         .started_ms = request.started_ms,
@@ -5441,6 +5502,7 @@ fn persistRecoveryCheckpointWithAction(
                 credential_authority.derive(
                     source,
                     job.account_id,
+                    job.route,
                 )
             else
                 null,
@@ -5628,7 +5690,7 @@ const CompactionSource = struct {
                 .provider = job.provider,
                 .model = @constCast(self.route_model),
                 .credential_source = job.credential_source,
-                .credential_identity = if (job.credential_source) |source| credential_authority.derive(source, job.account_id) else null,
+                .credential_identity = if (job.credential_source) |source| credential_authority.derive(source, job.account_id, job.route) else null,
             },
             .requested_fast_mode = self.requested_fast_mode,
             .fast_mode = self.fast_mode,
@@ -6482,7 +6544,7 @@ fn signInRepairs(credential_source: ?types.CredentialSource) bool {
     const source = credential_source orelse return false;
     return switch (source) {
         .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .gateway_endpoint => false,
     };
 }
 
@@ -7303,7 +7365,7 @@ const StoredSignInWatch = struct {
 };
 
 fn jobSignIn(job: QueuedPrompt) credential_renewal.SignIn {
-    return .{ .source = job.credential_source, .account_id = job.account_id };
+    return .{ .source = job.credential_source, .account_id = job.account_id, .route = job.route };
 }
 
 /// Takes `credential` for the job, which owns it from here on. When the host
@@ -8996,6 +9058,7 @@ fn activeCredentialLease(
     return .{ .direct = .{
         .secret_bytes = secret_value,
         .source = job.credential_source,
+        .route = job.route,
         .account_id = job.account_id,
         .tenant_context = job.gateway_team,
     } };
@@ -9886,6 +9949,7 @@ test "compaction activity transaction settles only after publication and preserv
             .model = "fixture/model",
             .api_key = "fixture-key",
             .credential_source = .ai_gateway_api_key,
+            .route = .public,
             .retry_count = 1,
             .capabilities_context = deps.ctx,
             .capabilities_fn = deps.available_model_capabilities,
@@ -10055,6 +10119,7 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
         .assistant = @constCast("started a helper"),
     } }};
     var job: QueuedPrompt = .{
+        .route = .public,
         .author = .child,
         .prompt = @constCast(report),
         .images = &.{},
@@ -10422,6 +10487,7 @@ fn processQueuedPromptLoop(
             checkpoint,
             job.credential_source,
             job.account_id,
+            job.route,
         )) {
             return error.RecoveryCredentialAuthorityChanged;
         }
@@ -11233,6 +11299,7 @@ fn processQueuedPromptLoop(
                         .model = gateway_model,
                         .api_key = active_api_key,
                         .credential_source = job.credential_source,
+                        .route = job.route,
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
@@ -11577,6 +11644,7 @@ fn processQueuedPromptLoop(
                     .{ .direct = .{
                         .secret_bytes = active_api_key,
                         .source = job.credential_source orelse .ai_gateway_api_key,
+                        .route = job.route,
                         .account_id = job.account_id,
                         .tenant_context = job.gateway_team,
                     } },
@@ -11644,10 +11712,24 @@ fn processQueuedPromptLoop(
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
-                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // A saved gateway endpoint that takes no connection is named
+                // by its address: its program is not running, which "Offline"
+                // and "connection refused" do not say.
+                const endpoint_down = failure_cause == .connectivity_lost and job.route == .endpoint;
+                var endpoint_detail_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+                const endpoint_detail = if (endpoint_down) gateway_endpoint.notAnsweringDetail(&endpoint_detail_buf, job.route) else null;
+                const failure_diagnostic = named_wait orelse if (endpoint_detail) |detail|
+                    types.ModelFailureDiagnostic.init(detail)
+                else
+                    types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
                 // The retry status names the wait in the same words.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired|
+                    agent_stream_provider.expiredWaitCause(&cause_text_buf, expired)
+                else if (endpoint_down)
+                    gateway_endpoint.notAnsweringCause(&cause_text_buf, job.route)
+                else
+                    null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -11826,7 +11908,7 @@ fn processQueuedPromptLoop(
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRereadsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,
@@ -11892,6 +11974,7 @@ fn processQueuedPromptLoop(
                     .agent_trace = lifecycle.agentTrace(),
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
+                    .route = job.route,
                     .account_id = job.account_id,
                     .gateway_team = job.gateway_team,
                     .started_ms = request_started_ms,
@@ -16787,6 +16870,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     defer guard.deinit();
 
     const job: QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .turn_id = 10,
         .input_id = 64,

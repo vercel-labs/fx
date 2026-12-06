@@ -114,6 +114,7 @@ pub const Request = struct {
     model: []const u8,
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     account_id: ?[]const u8 = null,
     gateway_team: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
@@ -259,7 +260,7 @@ fn rejectedAsStale(sent: Sent, sign_in: ?auth_runtime.SharedSignIn) bool {
     const failure = sentFailure(sent) orelse return false;
     return auth_transition.decideAuthReplay(.{
         .authentication_rejected = failure.kind == .unauthorized,
-        .refreshable = failure.renews_credential_on_replay or if (sign_in) |shared| credentials.sourceRefreshable(shared.source) else false,
+        .refreshable = failure.renews_credential_on_replay or if (sign_in) |shared| credentials.sourceRereadsAfterRejection(shared.source) else false,
         .delivery_safe = true,
         .already_replayed = false,
     }) == .refresh_and_replay;
@@ -274,6 +275,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
         .{ .direct = .{
             .secret_bytes = token,
             .source = request.credential_source,
+            .route = request.route,
             .account_id = request.account_id,
             .tenant_context = request.gateway_team,
         } };
@@ -364,6 +366,7 @@ pub const Task = struct {
     gateway_team: ?[]u8 = null,
     account_id: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     /// Sends with the stored token of a shared sign-in (`Request.shared_sign_in`).
     reads_shared_sign_in: bool = false,
     stream_provider: stream_provider.Provider,
@@ -388,6 +391,7 @@ pub const Task = struct {
         gateway_team: ?[]const u8 = null,
         account_id: ?[]const u8 = null,
         credential_source: ?types.CredentialSource = null,
+        route: types.GatewayRoute,
         reads_shared_sign_in: bool = false,
         stream_provider: stream_provider.Provider,
         gateway_routing: model_capabilities.GatewayRouting = .{},
@@ -422,6 +426,7 @@ pub const Task = struct {
             .gateway_team = gateway_team,
             .account_id = account_id,
             .credential_source = init.credential_source,
+            .route = init.route,
             .reads_shared_sign_in = init.reads_shared_sign_in,
             .stream_provider = init.stream_provider,
             .gateway_order = gateway_order,
@@ -540,13 +545,14 @@ pub const Task = struct {
             .model = self.model,
             .api_key = self.api_key orelse "",
             .credential_source = self.credential_source,
+            .route = self.route,
             .account_id = self.account_id,
             .gateway_team = self.gateway_team,
             .session_id = self.session_id,
             .prompt_excerpt = self.prompt_excerpt,
             .cancel_flag = &self.cancel_requested,
             .shared_sign_in = if (self.reads_shared_sign_in)
-                auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team)
+                auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team, self.route)
             else
                 null,
             .gateway_routing = .{ .order = self.gateway_order, .strict = self.gateway_strict },
@@ -693,6 +699,7 @@ test "run returns unavailable when the provider stream fails" {
     };
     var cancelled = std.atomic.Value(bool).init(false);
     const outcome = try run(std.testing.allocator, .{
+        .route = .public,
         .stream_provider = .{ .stream_fn = Failing.stream },
         .model = "test/title",
         .api_key = "key",
@@ -719,6 +726,7 @@ test "run reports a transport error with its error name" {
     };
     var cancelled = std.atomic.Value(bool).init(false);
     const outcome = try run(std.testing.allocator, .{
+        .route = .public,
         .stream_provider = .{ .stream_fn = Failing.stream },
         .model = "test/title",
         .api_key = "key",
@@ -757,6 +765,7 @@ test "run sanitizes provider content into a generated title" {
     var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{};
     var observer = capture.observer();
     const outcome = try run(std.testing.allocator, .{
+        .route = .public,
         .observer = &observer,
         .stream_provider = .{ .stream_fn = Fake.stream },
         .model = "test/title",
@@ -787,6 +796,7 @@ test "run treats unsanitizable output as unavailable" {
     };
     var cancelled = std.atomic.Value(bool).init(false);
     const outcome = try run(std.testing.allocator, .{
+        .route = .public,
         .stream_provider = .{ .stream_fn = Empty.stream },
         .model = "test/title",
         .api_key = "key",
@@ -814,6 +824,7 @@ test "run reports empty provider content" {
     };
     var cancelled = std.atomic.Value(bool).init(false);
     const outcome = try run(std.testing.allocator, .{
+        .route = .public,
         .stream_provider = .{ .stream_fn = Empty.stream },
         .model = "test/title",
         .api_key = "key",
@@ -837,6 +848,7 @@ test "run honors an already-set cancel flag" {
     };
     var cancelled = std.atomic.Value(bool).init(true);
     const outcome = try run(std.testing.allocator, .{
+        .route = .public,
         .stream_provider = .{ .stream_fn = Unreachable.stream },
         .model = "test/title",
         .api_key = "key",
@@ -889,6 +901,7 @@ const SharedLoginGateway = struct {
 
     fn titleRequest(self: *SharedLoginGateway, cancelled: *std.atomic.Value(bool), team: []const u8) Request {
         return .{
+            .route = .public,
             .stream_provider = .{ .context = self, .stream_fn = stream },
             .model = "test/title",
             .api_key = "launch-token",
@@ -896,7 +909,7 @@ const SharedLoginGateway = struct {
             .gateway_team = team,
             .prompt_excerpt = "fix the renderer",
             .cancel_flag = cancelled,
-            .shared_sign_in = auth_runtime.SharedSignIn.forSource(.fx_login, null, team),
+            .shared_sign_in = auth_runtime.SharedSignIn.forSource(.fx_login, null, team, .public),
         };
     }
 };
@@ -975,6 +988,7 @@ test "run replays a marked 401 once without a shared sign-in" {
     {
         var provider: MarkedProvider = .{};
         try expectTitle(try run(alloc, .{
+            .route = .public,
             .stream_provider = .{ .context = &provider, .stream_fn = MarkedProvider.stream },
             .model = "test/title",
             .api_key = "",
@@ -987,6 +1001,7 @@ test "run replays a marked 401 once without a shared sign-in" {
     {
         var provider: MarkedProvider = .{ .reject_all = true };
         const outcome = try run(alloc, .{
+            .route = .public,
             .stream_provider = .{ .context = &provider, .stream_fn = MarkedProvider.stream },
             .model = "test/title",
             .api_key = "",
@@ -1019,6 +1034,7 @@ test "run frees every stored token when an allocation fails" {
 
 test "joinOrCancel cancels a title call when the turn is cancelled" {
     const task = try Task.create(.{
+        .route = .public,
         .session_id = "session-1",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -1035,6 +1051,7 @@ test "joinOrCancel cancels a title call when the turn is cancelled" {
 
 test "joinOrCancel cancels a title call that outlasts the grace after the turn" {
     const task = try Task.create(.{
+        .route = .public,
         .session_id = "session-1",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -1064,6 +1081,7 @@ test "joinOrCancel keeps a title that answers within the grace" {
         }
     };
     const task = try Task.create(.{
+        .route = .public,
         .session_id = "session-1",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -1094,6 +1112,7 @@ test "joinOrCancel with zero grace drops a pending title without waiting and kee
     defer debug_trace.resetForTest();
 
     const pending = try Task.create(.{
+        .route = .public,
         .session_id = "session-zero-pending",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -1110,6 +1129,7 @@ test "joinOrCancel with zero grace drops a pending title without waiting and kee
     try std.testing.expectEqual(FailureReason.cancelled, pending.failure_reason.?);
 
     const cancelled_task = try Task.create(.{
+        .route = .public,
         .session_id = "session-zero-cancelled",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -1135,6 +1155,7 @@ test "joinOrCancel with zero grace drops a pending title without waiting and kee
         }
     };
     const ready = try Task.create(.{
+        .route = .public,
         .session_id = "session-zero-ready",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",

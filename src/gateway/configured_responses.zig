@@ -430,7 +430,7 @@ fn test_consume_in(alloc: Allocator, bytes: []const u8, recorded: *RecordedEvent
     var delivery = stream_provider.DeliveryCertainty.init();
     var evidence: stream_provider.AttemptEvidence = .{};
     return consume(alloc, &reader, .{
-        .credential = .{ .direct = .{ .source = .configured } },
+        .credential = .{ .direct = .{ .route = .public, .source = .configured } },
         .model = "qwen2.5:0.5b",
         .retry_count = 0,
         .messages = messages,

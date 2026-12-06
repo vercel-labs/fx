@@ -664,6 +664,7 @@ const App = struct {
     agent_step_limit: usize = default_max_agent_steps,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{
+        .route = .public,
         .provider = if (host_profile.web_search) builtin_providers.native.gateway.fx_search else null,
     }),
     web_search_models_path: []const u8 = builtin_gateway.models_path,
@@ -919,7 +920,9 @@ const App = struct {
         );
         if (comptime !host_target.is_wasm) {
             app.provider_selection.ensureGatewayHttpPool();
-            if (app.provider_selection.selection().provider == .gateway) {
+            // A gateway on this machine needs no warming, and its URL is not
+            // process-lifetime memory the pool may keep.
+            if (app.provider_selection.selection().provider == .gateway and !app.auth.gatewayEndpointMode()) {
                 if (app.provider_selection.gateway_http_pool) |pool| {
                     pool.warmAsync(gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl()));
                 }
@@ -2127,6 +2130,7 @@ const App = struct {
                 .api_key = credential.token,
                 .gateway_team = credential.gatewayTeam(),
                 .source = credential.source,
+                .route = credential.gatewayRoute(),
                 .team_slug = credential.team_slug,
             };
         } else self.auth.queuedPromptCredential() orelse return error.MissingApiKey;
@@ -2217,6 +2221,7 @@ const App = struct {
             .gateway_team = gateway_team_copy,
             .gateway_team_label = gateway_team_label_copy,
             .credential_source = gateway_credential.source,
+            .route = gateway_credential.route,
             .account_id = account_id_copy,
             .permission_mode = if (child_run) |active_run| active_run.admission.permission_mode else app_permission_runtime.Runtime(App).viewOf(self, agent).mode,
             .history = history_copy,
@@ -2272,6 +2277,7 @@ const App = struct {
             .api_key = api_key,
             .gateway_team = gateway_team,
             .credential_source = credential.source,
+            .route = credential.route,
             .account_id = account_id,
             .history = history,
             .unversioned_history_count = agent.session.unversionedHistoryEnd(),
@@ -5632,6 +5638,7 @@ test "partial session handoff resize cancels the pending transition without exit
     app.shell.render_requests.observeResizeSignal(100, 100);
     const worker_alloc = std.heap.c_allocator;
     try app.screenAgent().worker.enqueueContextCompaction(.{
+        .route = .public,
         .model = try worker_alloc.dupe(u8, "test/model"),
         .api_key = try worker_alloc.dupe(u8, "test-key"),
         .history = &.{},
@@ -5817,6 +5824,7 @@ test "stalled fresh-session handoff replays Ctrl+C after timeout" {
 
     const worker_alloc = std.heap.c_allocator;
     try app.screenAgent().worker.enqueueContextCompaction(.{
+        .route = .public,
         .model = try worker_alloc.dupe(u8, "test/model"),
         .api_key = try worker_alloc.dupe(u8, "test-key"),
         .history = &.{},
@@ -5864,6 +5872,7 @@ test "replayed new command retains the worker hold through a second deferred tra
 
     const worker_alloc = std.heap.c_allocator;
     try app.screenAgent().worker.enqueueContextCompaction(.{
+        .route = .public,
         .model = try worker_alloc.dupe(u8, "test/model"),
         .api_key = try worker_alloc.dupe(u8, "test-key"),
         .history = &.{},
@@ -6584,6 +6593,8 @@ test {
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/upgrade/upgrade_runtime.zig");
     _ = @import("core/shared/types.zig");
+    _ = @import("core/shared/gateway_route.zig");
+    _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
     _ = @import("core/input/composer_history.zig");
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/horizontal_navigation.zig");
@@ -6797,6 +6808,7 @@ test "an upgrade waits for agents that need the user and stops instances and sub
 fn testParentMessage(text: []const u8) !worker_runtime.QueuedPrompt {
     const alloc = std.heap.c_allocator;
     return .{
+        .route = .public,
         .author = .parent,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
@@ -7049,6 +7061,7 @@ fn addTestChildAgent(app: *App, id: []const u8) !*app_agents_runtime.ChildAgent 
 fn queueTestPrompt(agent: *agents.Agent, text: []const u8) !void {
     const alloc = std.heap.c_allocator;
     const prompt: worker_runtime.QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
@@ -8461,6 +8474,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
     try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = turn } });
     try worker.postMail(gpa, .{
         .author = .child,
+        .route = .public,
         .prompt = try gpa.dupe(u8, "a report"),
         .images = &.{},
         .model = try gpa.dupe(u8, "test-model"),
@@ -12738,6 +12752,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
     } };
     try worker.postMail(gpa, .{
         .author = .child,
+        .route = .public,
         .prompt = try gpa.dupe(u8, "a report"),
         .images = &.{},
         .model = try gpa.dupe(u8, "test-model"),

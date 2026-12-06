@@ -249,12 +249,12 @@ test "host Google stream refuses non-host credentials and unsupported effort wit
     defer fake.deinit();
     var context = Context{ .transport = fake.transport() };
 
-    const gateway_lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key } };
+    const gateway_lease: stream_provider.CredentialLease = .{ .direct = .{ .route = .public, .secret_bytes = "gateway-key", .source = .ai_gateway_api_key } };
     try std.testing.expectError(
         error.GeminiCredentialRequired,
         provider(&context).stream(std.testing.allocator, fake.request(gateway_lease)),
     );
-    const direct_gemini: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gemini-key", .source = .gemini_api_key } };
+    const direct_gemini: stream_provider.CredentialLease = .{ .direct = .{ .route = .public, .secret_bytes = "gemini-key", .source = .gemini_api_key } };
     try std.testing.expectError(
         error.GeminiCredentialRequired,
         provider(&context).stream(std.testing.allocator, fake.request(direct_gemini)),

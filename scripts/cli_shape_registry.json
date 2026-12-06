@@ -221,6 +221,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_EGRESS_ALLOW": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_EGRESS_LOG": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_FAIL_ON_DURABLE_MUTATION": {
       "job": "test",
       "stability": "internal"

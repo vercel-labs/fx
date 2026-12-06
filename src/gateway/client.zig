@@ -503,20 +503,35 @@ const UsageGetOperation = struct {
     }
 };
 
-pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
+/// A GET of `path` under `base`. With `url_is_final` the caller resolved
+/// `base` itself and no test URL hook replaces the result.
+pub fn fetchGatewayGetResult(
+    alloc: std.mem.Allocator,
+    api_key: ?[]const u8,
+    base: []const u8,
+    path: []const u8,
+    url_is_final: bool,
+) !GetResult {
     // The client's connection holds the Authorization head, so its blocks go back wiped.
     var wiping: secret.Wiping = .init(alloc);
     var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
-    return fetchGatewayGet(alloc, api_key, path, &client);
+    return fetchGatewayGet(alloc, api_key, base, path, url_is_final, &client);
 }
 
 /// The GET of `fetchGatewayGetResult`, on `client`, or with no client on an
 /// open job, where a body shorter than its Content-Length is `error.HttpBodyCutOff`.
-fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8, client: ?*std.http.Client) !GetResult {
-    const default_url = try alloc.print("{s}{s}", .{ gatewayBaseUrl(), path });
+fn fetchGatewayGet(
+    alloc: std.mem.Allocator,
+    api_key: ?[]const u8,
+    base: []const u8,
+    path: []const u8,
+    url_is_final: bool,
+    client: ?*std.http.Client,
+) !GetResult {
+    const default_url = try alloc.print("{s}{s}", .{ base, path });
     defer alloc.free(default_url);
-    const url = try resolveE2eGatewayUrl(e2e_gateway_credits_url_env, default_url);
+    const url = if (url_is_final) default_url else try resolveE2eGatewayUrl(e2e_gateway_credits_url_env, default_url);
 
     var auth_header: ?[]u8 = null;
     defer if (auth_header) |value| secret.zeroAndFree(alloc, value);
@@ -555,10 +570,18 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
 pub fn fetchGatewayGetResultCancellable(
     alloc: std.mem.Allocator,
     api_key: ?[]const u8,
+    base: []const u8,
     path: []const u8,
+    url_is_final: bool,
     cancel_flag: *std.atomic.Value(bool),
 ) !GetResult {
-    var operation = GatewayGetOperation{ .alloc = alloc, .api_key = api_key, .path = path };
+    var operation = GatewayGetOperation{
+        .alloc = alloc,
+        .api_key = api_key,
+        .base = base,
+        .path = path,
+        .url_is_final = url_is_final,
+    };
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
         .raw = .fromMilliseconds(gateway_json_fetch_timeout_ms),
@@ -569,26 +592,30 @@ pub fn fetchGatewayGetResultCancellable(
 const GatewayGetOperation = struct {
     alloc: std.mem.Allocator,
     api_key: ?[]const u8,
+    base: []const u8,
     path: []const u8,
+    url_is_final: bool,
 
     fn run(self: *@This()) !GetResult {
-        return fetchGatewayGet(self.alloc, self.api_key, self.path, null);
+        return fetchGatewayGet(self.alloc, self.api_key, self.base, self.path, self.url_is_final, null);
     }
 };
 
 /// Sets `connected`, when given, once the request has a connection: the DNS
-/// lookup, connect, and any TLS handshake are done.
+/// lookup, connect, and any TLS handshake are done. With `url_is_final` the
+/// caller resolved `url` itself and no test URL hook replaces it.
 pub fn fetchGatewayJsonCancellable(
     alloc: std.mem.Allocator,
     api_key: ?[]const u8,
     gateway_team: ?[]const u8,
     url: []const u8,
+    url_is_final: bool,
     cancel_flag: *std.atomic.Value(bool),
     connected: ?*std.atomic.Value(bool),
 ) !GatewayJsonResult {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
-    const request_url = try resolveE2eGatewayUrl(e2e_gateway_models_url_env, url);
+    const request_url = if (url_is_final) url else try resolveE2eGatewayUrl(e2e_gateway_models_url_env, url);
     return fetchGatewayJsonAtUrlCancellable(alloc, api_key, gateway_team, request_url, cancel_flag, gateway_json_fetch_timeout_ms, connected);
 }
 
@@ -1958,6 +1985,8 @@ pub const StreamRequest = struct {
     model: []const u8,
     retry_count: usize,
     chat_url: []const u8,
+    /// The caller resolved `chat_url` itself, so no test URL hook replaces it.
+    url_is_final: bool = false,
     payload: []const u8,
     team: ?[]const u8 = null,
     /// Borrowed until `streamGatewayCompletion` returns.
@@ -2235,7 +2264,10 @@ fn streamGatewayCompletionCoreWithOptions(
         .transport => request.retry_count,
     };
     const trace_ctx = request.trace_ctx;
-    const request_url = try resolveE2eGatewayUrl(e2e_gateway_chat_url_env, request.chat_url);
+    const request_url = if (request.url_is_final)
+        request.chat_url
+    else
+        try resolveE2eGatewayUrl(e2e_gateway_chat_url_env, request.chat_url);
     const uri = try std.Uri.parse(request_url);
 
     var auth_header: ?[]u8 = null;
@@ -10549,6 +10581,20 @@ pub const TestModelCatalogFixture = struct {
     pub fn capturedHeaderValue(self: *@This(), name: []const u8) ?[]const u8 {
         return self.fixture.capturedHeaderValue(name);
     }
+
+    /// The request line the fixture read, such as `GET /v1/models HTTP/1.1`,
+    /// or null before a request arrives.
+    pub fn requestLine(self: *@This()) ?[]const u8 {
+        const len = self.fixture.request_headers_len.load(.seq_cst);
+        if (len == 0) return null;
+        const head = self.fixture.request_headers[0..len];
+        return head[0 .. std.mem.find(u8, head, "\r\n") orelse len];
+    }
+
+    /// The base URL the fixture listens on, `http://127.0.0.1:<port>`.
+    pub fn baseUrl(self: *@This(), buf: []u8) ![]const u8 {
+        return std.mem.print(buf, "http://127.0.0.1:{d}", .{self.port()});
+    }
 };
 
 const RequestOpenProbe = struct {
@@ -11673,7 +11719,7 @@ fn expectCancellableGatewayJsonCancellation(
     const result = if (use_tls)
         fetchGatewayJsonAtUrlCancellable(std.testing.allocator, api_key, null, models_url, &cancel_flag, gateway_json_fetch_timeout_ms, null)
     else
-        fetchGatewayJsonCancellable(std.testing.allocator, api_key, null, "https://ai-gateway.vercel.sh/v1/models", &cancel_flag, null);
+        fetchGatewayJsonCancellable(std.testing.allocator, api_key, null, "https://ai-gateway.vercel.sh/v1/models", false, &cancel_flag, null);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
 
     try std.testing.expectError(error.Cancelled, result);
@@ -12133,7 +12179,7 @@ test "credits GET reports a 200 body cut inside its Content-Length as cut off" {
     const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
     defer env.deinit();
     var cancel = std.atomic.Value(bool).init(false);
-    const result = fetchGatewayGetResultCancellable(alloc, "credits-key", "/v1/credits", &cancel);
+    const result = fetchGatewayGetResultCancellable(alloc, "credits-key", gatewayBaseUrl(), "/v1/credits", false, &cancel);
     try server.finish();
     try std.testing.expectError(error.HttpBodyCutOff, result);
 }
@@ -12146,7 +12192,7 @@ test "credits GET returns a whole 200 body" {
     const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
     defer env.deinit();
     var cancel = std.atomic.Value(bool).init(false);
-    const result = fetchGatewayGetResultCancellable(alloc, "credits-key", "/v1/credits", &cancel);
+    const result = fetchGatewayGetResultCancellable(alloc, "credits-key", gatewayBaseUrl(), "/v1/credits", false, &cancel);
     try server.finish();
     var fetched = try result;
     defer fetched.deinit(alloc);
@@ -12161,7 +12207,7 @@ test "API key validator GET keeps status 200 for a 200 body cut inside its Conte
     defer alloc.free(url);
     const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
     defer env.deinit();
-    const result = fetchGatewayGetResult(alloc, "validator-key", "/v1/models");
+    const result = fetchGatewayGetResult(alloc, "validator-key", gatewayBaseUrl(), "/v1/models", false);
     try server.finish();
     var fetched = try result;
     defer fetched.deinit(alloc);
@@ -12181,7 +12227,7 @@ test "API key validator GET wipes its client's blocks, the Authorization head in
         defer std.testing.allocator.free(url);
         const env = try raw_answer_testing.Env.install(std.testing.allocator, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
         defer env.deinit();
-        const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", "/v1/models");
+        const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", gatewayBaseUrl(), "/v1/models", false);
         try server.finish();
         var result = try fetched;
         const status = result.status;
@@ -14209,7 +14255,7 @@ test "a usage GET stops at once when cancelled during a lookup that hangs" {
 test "a credits GET stops at once when cancelled during a lookup that hangs" {
     const Fetch = struct {
         fn run(_: @This(), cancel: *std.atomic.Value(bool)) !GetResult {
-            return fetchGatewayGetResultCancellable(std.testing.allocator, "credits-key", "/v1/credits", cancel);
+            return fetchGatewayGetResultCancellable(std.testing.allocator, "credits-key", gatewayBaseUrl(), "/v1/credits", false, cancel);
         }
     };
     const elapsed_ms = try cancelDuringStuckLookup(error.Cancelled, Fetch{});
@@ -14221,7 +14267,7 @@ test "a model catalog fetch stops at once when cancelled during a lookup that ha
         connected: *std.atomic.Value(bool),
 
         fn run(self: @This(), cancel: *std.atomic.Value(bool)) !GatewayJsonResult {
-            return fetchGatewayJsonCancellable(std.testing.allocator, "catalog-key", null, "https://catalog.stuck-lookup.test/v1/models", cancel, self.connected);
+            return fetchGatewayJsonCancellable(std.testing.allocator, "catalog-key", null, "https://catalog.stuck-lookup.test/v1/models", false, cancel, self.connected);
         }
     };
     var connected = std.atomic.Value(bool).init(false);

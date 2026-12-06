@@ -77,6 +77,7 @@ pub fn Runtime(comptime App: type) type {
             const input: gateway_provider.CreditsLookupInput = .{
                 .credential = credential.api_key,
                 .credential_source = credential.source,
+                .route = credential.route,
                 .tenant = credential.gateway_team,
             };
             _ = state.lookup.start(gatewayCredits(app), input, null, 0) catch |err| {
@@ -402,6 +403,7 @@ const FakeCredential = struct {
     api_key: []const u8,
     account: ?[]const u8 = null,
     gateway_team: ?[]const u8 = null,
+    route: @import("../shared/types.zig").GatewayRoute = .public,
 };
 
 const FakeAuth = struct {

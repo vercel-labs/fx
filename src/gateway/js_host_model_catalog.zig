@@ -31,6 +31,11 @@ fn fetch(
     if (input.cancel_flag) |flag| {
         if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
     }
+    // This build has no gateway endpoint, and a saved selection of one never
+    // turns into an anonymous request to the public catalog.
+    if (input.access.credentialSource() == .gateway_endpoint) {
+        return .{ .failure = .{ .category = .authentication } };
+    }
 
     const team_path = try builtin_gateway.modelCatalogTeamPath(alloc, input.endpoint, input.access);
     defer if (team_path) |owned| alloc.free(owned);

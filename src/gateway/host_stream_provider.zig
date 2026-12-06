@@ -371,7 +371,7 @@ test "a refusal's detail masks the credential its body quotes, and the raw body 
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
     defer fake.deinit();
-    const request = fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription } });
+    const request = fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .route = .public } });
     for ([_][]const u8{
         "{\"error\":{\"message\":\"token SECRET_MARK was refused\"}}",
         "{\"error\":{\"message\":\"token \\u0053ECRET_MARK was refused\"}}",
@@ -962,18 +962,18 @@ test "a key quoted in a gateway error never reaches the failure detail" {
     }{
         .{
             .body = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
-            .credential = .{ .direct = .{ .secret_bytes = key } },
+            .credential = .{ .direct = .{ .secret_bytes = key, .route = .public } },
             .expected = "{\"detail\":\"bad credential Bearer *****************\"}",
         },
         // An escaped copy decodes to the key, so it is masked once decoded.
         .{
             .body = "{\"detail\":\"\\u0067w-key-0123456789\"}",
-            .credential = .{ .direct = .{ .secret_bytes = key } },
+            .credential = .{ .direct = .{ .secret_bytes = key, .route = .public } },
             .expected = "{\"detail\":\"*****************\"}",
         },
         .{
             .body = "rejected " ++ key,
-            .credential = .{ .direct = .{ .secret_bytes = key } },
+            .credential = .{ .direct = .{ .secret_bytes = key, .route = .public } },
             .expected = "rejected *****************",
         },
         // A host-managed request carries no key here; the host masks its own.

@@ -13,6 +13,7 @@ const codex = @import("codex.zig");
 const grok = @import("grok.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
+const gateway_route = @import("../core/shared/gateway_route.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,11 +23,14 @@ pub const schema_version: u32 = 2;
 const max_file_bytes: usize = 4 * 1024 * 1024;
 
 /// Whose numbers an entry holds: SHA-256, in hex, of the sign-in kind, a
-/// stable subject (the API key, or the fx login account) and the team. The
-/// subject never reaches the file.
+/// stable subject (the API key, or the fx login account), the team, and for
+/// a gateway on this machine its address. The subject never reaches the file.
 pub const Identity = [64]u8;
 
-pub fn identityOf(scope: report.Scope, subject: []const u8, team: []const u8) Identity {
+/// The gateway a sign-in's reports come from. Public identities hash exactly
+/// the bytes they did before the address was part of the identity, so their
+/// cache files keep their names; one key at two addresses is two identities.
+pub fn identityOf(scope: report.Scope, subject: []const u8, team: []const u8, gateway: Gateway) Identity {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx-usage-cache-v1\x00");
     hash.update(@tagName(scope));
@@ -34,7 +38,47 @@ pub fn identityOf(scope: report.Scope, subject: []const u8, team: []const u8) Id
     hash.update(subject);
     hash.update("\x00");
     hash.update(team);
+    switch (gateway) {
+        .public => {},
+        .endpoint => |*base| {
+            var buf: [gateway_route.max_url_bytes]u8 = undefined;
+            hash.update("\x00endpoint\x00");
+            hash.update(base.copyTo(&buf));
+        },
+    }
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+/// Where a sign-in's AI Gateway requests go: today's address rules, or a
+/// gateway on this machine at an owned base URL.
+pub const Gateway = union(enum) {
+    public,
+    endpoint: gateway_route.Url,
+};
+
+test "a public identity hashes the bytes it hashed before routes existed" {
+    // SHA-256 of "fx-usage-cache-v1\x00api_key\x00vck_key\x00" and of the
+    // member form, computed outside fx.
+    try std.testing.expectEqualStrings(
+        "deab80a11058387be2af2662600afbf7afa8e0210e407e547c38feb3e649dd2e",
+        &identityOf(.api_key, "vck_key", "", .public),
+    );
+    try std.testing.expectEqualStrings(
+        "c88cbaa66d5c5b8e9f48173fc754c913736ec9426543e31da4cc9da046f5ffd4",
+        &identityOf(.member, "acct_1", "team_1", .public),
+    );
+}
+
+test "one key at two gateway addresses is two identities" {
+    const a: Gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8787") };
+    const b: Gateway = .{ .endpoint = try gateway_route.Url.init("http://127.0.0.1:8788") };
+    const public = identityOf(.api_key, "vck_key", "", .public);
+    const at_a = identityOf(.api_key, "vck_key", "", a);
+    const at_b = identityOf(.api_key, "vck_key", "", b);
+    try std.testing.expect(!std.mem.eql(u8, &public, &at_a));
+    try std.testing.expect(!std.mem.eql(u8, &public, &at_b));
+    try std.testing.expect(!std.mem.eql(u8, &at_a, &at_b));
+    try std.testing.expectEqualStrings(&at_a, &identityOf(.api_key, "vck_key", "", a));
 }
 
 /// Today's per-model numbers, from a fetch that started at `at_ms`.
@@ -380,7 +424,7 @@ test "merge keeps the newer part of each half" {
 }
 
 test "usage cache decodes a model name of 300 and 1024 bytes" {
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     inline for (.{ 300, 1024 }) |len| {
         const name = try testing.allocator.alloc(u8, len);
         defer testing.allocator.free(name);
@@ -398,7 +442,7 @@ test "usage cache decodes a model name of 300 and 1024 bytes" {
 }
 
 test "usage cache refuses a model name of 1025 bytes" {
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     const name = try testing.allocator.alloc(u8, 1025);
     defer testing.allocator.free(name);
     @memset(name, 'm');
@@ -412,7 +456,7 @@ test "usage cache refuses a model name of 1025 bytes" {
 
 test "usage cache store keeps a model name of 300 and 1024 bytes and refuses 1025" {
     const io = testing.io;
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     inline for (.{ 300, 1024 }) |len| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -438,8 +482,8 @@ test "usage cache store keeps a model name of 300 and 1024 bytes and refuses 102
 }
 
 test "the cache file round-trips and rejects other identities" {
-    const a = identityOf(.member, "acct_1", "team_1");
-    const b = identityOf(.api_key, "acct_1", "team_1");
+    const a = identityOf(.member, "acct_1", "team_1", .public);
+    const b = identityOf(.api_key, "acct_1", "team_1", .public);
     try testing.expect(!std.mem.eql(u8, &a, &b));
     const entry: Entry = .{
         .today = .{ .day = 20737, .at_ms = 1, .models = oneRow(1.5) },
@@ -459,7 +503,7 @@ test "the cache file round-trips and rejects other identities" {
 
 test "the cache file reads its text only from JSON strings" {
     const alloc = testing.allocator;
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = oneRow(1.5) } };
     const bytes = try encode(alloc, id, entry);
     defer alloc.free(bytes);
@@ -482,7 +526,7 @@ test "the cache file reads its text only from JSON strings" {
 }
 
 test "a decoded entry outlives the bytes it came from" {
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     const encoded = try encode(testing.allocator, id, .{ .today = .{ .day = 1, .at_ms = 1, .models = oneRow(1) } });
     var decoded = decode(testing.allocator, id, encoded).?;
     defer decoded.deinit();
@@ -495,7 +539,7 @@ test "store merges under the lock and never regresses today" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
-    const id = identityOf(.member, "acct_1", "team_1");
+    const id = identityOf(.member, "acct_1", "team_1", .public);
     var first = try store(testing.allocator, io, tmp.dir, id, .{
         .today = .{ .day = 5, .at_ms = 500, .models = oneRow(5) },
         .finished = .{ .day = 5, .at_ms = 500, .days_7 = oneRow(7), .month = oneRow(30) },
@@ -556,7 +600,7 @@ test "a store never keeps less than the caller holds" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     var first = try store(testing.allocator, io, tmp.dir, id, .{
         .finished = .{ .day = 5, .at_ms = 500, .days_7 = oneRow(7), .month = oneRow(30) },
     }, test_now, null);
@@ -599,7 +643,7 @@ test "store never writes an entry its reader would reject" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
-    const id = identityOf(.api_key, "k", "");
+    const id = identityOf(.api_key, "k", "", .public);
     var first = try store(testing.allocator, io, tmp.dir, id, .{
         .finished = .{ .day = 5, .at_ms = 500, .days_7 = oneRow(7), .month = oneRow(30) },
     }, test_now, null);
@@ -653,7 +697,7 @@ test "decode reads every cache file exactly as std.json does" {
     defer codex_usage.deinit();
     var grok_usage = try grok.parseBilling(testing.allocator, grok_body);
     defer grok_usage.deinit();
-    const id = identityOf(.member, "acct_1", "team_1");
+    const id = identityOf(.member, "acct_1", "team_1", .public);
     const bytes = try encode(testing.allocator, id, .{
         .today = .{ .day = 20737, .at_ms = 9, .models = oneRow(1.5) },
         .finished = .{ .day = 20736, .at_ms = 8, .days_7 = oneRow(7), .month = oneRow(30) },

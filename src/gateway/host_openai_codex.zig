@@ -171,7 +171,7 @@ test "host Codex stream returns the error body of a rejected request" {
 test "host Codex stream masks the token a refusal quotes, plain and JSON-escaped" {
     const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
     const alloc = std.testing.allocator;
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test", .route = .public } };
     for ([_][]const u8{
         "{\"detail\":\"token SECRET_MARK was refused\"}",
         "{\"detail\":\"token \\u0053ECRET_MARK was refused\"}",
@@ -198,7 +198,7 @@ test "host Codex stream refuses a Gateway credential without sending" {
     var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();
     var context = Context{ .transport = fake.transport() };
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key, .route = .public } };
     try std.testing.expectError(
         error.CodexSubscriptionCredentialRequired,
         provider(&context).stream(std.testing.allocator, fake.request(lease)),

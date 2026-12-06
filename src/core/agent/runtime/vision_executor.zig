@@ -35,6 +35,7 @@ pub const Config = struct {
     stream_provider: agent_stream_provider.Provider,
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     gateway_team: ?[]const u8,
     session_id: ?[]const u8 = null,
     agent_trace: ?agent_stream_provider.AgentTrace = null,
@@ -304,6 +305,7 @@ fn runBatchAttempt(
             .parent_call_id = config.parent_call_id,
             .api_key = config.api_key,
             .credential_source = config.credential_source,
+            .route = config.route,
             .gateway_team = config.gateway_team,
             .session_id = config.session_id,
             .agent_trace = config.agent_trace,
@@ -557,6 +559,7 @@ test "provider JSON parse tree stays out of the turn arena" {
         &cancel,
         &usage,
         .{
+            .route = .public,
             .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
             .api_key = "test-key",
             .gateway_team = null,
@@ -591,6 +594,7 @@ test "an image's description request sends the session's provider list only unde
         var cancel: std.atomic.Value(bool) = .init(false);
         var usage: types.ToolUsage = .{};
         _ = try runBatchAttempt(std.testing.allocator, "describe the image", "{}", &.{}, &.{1}, &cancel, &usage, .{
+            .route = .public,
             .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
             .api_key = "test-key",
             .gateway_team = null,

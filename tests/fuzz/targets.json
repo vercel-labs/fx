@@ -18,6 +18,7 @@
     {"name": "dev_manifest", "module": "fx", "test": "a dev manifest parses into a safe target or is refused on fuzzed bytes", "iterations": 1500000},
     {"name": "stable_target", "module": "fx", "test": "a stable latest.txt parses into a safe target or is refused on fuzzed bytes", "iterations": 3000000},
     {"name": "checksum_hex", "module": "fx", "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes", "iterations": 3000000},
+    {"name": "gateway_endpoint_settings", "module": "fx", "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes", "iterations": 1500000},
     {"name": "token_pass_memory", "module": "fx", "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes", "iterations": 1000000},
     {"name": "host_record_decode", "module": "fx", "test": "a host record file decodes or is refused on fuzzed bytes", "iterations": 1500000},
     {"name": "mcp_add_reader_agree", "module": "fx", "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files", "iterations": 300000},

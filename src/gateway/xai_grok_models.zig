@@ -626,6 +626,7 @@ test "Grok catalog URLs use provider-owned subscription and modality endpoints" 
 test "Grok subscription catalog requires account identity before network I/O" {
     const result = try model_catalog_provider.fetch(std.testing.allocator, .{
         .access = .{ .authenticated = .{
+            .route = .public,
             .source = .grok_subscription,
             .credential = "grok-token",
             .team_context = null,
@@ -646,6 +647,7 @@ test "Grok subscription catalog requires account identity before network I/O" {
     try expectCatalogProviderFailure(
         try model_catalog_provider.fetch(std.testing.allocator, .{
             .access = .{ .authenticated = .{
+                .route = .public,
                 .source = .grok_subscription,
                 .credential = "grok-token",
                 .team_context = null,
@@ -927,6 +929,7 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
     const subscription_url = try catalogFixtureUrl(alloc, &subscription_fixture, "models");
     defer alloc.free(subscription_url);
     const access: credentials.CatalogAccess = .{ .authenticated = .{
+        .route = .public,
         .source = .grok_subscription,
         .credential = "grok-token",
         .team_context = null,
@@ -981,6 +984,7 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
 }
 
 const grok_subscription_test_access: credentials.CatalogAccess = .{ .authenticated = .{
+    .route = .public,
     .source = .grok_subscription,
     .credential = "grok-token",
     .team_context = null,

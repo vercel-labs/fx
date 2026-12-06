@@ -1,6 +1,7 @@
 const std = @import("std");
 const credentials = @import("credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
+const types = @import("../shared/types.zig");
 
 pub const ProviderSwitchDecision = enum {
     no_change,
@@ -200,6 +201,9 @@ pub const CredentialAuthorityFacts = struct {
     source: credentials.Source,
     account_id: ?[]const u8,
     team: ?[]const u8,
+    /// Where its gateway requests go: a gateway endpoint at another address
+    /// is another authority.
+    route: types.GatewayRoute,
 };
 
 pub const CredentialChange = enum {
@@ -216,7 +220,8 @@ pub fn decideCredentialChange(
     if (!current.provider.same_authority(candidate.provider) or
         current.source != candidate.source or
         !optionalBytesEqual(current.account_id, candidate.account_id) or
-        !optionalBytesEqual(current.team, candidate.team))
+        !optionalBytesEqual(current.team, candidate.team) or
+        !types.gateway_route.eql(current.route, candidate.route))
     {
         return .authority;
     }
@@ -303,6 +308,7 @@ test "credential change distinguishes secret rotation from authority replacement
         .source = .fx_login,
         .account_id = null,
         .team = "team_1",
+        .route = .public,
     };
     try std.testing.expectEqual(
         CredentialChange.none,
@@ -319,6 +325,7 @@ test "credential change distinguishes secret rotation from authority replacement
             .source = .fx_login,
             .account_id = null,
             .team = "team_2",
+            .route = .public,
         }, true),
     );
     try std.testing.expectEqual(
@@ -328,13 +335,35 @@ test "credential change distinguishes secret rotation from authority replacement
             .source = .chatgpt_subscription,
             .account_id = "acct_1",
             .team = null,
+            .route = .public,
         }, .{
             .provider = .codex,
             .source = .chatgpt_subscription,
             .account_id = "acct_2",
             .team = null,
+            .route = .public,
         }, true),
     );
+}
+
+test "a gateway endpoint at another address is an authority change, a new key at the same one is not" {
+    const at = struct {
+        fn facts(origin: []const u8) !CredentialAuthorityFacts {
+            return .{
+                .provider = .gateway,
+                .source = .gateway_endpoint,
+                .account_id = null,
+                .team = null,
+                .route = .{ .endpoint = try types.gateway_route.resolve(origin, .{}) },
+            };
+        }
+    };
+    const a = try at.facts("http://127.0.0.1:8787");
+    try std.testing.expectEqual(CredentialChange.secret_only, decideCredentialChange(a, try at.facts("http://127.0.0.1:8787/"), true));
+    try std.testing.expectEqual(CredentialChange.authority, decideCredentialChange(a, try at.facts("http://127.0.0.1:8788"), true));
+    var unavailable = a;
+    unavailable.route = .unavailable;
+    try std.testing.expectEqual(CredentialChange.authority, decideCredentialChange(a, unavailable, false));
 }
 
 test "auth replay is one delivery-safe refresh outside semantic policy" {

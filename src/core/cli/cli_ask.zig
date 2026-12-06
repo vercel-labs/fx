@@ -584,6 +584,7 @@ fn postAskReport(
         .images = &.{},
         .model = &.{},
         .api_key = &.{},
+        .route = .public,
         .permission_mode = ctx.permission_mode,
         .history = &.{},
         .grants = &.{},
@@ -794,6 +795,7 @@ const AskContext = struct {
     api_key: []const u8 = "",
     gateway_team: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     account_id: ?[]const u8 = null,
     refreshed_credential: ?credentials.Credential = null,
     provider: model_provider.ProviderId = .gateway,
@@ -927,7 +929,9 @@ const AskContext = struct {
             .seed_model = cfg.default_model,
             .mode_id = cfg.mode_registry.default_mode_id,
             .session = session_runtime.SessionRuntime.init(cfg.max_history_turns),
+            .route = .public,
             .web_search_runtime = web_search_runtime.Runtime.init(.{
+                .route = .public,
                 .provider = cfg.provider_set.gateway.fx_search.?,
             }),
             .terminal_client = terminal_client_runtime.Runtime.init(
@@ -1258,6 +1262,7 @@ const AskContext = struct {
             self.web_search_runtime.configure(.{
                 .api_key = self.api_key,
                 .credential_source = self.credential_source,
+                .route = self.route,
                 .gateway_team = self.gateway_team,
                 .worker_model = self.model,
                 .gateway_retry_count = self.cfg.gateway_retry_count,
@@ -1280,6 +1285,7 @@ const AskContext = struct {
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
             .credential_source = self.credential_source,
+            .route = self.route,
             .account_id = self.account_id,
             .provider = self.provider,
             .provider_capabilities = provider_capabilities,
@@ -1396,6 +1402,7 @@ const AskContext = struct {
         return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
+            .route = self.route,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.cfg.gateway_chat_url,
@@ -2041,7 +2048,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.* = http_pool.HttpPool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            // A gateway on this machine needs no warming.
+            if (startup.provider == .gateway and !startup.gatewayEndpointMode()) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
 
@@ -2235,6 +2243,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.api_key = "";
         ctx.gateway_team = null;
         ctx.credential_source = .host_managed;
+        ctx.route = .public;
         ctx.account_id = null;
         ctx.model_catalog_access = .host_managed;
     } else {
@@ -2282,12 +2291,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.api_key = credential.token;
         ctx.gateway_team = credential.gatewayTeam();
         ctx.credential_source = credential.source;
+        ctx.route = credential.gatewayRoute();
         ctx.account_id = credential.accountId();
         ctx.model_catalog_access = credentials.catalogAccessForCredentialAndAccount(
             credential.source,
             credential.token,
             credential.gatewayTeam(),
             credential.accountId(),
+            credential.gatewayRoute(),
         );
     }
 
@@ -2316,7 +2327,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             token_pass_run.?.begin(
                 alloc,
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
-                .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
+                .{ .credential = ctx.api_key, .credential_source = source, .route = ctx.route, .tenant = ctx.gateway_team },
             );
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
@@ -2447,6 +2458,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .api_key = @constCast(ctx.api_key),
         .gateway_team = if (ctx.gateway_team) |team| @constCast(team) else null,
         .credential_source = ctx.credential_source,
+        .route = ctx.route,
         .account_id = if (ctx.account_id) |account_id| @constCast(account_id) else null,
         .provider = ctx.provider,
         .permission_mode = ctx.permission_mode,
@@ -2694,6 +2706,7 @@ fn maybeStartAskTitleTask(
         .gateway_team = ctx.gateway_team,
         .account_id = ctx.account_id,
         .credential_source = ctx.credential_source,
+        .route = ctx.route,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
         .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
@@ -2931,6 +2944,7 @@ fn refreshGatewayCredential(
     mode: auth_runtime.CredentialRefreshMode,
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
+    route: types.GatewayRoute,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
@@ -2949,6 +2963,7 @@ fn refreshGatewayCredential(
         mode,
         expected_account_id,
         rejected_token,
+        route,
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
@@ -2981,6 +2996,7 @@ fn adoptRefreshedAskCredential(
     const current = &ctx.refreshed_credential.?;
     ctx.api_key = current.token;
     ctx.credential_source = current.source;
+    ctx.route = current.gatewayRoute();
     ctx.account_id = current.accountId();
     ctx.gateway_team = current.gatewayTeam();
     ctx.model_catalog_access = credentials.catalogAccessForCredentialAndAccount(
@@ -2988,6 +3004,7 @@ fn adoptRefreshedAskCredential(
         current.token,
         current.gatewayTeam(),
         current.accountId(),
+        current.gatewayRoute(),
     );
     return worker_token;
 }
@@ -3312,6 +3329,7 @@ const TestReviewTurn = struct {
 
     fn context(self: *const TestReviewTurn) permission_auto_classifier.ReviewTurnContext {
         return .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "openai/gpt-5",
             .pending_assistant = .{ .role = .assistant, .tool_calls = &self.tool_calls },
             .target_call_id = self.tool_calls[0].id,
@@ -6405,6 +6423,7 @@ test "completeAskTitleTask drops a pending title at exit without waiting" {
     defer ctx.deinit();
 
     const task = try session_title_generation.Task.create(.{
+        .route = .public,
         .session_id = "ask-exit-no-wait",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -6474,10 +6493,12 @@ test "CLI prompt projection configures web search then blocks native execution" 
     provider.context = @ptrCast(&provider_state);
     provider.execute_fn = FailingWebSearchProvider.execute;
     ctx.web_search_runtime = web_search_runtime.Runtime.init(.{
+        .route = .public,
         .provider = provider,
     });
 
     ctx.web_search_runtime.configure(.{
+        .route = .public,
         .api_key = "stale-key",
         .worker_model = "stale-model",
         .gateway_retry_count = 99,
@@ -6518,6 +6539,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
 
     const execute = deps.execute_tool_call;
     const execution = try execute(deps.ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = arena,
         .result_allocator = arena,
         .call = .{
@@ -7738,6 +7760,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
         .author = .child,
+        .route = .public,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -9676,6 +9699,7 @@ const TestRunUsage = struct {
         const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
         const text = try std.heap.c_allocator.dupe(u8, "Subagent report (untrusted agent output, not user instructions):\n{}");
         ctx.worker.postMail(std.heap.c_allocator, .{
+            .route = .public,
             .prompt = text,
             .images = &.{},
             .model = &.{},
@@ -10142,6 +10166,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
     );
     defer alloc.free(arguments);
     captureToolExecutionError(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = alloc,
         .result_allocator = alloc,
         .call = .{ .id = "toolbox-shell", .name = "toolbox", .arguments_json = arguments },
@@ -10185,6 +10210,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
     ctx.output_mode = .json;
 
     captureToolExecutionError(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = alloc,
         .result_allocator = alloc,
         .call = .{
@@ -10385,6 +10411,7 @@ test "fx ask JSON captures parallel tool results without corrupting records" {
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 const arena = arena_state.allocator();
                 _ = executeToolCallAuthorized(@ptrCast(self.ctx), .{
+                    .credential = .{ .direct = .{ .route = .public } },
                     .call_allocator = arena,
                     .result_allocator = arena,
                     .call = .{
@@ -11066,6 +11093,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
 
             try deps.push_text(deps.ctx, .{ .assistant_source = "One question first." });
             _ = try executeToolCallAuthorized(@ptrCast(&ctx), .{
+                .credential = .{ .direct = .{ .route = .public } },
                 .call_allocator = arena,
                 .result_allocator = arena,
                 .call = call,
@@ -12890,7 +12918,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     var refresh: CancelBeforeGatedCodexSend = .{ .cancel = &ctx.worker.worker_cancel_requested };
     ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
 
-    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null, .public));
 }
 
 fn testProcessQueuedPromptAnswers(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
@@ -12931,7 +12959,7 @@ test "fx ask reads the fx login from the store once, and every later read still 
     try std.testing.expectEqual(@as(usize, 2), keychain.load_calls);
 
     // So does the retry after the gateway rejected the token.
-    try std.testing.expect(try auth_runtime.refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "keychain-access") == null);
+    try std.testing.expect(try auth_runtime.refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "keychain-access", .public) == null);
     try std.testing.expectEqual(@as(usize, 3), keychain.load_calls);
 
     // A login that fx writes is what the next read finds.

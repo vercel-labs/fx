@@ -124,7 +124,7 @@ pub fn buildPayloadForTest(
     build_fn: BuildFn,
 ) ![]u8 {
     var runtime = Runtime{
-        .input = .{},
+        .input = .{ .route = .public },
         .adapter = .{
             .provider = .gateway,
             .source = .ai_gateway_api_key,
@@ -153,6 +153,7 @@ fn validateUnavailable(_: Allocator, _: permission_auto_classifier.ProviderInput
 test "host-managed permission review accepts absent local credential metadata" {
     try std.testing.expect(reviewInputFailure(.{
         .credential_source = .host_managed,
+        .route = .public,
     }, true) == null);
 }
 
@@ -172,7 +173,7 @@ test "a Responses reviewer sends nothing with a sign-in its provider does not ta
     };
     const pending = types.ChatMessage{ .role = .assistant, .tool_calls = &.{.{ .id = "call_review", .name = "write_file", .arguments_json = "{}" }} };
     const request: permission_auto_classifier.ReviewRequest = .{
-        .review_turn = .{ .model = "model", .pending_assistant = pending, .target_call_id = "call_review", .origin = .root },
+        .review_turn = .{ .credential = .{ .direct = .{ .route = .public } }, .model = "model", .pending_assistant = pending, .target_call_id = "call_review", .origin = .root },
         .targets = &.{},
         .action = .{ .tool = .{ .tool_name = "write_file", .arguments_json = "{}" } },
     };
@@ -194,6 +195,7 @@ test "a Responses reviewer sends nothing with a sign-in its provider does not ta
         var outcome = try review(std.testing.allocator, .{
             .credential = "tok_test_123",
             .credential_source = case.source,
+            .route = .public,
             .account_id = "acct_test_123",
         }, request, .{
             .provider = case.provider,
@@ -304,6 +306,7 @@ fn sendReview(
             .{ .direct = .{
                 .secret_bytes = runtime.input.credential,
                 .source = runtime.adapter.source,
+                .route = runtime.input.route,
                 .account_id = runtime.input.account_id,
                 .tenant_context = runtime.input.tenant,
             } },
@@ -480,7 +483,7 @@ test "direct review maps every post-admission outcome" {
 
     for (cases) |case| {
         var runtime = Runtime{
-            .input = .{},
+            .input = .{ .route = .public },
             .adapter = .{
                 .provider = .codex,
                 .source = .chatgpt_subscription,

@@ -4954,6 +4954,7 @@ const MailboxFixture = struct {
         self.idles.appendAssumeCapacity(report.idle);
         if (self.worker) |worker| {
             worker.postMail(std.testing.allocator, .{
+                .route = .public,
                 .prompt = try std.testing.allocator.dupe(u8, line),
                 .images = &.{},
                 .model = &.{},
@@ -9484,6 +9485,7 @@ const HandOffSink = struct {
         if (drop) return;
         const text = std.testing.allocator.dupe(u8, "reviewer report") catch return;
         self.worker.postMail(std.testing.allocator, .{
+            .route = .public,
             .prompt = text,
             .images = &.{},
             .model = &.{},
@@ -9689,6 +9691,7 @@ test "a user's message that ends a wait reads as the user's, not as a subagent's
     try waitForRuns(&fixture, 1);
     try worker.enqueuePrompt(alloc, .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, "whats going on ?"),
         .images = &.{},
         .model = &.{},
@@ -10317,6 +10320,7 @@ fn postToWorker(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportErr
     const alloc = std.testing.allocator;
     const text = try alloc.dupe(u8, delivery.message.text);
     worker.postMail(alloc, .{
+        .route = .public,
         .prompt = text,
         .images = &.{},
         .model = &.{},

@@ -5960,6 +5960,7 @@ const test_review_root_messages = [_][]const u8{"test root request"};
 
 fn testReviewTurn() permission_auto_classifier.ReviewTurnContext {
     return .{
+        .credential = .{ .direct = .{ .route = .public } },
         .model = "openai/gpt-5",
         .pending_assistant = .{ .role = .assistant, .tool_calls = &test_review_tool_calls },
         .target_call_id = "test-review",
@@ -6460,6 +6461,7 @@ test "automatic review trace preserves the typed unavailable cause without actio
         ),
     );
     input.permission_review_turn = .{
+        .credential = .{ .direct = .{ .route = .public } },
         .model = "test/source-model",
         .pending_assistant = .{ .role = .assistant, .tool_calls = &calls },
         .target_call_id = calls[0].id,

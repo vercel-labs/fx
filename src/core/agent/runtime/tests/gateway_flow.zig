@@ -434,6 +434,7 @@ fn makeOwnedProviderPrompt(alloc: Allocator, text: []const u8, model: []const u8
 
     return .{
         .author = .user,
+        .route = .public,
         .prompt = prompt,
         .images = &.{},
         .model = model_copy,
@@ -720,6 +721,7 @@ fn runScriptedVision(
     provider.context = script;
     provider.stream_fn = VisionProviderScript.stream;
     return vision_executor.execute(alloc, args_json, catalog, .{
+        .route = .public,
         .stream_provider = provider,
         .api_key = "key",
         .gateway_team = null,
@@ -10885,6 +10887,30 @@ test "processQueuedPrompt routes native network failure classes through one hear
     }
 }
 
+test "processQueuedPrompt names a gateway endpoint that refuses the connection by its address" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.ConnectionRefused, error.ConnectionTimedOut }) |err| {
+        var completions = [_]FakeCompletion{
+            .{ .pre_send_error = err },
+            .{ .content = "Recovered" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.credential_source = .gateway_endpoint;
+        job.route = try testEndpointRoute("http://127.0.0.1:8787");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectModuleStatus(&hooks, 0, .waiting, "Gateway endpoint http://127.0.0.1:8787 is not answering · retrying in 1s (try 2)");
+        try expectModuleStatus(&hooks, 1, .retrying, "Gateway endpoint http://127.0.0.1:8787 is not answering · retrying (try 2)");
+        try expectRecovered(&hooks, 2);
+    }
+}
+
 test "processQueuedPrompt ends an invalid request error event after one request" {
     // `src/gateway/client.zig` "consumeSseStream marks an invalid request
     // error event non-retryable" classifies the event this completion carries.
@@ -11305,6 +11331,7 @@ test "processQueuedPrompt preserves the fallback route until selection changes a
             .credential_identity = @import("../../../auth/credential_authority.zig").derive(
                 .fx_login,
                 "acct_1",
+                .public,
             ),
         },
         .requested_fast_mode = true,
@@ -15089,6 +15116,70 @@ test "forced auth refresh reaches later permission and tool consumers in the sam
 
     try std.testing.expectEqualStrings("fresh-after-401", hooks.last_permission_credential.?);
     try std.testing.expectEqualStrings("fresh-after-401", hooks.last_execute_credential.?);
+}
+
+fn testEndpointRoute(origin: []const u8) !types.GatewayRoute {
+    return .{ .endpoint = try types.gateway_route.resolve(origin, .{}) };
+}
+
+test "processQueuedPrompt replays a gateway endpoint 401 once with the key its key file holds now" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"token rotated\"}}" },
+        .{ .content = "answer with the new key" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // The program that serves the endpoint wrote a new key to the key file.
+    hooks.credential_refresh_tokens = &.{"endpoint-key-new"};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.credential_source = .gateway_endpoint;
+    job.route = try testEndpointRoute("http://127.0.0.1:8787");
+    job.api_key = @constCast("endpoint-key-old");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // The key file is read again; the endpoint has no issuer to refresh.
+    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.reload}, hooks.credential_refresh_modes.items);
+    try std.testing.expectEqualSlices(types.CredentialSource, &.{.gateway_endpoint}, hooks.credential_refresh_sources.items);
+    // The host is told where the request goes, so it takes a key read at
+    // that address only.
+    try std.testing.expect(types.gateway_route.eql(hooks.last_credential_refresh_route.?, job.route));
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_api_keys.items.len);
+    try std.testing.expectEqualStrings("endpoint-key-old", gateway.request_api_keys.items[0]);
+    try std.testing.expectEqualStrings("endpoint-key-new", gateway.request_api_keys.items[1]);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt reports a gateway endpoint 401 when its key file still holds the refused key" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"token rotated\"}}" },
+        .{ .content = "must not be requested" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // The key file still holds the refused key, and a forced refresh, which
+    // the endpoint cannot do, gives none.
+    hooks.credential_refresh_tokens = &.{"endpoint-key-old"};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.credential_source = .gateway_endpoint;
+    job.route = try testEndpointRoute("http://127.0.0.1:8787");
+    job.api_key = @constCast("endpoint-key-old");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // Reported as any refused key is: one send, the 401, a failed turn.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_api_keys.items.len);
+    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.reload}, hooks.credential_refresh_modes.items);
+    try std.testing.expectEqual(std.http.Status.unauthorized, hooks.http_status.?);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
 test "processQueuedPrompt does not retry a second fx login 401" {

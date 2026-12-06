@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const close_latch = @import("../../core/shared/close_latch.zig");
+const net_connect = @import("../../core/shared/net_connect.zig");
 const open_job = @import("../../core/shared/open_job.zig");
 const tls_roots = @import("../../core/shared/tls_roots.zig");
 const http_decompress = @import("../../core/shared/http_decompress.zig");
@@ -1395,6 +1396,7 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     try checkControl(options);
     // As the lookup does (`collectLookup`).
     close_latch.holdWhileClosing("web_fetch_connect");
+    try net_connect.checkEgress(&address);
     const family: posix.sa_family_t = switch (address) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,

@@ -28,6 +28,7 @@ const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -131,6 +132,8 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// Why the gateway endpoint could not load, which names its own fix.
+    cause: ?gateway_endpoint.LoadError = null,
 
     pub fn retryable(self: CredentialFailure) bool {
         return self.reason == .temporary_unavailable;
@@ -145,6 +148,11 @@ pub fn classifyCredentialFailure(
     source: credentials.Source,
     err: anyerror,
 ) CredentialFailure {
+    if (gateway_endpoint.asLoadError(err)) |cause| return .{
+        .source = source,
+        .reason = .invalid_storage,
+        .cause = cause,
+    };
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
@@ -301,6 +309,12 @@ fn resetRequestPathCredentialVerification() void {
 /// it still holds that token, so a login another fx already refreshed is used
 /// as it is (`oauth.rejectedLoginRotates`). With `.stored` a saved login that
 /// still holds it is returned as none.
+///
+/// The gateway endpoint has no issuer: `.reload` and `.stored` read its
+/// settings and key file again, and `.if_needed` and `.force` give none.
+/// `route` is where the request that asks goes. An endpoint credential read
+/// at another address is returned as none, so a key is never sent to an
+/// address it was not saved with.
 pub fn refreshCredentialForAccount(
     transport: oauth_transport.Provider,
     alloc: Allocator,
@@ -308,8 +322,9 @@ pub fn refreshCredentialForAccount(
     mode: CredentialRefreshMode,
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
+    route: types.GatewayRoute,
 ) !?credentials.Credential {
-    if (!credentials.sourceRefreshable(source)) return null;
+    if (!credentials.sourceRereadsAfterRejection(source)) return null;
 
     if (mode != .stored and source == .google_subscription) {
         if (expected_account_id) |expected| {
@@ -339,6 +354,11 @@ pub fn refreshCredentialForAccount(
         return err;
     }) orelse return null;
     errdefer credential.deinit(alloc);
+    if (source == .gateway_endpoint and !types.gateway_route.eql(credential.gatewayRoute(), route)) {
+        debug_trace.logf("auth", "credential reload rejected stage=endpoint_address_changed source={t}", .{source});
+        credential.deinit(alloc);
+        return null;
+    }
     if (mode == .stored) if (rejected_token) |rejected| if (std.mem.eql(u8, credential.token, rejected)) {
         credential.deinit(alloc);
         return null;
@@ -365,21 +385,26 @@ pub const SharedSignIn = struct {
     source: credentials.Source,
     account_id: ?[]const u8 = null,
     team: ?[]const u8 = null,
+    /// Where the request goes. A stored gateway endpoint key is taken only
+    /// at this address.
+    route: types.GatewayRoute,
 
     /// The shared sign-in for `source`, or null when fx stores none for it.
-    pub fn forSource(source: ?credentials.Source, account_id: ?[]const u8, team: ?[]const u8) ?SharedSignIn {
+    pub fn forSource(source: ?credentials.Source, account_id: ?[]const u8, team: ?[]const u8, route: types.GatewayRoute) ?SharedSignIn {
         const active = source orelse return null;
-        if (!credentials.sourceRefreshable(active)) return null;
-        return .{ .source = active, .account_id = account_id, .team = team };
+        if (!credentials.sourceRereadsAfterRejection(active)) return null;
+        return .{ .source = active, .account_id = account_id, .team = team, .route = route };
     }
 
     /// Whether `stored` signs in as this sign-in: the same source, account,
-    /// and team. Another fx process can sign in to another team, and its token
-    /// must not carry this request.
+    /// team, and address. Another fx process can sign in to another team, and
+    /// its token must not carry this request; a gateway endpoint key read at
+    /// another address must not go to this one.
     fn accepts(self: SharedSignIn, stored: credentials.Credential) bool {
         return stored.source == self.source and
             optionalBytesEqual(stored.accountId(), self.account_id) and
-            optionalBytesEqual(stored.gatewayTeam(), self.team);
+            optionalBytesEqual(stored.gatewayTeam(), self.team) and
+            types.gateway_route.eql(stored.gatewayRoute(), self.route);
     }
 };
 
@@ -458,11 +483,15 @@ fn loadCredentialForRefresh(
             .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token),
             .stored => credentials.loadStoredSource(alloc, source),
         },
+        .gateway_endpoint => switch (mode) {
+            .reload, .stored => credentials.loadStoredSource(alloc, source),
+            .if_needed, .force => null,
+        },
         else => null,
     };
 }
 
-pub const CredentialPreparationError = Allocator.Error || error{
+pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
     CredentialRefreshPersistenceUncertain,
@@ -620,6 +649,7 @@ test "requested credential source follows provider authority" {
 }
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
+    if (failure.cause) |cause| return cause;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -630,6 +660,7 @@ pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError 
 }
 
 pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
+    if (gateway_endpoint.failureText(err)) |text| return text;
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
@@ -651,6 +682,7 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
+    if (gateway_endpoint.failureText(err)) |text| return alloc.print("{s}: {s}", .{ label, text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
@@ -821,6 +853,7 @@ test "a cancel during an expired login refresh logs no refresh failure" {
         .if_needed,
         null,
         null,
+        .public,
     ));
     const trace = try traceText(alloc, trace_path);
     defer alloc.free(trace);
@@ -1192,6 +1225,9 @@ const PromptCredentialRefreshTask = struct {
             .if_needed,
             self.expected_account_id,
             null,
+            // An `.if_needed` load never reads the gateway endpoint, the one
+            // source the route checks.
+            .public,
         ) catch |err| blk: {
             self.failure = err;
             break :blk null;
@@ -1693,6 +1729,7 @@ pub const ProviderPreparation = struct {
         provider: gateway_provider.CreditsProvider,
         credential: ?[]const u8,
         credential_source: credentials.Source,
+        route: types.GatewayRoute,
         tenant: ?[]const u8,
         cancel_flag: *std.atomic.Value(bool),
         done: std.atomic.Value(bool) = .init(false),
@@ -1702,6 +1739,7 @@ pub const ProviderPreparation = struct {
             task.snapshot = task.provider.fetch(task.alloc, .{
                 .credential = task.credential,
                 .credential_source = task.credential_source,
+                .route = task.route,
                 .tenant = task.tenant,
                 .cancel_flag = task.cancel_flag,
             });
@@ -1738,6 +1776,7 @@ pub const ProviderPreparation = struct {
                 self.credential.?.token,
                 self.credential.?.gatewayTeam(),
                 self.credential.?.accountId(),
+                self.credential.?.gatewayRoute(),
             );
 
         var credits_task: TeamCreditsTask = undefined;
@@ -1751,6 +1790,7 @@ pub const ProviderPreparation = struct {
                             .provider = credits_provider,
                             .credential = credential.token,
                             .credential_source = credential.source,
+                            .route = credential.gatewayRoute(),
                             .tenant = credential.gatewayTeam(),
                             .cancel_flag = &self.credits_cancel,
                         };
@@ -1983,7 +2023,7 @@ test "a cancelled provider switch ends at once while its sign-in refresh finishe
     try std.testing.expect(!runtime.signInRefreshFinishing());
     try std.testing.expectEqual(@as(usize, 0), runtime.cancelled_provider_preparations.items.len);
     runtime.deinit(alloc);
-    var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" })).?;
+    var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id", .route = .public })).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-token", stored.token);
 }
@@ -2144,7 +2184,7 @@ pub const GatewayTeamCheck = struct {
         cancel_flag: *std.atomic.Value(bool),
     ) Allocator.Error!team_readiness.Answer {
         const self: *const GatewayTeamCheck = @ptrCast(@alignCast(raw.?));
-        const access = credentials.catalogAccessForCredentialAndAccount(credential.source, credential.token, credential.gatewayTeam(), null);
+        const access = credentials.catalogAccessForCredentialAndAccount(credential.source, credential.token, credential.gatewayTeam(), null, credential.gatewayRoute());
         var result = try self.catalog_provider.fetch(alloc, .{
             .access = access,
             .endpoint = self.models_path,
@@ -2713,6 +2753,7 @@ pub const StatusSnapshot = struct {
             .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
             .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
+            .gateway_endpoint => gateway_endpoint.unavailableText(),
         };
     }
 
@@ -2878,6 +2919,7 @@ pub const GatewayCredential = struct {
     api_key: ?[]const u8,
     gateway_team: ?[]const u8,
     source: credentials.Source,
+    route: types.GatewayRoute,
     /// The fx login account, when the credential carries one.
     account: ?[]const u8 = null,
     /// The fx login team's slug, for display.
@@ -3144,6 +3186,7 @@ pub const Runtime = struct {
             .api_key = null,
             .gateway_team = null,
             .source = .host_managed,
+            .route = .public,
         };
         const credential = self.selected_credential orelse return null;
         if (credential.needsRefreshAt(now_ms)) {
@@ -3157,6 +3200,7 @@ pub const Runtime = struct {
             .api_key = credential.token,
             .gateway_team = credential.gatewayTeam(),
             .source = credential.source,
+            .route = credential.gatewayRoute(),
             .account = credential.account_id,
             .team_slug = credential.team_slug,
         };
@@ -3182,7 +3226,7 @@ pub const Runtime = struct {
     /// The selected sign-in as a background request sends with it, or null
     /// when fx stores none for it.
     pub fn backgroundSignIn(self: *const Self) ?SharedSignIn {
-        return SharedSignIn.forSource(self.credentialSource(), self.accountId(), self.gatewayTeam());
+        return SharedSignIn.forSource(self.credentialSource(), self.accountId(), self.gatewayTeam(), self.gatewayRoute());
     }
 
     pub fn secretStore(self: *const Self) host.SecretStore {
@@ -3191,6 +3235,9 @@ pub const Runtime = struct {
 
     pub fn modelCatalogAccess(self: *const Self) credentials.CatalogAccess {
         if (self.auth_mode == .host_managed) return .host_managed;
+        if (self.selected_credential == null and self.gatewayEndpointMode()) {
+            return .{ .public_only = .gateway_endpoint_unavailable };
+        }
         if (self.credentialFailure()) |failure| {
             return credentials.catalogAccessAfterRefreshFailure(failure.source);
         }
@@ -3228,6 +3275,32 @@ pub const Runtime = struct {
         if (self.auth_mode == .host_managed) return .host_managed;
         const credential = self.selected_credential orelse return null;
         return credential.source;
+    }
+
+    /// The selected credential is the gateway endpoint, or none is selected
+    /// and the gateway endpoint is the source that failed to load. Nothing
+    /// in this mode goes to the public gateway.
+    pub fn gatewayEndpointMode(self: *const Self) bool {
+        if (self.auth_mode == .host_managed) return false;
+        if (self.selected_credential) |credential| return credential.source == .gateway_endpoint;
+        const episode = self.credential_failure orelse return false;
+        return episode.failure.source == .gateway_endpoint;
+    }
+
+    /// The recorded reason the gateway endpoint did not load, as text, when
+    /// it is the mode and no credential is selected.
+    pub fn gatewayEndpointUnavailableText(self: *const Self) ?[]const u8 {
+        if (self.selected_credential != null or !self.gatewayEndpointMode()) return null;
+        const episode = self.credential_failure orelse return gateway_endpoint.unavailableText();
+        const cause = episode.failure.cause orelse return gateway_endpoint.unavailableText();
+        return gateway_endpoint.failureText(cause) orelse gateway_endpoint.unavailableText();
+    }
+
+    pub fn gatewayRoute(self: *const Self) types.GatewayRoute {
+        if (self.auth_mode == .host_managed) return .public;
+        const credential = self.selected_credential orelse
+            return if (self.gatewayEndpointMode()) .unavailable else .public;
+        return credential.gatewayRoute();
     }
 
     pub fn accountId(self: *const Self) ?[]const u8 {
@@ -3578,6 +3651,11 @@ pub const Runtime = struct {
             if (source != .host_managed and !inventory.unavailable.contains(source)) self.source_inventory.insert(source);
         } else if (self.credential_failure) |episode| {
             const failure = episode.failure;
+            // A gateway endpoint failure exists only because that source was
+            // saved or chosen. Keeping it keeps the session failing locally
+            // with its own text, where dropping it would let the public route
+            // and the anonymous catalog back in.
+            if (failure.source == .gateway_endpoint) return;
             if (!inventory.available.contains(failure.source) and !inventory.unavailable.contains(failure.source)) {
                 debug_trace.logf("auth", "credential load failure cleared source={t} reason=source_absent", .{failure.source});
                 self.credential_failure = null;
@@ -4981,6 +5059,7 @@ fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.
         .source = credential.source,
         .account_id = credential.accountId(),
         .team = credential.gatewayTeam(),
+        .route = credential.gatewayRoute(),
     };
 }
 
@@ -5122,7 +5201,7 @@ fn expectApiKeyAllocationCleared(
 }
 
 test "a shared sign-in accepts only a stored credential with its source, account, and team" {
-    const sign_in = SharedSignIn.forSource(.fx_login, null, "team-a").?;
+    const sign_in = SharedSignIn.forSource(.fx_login, null, "team-a", .public).?;
     const same: credentials.Credential = .{ .token = @constCast("t"), .source = .fx_login, .team_id = @constCast("team-a") };
     const other_team: credentials.Credential = .{ .token = @constCast("t"), .source = .fx_login, .team_id = @constCast("team-b") };
     const no_team: credentials.Credential = .{ .token = @constCast("t"), .source = .fx_login };
@@ -5132,14 +5211,25 @@ test "a shared sign-in accepts only a stored credential with its source, account
     try std.testing.expect(!sign_in.accepts(no_team));
     try std.testing.expect(!sign_in.accepts(other_source));
 
-    const codex = SharedSignIn.forSource(.chatgpt_subscription, "acct-a", null).?;
+    const codex = SharedSignIn.forSource(.chatgpt_subscription, "acct-a", null, .public).?;
     try std.testing.expect(codex.accepts(.{ .token = @constCast("t"), .source = .chatgpt_subscription, .account_id = @constCast("acct-a") }));
     try std.testing.expect(!codex.accepts(.{ .token = @constCast("t"), .source = .chatgpt_subscription, .account_id = @constCast("acct-b") }));
 
     for ([_]credentials.Source{ .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .host_managed }) |source| {
-        try std.testing.expect(SharedSignIn.forSource(source, null, null) == null);
+        try std.testing.expect(SharedSignIn.forSource(source, null, null, .public) == null);
     }
-    try std.testing.expect(SharedSignIn.forSource(null, null, null) == null);
+    try std.testing.expect(SharedSignIn.forSource(null, null, null, .public) == null);
+
+    // A gateway endpoint key is taken only at the address the request goes to.
+    const at = struct {
+        fn route(origin: []const u8) !types.GatewayRoute {
+            return .{ .endpoint = try types.gateway_route.resolve(origin, .{}) };
+        }
+    };
+    const endpoint = SharedSignIn.forSource(.gateway_endpoint, null, null, try at.route("http://127.0.0.1:8787")).?;
+    try std.testing.expect(endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint, .gateway_endpoint = (try at.route("http://127.0.0.1:8787")).endpoint }));
+    try std.testing.expect(!endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint, .gateway_endpoint = (try at.route("http://127.0.0.1:8788")).endpoint }));
+    try std.testing.expect(!endpoint.accepts(.{ .token = @constCast("t"), .source = .gateway_endpoint }));
 }
 
 test "a background request reads the stored sign-in without a refresh or a request-path proof" {
@@ -5152,7 +5242,7 @@ test "a background request reads the stored sign-in without a refresh or a reque
     resetRequestPathCredentialVerification();
     defer resetRequestPathCredentialVerification();
 
-    const sign_in: SharedSignIn = .{ .source = .fx_login, .team = "team-id" };
+    const sign_in: SharedSignIn = .{ .source = .fx_login, .team = "team-id", .route = .public };
     // Expired, and no transport exists here: the token comes back as saved.
     var stored = (try readStoredCredential(alloc, sign_in)).?;
     defer stored.deinit(alloc);
@@ -5160,9 +5250,9 @@ test "a background request reads the stored sign-in without a refresh or a reque
     try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login));
 
     // Another team's sign-in is never used.
-    try std.testing.expect((try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-other" })) == null);
+    try std.testing.expect((try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-other", .route = .public })) == null);
     // Nothing stored for this source.
-    try std.testing.expect((try readStoredCredential(alloc, .{ .source = .chatgpt_subscription })) == null);
+    try std.testing.expect((try readStoredCredential(alloc, .{ .source = .chatgpt_subscription, .route = .public })) == null);
 
     // After a 401: a replacement only when the store holds another token.
     try std.testing.expect((try storedReplacement(alloc, sign_in, "stored-token")) == null);
@@ -5183,17 +5273,62 @@ test "a stored read for a request waiting for a sign-in finds only a login other
     const transport = oauth_transport.unavailable_provider;
 
     // Nothing stored, as after another fx process removed the login.
-    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")) == null);
+    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token", .public)) == null);
     // The store still holds the refused token.
     try home.store("refused-token", "team-id", stored_login_testing.far_future_ms);
-    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")) == null);
+    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token", .public)) == null);
     // Another fx process signed in, and its login is read as saved, even
     // expired, without a refresh or a request-path proof.
     try home.store("another-fx-token", "team-id", 1);
-    var found = (try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")).?;
+    var found = (try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token", .public)).?;
     defer found.deinit(alloc);
     try std.testing.expectEqualStrings("another-fx-token", found.token);
     try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login));
+}
+
+test "a gateway endpoint 401 reads the key file again, and a key at another address or an unchanged key is not taken" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("HOME", home);
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+
+    const settings = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}}";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = settings });
+    const writeKey = struct {
+        fn write(dir: std.Io.Dir, key: []const u8) !void {
+            const file = try dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+            defer file.close(io_mod.getIo());
+            try file.writeStreamingAll(io_mod.getIo(), key);
+        }
+    }.write;
+    const route: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const transport = oauth_transport.unavailable_provider;
+
+    // The program that serves the endpoint rotated its key.
+    try writeKey(tmp.dir, "vck_new\n");
+    var renewed = (try refreshCredentialForAccount(transport, alloc, .gateway_endpoint, .reload, null, "vck_old", route)).?;
+    defer renewed.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_new", renewed.token);
+    try std.testing.expect(types.gateway_route.eql(renewed.gatewayRoute(), route));
+    // A stored read gives the key only when it changed.
+    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .gateway_endpoint, .stored, null, "vck_new", route)) == null);
+    // The endpoint has no issuer: a forced refresh and a refresh when needed give none.
+    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .gateway_endpoint, .force, null, "vck_old", route)) == null);
+    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .gateway_endpoint, .if_needed, null, null, route)) == null);
+    // The settings now name another address: the key read there never goes
+    // to the address the request was sent to.
+    const moved = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8788\",\"key_file\":\"a.key\"}}";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = moved });
+    try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .gateway_endpoint, .reload, null, "vck_old", route)) == null);
 }
 
 test "auth runtime complete credential refresher ignores non-refreshable sources" {
@@ -5205,6 +5340,7 @@ test "auth runtime complete credential refresher ignores non-refreshable sources
             .force,
             null,
             null,
+            .public,
         )) == null);
     }
 }
@@ -5263,7 +5399,7 @@ test "auth runtime refuses google_subscription refresh when active Google accoun
     const transport: oauth_transport.Provider = .{ .context = &trap, .execute_fn = TrapTransport.execute };
     try std.testing.expectError(
         error.GoogleAccountChanged,
-        refreshCredentialForAccount(transport, alloc, .google_subscription, .force, "sub-expected", "ya29.rejected"),
+        refreshCredentialForAccount(transport, alloc, .google_subscription, .force, "sub-expected", "ya29.rejected", .public),
     );
     try std.testing.expectEqual(@as(usize, 0), trap.calls);
 }
@@ -7549,7 +7685,7 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     // A full shutdown waits for it, and the new login is saved.
     transport.release.store(true, .seq_cst);
     runtime.deinit(alloc);
-    var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" })).?;
+    var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id", .route = .public })).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-token", stored.token);
 }
@@ -7807,6 +7943,51 @@ test "auth provider stage lists Vercel, Google, Codex, then Grok" {
     for (expected, 0..) |id, index| {
         try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
     }
+}
+
+test "a gateway endpoint failure keeps its cause and says its own fix" {
+    const failure = classifyCredentialFailure(.gateway_endpoint, error.GatewayEndpointKeyFileInsecure);
+    try std.testing.expectEqual(@as(?gateway_endpoint.LoadError, error.GatewayEndpointKeyFileInsecure), failure.cause);
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!failure.requiresSignIn());
+    const err = preparationError(failure).?;
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?, preparationFailureNotice(err).?);
+    const snapshot: StatusSnapshot = .{ .required_source = .gateway_endpoint, .failure = failure };
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?, snapshot.missingHelp(.cli).?);
+    const none: StatusSnapshot = .{ .required_source = .gateway_endpoint };
+    try std.testing.expectEqualStrings(gateway_endpoint.unavailableText(), none.missingHelp(.cli).?);
+}
+
+test "a session whose gateway endpoint failed to load stays in endpoint mode through an inventory refresh with the real probe" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("HOME", home);
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.recordStartupStatus(.not_attempted, .not_attempted, .{
+        .source = .gateway_endpoint,
+        .err = error.GatewayEndpointKeyFileMissing,
+    }, true);
+    try std.testing.expect(runtime.gatewayEndpointMode());
+
+    // The inventory does not list the source; the recorded failure stays,
+    // and with it endpoint mode and its own text.
+    try runtime.refreshSourceInventory(alloc);
+    try std.testing.expect(!runtime.source_inventory.contains(.gateway_endpoint));
+    try std.testing.expect(runtime.gatewayEndpointMode());
+    try std.testing.expectEqual(credentials.CatalogPublicOnlyReason.gateway_endpoint_unavailable, runtime.modelCatalogAccess().publicOnlyReason().?);
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointKeyFileMissing).?, runtime.gatewayEndpointUnavailableText().?);
 }
 
 test "the start retry hands its dropped sign-out count to the main thread once" {

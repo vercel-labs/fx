@@ -110,6 +110,7 @@ pub const VisionAgentToolRuntime = struct {
 
     fn context(self: *VisionAgentToolRuntime) tool_runtime.Context {
         return .{
+            .route = .public,
             .workspace_root = self.workspace_root,
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
@@ -778,6 +779,8 @@ pub const FakeAgentRuntimeDeps = struct {
     credential_refresh_force_successes: ?usize = null,
     credential_refresh_force_count: usize = 0,
     last_credential_refresh_expected_account: ?[]u8 = null,
+    /// The route of the last refresh request.
+    last_credential_refresh_route: ?types.GatewayRoute = null,
     enable_interactive_notices: bool = false,
     /// Wires `read_capabilities_for_launch_effort`, which answers with the
     /// capabilities `resolve_model_capabilities` gives and this as whether
@@ -1180,8 +1183,9 @@ pub const FakeAgentRuntimeDeps = struct {
         return self.default_model_capabilities;
     }
 
-    fn refreshGatewayCredential(raw: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) !?runtime_deps.RefreshedGatewayCredential {
+    fn refreshGatewayCredential(raw: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8, route: types.GatewayRoute) !?runtime_deps.RefreshedGatewayCredential {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.last_credential_refresh_route = route;
         if (mode == .stored) {
             self.credential_stored_reads += 1;
             const stored = self.credential_stored_token orelse return null;
@@ -2320,6 +2324,7 @@ pub const PromptFixture = struct {
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
             .author = .user,
+            .route = .public,
             .prompt = @constCast("user prompt"),
             .images = self.images[0..],
             .model = @constCast("anthropic/claude-opus-4.6"),

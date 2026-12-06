@@ -15,6 +15,8 @@ const Allocator = std.mem.Allocator;
 const single_transport_attempt: usize = 1;
 const reviewer_model = "openai/gpt-5.6-luna";
 
+/// The chat URL, then whether it is final: a test URL hook may replace it
+/// only when it is not.
 const StreamFn = *const fn (
     *anyopaque,
     Allocator,
@@ -23,6 +25,7 @@ const StreamFn = *const fn (
     []const u8,
     usize,
     []const u8,
+    bool,
     []const u8,
     std.Io.Clock.Timestamp,
     *gateway_client.DeliveryCertainty,
@@ -34,6 +37,7 @@ var default_stream_ctx: u8 = 0;
 const GatewayConfig = struct {
     api_key: ?[]const u8,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     team: ?[]const u8 = null,
     chat_url: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -81,6 +85,7 @@ fn reviewGatewayWithStream(
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
+        .route = input.route,
         .team = input.tenant,
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
@@ -190,6 +195,12 @@ fn sendGatewayReview(
         return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_gateway_config" } };
     }
 
+    var chat_url_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    const route = types.gateway_route.agreed(config.route, config.credential_source == .gateway_endpoint);
+    const chat_url = types.gateway_route.url(&route, .chat, config.chat_url, &chat_url_buf) catch {
+        debug_trace.logf("permission", "event=auto_review_transport result=failed kind=sign_in reason=gateway_route_unavailable", .{});
+        return .{ .failed = .{ .kind = .sign_in, .error_name = "gateway_route_unavailable" } };
+    };
     var delivery = gateway_client.DeliveryCertainty.init();
     var stream = config.stream_fn(
         config.stream_ctx,
@@ -198,7 +209,8 @@ fn sendGatewayReview(
         config.team,
         model,
         single_transport_attempt,
-        config.chat_url,
+        chat_url,
+        route == .endpoint,
         payload,
         deadline,
         &delivery,
@@ -273,6 +285,7 @@ fn streamGatewayReviewer(
     model: []const u8,
     retry_count: usize,
     chat_url: []const u8,
+    url_is_final: bool,
     payload: []const u8,
     deadline: std.Io.Clock.Timestamp,
     delivery: *gateway_client.DeliveryCertainty,
@@ -286,6 +299,7 @@ fn streamGatewayReviewer(
             .model = model,
             .retry_count = retry_count,
             .chat_url = chat_url,
+            .url_is_final = url_is_final,
             .payload = payload,
             .delivery = delivery,
         },
@@ -330,6 +344,7 @@ const FakeStream = struct {
         model: []const u8,
         retry_count: usize,
         _: []const u8,
+        _: bool,
         payload: []const u8,
         deadline: std.Io.Clock.Timestamp,
         delivery: *gateway_client.DeliveryCertainty,
@@ -415,6 +430,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
     };
     return .{
         .review_turn = .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "openai/gpt-5",
             .pending_assistant = pending,
             .target_call_id = "call_1",
@@ -431,6 +447,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
 
 fn testConfig(fake: *FakeStream, cancel_flag: ?*std.atomic.Value(bool)) GatewayConfig {
     return .{
+        .route = .public,
         .api_key = "test-key",
         .chat_url = "https://example.test/chat",
         .cancel_flag = cancel_flag,
@@ -457,7 +474,7 @@ test "gateway review sends the read turns after the pending results" {
         .{ .role = .assistant, .tool_calls = &read_calls },
         .{ .role = .tool, .content = "read-result-marker", .tool_call_id = "read_1", .tool_name = "read_prior_result" },
     };
-    var config: GatewayConfig = .{ .api_key = null, .chat_url = "" };
+    var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "" };
     const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, reviewer_model, "[]", &instructions, &messages, &follow_up, "call", deadline, &cancel);
     defer std.testing.allocator.free(body);
     const pending = std.mem.find(u8, body, "Tool call has not executed").?;
@@ -514,7 +531,7 @@ test "gateway review asks GPT-5.6 and later to skip cache writes" {
         .{ .model = "openai/gpt-5", .skip = false },
         .{ .model = "anthropic/claude-haiku-5.5", .skip = false },
     }) |case| {
-        var config: GatewayConfig = .{ .api_key = null, .chat_url = "" };
+        var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "" };
         const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
         try std.testing.expectEqual(case.skip, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
@@ -541,7 +558,7 @@ test "gateway review sends Qwen its instructions as one system message" {
         .{ .model = "alibaba/qwen3.8-max", .systems = 1 },
         .{ .model = "zai/glm-5.3", .systems = 2 },
     }) |case| {
-        var config: GatewayConfig = .{ .api_key = null, .chat_url = "" };
+        var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "" };
         const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
         try std.testing.expectEqual(case.systems, std.mem.count(u8, body, "{\"role\":\"system\""));
@@ -561,7 +578,7 @@ test "a gateway review sends the session's provider list only under provider_str
     };
     const order = [_][]const u8{ "azure", "anthropic" };
     for ([_]bool{ false, true }) |strict| {
-        var config: GatewayConfig = .{ .api_key = null, .chat_url = "", .routing = .{ .order = &order, .strict = strict } };
+        var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "", .routing = .{ .order = &order, .strict = strict } };
         const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, reviewer_model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
         try std.testing.expectEqual(strict, std.mem.find(u8, body, "\"only\":[\"azure\",\"anthropic\"]") != null);
@@ -608,6 +625,7 @@ test "the gateway reviewer sends nothing with a sign-in AI Gateway does not take
         const outcome = try reviewGatewayWithStream(alloc, .{
             .credential = "tok_test_other",
             .credential_source = source,
+            .route = .public,
             .endpoint = "https://example.test/chat",
         }, testRequest(), @ptrCast(&fake), FakeStream.execute);
         try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, outcome);
@@ -620,6 +638,7 @@ test "the gateway reviewer sends nothing with a sign-in AI Gateway does not take
         var outcome = try reviewGatewayWithStream(alloc, .{
             .credential = "tok_test_123",
             .credential_source = source,
+            .route = .public,
             .endpoint = "https://example.test/chat",
         }, testRequest(), @ptrCast(&fake), FakeStream.execute);
         defer outcome.deinit(alloc);
@@ -685,6 +704,7 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .permanent_error,
     } };
     var config = GatewayConfig{
+        .route = .public,
         .api_key = "test-key",
         .chat_url = "https://example.test/chat",
         .stream_ctx = @ptrCast(&fake),
@@ -777,4 +797,46 @@ test "gateway reviewer sends again when no connection opens, and never after a s
     try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, unauthorized.invalid);
     try std.testing.expectEqual(@as(usize, 1), unauthorized_fake.calls);
     try std.testing.expectEqual(@as(u16, 401), log.last().?.http_status);
+}
+
+test "a gateway review goes to an endpoint route past the test hook, and nowhere for an unavailable one" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../../core/shared/io.zig");
+    var fixture = try gateway_client.TestModelCatalogFixture.init();
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("FX_TEST_GATEWAY_CHAT_URL", "http://127.0.0.1:9/chat");
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    var config: GatewayConfig = .{
+        .api_key = "endpoint-key",
+        .credential_source = .gateway_endpoint,
+        .route = .unavailable,
+        .chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model",
+    };
+    switch (try sendGatewayReview(@ptrCast(&config), alloc, reviewer_model, "{}", deadline, &cancel)) {
+        .failed => |failure| try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.sign_in, failure.kind),
+        else => return error.TestExpectedFailure,
+    }
+    try std.testing.expect(fixture.requestLine() == null);
+
+    var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    config.route = .{ .endpoint = try types.gateway_route.resolve(try fixture.baseUrl(&base_buf), .{}) };
+    switch (try sendGatewayReview(@ptrCast(&config), alloc, reviewer_model, "{}", deadline, &cancel)) {
+        // The fixture answers with JSON, not a stream: only where it went matters.
+        .completion => |owned| {
+            var held = owned;
+            held.deinit(alloc);
+        },
+        else => {},
+    }
+    const line = fixture.requestLine() orelse return error.TestExpectedRequest;
+    try std.testing.expect(std.mem.startsWith(u8, line, "POST " ++ types.gateway_route.chat_path ++ " "));
+    try std.testing.expectEqualStrings("Bearer endpoint-key", fixture.capturedHeaderValue("authorization").?);
 }
