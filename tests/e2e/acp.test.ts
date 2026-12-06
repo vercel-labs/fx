@@ -1080,6 +1080,23 @@ test("configured provider ACP names a refused setting and what to do", async () 
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
+// fx acp gives the same reason as fx ask and the terminal for an FX_*
+// value startup refuses, as a request error the client can act on.
+for (const [name, value, rule] of [
+  ["FX_PROVIDER_ORDER", ",", "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats"],
+  ["FX_PERMISSION_MODE", "sometimes", "FX_PERMISSION_MODE accepts ask, auto, or full-access"],
+] as const) {
+  test(`ACP initialize names a refused ${name} and sends no request`, async () => {
+    const fixture = createConfiguredProviderFixture();
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, [name]: value } });
+    try {
+      const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      expect(initialized.error).toEqual({ code: -32600, message: rule });
+      expect(fixture.requests).toHaveLength(0);
+    } finally { await client.close(); fixture.close(); }
+  }, 30000);
+}
+
 test("ACP session/new refuses an MCP server URL with a bracketed host that is no IPv6 literal and a port", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });

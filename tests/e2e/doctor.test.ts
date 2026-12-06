@@ -367,14 +367,30 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
-  test("a malformed settings file fails with its path, and a bad env value says what fx uses", async () => {
+  test("a malformed settings file fails with its path, a refused env value fails, and a bad step limit says what fx uses", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_PERMISSION_MODE: "garbage", FX_MAX_AGENT_STEPS: "abc" }));
     expect(result.stdout).toMatch(/^  ✗ config +.*settings\.json/m);
     expect(result.stdout).not.toMatch(/no config files found/);
-    expect(result.stdout).toMatch(/^  ! env +FX_PERMISSION_MODE=garbage .*auto/m);
+    expect(result.stdout).toMatch(/^  ✗ env +FX_PERMISSION_MODE accepts ask, auto, or full-access/m);
+    expect(result.stdout).not.toContain("FX_PERMISSION_MODE=garbage");
     expect(result.stdout).toMatch(/^  ! env +FX_MAX_AGENT_STEPS=abc /m);
+    expect(result.code).toBe(1);
+  }, TIMEOUT);
+
+  // fx refuses to start with such a value, so the check fails and names the
+  // variable; the settings file it does not come from stays in use.
+  test("a refused FX_ULTRAFAST or FX_PERMISSION_MODE fails an env check and leaves settings.json in use", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "full-access", yolo_acknowledged: true }));
+    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_ULTRAFAST: "maybe", FX_PERMISSION_MODE: "ful-access" }));
+    expect(result.stdout).toMatch(/^  ✗ env +FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no/m);
+    expect(result.stdout).toMatch(/^  ✗ env +FX_PERMISSION_MODE accepts ask, auto, or full-access/m);
+    expect(result.stdout).toContain("fix or unset FX_ULTRAFAST, then run fx doctor again");
+    expect(result.stdout).toContain("fix or unset FX_PERMISSION_MODE, then run fx doctor again");
+    expect(result.stdout).not.toContain("is ignored");
+    expect(result.stdout).toMatch(/^  ✓ config +/m);
     expect(result.code).toBe(1);
   }, TIMEOUT);
 

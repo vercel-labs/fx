@@ -729,13 +729,9 @@ fn loadStartupStateWithKeychainRead(
     // A malformed process override must never silently fall through to a
     // potentially paid profile preference, or to sending past the providers
     // the person allowed, regardless of credential mode.
-    for (detailed.diagnostics) |diagnostic| switch (diagnostic.cause) {
-        .invalid_ultrafast_mode_override => return error.InvalidUltrafastOverride,
-        .invalid_provider_order_override => return error.InvalidProviderOrderOverride,
-        .invalid_provider_strict_override => return error.InvalidProviderStrictOverride,
-        .invalid_review_model_override => return error.InvalidReviewModelOverride,
-        else => {},
-    };
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
+    }
     // A rejected local profile cannot safely identify the destination of model data.
     if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
@@ -937,11 +933,7 @@ fn resolveStartupFastMode(
     return .{ .enabled = false, .model_bound = false };
 }
 
-fn loadPermissionMode(configured: ?PermissionMode) PermissionMode {
-    const fallback = configured orelse default_permission_mode;
-    const mode = io_mod.getenv("FX_PERMISSION_MODE") orelse return fallback;
-    return config_runtime.parsePermissionMode(mode) orelse fallback;
-}
+const loadPermissionMode = config_runtime.resolvePermissionMode;
 
 /// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
 /// Long-running hosts read it when a session starts, so a mode saved by
@@ -1303,7 +1295,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
-test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL value fx cannot use" {
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL or FX_PERMISSION_MODE value fx cannot use" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1321,7 +1313,11 @@ test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODE
         .{ .key = "FX_PROVIDER_ORDER", .value = "a,b,c,d,e,f,g,h,i", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_PROVIDER_ORDER", .value = "Bad Slug", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_PROVIDER_STRICT", .value = "maybe", .err = error.InvalidProviderStrictOverride },
+        // Commas with no slug name no list, which provider_strict would send unrestricted.
+        .{ .key = "FX_PROVIDER_ORDER", .value = ",", .err = error.InvalidProviderOrderOverride },
+        .{ .key = "FX_PROVIDER_ORDER", .value = " , , ", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
+        .{ .key = "FX_PERMISSION_MODE", .value = "ful-access", .err = error.InvalidPermissionModeOverride },
     };
     for (cases) |case| {
         try env.map.put(case.key, case.value);
