@@ -45,6 +45,11 @@ const Options = struct {
     /// The index is rewritten with one line per id past this size, once at
     /// least half its lines are stale.
     index_compact_bytes: u64 = 1 << 20,
+    /// The item types that are messages, such as fx's `user`, `assistant`
+    /// and `steering`. A session's `updated_ms` is the time of its newest
+    /// item of one of these types (D110). The host names them; the manager
+    /// only compares names (D17). Must outlive the manager.
+    message_types: []const []const u8 = &.{},
 };
 
 /// What every Session of one manager shares. Owned by L4; outlives them.
@@ -230,8 +235,8 @@ pub const Session = struct {
     /// `ts` of line 1: set by an import, else by the first publish or fork,
     /// or read back on resume.
     created_ms: ?u64 = null,
-    /// `ts` of the newest activity line (`isActivity`), never before
-    /// `created_ms`; 0 until the first write (D20, D104). Under `mutex`.
+    /// `ts` of the newest message (`isMessage`), never before `created_ms`;
+    /// 0 until the first message (D20, D110). Under `mutex`.
     updated_ms: u64 = 0,
     /// This handle wrote an activity line, or created the session with
     /// one: the host using it worked in it. An import's held lines do not
@@ -368,24 +373,25 @@ pub const Session = struct {
         return copy;
     }
 
-    /// Activity lines stamped `ts` reached the log through this handle.
+    /// Created the session at `ts` through this handle, with its first
+    /// turn or as a fork: the host worked in it, and its time starts there.
     fn wrote(session: *Session, ts: u64) void {
         session.moveTime(ts);
         session.worked = true;
     }
 
-    /// Activity lines stamped `ts` reached the log, as by an import, which
-    /// is no host's work (D104).
+    /// A message stamped `ts` reached the log (D110).
     fn moveTime(session: *Session, ts: u64) void {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
-    /// `wrote`, when `bodies` hold an activity line that the host wrote.
-    /// The manager's own lines, such as the close that interrupts an
-    /// imported turn, move the time but are no host's work (D104).
+    /// A batch stamped `ts` reached the log. A message in it moves the
+    /// time (D110). An activity line the host wrote credits the host for
+    /// `-c`; the manager's own lines, such as the close that interrupts an
+    /// imported turn, are no host's work (D104).
     fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64, cause: Cause) void {
-        if (!hasActivity(bodies)) return;
-        if (cause == .host) session.wrote(ts) else session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
+        if (cause == .host and hasActivity(bodies)) session.worked = true;
     }
 
     /// Appends a batch and returns the seq of its last line. The batch is
@@ -537,7 +543,7 @@ pub const Session = struct {
                 .body = body,
             });
         }
-        if (hasActivity(bodies)) session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
     }
 
     /// Import only (D59): writes every held line through the staged publish
@@ -616,7 +622,8 @@ pub const Session = struct {
             });
         }
         session.phase = .{ .live = live };
-        session.wrote(ts);
+        session.worked = true;
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
         session.held.clearAndFree(gpa);
         session.held_lines = 0;
         session.written_seq.store(session.env.s.io, session.state.last_seq);
@@ -1219,8 +1226,8 @@ fn copyBlob(env: *const Env, source: storage.Dir, target: storage.Dir, name: []c
 
 /// Whether a line records work in the session: a turn's start or end, or an
 /// item in a turn. `closed`, snapshots, settings, and the crash repair a
-/// later open writes are not, so opening a session and leaving it moves
-/// neither its time in the list nor its place there (D104).
+/// later open writes are not. It credits the host that wrote it for `-c`
+/// (D104); only a message moves the session's time (D110).
 fn isActivity(body: schema.Body) bool {
     return switch (body) {
         .turn_interrupted => |interrupted| interrupted.reason != .crash,
@@ -1241,6 +1248,31 @@ fn changesListing(events: []const fold.Event) bool {
         .set => |s| if (s.key == .title or s.key == .workspace or s.key == .language) return true,
         else => {},
     };
+    return false;
+}
+
+/// Whether a line is a message: an item whose type the host named as one
+/// (D110). Turn lines, tool calls, recovery notes, the crash repair and the
+/// `turn_started` a resume writes to send a cut-off turn again are not, so
+/// none of them moves a session's time or its place in the list.
+fn isMessage(message_types: []const []const u8, body: schema.Body) bool {
+    return switch (body) {
+        .item => |piece| isMessageType(message_types, piece.type),
+        else => false,
+    };
+}
+
+fn isMessageType(message_types: []const []const u8, item_type: []const u8) bool {
+    for (message_types) |name| {
+        if (std.mem.eql(u8, name, item_type)) return true;
+    }
+    return false;
+}
+
+fn hasMessage(message_types: []const []const u8, bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (isMessage(message_types, body)) return true;
+    }
     return false;
 }
 
@@ -1505,11 +1537,11 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     // Lines parsed one at a time, in the scan and the tail.
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
-    // The newest snapshot and the newest activity line, scanning back from
-    // the end. When only lines such as `closed` follow the snapshot, the
-    // scan goes on past it to the session's last turn (D104).
+    // The newest snapshot and the newest message, scanning back from the
+    // end. When no message follows the snapshot, the scan goes on past it
+    // to the session's last message (D110).
     var snapshot: ?struct { seq: u64, end: u64, state: []const u8 } = null;
-    var activity_ms: ?u64 = null;
+    var message_ms: ?u64 = null;
     {
         var back = log_mod.BackwardReader.init(gpa, env.s, file, end);
         defer back.deinit();
@@ -1519,18 +1551,23 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         }) |line| {
             if (line.offset < line1_end) break;
             const kind = line.header.kind orelse continue;
-            if (activity_ms == null) {
-                const activity = if (kind != .turn_interrupted) isActivityKind(kind) else blk: {
-                    _ = line_arena.reset(.retain_capacity);
-                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err));
+            if (message_ms == null and kind == .item) {
+                _ = line_arena.reset(.retain_capacity);
+                const body = schema.parseBody(line_arena.allocator(), .item, line.body()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Past the snapshot the tail's fold reads this line and
+                    // reports the damage. Before it, open never reads the
+                    // line, so a damaged one is not a message and the scan
+                    // goes on (D37).
+                    error.BadBody => if (snapshot == null) return error.Corrupt else continue,
                 };
-                if (activity) activity_ms = line.header.ts_ms;
+                if (isMessage(env.options.message_types, body)) message_ms = line.header.ts_ms;
             }
             if (snapshot == null and kind == .snapshot) {
                 const body = schema.parseBody(arena, .snapshot, line.body()) catch |err| return corruptBody(err);
                 snapshot = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .state = body.snapshot.state };
             }
-            if (snapshot != null and activity_ms != null) break;
+            if (snapshot != null and message_ms != null) break;
         }
     }
 
@@ -1573,7 +1610,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         .snapshot_end = if (snapshot) |snap| snap.end else 0,
         .created_ms = created_ms,
         // A fork's copied lines keep the source's older times (D20).
-        .updated_ms = @max(activity_ms orelse created_ms, created_ms),
+        .updated_ms = @max(message_ms orelse created_ms, created_ms),
     };
 }
 
@@ -3105,10 +3142,10 @@ const session_tests = struct {
         while (std.Io.Timestamp.now(io, .real).toMilliseconds() == start) try io.sleep(.fromMilliseconds(1), .awake);
     }
 
-    test "only turns and their items move the updated time, read back past a later snapshot (D104)" {
+    test "only messages move the updated time, read back past a later snapshot (D110)" {
         var t: TestEnv = undefined;
-        // A snapshot after every batch, so a resume starts after the last activity.
-        t.init(.{ .snapshot_every_bytes = 1 });
+        // A snapshot after every batch, so a resume starts after the last message.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" } });
         defer t.deinit();
         const s = try newRoot(&t);
         _ = try s.append(&.{ .turn_started, item });
@@ -3119,7 +3156,7 @@ const session_tests = struct {
         crash(&t, s);
 
         // The crash repair, the move to another workspace, a title, and the
-        // close are lines fx writes later; none of them is activity.
+        // close are lines fx writes later; none of them is a message.
         try nextMillisecond();
         const r = try session_mod.openResume(&t.env, .{ .id = id, .workspace = "/x", .host = .app });
         _ = try r.append(&.{.{ .set = .{ .key = .title, .value = "\"later\"" } }});
@@ -3131,7 +3168,7 @@ const session_tests = struct {
         defer listed.deinit(gpa);
         try testing.expectEqual(worked.updated_ms, listed.updated_ms);
 
-        // A new turn is activity.
+        // A new turn's answer is a message.
         try nextMillisecond();
         const again = try resumeRoot(&t, id);
         _ = try again.append(&.{ .turn_started, item, .turn_committed });

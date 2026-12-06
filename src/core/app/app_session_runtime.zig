@@ -670,7 +670,6 @@ pub fn Runtime(comptime App: type) type {
                     try app.alloc.dupe(u8, selected_model);
             }
             agent.session_persistence.process_effort_override = effort_process_override;
-            agent.session_persistence.process_effort_checked = false;
             agent.session_persistence.process_fast_override = fast_process_override;
             agent.session_persistence.process_ultrafast_override = ultrafast_process_override;
             agent.session_persistence.process_provider_override = provider_process_override;
@@ -3772,13 +3771,18 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.turn_capture.end(context, &agent.session_persistence.write_mutex);
         }
 
-        /// `AgentRuntimeDeps.save_prompt_images` on v2: the prompt's images
-        /// become the session's blobs before its first request (D89).
+        /// The prompt's images become the session's blobs before its first
+        /// request (D89). A failed save is traced and keeps the rest inline,
+        /// with no path, as D89 keeps an image the store does not save and
+        /// as `fx ask` and ACP do, so the turn goes on in the turn the save
+        /// opened.
         pub fn savePromptImages(agent: *AppAgent, alloc: std.mem.Allocator, images: []types.ImageAttachment) !void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
-            try v2.savePromptImages(alloc, images);
+            v2.savePromptImages(alloc, images) catch |err| {
+                debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ v2.id(), @errorName(err) });
+            };
         }
 
         /// Writes `patch` to `agent`'s own session, and for main to the
@@ -7247,7 +7251,12 @@ pub fn Runtime(comptime App: type) type {
                 effective_fast_mode
             else
                 fast_mode_model_bound;
-            agent.worker.syncQueuedPromptEffort(effective_effort);
+            // The first turn checks a launch effort against this session's
+            // model, and runs at the session's own when the model does not
+            // list it.
+            if (agent.session_persistence.process_effort_override) |launch| {
+                agent.worker.syncQueuedPromptLaunchEffort(launch, preferences.effort);
+            } else agent.worker.syncQueuedPromptEffort(effective_effort);
             agent.worker.syncQueuedPromptFastMode(effective_fast_mode);
             agent.worker.syncQueuedPromptUltrafastMode(effective_ultrafast_mode);
         }
@@ -7581,6 +7590,10 @@ const FakeWorker = struct {
     ) !void {
         self.model.clearRetainingCapacity();
         try self.model.appendSlice(alloc, model);
+    }
+
+    fn syncQueuedPromptLaunchEffort(self: *FakeWorker, effort: types.ReasoningEffort, _: types.ReasoningEffort) void {
+        self.effort = effort;
     }
 
     fn syncQueuedPromptEffort(
@@ -16959,6 +16972,46 @@ test "a save failure that finishes while a session switch waits shows once after
     try Runtime(SwitchSaveNoticeApp).cancelPendingLiveSessionForTimeout(&app, app.agent());
     try std.testing.expectEqual(before + 1, countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "a TUI prompt image whose save fails stays inline, and the turn goes on" {
+    // D89: an image the store does not save keeps its bytes inline, as
+    // `fx ask` and ACP keep it. The TUI used to return the error, which
+    // failed the turn before its first request.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+
+    var bytes = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&bytes, &digest, .{});
+    var digest_hex = std.fmt.bytesToHex(digest, .lower);
+    var images = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_sha256 = &digest_hex,
+        .inline_data = &bytes,
+    }};
+    // The save runs out of memory once the blob is on disk, where it copies
+    // the blob's path.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try Runtime(SwitchSaveNoticeApp).savePromptImages(app.agent(), failing.allocator(), &images);
+    try std.testing.expect(images[0].inline_data != null);
+    try std.testing.expectEqual(@as(?[]u8, null), images[0].blob_path);
 }
 
 test "a turn end that a close held back is no save failure: a waiting switch still shows the earlier real one once" {

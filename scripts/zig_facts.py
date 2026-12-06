@@ -146,7 +146,7 @@ def reason(stderr: bytes) -> str:
 
 
 def tool() -> Path:
-    """The built tool, built once for this source and Zig version."""
+    """The built tool, built once for this source, Zig version and build options."""
     global _tool
     if _tool is not None:
         return _tool
@@ -218,6 +218,11 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             result = child_process.run(command, timeout_s=READ_SECONDS)
         except subprocess.TimeoutExpired:
             raise FactsError(f"{SOURCE.name} did not finish in {READ_SECONDS} s") from None
+        except OSError as error:
+            # A tool in the cache that cannot start, such as one without its
+            # exec bit or built for another system, fails the check with the
+            # reason, not a traceback.
+            raise FactsError(f"cannot run {SOURCE.name} from {program}: {error.strerror or error}") from None
         if result.returncode != 0:
             raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
         lines = output.read_bytes().splitlines()

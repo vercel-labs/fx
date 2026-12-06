@@ -2391,16 +2391,20 @@ test("heldReplyProblems reads a regex literal as one token, also with quotes, ba
   }
   // A slash after a value is a division, not a regex.
   expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
-  // A regex after `else` or `do`, and a division after a non-null
-  // assertion, an increment, or a property named like a keyword.
+  // A regex after `else` or `do`.
   for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
     expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
       "a.ts:2: the server that holds replies in pending never ends them after a stop",
     ]);
   }
-  expect(heldReplyProblems("a.ts", heldSource("const half = count! / 2; i++ / 2; const x = a.of / 2; // endPending(pending)", serverWith("pending"))).problems).toEqual([
-    "a.ts:2: the server that holds replies in pending never ends them after a stop",
-  ]);
+  // A division after a name, a non-null assertion, an increment or a
+  // decrement, or a property named like a keyword, one form to a line: a slash read as a
+  // regex would end at the comment and leave its endPending as code.
+  for (const division of ["total / 2", "count! / 2", "fn()! / 2", "arr[0]! / 2", "i++ / 2", "i-- / 2", "a.of / 2"]) {
+    expect(heldReplyProblems("a.ts", heldSource(`const x = ${division}; // endPending(pending)`, serverWith("pending"))).problems, division).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
 });
 
 test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
