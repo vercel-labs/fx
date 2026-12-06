@@ -137,11 +137,10 @@ fn wrappedStaticActivityLabel(
                 if (transcript_blocks.openLinkAfter(row[0 .. row.len - suffix.len])) |open| try out.appendSlice(alloc, open);
                 try out.appendSlice(alloc, suffix);
             } else {
-                var chunk = display_width.wrapCutIgnoringAnsi(remaining, content_width);
-                if (chunk.len == 0 and content_width > 0) {
-                    const unit = display_width.displayUnitAt(remaining, 0);
-                    chunk = remaining[0..unit.byte_len];
-                }
+                // A character wider than the room before the marker stays
+                // out, so the row keeps its width; the marker says the rest
+                // is cut.
+                const chunk = display_width.wrapCutIgnoringAnsi(remaining, content_width);
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first);
                 if (transcript_blocks.linkOpenAfter(row[0 .. drawn.len + chunk.len])) {
                     try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -631,6 +630,21 @@ test "activity label cuts close a link that the cut leaves open before the marke
     const bel = try previewActivityRowLabel(alloc, "\u{2022} " ++ bel_link ++ "aaaaaaaaaaaaaaaa", 10);
     defer bel.deinit(alloc);
     try std.testing.expectEqualStrings("\u{2022} " ++ bel_link ++ "aaaaa" ++ close ++ "...", bel.bytes);
+}
+
+test "a cut activity label draws no character wider than the room before its marker" {
+    const alloc = std.testing.allocator;
+    // At 6 columns the last row has 1 column before "...", and "漢" takes 2.
+    const wide = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa \u{6f22}\u{5b57}\u{6f22}\u{5b57}", 6, 2, false);
+    defer wide.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  ...", wide.bytes);
+    var rows = std.mem.splitScalar(u8, wide.bytes, '\n');
+    while (rows.next()) |row| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= 6);
+
+    // A narrow character that fits still comes before the marker.
+    const narrow = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa bcdefghij", 6, 2, false);
+    defer narrow.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  b...", narrow.bytes);
 }
 
 test "static status truncation preserves leading context for non-error statuses" {
