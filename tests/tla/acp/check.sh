@@ -199,22 +199,51 @@
 # zig-out/bin/fx, as CI does; the planted bugs stay local, since they measure
 # the checks, not the code. Name configs to check only those.
 #
+# CI runs --ci in two jobs side by side: --ci --shard K/2 runs only shard K of
+# the configs and of the drivers, as ci-shards.txt assigns them. A spec or
+# driver that ci-shards.txt does not name runs in its default shard, so nothing
+# is left out. --list prints what would run, one config or driver a line, and
+# --list-shards prints every --ci config and driver with its shard;
+# scripts/tests/test_tla_acp_shards.py checks that the shards cover --ci once.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes, and Bun and a
 # built fx for --ci.
 set -eu
 
 ci=false
-if [ "${1:-}" = "--ci" ]; then
-    ci=true
+shard=""
+sharded=false
+list=false
+list_shards=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --ci) ci=true ;;
+    --shard)
+        [ "$#" -ge 2 ] || { echo "check.sh: --shard needs K/N" >&2; exit 2; }
+        shard=$2
+        sharded=true
+        shift
+        ;;
+    --shard=*) shard=${1#--shard=} sharded=true ;;
+    --list) list=true ;;
+    --list-shards) list_shards=true ;;
+    -*) echo "check.sh: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+    esac
     shift
+done
+if [ "$ci" = false ] && { [ "$sharded" = true ] || [ "$list" = true ] || [ "$list_shards" = true ]; }; then
+    echo "check.sh: --shard, --list and --list-shards need --ci" >&2
+    exit 2
 fi
 
 cd "$(dirname "$0")"
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
-status=0
-{
+# Every config this run checks: spec, config, expected verdict, TLC flags. The
+# list holds comment lines, which tlc_verdicts skips; configs() drops them.
+config_lines() {
 cat <<'EOF'
 MCAcpPermissionModes MCAcpPermissionModes -
 # permission-modes-mutant-turn-start plants a turn that enforces its actions with the mode it started
@@ -464,13 +493,110 @@ MCAcpCompactionAudience AcpCompactionAudience-mutant-failover-resend OnlyListing
 MCAcpCompactionAudience AcpCompactionAudience-mutant-no-replay-after-end JoinerSeesSameAsPresent
 EOF
 fi
-} | tlc_verdicts "$@" || status=1
+}
+
+configs() {
+    config_lines | awk 'NF && $1 !~ /^#/'
+}
+
+drivers() {
+    for driver in ../drivers/acp/*/driver.ts; do
+        name=${driver#../drivers/acp/}
+        echo "${name%/driver.ts}"
+    done
+}
+
+# Prints "<shard> config <spec> <config> <expect> [flags]" for each config and
+# "<shard> driver <name>" for each driver, from ci-shards.txt. Exits 2 when a
+# name has two shards, names nothing that --ci runs, or has no such shard.
+assign() {
+    work=$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-acp-shards.XXXXXX")
+    configs >"$work/configs"
+    drivers >"$work/drivers"
+    awk '
+        FILENAME == ARGV[1] {
+            sub(/#.*/, "")
+            if (NF == 0) next
+            if ($1 == "shards") { count = $2; next }
+            if ($1 == "default") { fallback = $2; next }
+            key = $2 " " $3
+            if (key in shard) {
+                printf "check.sh: ci-shards.txt names %s in shard %s and in shard %s\n", key, shard[key], $1 > "/dev/stderr"
+                bad = 1
+            }
+            shard[key] = $1
+            next
+        }
+        FILENAME == ARGV[2] { key = "spec " $1; line = $0; kind = "config" }
+        FILENAME == ARGV[3] { key = "driver " $1; line = $1; kind = "driver" }
+        {
+            used[key] = 1
+            print ((key in shard) ? shard[key] : fallback), kind, line
+        }
+        END {
+            if (count !~ /^[1-9][0-9]*$/ || fallback !~ /^[1-9][0-9]*$/ || fallback > count) {
+                print "check.sh: ci-shards.txt needs \"shards N\" and \"default K\" with 1 <= K <= N" > "/dev/stderr"
+                bad = 1
+            }
+            for (key in shard) {
+                if (!(key in used)) {
+                    printf "check.sh: ci-shards.txt names %s, which --ci does not run\n", key > "/dev/stderr"
+                    bad = 1
+                }
+                if (shard[key] !~ /^[1-9][0-9]*$/ || shard[key] > count) {
+                    printf "check.sh: ci-shards.txt puts %s in shard %s, but there are %s\n", key, shard[key], count > "/dev/stderr"
+                    bad = 1
+                }
+            }
+            exit bad ? 2 : 0
+        }
+    ' ci-shards.txt "$work/configs" "$work/drivers" >"$work/assigned" || {
+        rm -rf "$work"
+        exit 2
+    }
+    cat "$work/assigned"
+    rm -rf "$work"
+}
+
+if [ "$list_shards" = true ]; then
+    assigned=$(assign) || exit 2
+    printf '%s\n' "$assigned" | awk '{ print $1, $2, ($2 == "config" ? $3 " " $4 : $3) }'
+    exit 0
+fi
+
+want=""
+if [ "$sharded" = true ]; then
+    count=$(awk '$1 == "shards" { print $2 }' ci-shards.txt)
+    case "$shard" in
+    */*) want=${shard%%/*} total=${shard#*/} ;;
+    *) want="" total="" ;;
+    esac
+    case "$want$total" in
+    '' | *[!0-9]*) want=0 ;;
+    esac
+    if [ "${total:-}" != "$count" ] || [ "$want" -lt 1 ] || [ "$want" -gt "$count" ]; then
+        echo "check.sh: --shard $shard: ci-shards.txt has $count shards, so give K/$count with 1 <= K <= $count" >&2
+        exit 2
+    fi
+    selected=$(assign) || exit 2
+    selected=$(printf '%s\n' "$selected" | awk -v k="$want" '$1 == k { $1 = ""; sub(/^ /, ""); print }')
+else
+    selected=$( (configs | sed 's/^/config /'; [ "$ci" = false ] || drivers | sed 's/^/driver /') )
+fi
+
+if [ "$list" = true ]; then
+    printf '%s\n' "$selected" | awk 'NF { print $1, ($1 == "config" ? $2 " " $3 : $2) }'
+    exit 0
+fi
+
+status=0
+printf '%s\n' "$selected" | awk '$1 == "config" { $1 = ""; sub(/^ /, ""); print }' | tlc_verdicts "$@" || status=1
 
 if [ "$ci" = true ]; then
-    for driver in ../drivers/acp/*/driver.ts; do
-        echo "driver ${driver#../drivers/acp/}"
-        if ! bun "$driver"; then
-            echo "FAIL  ${driver#../drivers/acp/}"
+    for name in $(printf '%s\n' "$selected" | awk '$1 == "driver" { print $2 }'); do
+        echo "driver $name/driver.ts"
+        if ! bun "../drivers/acp/$name/driver.ts"; then
+            echo "FAIL  $name/driver.ts"
             status=1
         fi
     done
