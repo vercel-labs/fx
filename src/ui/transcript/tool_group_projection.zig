@@ -5172,13 +5172,15 @@ fn fetchedUrl(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const
 
 /// A fetched page's name: the last part of its URL's path as
 /// `url_reader.shownSegment` shows it, or the host when the path has none.
+/// `parts` is the URL as `url_reader.writeDisplay` shows it, so a name is
+/// never a part the reader hid, such as the user info of a URL in the path.
 fn fetchPageName(parts: url_reader.Url) []const u8 {
     const name = pathFileName(parts.path) orelse return parts.host_and_port;
     return url_reader.shownSegment(name);
 }
 
-/// The last two parts of a fetched page's path, each as
-/// `url_reader.shownSegment` shows it. Null for a path of one part or none.
+/// The last two parts of a fetched page's shown path (`fetchPageName`), each
+/// as `url_reader.shownSegment` shows it. Null for a path of one part or none.
 fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     const last_slash = std.mem.findScalarLast(u8, trimmed, '/') orelse return null;
@@ -5196,7 +5198,8 @@ fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
 fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const []const u8 {
     const names = try scratch.alloc([]const u8, urls.len);
     for (urls, names) |url, *name| {
-        name.* = if (readUrl(url)) |parts| fetchPageName(parts) else try url_reader.displayAlloc(scratch, url);
+        const shown = try url_reader.displayAlloc(scratch, url);
+        name.* = if (readUrl(shown)) |parts| fetchPageName(parts) else shown;
     }
     const shown = try scratch.dupe([]const u8, names);
     for (urls, names, shown, 0..) |url, name, *show, index| {
@@ -5204,7 +5207,7 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
             if (other_index != index and std.mem.eql(u8, other, name)) break true;
         } else false;
         if (!clashes) continue;
-        const parts = readUrl(url) orelse continue;
+        const parts = readUrl(try url_reader.displayAlloc(scratch, url)) orelse continue;
         show.* = try pathLastTwoParts(scratch, parts.path) orelse name;
     }
     return shown;
@@ -5214,7 +5217,8 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
 /// host, the host alone for a URL with no path, or the redacted URL when the
 /// row cannot name its host.
 fn fetchTargetText(scratch: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const parts = readUrl(url) orelse return terminalSafeText(scratch, try url_reader.displayAlloc(scratch, url));
+    const shown = try url_reader.displayAlloc(scratch, url);
+    const parts = readUrl(shown) orelse return terminalSafeText(scratch, shown);
     const host = try terminalSafeText(scratch, parts.host_and_port);
     const page = fetchPageName(parts);
     if (std.mem.eql(u8, page, parts.host_and_port)) return host;
@@ -5441,6 +5445,41 @@ test "fetches from one host share a row that names each page once, and another h
         const text = try groupTextForTest(alloc, case.entries, case.details);
         defer alloc.free(text);
         errdefer std.debug.print("rows:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings(case.rows, std.mem.trim(u8, text, "\n"));
+    }
+}
+
+test "a fetch row names its pages from the path the URL reader shows, so a URL inside the path never shows its user info" {
+    const alloc = std.testing.allocator;
+    const first = "https://example.com/r/https://user:tok_test_R1@other.com/x";
+    const second = "https://example.com/s/https://user:tok_test_R2@third.com/x";
+    const last_part = "https://example.com/r/https://user:tok_test_R3@other.com";
+    const docs = "https://example.com/docs";
+    const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
+    const cases = [_]Case{
+        // Two pages named "x" add the part of the shown path before it.
+        .{
+            .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
+            .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
+            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+        },
+        .{
+            .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
+            .details = &.{fetchDetailForTest(1, last_part, .completed)},
+            .rows = "● Fetched [redacted]@other.com · example.com",
+        },
+        // A shared row names each page from its shown path too.
+        .{
+            .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
+            .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
+            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+        },
+    };
+    for (cases) |case| {
+        const text = try groupTextForTest(alloc, case.entries, case.details);
+        defer alloc.free(text);
+        errdefer std.debug.print("rows:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "tok_test_") == null);
         try std.testing.expectEqualStrings(case.rows, std.mem.trim(u8, text, "\n"));
     }
 }
