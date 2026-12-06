@@ -2774,6 +2774,7 @@ fn askSocketOptions(ctx: *AskContext) libfx.socket.HostOptions {
             .describe_tool_action = describeToolAction,
             .describe_tool_action_completed = describeToolActionCompleted,
             .describe_tool_action_denied = describeToolActionDenied,
+            .dynamic_tool_available = dynamicToolAvailableHook,
         },
     };
 }
@@ -3254,20 +3255,33 @@ fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
     );
 }
 
-fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .is_available_dynamic_mcp_tool = mcp_tool_available,
         .command_placement = call.command_placement,
     });
 }
 
 fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // A wait, or a status that names no agent, concerns every subagent this
+    // run has, so its row names them as its host lists them now, as the
+    // TUI's does: `waiting for reviewer, builder`.
+    if (try tool_presentation.subagentRoster(call)) |roster| {
+        const subagent_host = ctx.subagent_host orelse return null;
+        return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={s}", .{ call.id, @errorName(err) });
+                break :blk null;
+            },
+        };
+    }
     return tool_presentation.resolveTerminalDisplayTarget(
         arena,
         ctx.toolRegistry(),
@@ -3283,7 +3297,7 @@ fn resolveCommandPlacement(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.runCommandPlacement(ctx.toolContext().admissionInput(), arena, call);
 }
 
-fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
     return tool_presentation.formatPlainAction(arena, .{
@@ -3291,12 +3305,12 @@ fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: Tool
         .call = call,
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .is_available_dynamic_mcp_tool = mcp_tool_available,
         .command_placement = call.command_placement,
     });
 }
 
-fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .{ .stopped = label })) |line| return line;
     const action = try tool_presentation.formatPlainAction(arena, .{
@@ -3304,10 +3318,16 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .call = call,
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .is_available_dynamic_mcp_tool = mcp_tool_available,
         .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+/// Core's question for a card's facts: the same test the describe hooks word an MCP row by.
+fn dynamicToolAvailableHook(raw_ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    return lifecycleDynamicMcpToolAvailable(ctx, name, advertised_dynamic_tool_names);
 }
 
 fn lifecycleDynamicMcpToolAvailable(ctx: *AskContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -9201,6 +9221,49 @@ test "saved ask initializes the direct subagent host" {
     try std.testing.expect(ctx.v2 != null);
 }
 
+// A wait, or a status that names no agent, concerns every subagent, so the
+// display target of its call names them as the host lists them now. fx ask
+// reads its own subagent host for that, as the TUI does.
+test "fx ask names the subagents a call that concerns them all works on, as the TUI does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const test_home = try TestAskHome.install(alloc, home);
+    defer test_home.deinit();
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+    ctx.session.setConversationLanguageFromUserMessage("look at the subagents");
+    try ctx.initializeSessionStores();
+    // A subagent's lines go only into a session that is on disk, with a turn.
+    try ctx.v2.?.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("delegated") } }, types.ConversationLanguage.default());
+    const subagents = ctx.subagent_host.?;
+    var registry = try subagents.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    var work = subagent_child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-lander"), .message = try alloc.dupe(u8, "Land block B."), .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "1786460757753-lander", "lander", "", work);
+    try subagents.managed.state_store.save(alloc, registry);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all: ToolCall = .{ .id = "status_all", .name = "subagent", .arguments_json = "{\"action\":\"status\"}" };
+    try std.testing.expectEqualStrings("lander", (try resolveToolActionDisplayTarget(&ctx, arena, all)) orelse "");
+    // A call about one subagent names it itself.
+    const one: ToolCall = .{ .id = "status_one", .name = "subagent", .arguments_json = "{\"action\":\"status\",\"agent\":\"lander\"}" };
+    try std.testing.expect((try resolveToolActionDisplayTarget(&ctx, arena, one)) == null);
+}
+
 test "parse options trims explicit stdin fallback" {
     var options = try parseOptionsWithStdin(std.testing.allocator, &.{}, .{ .bytes = " \n prompt from stdin \t" });
     defer options.deinit(std.testing.allocator);
@@ -11224,6 +11287,7 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
+        .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = executeToolCallAuthorized,

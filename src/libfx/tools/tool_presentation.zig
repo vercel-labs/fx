@@ -659,52 +659,83 @@ pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
     return encoded.bytes;
 }
 
+/// The line a finished `subagent` call's row reads from its result, or null
+/// when the row keeps its plain wording. Caller owns the result.
 pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    return subagentStatusLineFromFacts(alloc, call, try subagentResultFacts(scratch_state.allocator(), output));
+}
+
+/// `subagentStatusLine` from what the result says (`subagentResultFacts`),
+/// so a front end that has an outcome's facts words the same line: a wait,
+/// or a status that names no agent, names the subagents its result lists,
+/// so the row reads the same live and after a resume; a message names a
+/// delivery fx knows when `ok` agrees with it; and a pending message that
+/// went through says its subagent still runs. Caller owns the result.
+pub fn subagentStatusLineFromFacts(alloc: Allocator, call: ToolCall, facts: types.SubagentOutcomeFacts) Allocator.Error!?[]u8 {
+    if (!std.mem.eql(u8, call.name, "subagent")) return null;
+    if (facts.roster) |names| if (names.len > 0 and try subagentRoster(call) != null) {
+        const joined = try std.mem.join(alloc, ", ", names);
+        defer alloc.free(joined);
+        var named = call;
+        named.resolved_display_target = joined;
+        return formatSubagentPlainAction(alloc, named, .completed);
+    };
+    if (facts.delivery) |delivery| {
+        const ok = facts.ok orelse return null;
+        if (ok != (delivery != .not_applied)) return null;
+        return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
+    }
+    if (!facts.pending or facts.ok != true) return null;
+    return formatSubagentPlainAction(alloc, call, .pending);
+}
+
+/// What a `subagent` call's result says, as the facts its row is worded from,
+/// read with `subagentStatusLine`'s rules: `ok` when it is a bool; the roster
+/// a successful result lists; a delivery fx knows; and `pending` when it is
+/// true and no unknown delivery stops the row. Empty for a result that is no
+/// JSON object. The roster's strings live in `alloc`.
+pub fn subagentResultFacts(alloc: Allocator, output: []const u8) Allocator.Error!types.SubagentOutcomeFacts {
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
     const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        else => .{},
+    };
+    if (result != .object) return .{};
+    var facts: types.SubagentOutcomeFacts = .{};
+    if (result.object.get("ok")) |ok| if (ok == .bool) {
+        facts.ok = ok.bool;
+    };
+    if (result.object.get("pending")) |pending| facts.pending = pending == .bool and pending.bool;
+    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
+        facts.delivery = std.meta.stringToEnum(types.SteeringDelivery, value);
+        if (facts.delivery == null) facts.pending = false;
+    }
+    if (facts.ok == true) if (result.object.get("subagents")) |listed| if (listed == .array and listed.array.items.len > 0) {
+        for (listed.array.items) |name| if (name != .string) return facts;
+        const names = try alloc.alloc([]const u8, listed.array.items.len);
+        for (listed.array.items, names) |name, *slot| slot.* = try alloc.dupe(u8, name.string);
+        facts.roster = names;
+    };
+    return facts;
+}
+
+/// A `subagent` call's result's `error_code`, as the result writes it, or null
+/// when it writes none. The code lives in `alloc`.
+pub fn subagentErrorCode(alloc: Allocator, output: []const u8) Allocator.Error!?[]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
     if (result != .object) return null;
-    // A wait, or a status that names no agent, names the subagents its
-    // result lists, so the row reads the same live and after a resume.
-    if (try subagentRoster(call) != null) {
-        if (try resultRoster(scratch, result.object)) |names| {
-            var named = call;
-            named.resolved_display_target = names;
-            return formatSubagentPlainAction(alloc, named, .completed);
-        }
-    }
-    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
-        const delivery = std.meta.stringToEnum(types.SteeringDelivery, value) orelse return null;
-        const ok = result.object.get("ok") orelse return null;
-        if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
-        return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
-    }
-    const pending = result.object.get("pending") orelse return null;
-    if (pending != .bool or !pending.bool) return null;
-    const ok = result.object.get("ok") orelse return null;
-    if (ok != .bool or !ok.bool) return null;
-    return formatSubagentPlainAction(alloc, call, .pending);
-}
-
-/// The subagents a successful result lists in `subagents`, joined with ", ",
-/// or null when it lists none. The caller owns the result.
-fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[]u8 {
-    const ok = result.get("ok") orelse return null;
-    if (ok != .bool or !ok.bool) return null;
-    const listed = result.get("subagents") orelse return null;
-    if (listed != .array or listed.array.items.len == 0) return null;
-    const names = try alloc.alloc([]const u8, listed.array.items.len);
-    defer alloc.free(names);
-    for (listed.array.items, names) |name, *slot| {
-        if (name != .string) return null;
-        slot.* = name.string;
-    }
-    return try std.mem.join(alloc, ", ", names);
+    const code = tool_args.optionalStringArg(result.object, "error_code") orelse return null;
+    return try alloc.dupe(u8, code);
 }
 
 /// Only structured child terminal failures change the failure label.
@@ -804,6 +835,34 @@ test "subagent receipts describe message delivery rather than child completion" 
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"delivery\":\"queued\"}")) == null);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"pending\":true}")) == null);
     try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
+}
+
+test "a front end words a subagent row's line from the outcome's facts alone" {
+    const alloc = std.testing.allocator;
+    const wait: ToolCall = .{ .id = "w", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
+    const message: ToolCall = .{ .id = "m", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"check this\"}" };
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const cases = [_]struct { call: ToolCall, facts: types.SubagentOutcomeFacts, line: ?[]const u8 }{
+        .{ .call = wait, .facts = .{ .ok = true, .roster = &roster }, .line = "waited for reviewer, builder" },
+        .{ .call = wait, .facts = .{ .ok = true, .roster = &.{} }, .line = null },
+        .{ .call = message, .facts = .{ .ok = true, .roster = &roster }, .line = null },
+        .{ .call = message, .facts = .{ .ok = true, .delivery = .queued }, .line = "reviewer feedback queued · check this" },
+        .{ .call = message, .facts = .{ .ok = false, .delivery = .not_applied }, .line = "reviewer feedback not applied · check this" },
+        .{ .call = message, .facts = .{ .ok = false, .delivery = .queued }, .line = null },
+        .{ .call = message, .facts = .{ .delivery = .queued, .pending = true }, .line = null },
+        .{ .call = message, .facts = .{ .ok = true, .pending = true }, .line = "reviewer still running · check this" },
+        .{ .call = message, .facts = .{ .ok = false, .pending = true }, .line = null },
+        .{ .call = message, .facts = .{}, .line = null },
+    };
+    for (cases) |case| {
+        const line = try subagentStatusLineFromFacts(alloc, case.call, case.facts);
+        defer if (line) |value| alloc.free(value);
+        if (case.line) |want| {
+            try std.testing.expectEqualStrings(want, line orelse return error.TestExpectedLine);
+        } else {
+            try std.testing.expect(line == null);
+        }
+    }
 }
 
 test "a refusal's sentence for the model leaves its row's label as its code made it" {
@@ -1215,8 +1274,11 @@ pub const mcp_running_label = "Running MCP";
 pub const mcp_ran_label = "Ran MCP";
 
 /// A tool row's status line: a bold label, then the value in tool text.
+/// The label is fx's own words. The value comes from outside fx, such as a
+/// path, a query, or a tool name, so its control bytes are written as
+/// visible escapes; text already escaped stays the same.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
-    return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
+    return alloc.print("● {s}\x1b[0m {s}{f}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, text_utils.terminalSafe(value) });
 }
 
 /// The label of the row a call made through `fx mcp call` ends with.
@@ -1236,33 +1298,56 @@ pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.B
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
+    return (try plainAction(alloc, input, .line)).?;
+}
+
+/// What the call works on, as `formatPlainAction` names it after its verb,
+/// such as a file, a command, or a search, with control bytes written as
+/// visible text. Null for a subagent call, whose line names no target. The
+/// caller owns the returned allocation and must free it with `alloc`.
+pub fn plainActionTarget(alloc: Allocator, input: ToolActionInput) !?[]const u8 {
+    return plainAction(alloc, input, .target);
+}
+
+const PlainActionPart = enum { line, target };
+
+/// `formatPlainAction`'s line, `label [phrase] value`, or only its value.
+fn plainActionPart(alloc: Allocator, part: PlainActionPart, label: []const u8, phrase: ?[]const u8, value: []const u8) ![]const u8 {
+    return switch (part) {
+        .target => alloc.print("{f}", .{text_utils.terminalSafe(value)}),
+        .line => if (phrase) |runner|
+            alloc.print("{s} {s} {f}", .{ label, runner, text_utils.terminalSafe(value) })
+        else
+            alloc.print("{s} {f}", .{ label, text_utils.terminalSafe(value) }),
+    };
+}
+
+fn plainAction(alloc: Allocator, input: ToolActionInput, part: PlainActionPart) !?[]const u8 {
     var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
     // A toolbox run of a built-in tool reads as a direct call of that tool.
     const call = try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call;
     if (input.tool_registry.lookup(call.name) != null) {
-        if (try formatSubagentPlainAction(alloc, call, .active)) |line| return line;
+        if (try formatSubagentPlainAction(alloc, call, .active)) |line| {
+            if (part == .line) return line;
+            alloc.free(line);
+            return null;
+        }
     }
     if (file_mutation_contract.isToolName(call.name)) {
         const spec = input.tool_registry.lookup(call.name) orelse
-            return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
-        return alloc.print(
-            "{s} {f}",
-            .{ spec.action_label, text_utils.terminalSafe(input.display_target orelse spec.label_arg_default) },
-        );
+            return try plainActionPart(alloc, part, "Working:", null, call.name);
+        return try plainActionPart(alloc, part, spec.action_label, null, input.display_target orelse spec.label_arg_default);
     }
 
     if (try formatRunCommandActivity(alloc, input.tool_registry, input.workspace_root, call)) |activity| {
         defer alloc.free(activity.detail);
         const action_label = if (activity.compatibility_tool) |tool| tool.action_label else "Running";
-        if (activity.compatibility_tool == null) {
-            if (input.command_placement) |placement| {
-                if (placement.runnerPhrase()) |suffix| {
-                    return alloc.print("{s} {s} {f}", .{ action_label, suffix, text_utils.terminalSafe(activity.detail) });
-                }
-            }
-        }
-        return alloc.print("{s} {f}", .{ action_label, text_utils.terminalSafe(activity.detail) });
+        const phrase = if (activity.compatibility_tool == null)
+            if (input.command_placement) |placement| placement.runnerPhrase() else null
+        else
+            null;
+        return try plainActionPart(alloc, part, action_label, phrase, activity.detail);
     }
 
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
@@ -1272,20 +1357,20 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     const spec = input.tool_registry.lookup(call.name) orelse {
         if (isProviderSearchAlias(call.name)) {
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-                return alloc.print("Searching web", .{});
+                return try plainActionPart(alloc, part, "Searching", null, "web");
             };
-            return alloc.print("Searching {f}", .{text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args))});
+            return try plainActionPart(alloc, part, "Searching", null, try formatWebSearchActionDetail(scratch, args));
         }
-        if (input.is_available_dynamic_mcp_tool) return alloc.print("MCP: {f}", .{text_utils.terminalSafe(call.name)});
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        if (input.is_available_dynamic_mcp_tool) return try plainActionPart(alloc, part, "MCP:", null, call.name);
+        return try plainActionPart(alloc, part, "Working:", null, call.name);
     };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        return try plainActionPart(alloc, part, "Working:", null, call.name);
     };
 
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
     if (spec.executor_kind == .web_search) {
-        return alloc.print("{s} {f}", .{ presentation.action_label, text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args)) });
+        return try plainActionPart(alloc, part, presentation.action_label, null, try formatWebSearchActionDetail(scratch, args));
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
@@ -1293,7 +1378,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
-    return alloc.print("{s} {f}", .{ presentation.action_label, text_utils.terminalSafe(value) });
+    return try plainActionPart(alloc, part, presentation.action_label, null, value);
 }
 
 /// Returns the short, terminal-safe target string shown in a tool call's header

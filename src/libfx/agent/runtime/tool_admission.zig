@@ -1098,6 +1098,44 @@ pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialRe
     };
 }
 
+/// The fact of a permission denial for `reason`, which a front end words
+/// itself: a user's and a policy's denial are different facts, though the
+/// terminal reads "Denied" for both.
+pub fn deniedOutcomeReason(reason: types.ToolPermissionDenialReason) types.ToolOutcomeReason {
+    return switch (reason) {
+        .user_denied => .user_denied,
+        .policy_denied => .policy_denied,
+        .auto_denied => .auto_denied,
+        .review_caution => .review_caution,
+        .review_evidence_incomplete => .review_evidence_incomplete,
+        .review_unavailable => .review_unavailable,
+        .permission_required => .permission_required,
+    };
+}
+
+/// The permission denial a denial's fact names (`deniedOutcomeReason`), or
+/// null for a fact that names none.
+pub fn permissionDenialOfReason(reason: types.ToolOutcomeReason) ?types.ToolPermissionDenialReason {
+    return switch (reason) {
+        .user_denied => .user_denied,
+        .policy_denied => .policy_denied,
+        .auto_denied => .auto_denied,
+        .review_caution => .review_caution,
+        .review_evidence_incomplete => .review_evidence_incomplete,
+        .review_unavailable => .review_unavailable,
+        .permission_required => .permission_required,
+        else => null,
+    };
+}
+
+test "a denial's fact names the permission denial it came from" {
+    for (std.enums.values(types.ToolPermissionDenialReason)) |reason| {
+        try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, reason), permissionDenialOfReason(deniedOutcomeReason(reason)));
+    }
+    try std.testing.expect(permissionDenialOfReason(.not_executed) == null);
+    try std.testing.expect(permissionDenialOfReason(.timed_out) == null);
+}
+
 fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }

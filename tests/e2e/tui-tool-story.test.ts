@@ -28,6 +28,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { ToolRows } from "./tool-rows";
 
 const TIMEOUT = 90_000;
 
@@ -298,8 +299,25 @@ afterEach(async () => {
   for (const root of roots.splice(0)) rmSync(root.root, { recursive: true, force: true });
 });
 
+/** The running test's card rows (`tool-rows.ts`), which it compares with its golden once it passes. */
+let toolRows = new ToolRows();
+
+/** A terminal test whose sessions' card rows are pinned too. */
+function pinnedTest(name: string, body: () => Promise<void>, timeout?: number) {
+  test.skipIf(!tmuxAvailable())(
+    name,
+    async () => {
+      toolRows = new ToolRows();
+      await body();
+      toolRows.expectGolden("tui-tool-story", name);
+    },
+    timeout,
+  );
+}
+
 function storyEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }) {
   return {
+    FX_TEST_TUI_ROWS: toolRows.file(root.root),
     HOME: root.home,
     AI_GATEWAY_API_KEY: "fake-tool-story-key",
     VERCEL_OIDC_TOKEN: undefined,
@@ -362,7 +380,7 @@ function treeRows(block: string[]): string[] {
   return block.filter((line) => line.startsWith("├ ") || line.startsWith("└ "));
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a failing build tells its story in the default view and after resume",
   async () => {
     const { root, gateway, session } = await runStory(FAILING_BUILD, {
@@ -461,7 +479,7 @@ function linksTo(tape: string, name: string): boolean {
   return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test(readFileSync(tape).toString("latin1"));
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "edits of one file named in several ways share one row, and file names link to their files, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -517,7 +535,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a read through a symlink links to the file it read, and to nothing a click could run, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -573,7 +591,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a session resumed in another folder links no saved path, which could name another file there",
   async () => {
     const root = createStoryRoot();
@@ -626,7 +644,7 @@ function writesRawC1(tape: string): boolean {
   return readFileSync(tape).toString("latin1").includes("\u00c2\u009b");
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a search row shows a control byte in its query as text, live, in Ctrl+O and after resume, at 120 and 40 columns",
   async () => {
     const row = `● Searched ${CONTROL_QUERY_SHOWN}`;
@@ -660,7 +678,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "edits run through toolbox keep their counts after resume",
   async () => {
     const run = (from: string, to: string) => ({ name: "toolbox", input: { run: "edit_file", arguments: { path: "desktop/src/main.ts", old_string: from, new_string: to } } });
@@ -684,7 +702,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "calls after a message sent into an open turn show under that message, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -759,7 +777,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "shell requests refused before they ran read as the model's mistake, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(REFUSED_REQUESTS, {
@@ -790,7 +808,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a header's failure count takes in the last command, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(LAST_TWO_FAILED, {
@@ -822,7 +840,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a refused shell request the turn ended on says why, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(REFUSED_LAST, {
@@ -853,7 +871,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a command with a here-document shows its steps, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(HERE_DOCUMENT, {
@@ -883,7 +901,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a command row names only the programs it runs, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(NAMES_ONLY, {
@@ -915,7 +933,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a row of several commands counts its calls while it runs, once it ran, at a narrow width, and after resume",
   async () => {
     const root = createStoryRoot();
@@ -964,7 +982,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a command nested without end gets a row that names its program, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(NESTED_WITHOUT_END, {
@@ -993,7 +1011,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a command of twenty thousand steps gets its row within seconds, also after resume",
   async () => {
     // The short form takes time and memory in step with the command's
@@ -1029,7 +1047,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a shell session's row names the programs of a launch command with a here-document, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -1103,7 +1121,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a file outside the project shows by its name, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -1164,7 +1182,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a failed command says the error it reported, not code it printed",
   async () => {
     const { pane } = await runStory(PRINTED_CODE_THEN_FAILED, {
@@ -1183,7 +1201,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a failed check says the heading of the list it printed, live and after resume",
   async () => {
     // On a narrow row the command names fewer of its steps so the reason
@@ -1218,7 +1236,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a failed command's reason leaves out the escape sequences around its message, live and after resume",
   async () => {
     const finalText = "The build and both checks failed.";
@@ -1252,7 +1270,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a second message to an agent joins its row while the message streams",
   async () => {
     const encoder = new TextEncoder();
@@ -1333,7 +1351,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a report that joins a turn after its calls keeps a line of its own, also after resume",
   async () => {
     const encoder = new TextEncoder();
@@ -1491,7 +1509,7 @@ function rowsAfter(frame: string[], pane: string[], marker: string): string[] {
   return at < 0 ? [] : frame.filter((line) => pane.indexOf(line, at) > at);
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a subagent row keeps one pair of verbs from its start to its end, and its header says what the rows did, also after resume",
   async () => {
     const head = '{"action":"message","agent":"scout","message":"';
@@ -1589,7 +1607,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a message to a subagent after a batch close shows Starting while running and the close turn tallies subagents",
   async () => {
     const head = '{"action":"message","agent":"alpha","message":"';
@@ -1656,7 +1674,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a failed conflicting subagent close before messaging that agent stays visible without 2nd try, live and after resume",
   async () => {
     let alphaCalls = 0;
@@ -1725,7 +1743,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "waits and the messages a subagent sends while main waits read as one line, also after resume",
   async () => {
     const root = createStoryRoot();
@@ -1847,7 +1865,7 @@ const startLander = () => fakeGatewayToolCall("land", "subagent", { action: "mes
 const bareWait = (id: string) => () => fakeGatewayToolCall(id, "subagent", { action: "wait" });
 const waitForLander = () => fakeGatewayToolCall("wait_lander", "subagent", { action: "wait", agent: "lander" });
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a named wait between bare waits keeps the group it has live after resume, with the messages that came between them",
   async () => {
     const checkStatus = (id: string) => () => fakeGatewayToolCall(id, "shell", { action: "run", command: "sh check.sh status" });
@@ -1866,7 +1884,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "the last wait's row counts the message a named wait before it took, live and after resume",
   async () => {
     const { live, resumed, fullTranscript } = await landerWaitStory("NAMED_THEN_BARE", [startLander, waitForLander, bareWait("wait_2"), bareWait("wait_3")]);
@@ -1884,7 +1902,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a wait the user stopped reads as stopping the wait, never as cancelling the subagent, live and after resume",
   async () => {
     const root = createStoryRoot();
@@ -1968,7 +1986,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a message counts only on the wait row that waits for its sender, live and after resume",
   async () => {
     const root = createStoryRoot();
@@ -2025,7 +2043,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "the collapsed view keeps one line per group",
   async () => {
     const { pane } = await runStory(FAILING_BUILD, {
@@ -2042,7 +2060,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "repeated calls share one row, and Ctrl+O still shows every call",
   async () => {
     const { session, pane } = await runStory(REPEATS, {
@@ -2063,7 +2081,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a row said again later in its group joins the first and counts its calls, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(SAID_AGAIN, {
@@ -2094,7 +2112,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a command sent with a space after it shows its short form while it runs, after it ends, and after resume",
   async () => {
     const { root, gateway, session, pane, tape } = await runStory(SPACED_COMMANDS, {
@@ -2135,7 +2153,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "one pattern searched in two folders shares a row that names them",
   async () => {
     const { session, pane } = await runStory(SEARCHES, {
@@ -2156,7 +2174,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "reads and searches share a row each, and the header says what the group did",
   async () => {
     const { session, pane } = await runStory(EXPLORE, {
@@ -2182,7 +2200,27 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+// A read whose arguments are not JSON is blocked before it runs: fx draws no
+// start row for it, only its failed row (its card says malformedJson).
+const MALFORMED: StoryStep[] = [
+  { at: 0, text: "I will read the note.", calls: [{ name: "read_file", input: "{\"path\":" as unknown as Record<string, unknown> }] },
+  { at: 1, text: "The read was refused." },
+];
+
+pinnedTest(
+  "a read whose arguments are not JSON shows no start row, only its failed row",
+  async () => {
+    const { pane } = await runStory(MALFORMED, {
+      prompt: "read the note",
+      finalText: "The read was refused.",
+    });
+    const lines = paneLines(pane);
+    expect(lines.some((line) => line.includes("invalid JSON arguments"))).toBe(true);
+    expect(lines.some((line) => line.includes("Reading"))).toBe(false);
+  },
+);
+
+pinnedTest(
   "subagent calls do not repeat",
   async () => {
     const { pane } = await runStory(SUBAGENTS, {
@@ -2205,7 +2243,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "a narrow terminal and hostile command output stay on one line",
   async () => {
     const width = 64;
@@ -2256,7 +2294,7 @@ const CALL_ID_CASES: Array<[string, object[][], string[]]> = [
 ];
 
 for (const [label, replies, ids] of CALL_ID_CASES) {
-  test.skipIf(!tmuxAvailable())(
+  pinnedTest(
     `edits whose calls have ${label} each run and count, live and after resume`,
     async () => {
       const root = createStoryRoot();
@@ -2297,7 +2335,7 @@ for (const [label, replies, ids] of CALL_ID_CASES) {
   );
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "FXC-2245: TUI row, Ctrl+O, and resume show plain failure text while model, fx ask, and literal entities stay untouched",
   async () => {
     const root = createStoryRoot();
@@ -2407,6 +2445,33 @@ test.skipIf(!tmuxAvailable())(
     expect(askGateway.requests.length).toBeGreaterThanOrEqual(2);
     expect(askGateway.requests[1]!.body).toContain("Path not found: nowhere&quot;dir");
     expect(askGateway.requests[1]!.body).not.toContain('Path not found: nowhere"dir');
+  },
+  TIMEOUT,
+);
+
+// The leader TUI's own row and Ctrl+O show a command as the call has it,
+// with a secret in full, though every message's `target` and `rawInput`
+// mask it (X161; Pranit's answer to Q-S14c2-secret: keep it as today).
+const SECRET = "sk-abcdefghijklmnopqrstuvwxyz123456";
+const SECRET_COMMAND: StoryStep[] = [
+  { at: 0, calls: [sh(`echo 'key: ${SECRET}'`)] },
+  { at: 1, text: "The key is printed." },
+];
+
+pinnedTest(
+  "the leader's row and Ctrl+O show a command with a secret in full",
+  async () => {
+    const { session, pane } = await runStory(SECRET_COMMAND, { prompt: "print the key", finalText: "The key is printed." });
+    expect(paneLines(pane)).toContain(`● Ran echo 'key: ${SECRET}' ✓`);
+    expect(pane).not.toContain("[redacted]");
+    await session.sendKeys("C-o");
+    const full = await session.waitForText("esc close", TIMEOUT);
+    const fullLines = paneLines(full);
+    expect(fullLines).toContain(`● Ran echo 'key: ${SECRET}'`);
+    expect(fullLines.map((line) => line.trim())).toContain(`key: ${SECRET}`);
+    expect(full).not.toContain("[redacted]");
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
   },
   TIMEOUT,
 );

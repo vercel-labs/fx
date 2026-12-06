@@ -1264,7 +1264,7 @@ fn requestPreparedFileMutationPermission(
     );
 }
 
-fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, _: []const []const u8) ![]const u8 {
+fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, _: bool) ![]const u8 {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = context.config.tool_context.tool_registry,
@@ -1292,8 +1292,8 @@ fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCa
     return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
-fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
-    const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
+fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
+    const action = try describeToolAction(raw, arena, call, file_path, mcp_tool_available);
     return arena.print("{s}: {s}", .{ label, action });
 }
 
@@ -1410,7 +1410,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .arguments_json = started.arguments_json orelse "{}",
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
-            const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
+            const label = describeToolAction(context, arena.allocator(), call, target, false) catch started.tool_name;
             metrics.callStarted(started.id.call_id, label, io_mod.milliTimestamp());
         },
         .terminal => |terminal| {

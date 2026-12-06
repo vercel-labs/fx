@@ -635,7 +635,9 @@ const App = struct {
     /// Names the Rex session after the main chat's title, in a Rex tab.
     rex_rename: rex_rename.Renamer = .{},
     provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.heap.c_allocator),
-    model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.heap.c_allocator, builtin_gateway.models_path),
+    /// On the heap, made in `init`: the app moves by value after its fetch
+    /// and leader socket threads hold the cache.
+    model_cache: *model_cache_runtime.Runtime,
     /// Personal keyboard shortcuts from the profile, reloaded at turn ends.
     personal_shortcuts: personal_shortcut_runtime.State = .{},
     /// Replaced in `init` with the real home directory.
@@ -790,8 +792,13 @@ const App = struct {
         launch: *cli_surface.InteractiveLaunch,
         auth_mode: credentials.AuthMode,
     ) !Self {
+        const model_cache = try model_cache_runtime.Runtime.create(std.heap.c_allocator, builtin_gateway.models_path);
+        // From bootstrap on, `app.deinit` frees it: bootstrap's own errdefer calls it.
+        var model_cache_owned_here = true;
+        errdefer if (model_cache_owned_here) model_cache.destroy();
         var app = Self{
             .alloc = alloc,
+            .model_cache = model_cache,
             .auth = undefined,
             .usage_dashboard = undefined,
             .input_runtime = undefined,
@@ -858,6 +865,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
+        model_cache_owned_here = false;
         try BootstrapAppRuntime.bootstrap(
             &app,
             &app.main_agent,
@@ -1303,7 +1311,6 @@ const App = struct {
         main_agent.managed_executions.deinit();
         main_agent.monitors.deinit();
         self.clipboard_read.deinit(self.alloc);
-        self.model_cache.deinit();
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
@@ -1314,6 +1321,8 @@ const App = struct {
         SessionAppRuntime.finalizePersistence(self, main_agent);
         // After the session is released: its lock is cleared and unlocked first.
         self.session_leader.stop();
+        // After the leader socket, whose answers read the catalog.
+        self.model_cache.destroy();
         shutdown_trace.mark("persistence_finalized");
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
@@ -2644,8 +2653,8 @@ const App = struct {
         return providers;
     }
 
-    pub fn describeToolAction(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolAction(self, agent, arena, call, display_target, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    pub fn describeToolAction(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
+        return AgentAppRuntime.describeToolAction(self, agent, arena, call, display_target, mcp_tool_available, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn resolveToolActionDisplayTarget(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -2656,24 +2665,28 @@ const App = struct {
         return AgentAppRuntime.resolveCommandPlacement(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
-    pub fn describeToolActionWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return self.describeToolAction(agent, arena, call, display_target, advertised_dynamic_tool_names);
+    pub fn dynamicToolAvailable(self: *App, agent: *agents.Agent, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+        return AgentAppRuntime.dynamicToolAvailable(self, agent, name, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
-    pub fn describeToolActionCompleted(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolActionCompleted(self, agent, arena, call, display_target, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    pub fn describeToolActionWithFacts(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
+        return self.describeToolAction(agent, arena, call, display_target, mcp_tool_available);
     }
 
-    pub fn describeToolActionCompletedWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return self.describeToolActionCompleted(agent, arena, call, display_target, advertised_dynamic_tool_names);
+    pub fn describeToolActionCompleted(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
+        return AgentAppRuntime.describeToolActionCompleted(self, agent, arena, call, display_target, mcp_tool_available, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
-    pub fn describeToolActionDenied(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return AgentAppRuntime.describeToolActionDenied(self, agent, arena, call, display_target, label, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    pub fn describeToolActionCompletedWithFacts(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
+        return self.describeToolActionCompleted(agent, arena, call, display_target, mcp_tool_available);
     }
 
-    pub fn describeToolActionDeniedWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return self.describeToolActionDenied(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
+    pub fn describeToolActionDenied(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
+        return AgentAppRuntime.describeToolActionDenied(self, agent, arena, call, display_target, label, mcp_tool_available, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    }
+
+    pub fn describeToolActionDeniedWithFacts(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
+        return self.describeToolActionDenied(agent, arena, call, display_target, label, mcp_tool_available);
     }
 
     pub fn requestToolPermissionSync(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
@@ -3723,6 +3736,8 @@ const App = struct {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
+        // After the catalog's refresh: what the model offers can change with it.
+        app_session_leader_runtime.SettingsSync(App).publish(self);
         if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -5103,7 +5118,7 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
         .permission_state = .{},
     });
 
-    var app = App{ .alloc = std.testing.allocator };
+    var app = App{ .model_cache = testModelCache(), .alloc = std.testing.allocator };
     defer {
         app.main_agent.session_persistence.pending_input_restore.deinit();
         sess.close();
@@ -5123,7 +5138,7 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
 }
 
 test "poll timeout stays active 8 ms while theme monitor buffers an escape byte" {
-    var app = App{ .alloc = std.testing.allocator };
+    var app = App{ .model_cache = testModelCache(), .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
 
     app.terminal_input_runtime.terminal_theme_monitor.start();
@@ -5134,7 +5149,7 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {
-    var app = App{ .alloc = std.testing.allocator };
+    var app = App{ .model_cache = testModelCache(), .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
 
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
@@ -5156,7 +5171,7 @@ test "footer runtime compatibility facade exports composeFooterFrame" {
 }
 
 test "interactive app keeps notification handlers registered for live preference changes" {
-    var app = App{ .alloc = std.testing.allocator };
+    var app = App{ .model_cache = testModelCache(), .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
 
     try app.configureNotifications(app.screenAgent());
@@ -5174,7 +5189,7 @@ test "interactive app keeps notification handlers registered for live preference
 }
 
 test "native app preserves the built-in tool set without workspace metadata" {
-    var app = App{ .alloc = std.testing.allocator };
+    var app = App{ .model_cache = testModelCache(), .alloc = std.testing.allocator };
     try std.testing.expect(app.workspaceHostInfo() == null);
 
     const registry = app.toolRegistry(app.screenAgent());
@@ -5345,6 +5360,7 @@ test "session reset traces and clears active paste state" {
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{
             .stdout_file = sink,
@@ -5384,6 +5400,7 @@ test "fresh session resize preflight keeps a pending draft until geometry settle
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5418,6 +5435,7 @@ test "partial session handoff resize cancels the pending transition without exit
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5468,6 +5486,7 @@ test "deferred session transition replays later input only after the fresh sessi
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5503,6 +5522,7 @@ test "deferred session input stops replay after quit" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5537,6 +5557,7 @@ test "active native turn cancels before resize-deferred session handoff" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5573,6 +5594,7 @@ test "deferred paste settles before input from the next delivery epoch" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5607,6 +5629,7 @@ test "stalled fresh-session handoff replays Ctrl+C after timeout" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5658,6 +5681,7 @@ test "replayed new command retains the worker hold through a second deferred tra
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5701,6 +5725,7 @@ test "quit exits after a timed-out handoff without a completed input epoch" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -5754,6 +5779,7 @@ test "follow up prompt card top margin is renderer-owned" {
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = std.testing.allocator,
         .shell = .{
             .stdout_file = sink,
@@ -5790,6 +5816,7 @@ test "follow up prompt card does not over-pad when assistant ends with blank row
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = std.testing.allocator,
         .shell = .{
             .stdout_file = sink,
@@ -5826,6 +5853,7 @@ test "diff block writes are classified" {
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{
             .stdout_file = sink,
@@ -5870,6 +5898,7 @@ test "deferred resumed diff builds once and degrades to its preview" {
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{
             .stdout_file = sink,
@@ -5924,6 +5953,7 @@ test "prompt card wraps image badges in OSC 8 hyperlinks" {
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = std.testing.allocator,
         .shell = .{
             .stdout_file = sink,
@@ -5959,6 +5989,7 @@ test "/version command writes version to transcript" {
     defer sink.close(io_mod.getIo());
 
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = std.testing.allocator,
         .shell = .{
             .stdout_file = sink,
@@ -6114,6 +6145,7 @@ test {
     _ = @import("libfx/lib.zig").effort_anchor;
     _ = @import("libfx/lib.zig").user_hooks;
     _ = @import("core/app/app_agent_runtime.zig");
+    _ = @import("core/app/tui_tool_reader.zig");
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;
     _ = @import("core/auth/auth_transition.zig");
@@ -6137,6 +6169,10 @@ test {
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/app_bootstrap_runtime.zig");
+    _ = @import("core/app/app_session_leader_runtime.zig");
+    _ = @import("core/app/tui_served_session.zig");
+    _ = @import("core/app/tui_leader_connection.zig");
+    _ = @import("core/app/tui_messages.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
@@ -6432,7 +6468,7 @@ test {
 
 test "the busiest agent wins herdr's state: an approval over work, work over idle, and a closed first instance not at all" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6466,7 +6502,7 @@ test "the busiest agent wins herdr's state: an approval over work, work over idl
 
 test "the screen's subagents count as working until their host is quiet" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6492,7 +6528,7 @@ test "the screen's subagents count as working until their host is quiet" {
 
 test "a closed window closes as a hang-up for a turn on any agent, not for an ended turn the main loop has not applied" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6526,7 +6562,7 @@ test "a closed window closes as a hang-up for a turn on any agent, not for an en
 
 test "an upgrade waits for agents that need the user and stops instances and subagents between steps" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6607,7 +6643,7 @@ test "an upgrade waits for agents that need the user and stops instances and sub
 
 test "an upgrade refuses for queued work of main, another instance, or a subagent" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6643,7 +6679,7 @@ test "an upgrade refuses for queued work of main, another instance, or a subagen
 
 test "a held subagent's queued report does not keep the restart from exiting" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6694,6 +6730,13 @@ fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: route_
     App.AgentsAppRuntime.noteChildWaiting(app, &child.agent, status);
 }
 
+/// A test app's model cache, as `App.init` makes one. A test that ends with
+/// `app.deinit` frees it; the others leave it to the process, as the c
+/// allocator the app's default cache used did.
+fn testModelCache() *model_cache_runtime.Runtime {
+    return model_cache_runtime.Runtime.create(std.heap.c_allocator, builtin_gateway.models_path) catch @panic("out of memory for a test model cache");
+}
+
 fn addTestChildAgent(app: *App, id: []const u8) !*app_agents_runtime.ChildAgent {
     const child = try app.alloc.create(app_agents_runtime.ChildAgent);
     errdefer app.alloc.destroy(child);
@@ -6722,7 +6765,7 @@ fn queueTestPrompt(agent: *agents.Agent, text: []const u8) !void {
 
 test "a clipboard read finds the agent that asked: on screen, hidden with its own draft and transcript, or gone" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -6769,7 +6812,7 @@ fn noClipboardImageForTest(_: ?*anyopaque, _: Allocator, _: image_attachments.Ca
 
 test "closing the agent that asked makes its clipboard read finish without it" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -6821,7 +6864,7 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6851,7 +6894,7 @@ test "closing the first instance makes its clipboard read finish without it and 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6888,7 +6931,7 @@ test "closing the first instance empties its prompts, so the exit frees them onl
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6914,7 +6957,7 @@ test "after the first instance closes, a cue left in its slot never visits its c
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6952,7 +6995,7 @@ test "a theme change after the first instance closes retints the hidden agents b
     const shared_theme = @import("shared").theme;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -6992,7 +7035,7 @@ test "after the first instance closes, it has no hidden draft to hand out" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7021,7 +7064,7 @@ test "after the first instance closes, any other event left in its slot is dropp
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7069,7 +7112,7 @@ test "the per-step refresh of an MCP tool takes the rules of the mode of the age
     const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
     defer mcp.destroy();
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7137,7 +7180,7 @@ fn expectSameToolbox(tui: tool_runtime.Context, wired: tool_runtime.Context, are
 
 test "one catalog adapter: with no MCP host the TUI's toolbox search says what ACP and fx ask say" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7165,7 +7208,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
     const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
     defer mcp.destroy();
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7206,7 +7249,7 @@ test "one catalog adapter: a search keeps the limits its caller narrowed in the 
     const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
     defer mcp.destroy();
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7242,7 +7285,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
     const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
     defer mcp.destroy();
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7288,7 +7331,7 @@ test "one catalog adapter: a context asks the host there is when an operation ru
     const second = try mcp_host.Host.create(alloc, std.testing.io, &second_configs, &f.inherited, f.options(), .{});
     defer second.destroy();
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7321,7 +7364,7 @@ test "one catalog adapter: a context asks the host there is when an operation ru
 
 test "visiting a child agent puts its context, transcript, and pacer on the screen until it returns" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7352,7 +7395,7 @@ test "a hidden main agent's assistant tail lands in its own transcript while a c
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7376,7 +7419,7 @@ test "a hidden child with only a due tail is visited and its tail is applied" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7405,7 +7448,7 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -7436,7 +7479,7 @@ test "a hidden agent's failed prompt goes back to its own draft, and the screen'
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7475,7 +7518,7 @@ test "undo after a hidden agent's failed prompt comes back does not bring back a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7499,7 +7542,7 @@ test "down after a hidden agent's failed prompt comes back keeps the prompt when
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7524,7 +7567,7 @@ test "a hidden agent's failed prompt leaves a draft its history browsing set asi
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7564,7 +7607,7 @@ test "down after main's failed prompt comes back on screen keeps the prompt when
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7596,7 +7639,7 @@ test "main's failed prompt on screen leaves a draft its history browsing set asi
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7624,7 +7667,7 @@ test "main's failed prompt over /usage leaves a draft its history browsing set a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7649,7 +7692,7 @@ test "main's failed prompt on screen drops a separator left pending from before"
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7675,7 +7718,7 @@ test "a failed prompt for a hidden agent with no kept draft traces only its size
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7700,7 +7743,7 @@ test "the shown tail stays until the committed text replaces it in the same tick
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
 
@@ -7751,7 +7794,7 @@ test "active approval prompt flushes pending reply text before draining queued t
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -7794,7 +7837,7 @@ test "newly opened approval prompt flushes pending reply text and drains tool_li
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -7837,7 +7880,7 @@ test "open question prompt keeps later turn streamed text paused in pacer until 
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -7881,7 +7924,7 @@ test "inline file approval flushes turn 1 pending text when begin_prompt boundar
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -7943,7 +7986,7 @@ test "open file approval alternate screen keeps later pending text paused out of
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -7990,7 +8033,7 @@ test "a transcript keeps its resume handoff through a visit and drops it when an
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8024,7 +8067,7 @@ test "a transcript keeps its resume handoff through a visit and drops it when an
 
 test "the tick visits only the child agents with work waiting" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8059,7 +8102,7 @@ test "the tick leaves hidden agents' work for a later pass while a scrollback ha
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8109,7 +8152,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8173,7 +8216,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
 
 test "a run handed to a hidden agent waits while a scrollback handoff is pending" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8262,7 +8305,7 @@ test "hidden work held over a thousand passes is all handled once the handoff en
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8305,7 +8348,7 @@ test "main and every hidden subagent wait during a pending handoff and are each 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8349,6 +8392,7 @@ test "hidden work held by a handoff runs once a resize cancels the handoff" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -8389,7 +8433,7 @@ test "hidden work held by a handoff runs once a resize cancels the handoff" {
 
 test "a thousand handoffs that come and go lose no hidden work and run none of it early" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8417,7 +8461,7 @@ test "a thousand handoffs that come and go lose no hidden work and run none of i
 
 test "runs handed to hidden agents during a pending handoff stay held in their order" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8460,7 +8504,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
 
 test "slot threads that cancel runs held by a pending handoff get them back" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8550,7 +8594,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "host");
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -8594,6 +8638,7 @@ test "a handoff that gives way before it pushed any row only redraws" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -8629,7 +8674,7 @@ test "a subagent its parent closes during a pending handoff is dropped once the 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8671,7 +8716,7 @@ test "quitting while a scrollback handoff is pending closes every agent" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8696,6 +8741,7 @@ test "a turn that starts on screen during a pending handoff lets the hidden agen
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
+        .model_cache = testModelCache(),
         .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
@@ -8747,7 +8793,7 @@ test "the agent list previews each agent by switching, keeps every draft where i
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8830,7 +8876,7 @@ test "terminal clipboard paste event closes the agents menu and pastes into comp
     const alloc = std.testing.allocator;
     var write_buf: [512]u8 = undefined;
     var write_sink: std.Io.Writer = .fixed(&write_buf);
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     app.terminal.test_write_sink = &write_sink;
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
@@ -8879,7 +8925,7 @@ test "a search edit that makes the agent list show another agent keeps the curso
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -8918,7 +8964,7 @@ test "the agent list holds a subagent among the working ones until its finished 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9001,7 +9047,7 @@ test "an idle agent's waiting row counts a subagent until its finished turn is a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9081,7 +9127,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     const rows = 14;
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
         .cols = 80,
         .rows = rows,
         .content_bottom = rows - 4,
@@ -9162,7 +9208,7 @@ test "a working subagent's row shows how long its turn has run, with no call ope
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9215,7 +9261,7 @@ test "a run of Backspace presses that edited the agent list's search never arms 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(std.testing.io);
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9317,7 +9363,7 @@ test "a mouse report, a Kitty key release, or a stray paste end in the agent lis
     for ([_][]const u8{ "\x1b[3~", "\x7f" }) |delete| for (cases) |case| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(std.testing.io);
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -9355,7 +9401,7 @@ test "a run of Backspace presses that emptied the agent list's search goes on th
     for (cases) |case| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(std.testing.io);
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -9393,7 +9439,7 @@ test "a named key that fx ignores in the agent list ends the close that the firs
     for (cases) |case| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(std.testing.io);
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -9420,7 +9466,7 @@ test "a run of forward Delete presses that edited the agent list's search never 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(std.testing.io);
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9505,7 +9551,7 @@ test "the agent list's highlight stays on its agent as rows change, and moves to
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9595,7 +9641,7 @@ fn fuzzAgentsMenu(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9708,7 +9754,7 @@ test "the footer indicator names the agent on screen and the key that opens the 
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9741,7 +9787,7 @@ test "an open_agent_list key that opens no list says why in the trace" {
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -9772,7 +9818,7 @@ const EndsFixture = struct {
     fn init(self: *EndsFixture) !void {
         // A switch writes the tab title, so keep it off the test runner's stdout.
         self.sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
-        self.app = .{ .alloc = std.testing.allocator, .shell = .{ .stdout_file = self.sink } };
+        self.app = .{ .model_cache = testModelCache(), .alloc = std.testing.allocator, .shell = .{ .stdout_file = self.sink } };
     }
 
     fn deinit(self: *EndsFixture) void {
@@ -10431,7 +10477,7 @@ test "while a subagent is on screen, the tick visits main and the other hidden a
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10472,7 +10518,7 @@ test "the footer notes a hidden agent waiting on an approval, never the one on s
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10507,7 +10553,7 @@ test "the footer notes a hidden agent whose request waits for the user" {
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10539,7 +10585,7 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10601,7 +10647,7 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
 
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10643,7 +10689,7 @@ test "main's screen shows its tree's oldest prompt first, approval or question" 
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10692,7 +10738,7 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -10749,7 +10795,7 @@ test "attaching a subagent's session restores only that agent's conversation" {
     } }};
     const opened = try parent.openChild("child-1", &history);
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -10788,7 +10834,7 @@ test "closing a subagent whose slot thread does not let go closes its session bu
     } }};
     const opened = try parent.openChild("child-1", &history);
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -10824,7 +10870,7 @@ test "closing a subagent whose slot thread does not let go closes its session bu
 
 test "quitting waits for a subagent's slot thread to let go before it frees the subagent" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -10849,7 +10895,7 @@ test "quitting waits for a subagent's slot thread to let go before it frees the 
 
 test "a child agent's worker thread starts for that agent and stops at shutdown" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -10890,7 +10936,7 @@ fn testChildRun(
 
 test "a subagent's run ends only once the turn carrying its work id is saved" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -10927,7 +10973,7 @@ test "a subagent's run ends only once the turn carrying its work id is saved" {
 
 test "a subagent turn a cut reply failed tells its parent output_limit, and a provider's own error stays first" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11017,7 +11063,7 @@ test "a turn's end gives a subagent's row and its parent's work one outcome, for
 
 test "each agent keeps its own fast mode across switches, and a run leaves the subagent's alone" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11051,7 +11097,7 @@ test "each agent keeps its own fast mode across switches, and a run leaves the s
 
 test "a subagent's tools work under its admission, with no subagent host" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11093,7 +11139,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
 test "each instance keeps its own permission mode and session approvals" {
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11153,7 +11199,7 @@ test "a subagent's always approval reaches its instance's list at once, for main
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
     const Worker = app_worker_runtime.Runtime(App);
-    var fixture = ApprovalsFixture{ .app = .{ .alloc = alloc } };
+    var fixture = ApprovalsFixture{ .app = .{ .model_cache = testModelCache(), .alloc = alloc } };
     defer fixture.deinit();
     const app = &fixture.app;
     const second = try addTestChildAgent(app, "instance-2");
@@ -11205,7 +11251,7 @@ test "a subagent's always approval reaches its instance's list at once, for main
 test "main's check reads the approvals its instance holds when it checks, and no other instance's" {
     const alloc = std.testing.allocator;
     const Worker = app_worker_runtime.Runtime(App);
-    var fixture = ApprovalsFixture{ .app = .{ .alloc = alloc } };
+    var fixture = ApprovalsFixture{ .app = .{ .model_cache = testModelCache(), .alloc = alloc } };
     defer fixture.deinit();
     const app = &fixture.app;
     const second = try addTestChildAgent(app, "instance-2");
@@ -11241,7 +11287,7 @@ test "a subagent's shell grant made after a shell refresh stays live in main's c
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const alloc = std.testing.allocator;
     const Worker = app_worker_runtime.Runtime(App);
-    var fixture = ApprovalsFixture{ .app = .{ .alloc = alloc } };
+    var fixture = ApprovalsFixture{ .app = .{ .model_cache = testModelCache(), .alloc = alloc } };
     defer fixture.deinit();
     const app = &fixture.app;
     const child = try addTestChildAgent(app, "child-1");
@@ -11268,7 +11314,7 @@ test "subagents' workers and main's worker add approvals while main's worker and
     // The process Io installs its wrapped vtable on first use, before threads
     // start; touch it here so the threads below meet it ready.
     _ = io_mod.getIo();
-    var fixture = ApprovalsFixture{ .app = .{ .alloc = alloc } };
+    var fixture = ApprovalsFixture{ .app = .{ .model_cache = testModelCache(), .alloc = alloc } };
     defer fixture.deinit();
     const app = &fixture.app;
     const first = try addTestChildAgent(app, "child-1");
@@ -11382,7 +11428,7 @@ test "subagents' workers and main's worker add approvals while main's worker and
 
 test "a subagent's turn is stamped with its run's model, permissions, credential, and root request" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11415,7 +11461,7 @@ test "a subagent's turn is stamped with its run's model, permissions, credential
 
 test "a report reaches the agent that owns its host as its subagent's message" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11444,7 +11490,7 @@ test "a report reaches the agent that owns its host as its subagent's message" {
 
 test "dropping a closed subagent frees its own images and keeps the image in main's draft" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -11469,7 +11515,7 @@ test "dropping a closed subagent frees its own images and keeps the image in mai
 
 test "a subagent's message to an agent that stops for fx's restart is refused before it is sent" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11518,7 +11564,7 @@ fn postTestReport(app: *App, reporter: *subagent_tool_host.Runtime, output: []co
 
 test "a report or message in the hand-off waits for its own agent until the main loop gives it to the worker" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11604,7 +11650,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
         break :blk try arena.dupe(u8, registry.findPersistent("reviewer").?.id);
     };
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11709,7 +11755,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     try AnsweringReviewer.waitQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
 
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -11750,7 +11796,7 @@ test "a message to a persistent subagent not opened in this process is refused w
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11783,7 +11829,7 @@ test "a message to a persistent subagent not opened in this process is refused w
 
 test "the hand-off wait waits for a report that can still join the turn, up to its bound" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11809,7 +11855,7 @@ test "the hand-off wait waits for a report that can still join the turn, up to i
 
 test "the hand-off wait ends at once, as delivered, for a report that cannot join because older work waits" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11859,7 +11905,7 @@ fn runReportBetweenFinishAndCommit(
     spawn_child: bool,
 ) !void {
     const session = tp.parent;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11952,7 +11998,7 @@ test "the same turns written without the gate supersede each other, which the lo
 
 test "installing a subagent's run sets its effort, keeps ultrafast only when main has it, and frees the last run" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -11977,7 +12023,7 @@ test "installing a subagent's run sets its effort, keeps ultrafast only when mai
 
 test "a subagent's view is rebuilt from its saved conversation without touching the screen" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12036,7 +12082,7 @@ fn buildFirstRunChild(alloc: std.mem.Allocator, app: *App, on_screen: bool) !*ap
 
 test "a hidden subagent's first run builds its view without a stale resume flow" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12057,7 +12103,7 @@ test "a hidden subagent's first run builds its view without a stale resume flow"
 
 test "a subagent on screen keeps its resume flow for its first paint" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12072,7 +12118,7 @@ test "a subagent on screen keeps its resume flow for its first paint" {
 test "a theme change rewrites hidden agents' transcripts and paced text" {
     const alloc = std.testing.allocator;
     const shared_theme = @import("shared").theme;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12107,7 +12153,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12196,7 +12242,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
 test "a theme change leaves hidden agents alone while a scrollback handoff is pending" {
     const alloc = std.testing.allocator;
     const shared_theme = @import("shared").theme;
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12230,7 +12276,7 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // A switch writes the tab title, so keep it off the test runner's stdout.
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12280,7 +12326,7 @@ test "wait card: a newer wait, or a wait that ended, returns the copy" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12321,7 +12367,7 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12371,7 +12417,7 @@ test "wait card: a row left by a finished turn never shows, and a live one does"
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12405,7 +12451,7 @@ test "wait card: the view holds only what it was lent, and the footer asks for t
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12460,7 +12506,7 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12487,7 +12533,7 @@ test "wait card: each choice reaches the subagent that waits" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12540,7 +12586,7 @@ test "wait card: the Enter after an answer reaches a picker that opened meanwhil
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12580,7 +12626,7 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12610,7 +12656,7 @@ test "wait card: a model change from the card targets the subagent and keeps the
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12647,7 +12693,7 @@ test "wait card: the picker opened for the subagent's wait keeps the card out of
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12677,7 +12723,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12712,7 +12758,7 @@ test "wait card: Ctrl+C over the card's model picker gives back a draft that rea
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12741,7 +12787,7 @@ test "Ctrl+X over main's card model picker gives the draft back before the agent
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12771,7 +12817,7 @@ test "wait card: Ctrl+X over the card's model picker gives the draft back and cl
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12806,7 +12852,7 @@ test "a subagent's model picker that opens over the agent list closes the list a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12834,7 +12880,7 @@ test "a worker's Google API key prompt stays out of a card's model picker" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12854,7 +12900,7 @@ test "a subagent's Google API key prompt that opens over the agent list closes t
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12888,7 +12934,7 @@ test "a worker's Google API key prompt closes /effort and /usage, which give bac
     for ([_]Menu{ .effort, .usage }) |menu| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -12918,7 +12964,7 @@ test "a worker's model picker that opens over /help closes it and sets the draft
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12945,7 +12991,7 @@ test "a hidden subagent's model picker closes the session picker open on main's 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12970,7 +13016,7 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12996,7 +13042,7 @@ test "a typed /help query never becomes the draft when a card's model picker or 
     for ([_]Opener{ .card_model_picker, .agent_list }) |opener| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -13034,7 +13080,7 @@ test "a typed query menu's query never becomes the draft when another surface re
         for (std.enums.values(Opener)) |opener| {
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
             defer sink.close(io_mod.getIo());
-            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.shell.deinit(alloc);
             defer app.pacer.deinit(alloc);
             defer app.input_runtime.deinit(alloc);
@@ -13128,7 +13174,7 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
 
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
             defer sink.close(io_mod.getIo());
-            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.shell.deinit(alloc);
             defer app.pacer.deinit(alloc);
             defer app.input_runtime.deinit(alloc);
@@ -13202,7 +13248,7 @@ test "a Ctrl+P stage's query is traced when a card's model picker takes the comp
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13266,7 +13312,7 @@ test "a shortcut bound to /help sets the draft aside, and Esc or Ctrl+C gives it
         for (close_keys) |close_key| {
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
             defer sink.close(io_mod.getIo());
-            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
             defer app.shell.deinit(alloc);
             defer app.pacer.deinit(alloc);
             defer app.input_runtime.deinit(alloc);
@@ -13293,7 +13339,7 @@ test "Enter in help opened over a draft runs nothing and gives the draft back" {
     for ([_]HelpShortcutDraft{ .typed, .browsed }) |draft| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -13314,7 +13360,7 @@ test "a failed prompt that lands while help holds a set-aside draft meets the dr
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13336,7 +13382,7 @@ test "a typed /help opens over an empty composer and Esc clears only its query" 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13357,7 +13403,7 @@ test "a wait card's Change model over a Ctrl+P picker gives its draft back first
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13381,7 +13427,7 @@ test "a hidden subagent's model picker over a Ctrl+P picker gives the draft back
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13409,7 +13455,7 @@ test "a hidden subagent's Google API key prompt over a Ctrl+P picker gives the d
     for ([_]bool{ true, false }) |hidden_subagent| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -13441,7 +13487,7 @@ test "a wait card's Change model closes the /login sign-in it shows over and can
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13466,7 +13512,7 @@ test "a wait card's Change model over the /login key entry drops its command lin
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13496,7 +13542,7 @@ test "a worker's model picker closes /status, /statusline, and /workspace, and s
     for ([_]Menu{ .info_panel, .statusline, .workspace }) |menu| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -13528,7 +13574,7 @@ test "a hidden subagent's model picker closes /fork and its subagent question on
     for ([_]bool{ false, true }) |asking| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -13577,7 +13623,7 @@ test "a worker's model picker closes a $ skill list, whose query the picker repl
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13601,7 +13647,7 @@ test "a failed prompt of the agent the agent list opened on stays with it while 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13638,7 +13684,7 @@ test "the agent list holds the composer as its search, so a typed $ opens no ski
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13666,7 +13712,7 @@ test "Ctrl+C that closes the agent list ends an exit armed before the list opene
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13690,7 +13736,7 @@ test "wait card: the Enter after Change model reaches the /model picker the card
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13730,7 +13776,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13779,7 +13825,7 @@ test "wait card: a closed subagent takes the view's model target with it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13811,7 +13857,7 @@ test "wait card: the picker the out-of-credits answer opens keeps the view's dra
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13844,7 +13890,7 @@ test "wait card: the view holds the subagent's item while its picker is open" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13871,7 +13917,7 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13897,7 +13943,7 @@ test "wait card: a view's picker for one subagent lends no other item" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13926,7 +13972,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13964,7 +14010,7 @@ test "wait card: a finished turn's row shows no card, and the footer names it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -13991,7 +14037,7 @@ test "wait card: the alternate screen holds the card back until it closes" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -14071,7 +14117,7 @@ test "wait card: a model chosen for a subagent in the view is kept in its sessio
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -14137,11 +14183,11 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
-    defer app.model_cache.deinit();
+    defer app.model_cache.destroy();
     defer app.provider_selection.deinit();
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer {
@@ -14235,7 +14281,7 @@ test "wait card: a subagent's own model choice on its screen is kept in its sess
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -14279,7 +14325,7 @@ test "wait card: the screen's own model choice still writes the user settings" {
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -14311,7 +14357,7 @@ test "an approval in one instance does not revive another instance's older bash 
     const Permission = app_permission_runtime.Runtime(App);
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
-    var app = App{ .alloc = alloc };
+    var app = App{ .model_cache = testModelCache(), .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);

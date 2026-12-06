@@ -2282,6 +2282,26 @@ test "processQueuedPrompt rejects unstorable tool batches before permissions or 
     }
 }
 
+/// The one end of `call_id` says fx did not run it, for `cause`, beside
+/// its "Not executed" row.
+fn expectNotExecuted(hooks: *const FakeAgentRuntimeDeps, call_id: []const u8, cause: types.NotExecutedCause) !void {
+    var ends: usize = 0;
+    for (hooks.lifecycle_events.items) |event| {
+        const id = lifecycleCallId(event) orelse continue;
+        if (!std.mem.eql(u8, id, call_id)) continue;
+        switch (event) {
+            .terminal => |terminal| {
+                ends += 1;
+                try std.testing.expectEqual(types.ToolOutcomeKind.denied, terminal.outcome.kind);
+                try std.testing.expectEqual(@as(?types.ToolOutcomeReason, .not_executed), terminal.facts.reason);
+                try std.testing.expectEqual(@as(?types.NotExecutedCause, cause), terminal.facts.not_executed_cause);
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), ends);
+}
+
 fn expectLifecycleCallIds(
     events: []const types.ToolLifecycleEvent,
     expected: []const []const u8,
@@ -4001,6 +4021,7 @@ test "same-batch retarget defers stale scoped call before permission and reloads
             .turn_finished => unreachable,
         }
     }
+    try expectNotExecuted(&hooks, "stale_read", .target_changed);
     try std.testing.expectEqual(@as(usize, 1), stale_provisional);
     try std.testing.expectEqual(@as(usize, 1), stale_progress);
     try std.testing.expectEqual(@as(usize, 1), stale_terminal);
@@ -4094,6 +4115,7 @@ test "same-batch file mutation retarget stops before permission and execution" {
         types.PersistedToolStatus.failure,
         execution.tool_steps[0].tool_results[1].status,
     );
+    try expectNotExecuted(&hooks, "stale_write", .file_mutation_target_changed);
 }
 
 test "same-batch target deletion or kind change explains why read_file did not run" {
@@ -4175,6 +4197,8 @@ test "same-batch target deletion or kind change explains why read_file did not r
         types.target_unavailable_tool_result_output,
         execution.tool_steps[0].tool_results[2].output,
     );
+    try expectNotExecuted(&hooks, "deleted_read", .target_unavailable);
+    try expectNotExecuted(&hooks, "kind_changed_read", .target_unavailable);
 }
 
 test "same-batch file mutation target deletion reports target unavailable" {
@@ -4243,6 +4267,7 @@ test "same-batch file mutation target deletion reports target unavailable" {
         types.target_unavailable_tool_result_output,
         execution.tool_steps[0].tool_results[1].output,
     );
+    try expectNotExecuted(&hooks, "stale_edit", .target_unavailable);
 }
 
 test "same-batch missing target defers newly resolvable scope until reissue" {
@@ -4330,6 +4355,7 @@ test "same-batch missing target defers newly resolvable scope until reissue" {
     }
     try std.testing.expectEqual(@as(usize, 1), stale_terminal);
     try std.testing.expectEqual(@as(usize, 0), stale_authoritative);
+    try expectNotExecuted(&hooks, "initial_missing", .scoped_instructions_pending);
 
     const execution = hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
@@ -4493,6 +4519,7 @@ test "same-batch read of a file an earlier call created stays deferred when scop
     }
     try std.testing.expectEqual(@as(usize, 1), skipped_terminal);
     try std.testing.expectEqual(@as(usize, 0), skipped_authoritative);
+    try expectNotExecuted(&hooks, "read_made", .scoped_instructions_pending);
 
     const execution = hooks.history_turns.items[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 2), execution.tool_steps.len);
@@ -8256,6 +8283,11 @@ test "a question's answers stored behind a preview are marked for the review onl
 }
 
 test "child live authority refresh denies the next tool action before execution" {
+    try expectLiveAuthorityRefusesNextAction(.deny, .live_authority_denied);
+    try expectLiveAuthorityRefusesNextAction(.unavailable, .live_authority_unavailable);
+}
+
+fn expectLiveAuthorityRefusesNextAction(refusal: runtime_deps.LiveToolAuthorityDecision, cause: types.NotExecutedCause) !void {
     const alloc = std.testing.allocator;
     const first_calls = [_]ToolCall{
         toolCall("live_1", "read_file", "{\"path\":\"first\"}"),
@@ -8274,6 +8306,7 @@ test "child live authority refresh denies the next tool action before execution"
 
     const LiveProvider = struct {
         calls: usize = 0,
+        refusal: runtime_deps.LiveToolAuthorityDecision,
         const allowed_tools = [_][]const u8{"read_file"};
         const integrations = [_][]const u8{"mcp_fixture"};
         var grants = [_]PermissionGrant{.{
@@ -8312,7 +8345,7 @@ test "child live authority refresh denies the next tool action before execution"
                     .grants = &grants,
                     .permission_mode = .auto,
                 },
-                .decision = if (self.calls <= 2) .allow else .deny,
+                .decision = if (self.calls <= 2) .allow else self.refusal,
             };
         }
     };
@@ -8331,7 +8364,7 @@ test "child live authority refresh denies the next tool action before execution"
             self.count += 1;
         }
     };
-    var provider = LiveProvider{};
+    var provider = LiveProvider{ .refusal = refusal };
     var activity = Activity{};
     hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = LiveProvider.resolve };
     hooks.tool_activity_recorder = .{ .context = &activity, .record_fn = Activity.record };
@@ -8348,6 +8381,7 @@ test "child live authority refresh denies the next tool action before execution"
     try std.testing.expectEqual(runtime_deps.ToolActivityPhase.started, activity.phases[0]);
     try std.testing.expectEqual(runtime_deps.ToolActivityPhase.succeeded, activity.phases[1]);
     try std.testing.expectEqual(runtime_deps.ToolActivityPhase.denied, activity.phases[2]);
+    try expectNotExecuted(&hooks, "live_2", cause);
 }
 
 test "child target failures settle the batch before and after permission without effects" {

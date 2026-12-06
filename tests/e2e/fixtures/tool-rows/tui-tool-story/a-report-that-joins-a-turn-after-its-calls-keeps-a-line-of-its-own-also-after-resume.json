@@ -1,0 +1,13 @@
+[
+  {
+    "held_read": [
+      "progress ● Reading\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m",
+      "end completed ● Read\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m"
+    ],
+    "story_call_+0": [
+      "progress ● reviewer working\u001b[0m \u001b[38;5;245m· [story-child] Review the createWindow change.\u001b[0m",
+      "end completed ● sent to reviewer\u001b[0m \u001b[38;5;245m· [story-child] Review the createWindow change.\u001b[0m"
+    ]
+  },
+  {}
+]

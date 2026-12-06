@@ -1,0 +1,16 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'staged: 2'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'left over: 0'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'Tracked personal paths found:'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m ! grep \u001b[38;5;250m-rn\u001b[39m\u001b[38;5;245m createWindow desktop/sr...\u001b[0m",
+      "end failed ● Exited 1\u001b[0m \u001b[38;5;245m\u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'staged: 2'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'left over: 0'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'Tracked personal paths found:'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m ! grep \u001b[38;5;250m-rn\u001b[39m\u001b[38;5;245m createWindow desktop/sr...\u001b[0m"
+    ]
+  },
+  {},
+  {
+    "story_call_+1": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'staged: 2'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'left over: 0'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'Tracked personal paths found:'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m ! grep \u001b[38;5;250m-rn\u001b[39m\u001b[38;5;245m createWindow desktop/sr...\u001b[0m",
+      "end failed ● Exited 1\u001b[0m \u001b[38;5;245m\u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'staged: 2'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'left over: 0'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'Tracked personal paths found:'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m&&\u001b[39m\u001b[38;5;245m ! grep \u001b[38;5;250m-rn\u001b[39m\u001b[38;5;245m createWindow desktop/sr...\u001b[0m"
+    ]
+  },
+  {}
+]
