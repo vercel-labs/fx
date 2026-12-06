@@ -61,7 +61,9 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
     }
     if (i >= bytes.len) return out.appendSlice(alloc, bytes[escapes_start..]);
 
-    try appendStylesOff(alloc, out, bytes[escapes_start..i]);
+    // A style off ends a style of the drawn text; with none drawn, it would
+    // end the caller's own style instead.
+    if (escapes_start > 0) try appendStylesOff(alloc, out, bytes[escapes_start..i]);
     if (transcript_blocks.linkOpenAfter(bytes[0..escapes_start])) try out.appendSlice(alloc, transcript_blocks.link_close);
 }
 
@@ -399,6 +401,13 @@ test "a cut keeps the escapes after the drawn text that only turn styles off" {
     try expectClipped("\x1b[1mabc\x1b[m\x1b[31mdef", 3, "\x1b[1mabc\x1b[m");
     try expectClipped("\x1b[1mabc\x1b[22m\x1b[38;5;75mdef", 3, "\x1b[1mabc\x1b[22m");
     try expectClipped("\x1b[4;31mabc\x1b[24;39m\x1b[2Gdef", 3, "\x1b[4;31mabc\x1b[24;39m");
+}
+
+test "a cut that draws nothing writes nothing, not even a style off" {
+    // The reset is for text the cut leaves out; written, it would end the
+    // caller's own style before what the caller writes next.
+    try expectClipped("\x1b[0m\u{754c}", 1, "");
+    try expectClipped("\x1b[22m\x1b]8;;https://fx.sh/a\x1b\\\u{754c}", 1, "");
 }
 
 test "a cut closes the link that the drawn text leaves open, once" {
