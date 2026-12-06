@@ -187,6 +187,27 @@ class PgsoRunnerTests(unittest.TestCase):
                 with self.subTest(limit=limit), self.assertRaisesRegex(PgsoError, "command timeout"):
                     run_checked(["true"], cwd=root, env={}, timeout_s=limit, log_path=root / "limit.json")
 
+    def test_a_result_that_cannot_be_written_fails_the_command(self) -> None:
+        # The ship gate of #4559: a result that a stdout which does not block
+        # never took ended the command with exit 0 and no result.
+        from scripts.pgso import corpus, distributed
+
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        manifest = str(pathlib.Path(__file__).resolve().parents[1] / "corpus.json")
+        commands = {
+            "corpus --list": lambda: corpus.main(["--manifest", manifest, "--list"]),
+            "distributed plan": lambda: distributed.main(["plan", "--phase", "startup"]),
+        }
+        for name, command in commands.items():
+            with self.subTest(command=name):
+                errors = io.StringIO()
+                with mock.patch.object(runner, "SINK_WAIT_SECONDS", 0.2), contextlib.redirect_stdout(sink), contextlib.redirect_stderr(errors):
+                    self.assertEqual(1, command())
+                self.assertIn("could not write the result to stdout", errors.getvalue())
+
     def test_a_listing_waits_for_room_on_a_stdout_that_does_not_block(self) -> None:
         # The deep review of #4503 (follow-up 5): the pgso entry points wrote
         # their results with print, which raises BlockingIOError on such a

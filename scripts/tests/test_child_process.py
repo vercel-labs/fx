@@ -197,6 +197,11 @@ class ChildProcessTests(Scratch):
             child_process.run(["sh", "-c", "echo out; exit 4"], timeout_s=10, check=True)
         self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
 
+    def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
+        # As `subprocess.run` refuses it.
+        with self.assertRaises(TypeError):
+            child_process.run(["cat"], timeout_s=10, input="in")
+
     def test_run_needs_a_time_limit(self) -> None:
         with self.assertRaises(TypeError):
             child_process.run(["true"])

@@ -128,6 +128,14 @@ def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> 
     return True
 
 
+def show_result(text: str) -> None:
+    """Writes `text`, a command's result, to stdout as `show` does, and
+    raises PgsoError when not all of it got there, so that a script whose
+    result was lost does not end as if it gave it."""
+    if not show(sys.stdout, text):
+        raise PgsoError(f"could not write the result to stdout: it took no more for {SINK_WAIT_SECONDS:g} s")
+
+
 def _writable(fd: int, deadline: float, give_up: Callable[[], bool] | None = None) -> bool:
     """Whether `fd` has room for a write before `deadline` passes, and before
     `give_up` says to stop, which it looks at every
