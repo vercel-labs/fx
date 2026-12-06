@@ -73,6 +73,12 @@ pub const Theme = struct {
     diff_added_marker_fallback: []const u8,
     diff_removed_marker_fallback: []const u8,
     approval_button_inactive_style: []const u8,
+    /// A segment of a compound shell command that a rule or a remembered
+    /// grant already approves, drawn in the approval prompt.
+    approval_segment_approved_style: []const u8,
+    /// A segment of a compound shell command that writes to disk, drawn in
+    /// the approval prompt.
+    approval_segment_mutating_style: []const u8,
     selected_completion_style: []const u8,
     permission_auto_style: []const u8,
     /// The activity marker while fx works. Follows `permission_auto` when a
@@ -131,6 +137,8 @@ pub const fx_dark: Theme = .{
     .diff_added_marker_fallback = "\x1b[38;5;71m",
     .diff_removed_marker_fallback = "\x1b[38;5;167m",
     .approval_button_inactive_style = "\x1b[48;5;239m\x1b[38;5;255m",
+    .approval_segment_approved_style = "\x1b[1;97m",
+    .approval_segment_mutating_style = "\x1b[1;38;2;229;72;77m",
     .selected_completion_style = "\x1b[1;38;5;255m",
     .permission_auto_style = "\x1b[38;5;252m",
     .accent_style = "\x1b[38;5;252m",
@@ -175,6 +183,8 @@ pub const fx_light: Theme = .{
     .diff_added_marker_fallback = "\x1b[38;5;71m",
     .diff_removed_marker_fallback = "\x1b[38;5;167m",
     .approval_button_inactive_style = "\x1b[48;5;251m\x1b[38;5;237m",
+    .approval_segment_approved_style = "\x1b[1;30m",
+    .approval_segment_mutating_style = "\x1b[1;38;2;229;72;77m",
     .selected_completion_style = "\x1b[1;38;5;235m",
     .permission_auto_style = "\x1b[38;5;238m",
     .accent_style = "\x1b[38;5;238m",
@@ -225,6 +235,8 @@ fn offParams(comptime slot: []const u8) []const u8 {
         .{ "34", .{ "link_style", "function_style", "code_function_style", "agent_4_style" } },
         .{ "35", .{ "keyword_style", "agent_5_style" } },
         .{ "7", .{"approval_button_inactive_style"} },
+        .{ "1;97", .{"approval_segment_approved_style"} },
+        .{ "1;91", .{"approval_segment_mutating_style"} },
     };
     inline for (table) |row| {
         inline for (row[1]) |name| {

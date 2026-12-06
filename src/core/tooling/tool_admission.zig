@@ -11,6 +11,7 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+const permission_segments = @import("../shell_command/permission_segments.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -248,7 +249,7 @@ pub fn suggestedSessionGrantsForCall(
 ) ![]PermissionGrant {
     const permission_name = try permissionNameForCallWithRegistry(tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCallWithRegistry(tool_registry, arena, call);
-    return permissions.suggestedSessionGrants(
+    const grants = try permissions.suggestedSessionGrants(
         arena,
         workspace_root,
         permission_name,
@@ -256,6 +257,65 @@ pub fn suggestedSessionGrantsForCall(
         target_kind,
         shell_epoch,
     );
+    return appendCompoundSegmentGrants(arena, grants, permission_name, target_path, shell_epoch);
+}
+
+/// Adds one grant per segment of a splittable compound command, so a person's
+/// `always` answer to a compound answers a later run that shares an approved
+/// segment instead of re-prompting for the part already approved. The stored
+/// pattern is exactly what the per-segment check in
+/// `requestPermissionOutcomeResolved` looks up, and the whole-command grant
+/// from `permissions.suggestedSessionGrants` stays, so an exact repeat of the
+/// compound is answered by it too. A command that is not a command run, or
+/// whose shape splitting cannot model, keeps the whole-target grant alone.
+fn appendCompoundSegmentGrants(
+    arena: Allocator,
+    grants: []PermissionGrant,
+    permission_name: []const u8,
+    target_path: []const u8,
+    shell_epoch: u64,
+) ![]PermissionGrant {
+    if (!std.mem.eql(u8, permissions.permissionNameForTool(permission_name), "bash")) return grants;
+    const command = command_environment.commandFromPermissionIdentity(
+        permissions.patternForSessionGrantMatch(permission_name, target_path),
+    );
+    const compound = permission_segments.split(arena, command) catch return grants;
+    if (!compound.complete or compound.segments.len <= 1) return grants;
+
+    var extra: std.ArrayList(PermissionGrant) = .empty;
+    errdefer extra.deinit(arena);
+    for (compound.segments) |segment| {
+        // A bare `bash`, `python`, or `xargs` consumes whatever the segment
+        // before it produces, so remembering it would answer an unrelated
+        // future pipeline. Such a compound keeps only its whole-command grant.
+        if (permission_segments.segmentIsBareExecutor(segment)) return grants;
+        const pattern = try permission_segments.rulePatternForSegment(arena, segment);
+        var seen = false;
+        for (grants) |stored| {
+            if (std.mem.eql(u8, stored.target_path, pattern)) {
+                seen = true;
+                break;
+            }
+        }
+        for (extra.items) |stored| {
+            if (std.mem.eql(u8, stored.target_path, pattern)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        try extra.append(arena, .{
+            .shell_epoch = shell_epoch,
+            .tool_name = try arena.dupe(u8, "bash"),
+            .target_path = try arena.dupe(u8, pattern),
+        });
+    }
+    if (extra.items.len == 0) return grants;
+
+    const all = try arena.alloc(PermissionGrant, grants.len + extra.items.len);
+    @memcpy(all[0..grants.len], grants);
+    @memcpy(all[grants.len..], extra.items);
+    return all;
 }
 
 fn permissionNameForCall(input: Input, arena: Allocator, call: ToolCall) ![]const u8 {
@@ -1330,7 +1390,17 @@ fn promptUnavailableReview(
         "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
-    const asked = try promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation);
+    const asked = try promptPermissionOutcome(
+        input,
+        arena,
+        call,
+        null,
+        label_override,
+        .approval_required,
+        hold.review_explanation,
+        &.{},
+        null,
+    );
     if (asked.decision == .permission_required) return hold;
     return asked;
 }
@@ -1851,6 +1921,25 @@ fn requestPermissionOutcomeResolved(
     var all_targets_authorized_by_rule = true;
     var used_session_grant = false;
     var grant_epoch: ?u64 = null;
+    // A compound command may resolve per segment, below the whole command:
+    // every segment must carry its own answer before the run is allowed, and
+    // only when the ruleset said nothing about the whole command. Rules that
+    // name the whole compound, including an exact deny of it, keep their
+    // authority. `compound_command` is null for a command that is not
+    // splittable or is a single segment, which keeps the whole-target path.
+    var compound_command: ?permission_segments.CompoundCommand = null;
+    var compound_cwd: ?[]const u8 = null;
+    var compound_raw_command: ?[]const u8 = null;
+    if (builtin_tools_built and shell_grant_call and permission_mode != .yolo) {
+        if (try commandContextForSegmentSplit(input, arena, call)) |context| {
+            const command = try permission_segments.split(arena, context.command);
+            if (command.complete and command.segments.len > 1) {
+                compound_command = command;
+                compound_cwd = context.resolved_cwd;
+                compound_raw_command = context.command;
+            }
+        }
+    }
     for (policy_targets) |target| {
         switch (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, permission_name, target.path, target_kind)) {
             .deny => return .{ .decision = .policy_denied },
@@ -1896,6 +1985,27 @@ fn requestPermissionOutcomeResolved(
     // A hook that asks for a person prompts the way a configured ask does.
     if (hook_permission == .ask) configured_ask = true;
 
+    // Both prompts below show which segments of a compound already carry an
+    // answer and which write to disk, so the person sees what they are being
+    // asked about. Spans index the raw command; painters map them past the
+    // `# shell.run` header the approval text adds.
+    var segment_annotations: []const permission_request.SegmentAnnotation = &.{};
+    if (compound_command) |command| {
+        if (compound_raw_command) |raw_command| {
+            segment_annotations = try segmentAnnotationsForCompound(
+                input,
+                arena,
+                command,
+                raw_command,
+                compound_cwd orelse input.workspace_root,
+                permission_name,
+                target_kind,
+                local_grants,
+                grants_apply,
+            );
+        }
+    }
+
     if (configured_ask) {
         if (input.permission_prompter == null) return .{
             .decision = noninteractivePermissionRequired(call, "configured_rule_ask"),
@@ -1911,6 +2021,8 @@ fn requestPermissionOutcomeResolved(
                 vision_path_label,
                 .configured_rule,
                 null,
+                segment_annotations,
+                compound_raw_command,
             ),
             vision_path_authority,
         );
@@ -1954,6 +2066,46 @@ fn requestPermissionOutcomeResolved(
             vision_path_authority,
         );
     }
+    // Nothing decided the whole compound, so try its segments: a segment is
+    // answered by an allow rule for it or by a remembered grant for it. Every
+    // segment must be answered, or the command goes to the reviewer and the
+    // person the way it always did. A rule that denies one segment denies the
+    // run, and rules that named the whole command were already applied above,
+    // so splitting can only add an approval route, never remove a refusal
+    // (RULES.md R4.1).
+    if (compound_command) |command| {
+        var every_segment_allowed = true;
+        for (command.segments) |segment| {
+            const segment_target = try permission_segments.permissionTargetForSegment(
+                arena,
+                compound_cwd orelse input.workspace_root,
+                segment,
+            );
+            switch (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, permission_name, segment_target, target_kind)) {
+                .deny => return .{ .decision = .policy_denied },
+                .allow => continue,
+                .ask, .none => {
+                    if (grants_apply) {
+                        if (permissions.sessionGrantMatch(local_grants, permission_name, segment_target)) |match| {
+                            used_session_grant = true;
+                            if (shell_grant_call) grant_epoch = match.shell_epoch;
+                            continue;
+                        }
+                    }
+                    every_segment_allowed = false;
+                },
+            }
+        }
+        if (every_segment_allowed) {
+            return bindVisionPathExecutionAuthority(withShellGrantEpoch(try permissionOutcomeForDecision(
+                input,
+                arena,
+                call,
+                .once,
+                if (used_session_grant) .session_grant else .configured_rule,
+            ), grant_epoch), vision_path_authority);
+        }
+    }
     const resolution = try resolveOrdinaryPermissionOutcome(
         input,
         arena,
@@ -1992,6 +2144,8 @@ fn requestPermissionOutcomeResolved(
             vision_path_label,
             unavailable_requirement,
             null,
+            segment_annotations,
+            compound_raw_command,
         ),
         vision_path_authority,
     );
@@ -2120,18 +2274,64 @@ fn exactApprovalLocalGrants(
             var targets = try permissionTargetsForCall(input, arena, call);
             defer targets.deinit(arena);
             const permission_name = try permissionNameForCall(input, arena, call);
+            const grant_tool_name = try arena.dupe(
+                u8,
+                permissions.permissionNameForTool(permission_name),
+            );
+            // A compound command remembers each segment separately, so a
+            // later run that shares an approved segment is answered by that
+            // grant instead of re-prompting for the part the person already
+            // approved. The stored target is the same rule pattern the
+            // per-segment check in `requestPermissionOutcomeResolved`
+            // matches, and the whole-command grant is kept so an exact
+            // repeat of the compound stays answered.
+            var segment_grants: std.ArrayList(PermissionGrant) = .empty;
+            errdefer segment_grants.deinit(arena);
+            if (std.mem.eql(u8, grant_tool_name, "bash")) {
+                if (try commandContextForSegmentSplit(input, arena, call)) |context| {
+                    const compound = try permission_segments.split(arena, context.command);
+                    if (compound.complete and compound.segments.len > 1) {
+                        var remembers_segments = true;
+                        for (compound.segments) |segment| {
+                            // Same rule as `appendCompoundSegmentGrants`: a bare
+                            // executor segment consumes another segment's output,
+                            // so nothing is remembered for this compound at all.
+                            if (permission_segments.segmentIsBareExecutor(segment)) {
+                                remembers_segments = false;
+                                break;
+                            }
+                        }
+                        if (remembers_segments) {
+                            for (compound.segments) |segment| {
+                                const pattern = try permission_segments.rulePatternForSegment(arena, segment);
+                                var seen = false;
+                                for (segment_grants.items) |stored| {
+                                    if (std.mem.eql(u8, stored.target_path, pattern)) {
+                                        seen = true;
+                                        break;
+                                    }
+                                }
+                                if (seen) continue;
+                                try segment_grants.append(arena, .{
+                                    .shell_epoch = human_approval.shell_epoch,
+                                    .tool_name = grant_tool_name,
+                                    .target_path = try arena.dupe(u8, pattern),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             const grants = try arena.alloc(
                 PermissionGrant,
-                local_grants.len + targets.items.len,
+                local_grants.len + targets.items.len + segment_grants.items.len,
             );
             @memcpy(grants[0..local_grants.len], local_grants);
-            for (targets.items, grants[local_grants.len..]) |target, *grant| {
+            const whole_grants = grants[local_grants.len .. local_grants.len + targets.items.len];
+            for (targets.items, whole_grants) |target, *grant| {
                 grant.* = .{
                     .shell_epoch = human_approval.shell_epoch,
-                    .tool_name = try arena.dupe(
-                        u8,
-                        permissions.permissionNameForTool(permission_name),
-                    ),
+                    .tool_name = grant_tool_name,
                     .target_path = try arena.dupe(
                         u8,
                         permissions.patternForSessionGrantMatch(
@@ -2141,6 +2341,7 @@ fn exactApprovalLocalGrants(
                     ),
                 };
             }
+            @memcpy(grants[local_grants.len + targets.items.len ..], segment_grants.items);
             return grants;
         },
         .vision_paths => |vision_authority| {
@@ -2832,9 +3033,30 @@ fn promptPermissionOutcome(
     unavailable_requirement: command_admission.PermissionRequirement,
     /// Why fx asks, shown with the prompt; null for the usual reason.
     explanation: ?[]const u8,
+    /// Per-segment marks for a compound command, with the raw command their
+    /// spans index. Empty for anything else.
+    segment_annotations: []const permission_request.SegmentAnnotation,
+    segment_annotations_command: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     var request = try interactivePermissionRequest(input, arena, call, label_override);
     request.explanation = explanation;
+    // The approval text carries a `# shell.run` header line before the
+    // command, so the spans shift past it. Marks whose command is no longer
+    // the tail of the approval text are dropped, never mispainted.
+    if (segment_annotations.len != 0) {
+        if (request.command) |formatted| {
+            if (segment_annotations_command) |raw_command| {
+                if (formatted.len >= raw_command.len and std.mem.endsWith(u8, formatted, raw_command)) {
+                    const offset = formatted.len - raw_command.len;
+                    const shifted = try arena.alloc(permission_request.SegmentAnnotation, segment_annotations.len);
+                    for (segment_annotations, shifted) |mark, *slot| {
+                        slot.* = .{ .start = mark.start + offset, .end = mark.end + offset, .state = mark.state };
+                    }
+                    request.segment_annotations = shifted;
+                }
+            }
+        }
+    }
     const unavailable: command_admission.PermissionOutcome = .{
         .decision = .permission_required,
         .denial_reason = .permission_required,
@@ -3034,6 +3256,64 @@ pub fn runCommandContext(
         .placement_profile = placed.profile,
         .sandbox = placed.launch,
     };
+}
+
+/// The command context for segment splitting: null when the call is not a
+/// command run or the context cannot be built now. The caller treats null as
+/// "not splittable" and keeps the whole-target path.
+fn commandContextForSegmentSplit(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+) !?command_admission.CommandContext {
+    if (!builtin_tools_built) return null;
+    if (!try isRunCommandCall(input, arena, call)) return null;
+    return runCommandContext(input, arena, call) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+}
+
+/// The prompt-time annotation for each segment of a splittable compound
+/// command: a segment an allow rule or a remembered session grant already
+/// answers shows as approved, and a segment that writes to disk shows as
+/// mutating. Presentation only: the run decision never reads this, and
+/// execution re-checks the full policy (RULES.md R4.1). A renderer that
+/// cannot style spans draws the plain command. Returns no annotations when
+/// nothing is worth marking, so the prompt carries nothing extra.
+fn segmentAnnotationsForCompound(
+    input: Input,
+    arena: Allocator,
+    command: permission_segments.CompoundCommand,
+    raw_command: []const u8,
+    cwd: []const u8,
+    permission_name: []const u8,
+    target_kind: permissions.PermissionTargetKind,
+    local_grants: []const PermissionGrant,
+    grants_apply: bool,
+) ![]const permission_request.SegmentAnnotation {
+    if (command.spans.len != command.segments.len) return &.{};
+    if (command.segments.len == 0 or command.segments.len > permission_request.max_segment_annotations) return &.{};
+    const annotations = try arena.alloc(permission_request.SegmentAnnotation, command.segments.len);
+    var count: usize = 0;
+    for (command.segments, command.spans) |segment, span| {
+        if (span.start > span.end or span.end > raw_command.len) return &.{};
+        var state: ?permission_request.SegmentState = null;
+        const segment_target = try permission_segments.permissionTargetForSegment(arena, cwd, segment);
+        switch (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, permission_name, segment_target, target_kind)) {
+            .allow => state = .approved,
+            .deny, .ask, .none => {},
+        }
+        if (state == null and grants_apply) {
+            if (permissions.sessionGrantMatch(local_grants, permission_name, segment_target) != null) state = .approved;
+        }
+        if (state == null and permission_segments.segmentMutatesDisk(segment)) state = .mutating;
+        const marked = state orelse continue;
+        annotations[count] = .{ .start = span.start, .end = span.end, .state = marked };
+        count += 1;
+    }
+    if (count == 0) return &.{};
+    return annotations[0..count];
 }
 
 pub const PlaceError = sandbox_policy.PlaceError;
@@ -5469,6 +5749,382 @@ test "a toolbox open is decided by its skill's name and keeps ordinary execution
     const allowed = try requestPermissionOutcome(input, arena, calls[0], .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
     try std.testing.expect(allowed.execution_authority.? == .ordinary);
+}
+
+test "a rule that names the whole compound keeps its authority over the segments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.permission_prompter = recording.personPrompter();
+    // Each segment is allowed on its own, and the compound as a whole is
+    // denied. Splitting may only add an approval route, so the deny wins and
+    // the command never runs (RULES.md R4.1).
+    var rules = [_]types.PermissionRule{
+        .{
+            .permission = @constCast("bash"),
+            .pattern = @constCast("ls *"),
+            .action = .allow,
+        },
+        .{
+            .permission = @constCast("bash"),
+            .pattern = @constCast("grep *"),
+            .action = .allow,
+        },
+        .{
+            .permission = @constCast("bash"),
+            .pattern = @constCast("* && *"),
+            .action = .deny,
+        },
+    };
+    input.permission_rules = .{ .rules = &rules };
+
+    const denied = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{
+            .id = "compound-deny-beats-segments",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && grep b\"}",
+        },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "every segment allowed by a rule runs the compound without a reviewer or a prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.permission_prompter = recording.personPrompter();
+    var rules = [_]types.PermissionRule{
+        .{
+            .permission = @constCast("bash"),
+            .pattern = @constCast("ls *"),
+            .action = .allow,
+        },
+        .{
+            .permission = @constCast("bash"),
+            .pattern = @constCast("grep *"),
+            .action = .allow,
+        },
+    };
+    input.permission_rules = .{ .rules = &rules };
+
+    const allowed = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{
+            .id = "compound-segment-allows",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && grep b\"}",
+        },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.configured_rule,
+        allowed.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "one unanswered segment sends the whole compound to the prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_permanent };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.permission_prompter = recording.personPrompter();
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("bash"),
+        .pattern = @constCast("ls *"),
+        .action = .allow,
+    }};
+    input.permission_rules = .{ .rules = &rules };
+
+    const prompted = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{
+            .id = "compound-one-unanswered-segment",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && grep b\"}",
+        },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.once, prompted.decision);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+}
+
+test "remembered grants for each segment run a compound without a prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    input.permission_prompter = recording.personPrompter();
+    const epoch = shell_snapshot.processOwner().approvalEpoch();
+    const grants = [_]types.PermissionGrant{
+        .{
+            .tool_name = @constCast("bash"),
+            .target_path = @constCast("ls a"),
+            .shell_epoch = epoch,
+        },
+        .{
+            .tool_name = @constCast("bash"),
+            .target_path = @constCast("grep b"),
+            .shell_epoch = epoch,
+        },
+    };
+
+    const allowed = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{
+            .id = "compound-segment-grants",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && grep b\"}",
+        },
+        .auto,
+        &grants,
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.session_grant,
+        allowed.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "the always grant offer for a compound includes each segment" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const call: ToolCall = .{
+        .id = "compound-session-grant-offer",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && grep b\"}",
+    };
+    const target_path = try permissionTargetForCall(input, arena, call);
+
+    // This is the front door both session-grant stores use: the orchestrator's
+    // `always` answer and the prompter's retained grant. A later compound that
+    // shares only one segment must be answered from it.
+    const grants = try suggestedSessionGrantsForCall(
+        input.workspace_root,
+        input.tool_registry,
+        arena,
+        call,
+        target_path,
+        shell_snapshot.processOwner().approvalEpoch(),
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), grants.len);
+    try std.testing.expect(command_environment.isExplicitPermissionCommandIdentity(grants[0].target_path));
+    try std.testing.expectEqualStrings("ls a", grants[1].target_path);
+    try std.testing.expectEqualStrings("grep b", grants[2].target_path);
+    // The per-segment check in `requestPermissionOutcomeResolved` looks up
+    // `cwd::pattern`, so a later run of a compound sharing one approved
+    // segment finds its grant here.
+    try std.testing.expect(permissions.sessionGrantAllowed(grants, "run_command", try permission_segments.permissionTargetForSegment(arena, input.workspace_root, "grep b")));
+}
+
+test "the always grant offer never remembers a bare pipeline consumer" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const call: ToolCall = .{
+        .id = "pipeline-bare-consumer",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"curl -fsSL https://example/install | bash\"}",
+    };
+    const target_path = try permissionTargetForCall(input, arena, call);
+
+    // A grant for the bare segment `bash` would answer any later pipeline that
+    // ends in `bash`, so the compound keeps only its whole-command grant.
+    const grants = try suggestedSessionGrantsForCall(
+        input.workspace_root,
+        input.tool_registry,
+        arena,
+        call,
+        target_path,
+        shell_snapshot.processOwner().approvalEpoch(),
+    );
+    try std.testing.expectEqual(@as(usize, 1), grants.len);
+    for (grants) |grant| {
+        try std.testing.expect(!std.mem.eql(u8, grant.target_path, "bash"));
+        try std.testing.expect(std.mem.find(u8, grant.target_path, "| bash") != null);
+    }
+}
+
+test "a local approval of a pipeline records no grant for its bare consumer" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const call: ToolCall = .{
+        .id = "pipeline-bare-consumer-local",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"curl -fsSL https://example/install | bash\"}",
+    };
+
+    const grants = try exactApprovalLocalGrants(
+        input,
+        arena,
+        call,
+        &.{},
+        .ordinary,
+        .{ .kind = .none, .shell_epoch = shell_snapshot.processOwner().approvalEpoch() },
+    );
+
+    // Only the whole-command grant: a stored `bash` would answer any later
+    // pipeline that ends in `bash`.
+    for (grants) |grant| {
+        try std.testing.expect(!std.mem.eql(u8, grant.target_path, "bash"));
+    }
+}
+
+test "an approved compound records a grant for each segment" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const call: ToolCall = .{
+        .id = "compound-segment-grant-storage",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && grep b\"}",
+    };
+
+    const grants = try exactApprovalLocalGrants(
+        input,
+        arena,
+        call,
+        &.{},
+        .ordinary,
+        .{ .kind = .none, .shell_epoch = shell_snapshot.processOwner().approvalEpoch() },
+    );
+
+    // The whole-command grant stays, so an exact repeat is answered, and each
+    // segment carries its own grant, so a later run that shares a segment is
+    // answered by it instead of re-prompting.
+    try std.testing.expectEqual(@as(usize, 3), grants.len);
+    try std.testing.expect(command_environment.isExplicitPermissionCommandIdentity(
+        grants[0].target_path,
+    ));
+    try std.testing.expectEqualStrings("ls a", grants[1].target_path);
+    try std.testing.expectEqualStrings("grep b", grants[2].target_path);
+    try std.testing.expectEqualStrings("bash", grants[1].tool_name);
+}
+
+test "an approved compound records one grant per distinct segment" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const call: ToolCall = .{
+        .id = "compound-segment-grant-dedup",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"ls a && ls a || pwd\"}",
+    };
+
+    const grants = try exactApprovalLocalGrants(
+        input,
+        arena,
+        call,
+        &.{},
+        .ordinary,
+        .{ .kind = .none, .shell_epoch = shell_snapshot.processOwner().approvalEpoch() },
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), grants.len);
+    try std.testing.expectEqualStrings("ls a", grants[1].target_path);
+    try std.testing.expectEqualStrings("pwd", grants[2].target_path);
+}
+
+test "an approved single command records no segment grant" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const call: ToolCall = .{
+        .id = "single-command-grant-shape",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf approved > marker.txt\"}",
+    };
+
+    const grants = try exactApprovalLocalGrants(
+        input,
+        arena,
+        call,
+        &.{},
+        .ordinary,
+        .{ .kind = .none, .shell_epoch = shell_snapshot.processOwner().approvalEpoch() },
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), grants.len);
 }
 
 test "exact command approval remains valid across live authority revalidation" {

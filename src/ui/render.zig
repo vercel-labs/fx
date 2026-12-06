@@ -51,6 +51,10 @@ pub var permission_auto_style: []const u8 = shared_theme.fx_dark.permission_auto
 pub var accent_style: []const u8 = shared_theme.fx_dark.accent_style;
 pub var diff_added_word_style: []const u8 = shared_theme.fx_dark.diff_added_word_style;
 pub var diff_removed_word_style: []const u8 = shared_theme.fx_dark.diff_removed_word_style;
+/// A compound command segment the approval prompt shows as already approved.
+pub var approval_segment_approved_style: []const u8 = shared_theme.fx_dark.approval_segment_approved_style;
+/// A compound command segment the approval prompt shows as writing to disk.
+pub var approval_segment_mutating_style: []const u8 = shared_theme.fx_dark.approval_segment_mutating_style;
 var active_terminal_background: ?TerminalRgb = null;
 
 var truecolor_enabled: bool = true;
@@ -134,6 +138,8 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     accent_style = theme.accent_style;
     diff_added_word_style = theme.diff_added_word_style;
     diff_removed_word_style = theme.diff_removed_word_style;
+    approval_segment_approved_style = theme.approval_segment_approved_style;
+    approval_segment_mutating_style = theme.approval_segment_mutating_style;
 
     // Terminal-following defaults keep diff markers monochrome. An explicit
     // light/dark pin or named theme enables its green/red marker colors.

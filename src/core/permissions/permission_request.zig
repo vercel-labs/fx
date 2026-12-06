@@ -26,6 +26,36 @@ pub const RequestOrigin = union(enum) {
     subagent: []const u8,
 };
 
+/// How one segment of a compound shell command stands on the approval
+/// surface. This is presentation only: an annotation never authorizes, denies,
+/// or widens anything, and execution re-checks the full policy anyway
+/// (RULES.md R4.1). A renderer that cannot style spans draws the plain
+/// command instead.
+pub const SegmentAnnotation = struct {
+    /// The half-open byte range the segment occupies in `command`.
+    start: usize,
+    end: usize,
+    state: SegmentState,
+
+    pub fn within(self: SegmentAnnotation, command_len: usize) bool {
+        return self.start <= self.end and self.end <= command_len;
+    }
+};
+
+pub const SegmentState = enum {
+    /// A configured rule or a remembered session grant already answers this
+    /// segment; the prompt shows it approved, and answering the rest does not
+    /// re-ask for it.
+    approved,
+    /// Nothing answers this segment and it writes to disk (a `>`/`>>`
+    /// redirection or a mutating command name), so the prompt marks it.
+    mutating,
+};
+
+/// The most annotations a request carries. A compound with more segments than
+/// this shows none; splitting already handles only routine command lengths.
+pub const max_segment_annotations: usize = 64;
+
 pub const PermissionRequest = struct {
     id: u64 = 0,
     label: []const u8,
@@ -37,6 +67,10 @@ pub const PermissionRequest = struct {
     /// Execution must continue to use the original tool call payload.
     tool_arguments_preview: ?[]const u8 = null,
     command: ?[]const u8 = null,
+    /// Where present, `command` is a compound shell command and these spans
+    /// mark the segments the approval surface draws differently. They index
+    /// `command` and carry no authority.
+    segment_annotations: []const SegmentAnnotation = &.{},
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
@@ -51,6 +85,7 @@ pub const PermissionRequest = struct {
         if (a.tool_arguments_preview) |preview| if (!std.mem.eql(u8, preview, b.tool_arguments_preview.?)) return false;
         if ((a.command == null) != (b.command == null)) return false;
         if (a.command) |command| if (!std.mem.eql(u8, command, b.command.?)) return false;
+        if (!segmentAnnotationsEql(a.segment_annotations, b.segment_annotations)) return false;
         if (a.amendment_allowed != b.amendment_allowed) return false;
         if (a.confirmation_only != b.confirmation_only) return false;
         if (a.file) |a_file| {
@@ -60,6 +95,16 @@ pub const PermissionRequest = struct {
         return b.file == null;
     }
 };
+
+fn segmentAnnotationsEql(a: []const SegmentAnnotation, b: []const SegmentAnnotation) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (left.start != right.start) return false;
+        if (left.end != right.end) return false;
+        if (left.state != right.state) return false;
+    }
+    return true;
+}
 
 test "permission request exposes amendment capability" {
     try std.testing.expect(@hasField(PermissionRequest, "amendment_allowed"));
@@ -174,6 +219,7 @@ pub const RequestCloneError = PreviewCloneError || error{
     ExplanationTooLong,
     LabelTooLong,
     ScopeProjectionTooLarge,
+    SegmentAnnotationsInvalid,
     SubagentOriginTooLong,
     ToolArgumentsPreviewTooLong,
     RequestIdExhausted,
@@ -186,6 +232,7 @@ pub const OwnedPermissionRequest = struct {
     explanation: ?[]u8 = null,
     tool_arguments_preview: ?[]u8 = null,
     command: ?[]u8 = null,
+    segment_annotations: []const SegmentAnnotation = &.{},
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
@@ -209,6 +256,11 @@ pub const OwnedPermissionRequest = struct {
         errdefer if (tool_arguments_preview) |value| alloc.free(value);
         const command = if (request.command) |value| try alloc.dupe(u8, value) else null;
         errdefer if (command) |value| alloc.free(value);
+        const segment_annotations: []const SegmentAnnotation = if (request.segment_annotations.len == 0)
+            &[_]SegmentAnnotation{}
+        else
+            try alloc.dupe(SegmentAnnotation, request.segment_annotations);
+        errdefer if (segment_annotations.len != 0) alloc.free(segment_annotations);
         const file = if (request.file) |file_request|
             try dupeFileApprovalRequest(alloc, file_request)
         else
@@ -221,6 +273,7 @@ pub const OwnedPermissionRequest = struct {
             .explanation = explanation,
             .tool_arguments_preview = tool_arguments_preview,
             .command = command,
+            .segment_annotations = segment_annotations,
             .file = file,
             .amendment_allowed = request.amendment_allowed,
             .confirmation_only = request.confirmation_only,
@@ -235,6 +288,7 @@ pub const OwnedPermissionRequest = struct {
             .explanation = self.explanation,
             .tool_arguments_preview = self.tool_arguments_preview,
             .command = self.command,
+            .segment_annotations = self.segment_annotations,
             .file = self.file,
             .amendment_allowed = self.amendment_allowed,
             .confirmation_only = self.confirmation_only,
@@ -246,6 +300,7 @@ pub const OwnedPermissionRequest = struct {
             deinitFileApprovalRequest(alloc, file_request);
         }
         if (self.command) |command| alloc.free(command);
+        if (self.segment_annotations.len != 0) alloc.free(@constCast(self.segment_annotations));
         if (self.tool_arguments_preview) |preview| alloc.free(preview);
         if (self.explanation) |explanation| alloc.free(explanation);
         deinitRequestOrigin(alloc, self.origin);
@@ -510,6 +565,16 @@ fn preflightRequest(request: PermissionRequest) RequestCloneError!void {
     if (request.label.len > diff_mod.max_encoded_label_bytes) {
         return error.LabelTooLong;
     }
+    if (request.segment_annotations.len != 0) {
+        const command = request.command orelse return error.SegmentAnnotationsInvalid;
+        if (request.segment_annotations.len > max_segment_annotations) return error.SegmentAnnotationsInvalid;
+        var previous_end: usize = 0;
+        for (request.segment_annotations) |annotation| {
+            if (!annotation.within(command.len)) return error.SegmentAnnotationsInvalid;
+            if (annotation.start < previous_end) return error.SegmentAnnotationsInvalid;
+            previous_end = annotation.end;
+        }
+    }
     if (request.file != null) {
         _ = try fileRequestFootprint(request);
         return;
@@ -623,6 +688,62 @@ test "owned permission request deep copies every byte range" {
             view.file.?.scope.external_tree.ptr,
     );
     try std.testing.expect(PermissionRequest.eql(request, view));
+}
+
+test "owned permission request carries segment annotations" {
+    const annotations = [_]SegmentAnnotation{
+        .{ .start = 0, .end = 3, .state = .approved },
+        .{ .start = 5, .end = 9, .state = .mutating },
+    };
+    const request: PermissionRequest = .{
+        .id = 42,
+        .label = "shell.run",
+        .command = "git ci && echo hi",
+        .segment_annotations = &annotations,
+    };
+    var owned = try OwnedPermissionRequest.dupe(std.testing.allocator, request);
+    defer owned.deinit(std.testing.allocator);
+
+    const view = owned.view();
+    try std.testing.expectEqual(@as(usize, 2), view.segment_annotations.len);
+    try std.testing.expect(view.segment_annotations.ptr != annotations[0..].ptr);
+    try std.testing.expectEqual(SegmentState.approved, view.segment_annotations[0].state);
+    try std.testing.expectEqual(SegmentState.mutating, view.segment_annotations[1].state);
+    try std.testing.expect(PermissionRequest.eql(request, view));
+}
+
+test "preflight rejects annotations outside the command" {
+    const gpa = std.testing.allocator;
+    const bad_spans = [_]SegmentAnnotation{.{ .start = 2, .end = 99, .state = .approved }};
+    try std.testing.expectError(
+        error.SegmentAnnotationsInvalid,
+        OwnedPermissionRequest.dupe(gpa, .{
+            .label = "shell.run",
+            .command = "ls",
+            .segment_annotations = &bad_spans,
+        }),
+    );
+
+    const overlapping = [_]SegmentAnnotation{
+        .{ .start = 0, .end = 4, .state = .approved },
+        .{ .start = 3, .end = 6, .state = .mutating },
+    };
+    try std.testing.expectError(
+        error.SegmentAnnotationsInvalid,
+        OwnedPermissionRequest.dupe(gpa, .{
+            .label = "shell.run",
+            .command = "ls && pwd",
+            .segment_annotations = &overlapping,
+        }),
+    );
+
+    try std.testing.expectError(
+        error.SegmentAnnotationsInvalid,
+        OwnedPermissionRequest.dupe(gpa, .{
+            .label = "shell.run",
+            .segment_annotations = &bad_spans,
+        }),
+    );
 }
 
 test "file request footprint counts root and owned backing exactly once" {

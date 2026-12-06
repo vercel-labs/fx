@@ -984,6 +984,111 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI styles a rule-approved segment and a disk-writing segment in the command prompt",
+    async () => {
+      const root = createIsolatedRoot();
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: { bash: { "printf seg-approved": "allow" } },
+        }),
+      );
+      const gateway = startFakeGateway([
+        toolCall("printf seg-approved && printf seg-write > seg-out.txt"),
+        finalText("segment paint complete"),
+      ]);
+      const stderrPath = join(root.root, "segment-paint-stderr.log");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          FX_PERMISSION_MODE: "ask",
+          NO_COLOR: undefined,
+        }),
+        stderrPath,
+        width: 100,
+        height: 28,
+        isolated: true,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the segment fixture.");
+      await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      const escapes = await activeSession.capturePaneEscapes();
+
+      // The stored bash rule approves one segment of the compound command, so
+      // it paints in the approved style while the redirect segment paints in
+      // the mutating style. tmux omits the bold it can prove is already on.
+      expect(escapes).toContain("\x1b[97mprintf seg-approved\x1b[0m");
+      expect(escapes).toContain("\x1b[1m\x1b[38;2;229;72;77mprintf seg-write");
+
+      await activeSession.sendKeys("1");
+      await activeSession.waitForText("segment paint complete", TIMEOUT);
+      expect(existsSync(join(root.workspace, "seg-out.txt"))).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI answers a later compound from the segments approved earlier",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        toolCall("printf seg-one && printf seg-two", {}, "segment_grant_1"),
+        finalText("first compound complete"),
+        // The same two segments, reordered and chained differently, so only the
+        // per-segment grants can answer this run: the compound's own identity
+        // was never approved.
+        toolCall("printf seg-two && printf seg-one", {}, "segment_grant_2"),
+        finalText("reordered compound complete"),
+        // A third segment nobody approved still asks.
+        toolCall("printf seg-one && printf seg-three", {}, "segment_grant_3"),
+        finalText("unapproved segment complete"),
+      ]);
+      const stderrPath = join(root.root, "segment-grant-stderr.log");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          FX_PERMISSION_MODE: "ask",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+        isolated: true,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the first compound.");
+      const firstApprovalPane = await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      expect(firstApprovalPane).toContain("Yes, and don't ask again for this exact command");
+      await activeSession.sendKeys("2");
+      await activeSession.sendKeys("Enter");
+      await activeSession.waitForReplyAndTurnEnd("first compound complete", TIMEOUT);
+
+      await activeSession.sendText("Run the reordered compound.");
+      const reorderedPane = await activeSession.waitForReplyAndTurnEnd("reordered compound complete", TIMEOUT);
+      expect(reorderedPane).toContain("reordered compound complete");
+      expect(reorderedPane).not.toContain(COMMAND_APPROVAL_PROMPT);
+
+      await activeSession.sendText("Run the compound with a new segment.");
+      const newApprovalPane = await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      expect(newApprovalPane).toContain("printf seg-three");
+      await activeSession.sendKeys("1");
+      await activeSession.sendKeys("Enter");
+      await activeSession.waitForReplyAndTurnEnd("unapproved segment complete", TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(6);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI yolo executes pwd through the default user profile without prompting",
     async () => {
       const root = createIsolatedRoot();
