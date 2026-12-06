@@ -15551,6 +15551,33 @@ test "processQueuedPrompt joins an answer cut at its output limit with the reply
     );
 }
 
+test "processQueuedPrompt starts the notice for a dropped tool call on a line of its own after the reply's preamble" {
+    const alloc = std.testing.allocator;
+    const preamble = "I'll write numbers.txt in a single write_file call.";
+    const completions = [_]FakeCompletion{
+        .{
+            .chunks = &.{preamble},
+            .content = preamble,
+            .finish_reason = .length,
+            .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+        },
+        .{ .content = "Wrote it in smaller steps." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const notice = for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.find(u8, text, "before its tool call was complete. Asking the model to do it in smaller steps.") != null) break index;
+    } else return error.TestExpectedShownText;
+    try std.testing.expect(notice > 0);
+    try std.testing.expectEqualStrings("\n", hooks.texts.items[notice - 1]);
+}
+
 test "processQueuedPrompt ends the turn on the third reply in a row cut before any tool call, with every part" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
