@@ -2212,7 +2212,7 @@ var late_stop_fired = false;
 /// itself in `dir`, or null before it has written it.
 fn lateOwnerPid(dir: std.Io.Dir, round: usize) ?std.posix.pid_t {
     var prefix_buf: [32]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&prefix_buf, "owner-{d}-", .{round}) catch return null;
+    const prefix = std.mem.print(&prefix_buf, "owner-{d}-", .{round}) catch return null;
     var it = dir.iterate();
     while (it.next(io_mod.getIo()) catch null) |entry| {
         if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
@@ -2322,7 +2322,7 @@ test "a process a check started whose stop lands late leaves none of what it sta
         late_round = round;
         late_stop_fired = false;
         var round_buf: [16]u8 = undefined;
-        const round_arg = try std.fmt.bufPrint(&round_buf, "{d}", .{round});
+        const round_arg = try std.mem.print(&round_buf, "{d}", .{round});
         const argv = [_][]const u8{ "/usr/bin/perl", "-e", script, dir, late_start_count_arg, round_arg, moved_path };
         const probe = try ProcessProbe.create(alloc, "late-owner", &argv, null);
         probe.spawn(&waiters, null);
