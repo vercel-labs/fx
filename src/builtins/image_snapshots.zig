@@ -51,3 +51,18 @@ fn withholdOversized(
 test "fx's snapshot host sets every field" {
     try std.testing.expect(host.filled());
 }
+
+test "an empty snapshot host writes the same request as fx's host for an image whose file is not there (R-L18g-6b)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request = images.snapshot_host.missing_file_request;
+    var host_cache: images.attachment_rules.AttachmentDimensionCache = .empty;
+    const from_host = try host.withholdOversized(arena, arena, &host_cache, &request.messages, 2000);
+    const empty: images.SnapshotHost = .{};
+    var empty_cache: images.attachment_rules.AttachmentDimensionCache = .empty;
+    const from_empty = try empty.withholdOversized(arena, arena, &empty_cache, &request.messages, 2000);
+    try std.testing.expectEqualStrings(from_host.messages[0].content.?, from_empty.messages[0].content.?);
+    try std.testing.expectEqual(from_host.messages[0].images.len, from_empty.messages[0].images.len);
+    try std.testing.expectEqual(from_host.messages[0].images[0].id, from_empty.messages[0].images[0].id);
+}

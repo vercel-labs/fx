@@ -124,3 +124,36 @@ test "an empty snapshot host answers as a snapshot that is not there" {
     try std.testing.expect(image.inline_data == null);
     try std.testing.expectEqualStrings("/tmp/fx-image-snapshots-0000000000000000/a.png", image.snapshot_path.?);
 }
+
+/// One request with a file-backed image whose file is not there and an
+/// inline image that fits, as the tests of `withholdOversized` send it.
+pub const missing_file_request = if (@import("builtin").is_test) struct {
+    pub const inline_png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x0a\x00\x00\x00\x0a\x08\x06\x00\x00\x00";
+    pub const images = [_]ImageAttachment{
+        .{
+            .id = 1,
+            .path = @constCast("/Users/example/a.png"),
+            .media_type = @constCast("image/png"),
+            .snapshot_path = @constCast("/tmp/fx-image-snapshots-0000000000000000/image-1.bin"),
+            .snapshot_sha256 = @constCast("0000000000000000000000000000000000000000000000000000000000000000"),
+        },
+        .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png"), .inline_data = @constCast(inline_png) },
+    };
+    pub const messages = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &images }};
+} else struct {};
+
+test "an empty snapshot host withholds a file-backed image as a missing file and sends the text and inline bytes (R-L18g-6b)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const empty: SnapshotHost = .{};
+    var cache: AttachmentDimensionCache = .empty;
+    const projection = try empty.withholdOversized(arena, arena, &cache, &missing_file_request.messages, 2000);
+    try std.testing.expectEqual(@as(usize, 1), projection.messages.len);
+    try std.testing.expectEqual(@as(usize, 1), projection.messages[0].images.len);
+    try std.testing.expectEqual(@as(usize, 2), projection.messages[0].images[0].id);
+    try std.testing.expectEqualStrings(
+        "[Image #1 not sent: its dimensions could not be verified. The original is saved at /tmp/fx-image-snapshots-0000000000000000/image-1.bin. Use an available image tool to save a smaller copy to a new file ending in .png, then read_file the copy. If no image tool is available, ask the user before installing one.]\nlook",
+        projection.messages[0].content.?,
+    );
+}
