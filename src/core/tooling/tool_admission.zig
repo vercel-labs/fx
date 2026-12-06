@@ -2800,6 +2800,8 @@ fn startupNamesForAuto(input: Input, command: command_admission.CommandContext) 
         .user => |path| path,
         else => return .{ .clear = null },
     };
+    // A build that never runs from the snapshot must not reach its capture.
+    if (comptime !command_runner.runs_from_snapshot) return .review;
     if (!command_runner.snapshotEligible(shell_path, command.command)) return .review;
     const check = shell_snapshot.processOwner().checkNames(
         shell_path,
