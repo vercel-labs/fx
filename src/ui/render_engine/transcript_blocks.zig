@@ -4446,6 +4446,21 @@ test "a malformed link escape does not stop the link tracker" {
     try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;\x07bb"));
 }
 
+test "openLinkAfter returns the sequence that opened the link still open" {
+    const bel = "\x1b]8;id=1;https://example.com\x07";
+    const st = "\x1b]8;;https://other.example\x1b\\";
+    try std.testing.expect(openLinkAfter("") == null);
+    try std.testing.expect(openLinkAfter("aa") == null);
+    // The whole sequence, with its parameters and terminator.
+    try std.testing.expectEqualStrings(bel, openLinkAfter("aa" ++ bel ++ "bb").?);
+    // A later link takes its place.
+    try std.testing.expectEqualStrings(st, openLinkAfter(bel ++ "aa" ++ st ++ "bb").?);
+    // A close ends it.
+    try std.testing.expect(openLinkAfter(bel ++ "aa\x1b]8;;\x1b\\bb") == null);
+    // A malformed escape changes nothing.
+    try std.testing.expectEqualStrings(st, openLinkAfter(st ++ "aa\x1b]8;bad\x1b\\bb").?);
+}
+
 test "tool status cuts read past a malformed link escape" {
     const alloc = std.testing.allocator;
     // The preview still closes the link that opens after a malformed escape.
