@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -337,11 +336,11 @@ async function pasteExact(active: TmuxSession, text: string): Promise<void> {
 /// large paste is still arriving.
 function pasteThenKey(active: TmuxSession, text: string, key: string): void {
   const buffer = `${active.name}-paste-then-key`;
-  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+  active.run(["load-buffer", "-b", buffer, "-"], {
     input: text,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  execFileSync("tmux", [
+  active.run([
     "paste-buffer", "-d", "-p", "-b", buffer, "-t", active.name,
     ";", "send-keys", "-t", active.name, key,
   ], { stdio: "pipe" });
@@ -351,11 +350,11 @@ function pasteThenKey(active: TmuxSession, text: string, key: string): void {
 /// they are, as a terminal that frames the paste itself would.
 function writeRawBytes(active: TmuxSession, bytes: string): void {
   const buffer = `${active.name}-raw-bytes`;
-  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+  active.run(["load-buffer", "-b", buffer, "-"], {
     input: bytes,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  execFileSync("tmux", [
+  active.run([
     "paste-buffer", ...tmuxRawPasteFlags(), "-d", "-r", "-b", buffer, "-t", active.name,
   ], { stdio: "pipe" });
 }

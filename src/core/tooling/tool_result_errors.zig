@@ -10,6 +10,10 @@ const Allocator = std.mem.Allocator;
 
 pub const DetailValue = union(enum) {
     string: []const u8,
+    /// A URL as `url_reader.writeDisplay` already shows it. It is written as
+    /// it is: a `maskSecrets` pass would cut its tail after a credential key
+    /// it already hides.
+    shown_url: []const u8,
     integer: i64,
     unsigned: u64,
     boolean: bool,
@@ -587,6 +591,7 @@ fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
 fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue) !void {
     switch (value) {
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
+        .shown_url => |url| try text_utils.writeJsonCompact(url, writer),
         .integer => |number| try writer.print("{d}", .{number}),
         .unsigned => |number| try writer.print("{d}", .{number}),
         .boolean => |flag| try writer.writeAll(if (flag) "true" else "false"),
@@ -597,6 +602,19 @@ fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []cons
     const masked = try text_utils.maskSecrets(alloc, value);
     defer if (masked.ptr != value.ptr) alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
+}
+
+test "a failure writes a shown URL detail as it is and masks every other string detail" {
+    const alloc = std.testing.allocator;
+    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const details = [_]Detail{
+        .{ .name = "url", .value = .{ .shown_url = shown } },
+        .{ .name = "note", .value = .{ .string = "MY_NOTE_" ++ "TOKEN=abcdefgh" } },
+    };
+    const body = try toolExecutionFailureJson(alloc, .{ .tool_name = "web_fetch", .message = "web_fetch failed", .details = &details });
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "\"url\":\"" ++ shown ++ "\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "abcdefgh") == null);
 }
 
 test "tool permission denied JSON carries stable fields only" {

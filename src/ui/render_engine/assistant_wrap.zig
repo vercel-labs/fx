@@ -16,8 +16,13 @@ const WordBreak = struct {
     start: usize,
     end: usize,
     source_end: usize,
+    /// The styles at the run's start, which the row closes with.
     sgr: assistant_pacer.SgrState,
     hyperlink: ?[]const u8,
+    /// The styles at the run's end, which the next row opens with. They
+    /// differ from the start's only when escapes sit among its spaces.
+    next_sgr: assistant_pacer.SgrState,
+    next_hyperlink: ?[]const u8,
     has_preceding_word: bool,
 };
 
@@ -27,12 +32,15 @@ const WordBreaks = struct {
     last: ?WordBreak = null,
     previous: ?WordBreak = null,
 
-    /// Extends `last` when adjacent; otherwise demotes it to `previous`.
-    fn record(self: *WordBreaks, word_break: WordBreak) void {
+    /// Extends `last` when only escapes in `out` lie between it and
+    /// `word_break`, so they are one run; otherwise demotes it to `previous`.
+    fn record(self: *WordBreaks, out: []const u8, word_break: WordBreak) void {
         if (self.last) |*last| {
-            if (last.end == word_break.start) {
+            if (onlyEscapes(out[last.end..word_break.start])) {
                 last.end = word_break.end;
                 last.source_end = word_break.source_end;
+                last.next_sgr = word_break.next_sgr;
+                last.next_hyperlink = word_break.next_hyperlink;
                 return;
             }
             self.previous = last.*;
@@ -40,6 +48,18 @@ const WordBreaks = struct {
         self.last = word_break;
     }
 };
+
+/// Whether `bytes` holds only whole escapes, which draw nothing.
+fn onlyEscapes(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] != 0x1b) return false;
+        const end = display_width.ansiSequenceEnd(bytes, i);
+        if (end <= i) return false;
+        i = end;
+    }
+    return true;
+}
 
 /// Whether text can still come on the last line. While a reply streams, the
 /// end of the bytes is not the end of the line.
@@ -277,10 +297,14 @@ fn wrapAssistantTextWithBaseGutter(
             var moved_for_orphan = false;
             if (word_breaks.last) |word_break| {
                 const next_word_start = i + unit.byte_len;
+                // When the run ends the row's last word, the reflow moves no
+                // word down: it only wraps at the run. A word that moves
+                // keeps the space that did not fit before the last word.
+                const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
                 if (remainingWordWidth(text, next_word_start) > 0 and
                     !in_open_line and
                     isFinalWordOnLine(text, next_word_start) and
-                    wordBreakFits(out.items[word_break.end..], text, next_word_start, continuation, cols, base_gutter))
+                    wordBreakFits(out.items[word_break.end..], if (moves_word) w else 0, text, next_word_start, continuation, cols, base_gutter))
                 {
                     const next_width = firstVisibleWidth(text[next_word_start..]) orelse w;
                     if (try reflowAtWordBreak(
@@ -299,12 +323,29 @@ fn wrapAssistantTextWithBaseGutter(
                         has_word_on_row = true;
                         row_has_content = true;
                         moved_for_orphan = true;
+                        // A wrap that moved no word starts its row at the
+                        // next word, as the plain wrap below does for prose:
+                        // it drops the space that did not fit, the run's
+                        // last, since a word follows it.
+                        if (!moves_word and !literal_command) {
+                            has_word_on_row = false;
+                            i += unit.byte_len;
+                            if (source_map) |map| try map.rows.append(alloc, i);
+                            continue;
+                        }
                         if (source_map) |map| try map.rows.append(alloc, word_break.source_end);
                     }
                 }
             }
             if (!moved_for_orphan) {
-                col = try appendAssistantContinuation(
+                // Prose drops the rest of the run with the space that did not
+                // fit, so the next row starts at its word, not a column right
+                // of it. The row closes with the styles it drew, and the next
+                // opens with its word's. Literal text keeps its spaces.
+                try closeAssistantRowStyles(alloc, &out, sgr, hyperlink);
+                i += unit.byte_len;
+                if (!literal_command) i = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                col = try openAssistantContinuationRow(
                     alloc,
                     &out,
                     sgr,
@@ -318,7 +359,6 @@ fn wrapAssistantTextWithBaseGutter(
                 word_breaks = .{};
                 has_word_on_row = false;
                 row_has_content = true;
-                i += unit.byte_len;
                 if (source_map) |map| try map.rows.append(alloc, i);
                 if (in_open_line) open_after_space = true;
                 continue;
@@ -332,7 +372,7 @@ fn wrapAssistantTextWithBaseGutter(
                     if (previous.has_preceding_word and
                         !in_open_line and
                         isFinalWordOnLine(text, i) and
-                        wordBreakFits(out.items[previous.end..], text, i, continuation, cols, base_gutter))
+                        wordBreakFits(out.items[previous.end..], 0, text, i, continuation, cols, base_gutter))
                     {
                         break_to_use = previous;
                     }
@@ -394,12 +434,14 @@ fn wrapAssistantTextWithBaseGutter(
         }
         col += w;
         if (ch == ' ' and has_word_on_row and !isContinuationMarkerSeparator(col - 1, continuation, base_gutter)) {
-            word_breaks.record(.{
+            word_breaks.record(out.items, .{
                 .start = space_start,
                 .end = out.items.len,
                 .source_end = i + unit.byte_len,
                 .sgr = sgr,
                 .hyperlink = hyperlink,
+                .next_sgr = sgr,
+                .next_hyperlink = hyperlink,
                 .has_preceding_word = word_breaks.last != null,
             });
         } else if (ch != ' ') {
@@ -781,6 +823,22 @@ fn appendAssistantContinuation(
     literal: Literal,
 ) !u16 {
     try closeAssistantRowStyles(alloc, out, sgr, hyperlink);
+    return openAssistantContinuationRow(alloc, out, sgr, hyperlink, continuation, cols, base_gutter, next_width, literal);
+}
+
+/// `appendAssistantContinuation` after the row's styles are closed: the line
+/// break, the gutter and marker indent, and the reopened styles.
+fn openAssistantContinuationRow(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    sgr: assistant_pacer.SgrState,
+    hyperlink: ?[]const u8,
+    continuation: ?AssistantContinuation,
+    cols: u16,
+    base_gutter: u16,
+    next_width: u16,
+    literal: Literal,
+) !u16 {
     try out.append(alloc, '\n');
 
     if (literal == .railed and base_gutter >= 2) {
@@ -816,6 +874,38 @@ fn appendAssistantContinuation(
     return col;
 }
 
+/// Where the rest of a prose space run that a wrap drops ends, from `start`:
+/// after its last space. Escapes between its spaces, such as a code span's or
+/// a link's end or the pacer's reassertion, draw nothing there, so they only
+/// update `sgr` and `hyperlink`, which the next row opens with. Escapes after
+/// the last space stay for the word.
+fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.SgrState, hyperlink: *?[]const u8) usize {
+    var run_end = start;
+    var run_sgr = sgr.*;
+    var run_hyperlink = hyperlink.*;
+    var i = start;
+    while (i < text.len) {
+        if (text[i] == ' ') {
+            i += 1;
+            run_end = i;
+            sgr.* = run_sgr;
+            hyperlink.* = run_hyperlink;
+            continue;
+        }
+        if (text[i] != 0x1b) break;
+        const end = display_width.ansiSequenceEnd(text, i);
+        if (end <= i) break;
+        const seq = text[i..end];
+        run_sgr.apply(seq);
+        if (osc8Update(seq)) |update| switch (update) {
+            .open => |open| run_hyperlink = open,
+            .close => run_hyperlink = null,
+        };
+        i = end;
+    }
+    return run_end;
+}
+
 fn reflowAtWordBreak(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -836,11 +926,12 @@ fn reflowAtWordBreak(
 
     var replacement: std.ArrayList(u8) = .empty;
     defer replacement.deinit(alloc);
-    const col = try appendAssistantContinuation(
+    try closeAssistantRowStyles(alloc, &replacement, word_break.sgr, word_break.hyperlink);
+    const col = try openAssistantContinuationRow(
         alloc,
         &replacement,
-        word_break.sgr,
-        word_break.hyperlink,
+        word_break.next_sgr,
+        word_break.next_hyperlink,
         continuation,
         cols,
         base_gutter,
@@ -917,8 +1008,11 @@ fn isContinuationMarkerSeparator(
     return col_before_space == base_gutter + continuationWidth(prefix);
 }
 
+/// Whether `suffix`, then `gap` columns, then the word at `word_start` fit
+/// on one continuation row.
 fn wordBreakFits(
     suffix: []const u8,
+    gap: usize,
     text: []const u8,
     word_start: usize,
     continuation: ?AssistantContinuation,
@@ -928,7 +1022,7 @@ fn wordBreakFits(
     const indent = @as(usize, base_gutter) + if (continuation) |prefix| continuationWidth(prefix) else 0;
     if (indent >= cols) return false;
     const available = @as(usize, cols) - indent;
-    return display_width.visibleWidthIgnoringAnsi(suffix) + remainingWordWidth(text, word_start) <= available;
+    return display_width.visibleWidthIgnoringAnsi(suffix) + gap + remainingWordWidth(text, word_start) <= available;
 }
 
 fn remainingWordWidth(text: []const u8, start: usize) usize {
@@ -1989,4 +2083,106 @@ test "a link opening a guttered row keeps its theme color" {
     try std.testing.expect(std.mem.find(u8, out, link_style) != null);
     try std.testing.expect(std.mem.find(u8, out, "\x1b[4m") != null);
     try std.testing.expect(std.mem.find(u8, out, "docs") != null);
+}
+
+test "a reply row that wraps inside a run of spaces starts at its next word" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // The word fills the row, so the run's first space does not fit.
+        .{ .text = "aaaa  bbbb", .cols = 4, .want = "aaaa\nbbbb" },
+        .{ .text = "aaaa bbbb   cccc dddd", .cols = 9, .want = "aaaa bbbb\ncccc dddd" },
+        // The run before the last word crosses the row's end: the orphan
+        // rule wraps there and moves no word.
+        .{ .text = "y   r    b   znchknbn", .cols = 12, .want = "y   r    b\nznchknbn" },
+        // The orphan rule still moves a word down after such a wrap.
+        .{ .text = "aaaa bbbb  cccc dddd eeee", .cols = 9, .want = "aaaa bbbb\ncccc\ndddd eeee" },
+    };
+    for (cases) |case| {
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // Tool output is literal: its spaces stay where they are.
+    const literal = try wrapLiteralToolOutput(alloc, "aaaa  bbbb", 4);
+    defer alloc.free(literal);
+    try std.testing.expectEqualStrings("aaaa\n bbb\nb", literal);
+}
+
+test "a reply row that wraps inside a run of spaces starts at its next word when escapes sit among the spaces" {
+    // A code span's or a link's end, or the pacer's reassertion, can sit
+    // between two spaces of a run. It draws nothing, so the next row still
+    // starts at its word, and opens with the word's styles.
+    const alloc = std.testing.allocator;
+    const code_open = shared_theme.current().inline_code_open;
+    const code = try std.mem.concat(alloc, u8, &.{ code_open, "aaaa \x1b[39m bbbb" });
+    defer alloc.free(code);
+    const code_want = try std.mem.concat(alloc, u8, &.{ code_open, "aaaa\x1b[0m\nbbbb" });
+    defer alloc.free(code_want);
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // The pacer closes and reopens bold between two spaces.
+        .{ .text = "\x1b[1maaaa \x1b[0m\x1b[1m bbbb\x1b[22m", .cols = 4, .want = "\x1b[1maaaa\x1b[0m\n\x1b[1mbbbb\x1b[22m" },
+        // A link ends after the space it underlines.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\\x1b[4maaaa \x1b[24m\x1b]8;;\x1b\\ bbbb",
+            .cols = 4,
+            .want = "\x1b]8;;https://example.com\x1b\\\x1b[4maaaa\x1b[0m\x1b]8;;\x1b\\\nbbbb",
+        },
+        // A code span ends the same way.
+        .{ .text = code, .cols = 4, .want = code_want },
+        // An escape after the run's last space stays with the word.
+        .{ .text = "aaaa  \x1b[1mbbbb\x1b[22m", .cols = 4, .want = "aaaa\n\x1b[1mbbbb\x1b[22m" },
+    };
+    for (cases) |case| {
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // The transcript's gutter starts the row the same way.
+    const gutter = try wrapTranscriptAssistantTextInterruptible(alloc, "\x1b[1maaaa \x1b[0m\x1b[1m bbbb\x1b[22m", 6, null);
+    defer alloc.free(gutter);
+    try std.testing.expectEqualStrings("  \x1b[1maaaa\x1b[0m\n  \x1b[1mbbbb\x1b[22m", gutter);
+}
+
+test "the orphan rule moves a word down only when it fits with the space before the last word" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // "bbbb ccccc" needs 10 columns, so the last word stays alone.
+        .{ .text = "aaaa bbbb ccccc", .cols = 9, .want = "aaaa bbbb\nccccc" },
+        // "bbbbb cccc" fits in 10 exactly, so the word moves down.
+        .{ .text = "aaaa bbbbb cccc", .cols = 10, .want = "aaaa\nbbbbb cccc" },
+        // An escape between two spaces keeps them one run, so the rule does
+        // not wrap at the run's first space and start a row with its second.
+        .{ .text = "x aaaa \x1b[1m bbbb", .cols = 9, .want = "x aaaa\n\x1b[1mbbbb" },
+    };
+    for (cases) |case| {
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // Literal output reaches the wrap that moves no word too, and keeps the
+    // space that did not fit, as it keeps every space it draws.
+    const literal = try wrapLiteralToolOutput(alloc, "y   r    b   znchknbn", 16);
+    defer alloc.free(literal);
+    try std.testing.expectEqualStrings("    y   r    b\n     znchknbn", literal);
+}
+
+test "the retention map starts a row that wraps inside a run of spaces at its next word" {
+    // Each row starts at the first byte after the spaces the wrap drops: the
+    // orphan rule's wrap that moves no word drops the space that did not
+    // fit, and the plain wrap drops the rest of the run, escapes and all.
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const usize };
+    const cases = [_]Case{
+        .{ .text = "y   r    b   znchknbn", .cols = 14, .want = &.{ 0, 13 } },
+        .{ .text = "aaaa  bbbb", .cols = 6, .want = &.{ 0, 6 } },
+        .{ .text = "\x1b[1maaaa \x1b[0m\x1b[1m bbbb", .cols = 6, .want = &.{ 0, 18 } },
+    };
+    for (cases) |case| {
+        const rows = try retentionSourceRows(alloc, case.text, case.cols);
+        defer alloc.free(rows);
+        try std.testing.expectEqualSlices(usize, case.want, rows);
+    }
 }

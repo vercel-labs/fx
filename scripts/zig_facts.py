@@ -94,7 +94,8 @@ class Facts:
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
     # Each top-level declaration: its first and last lines, whether it is a
-    # test, whether it is `pub`, and its name, or None.
+    # test, whether code outside the file can reach it (`pub` or `export`),
+    # and its name, or None.
     decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
     # Each reference to a name that a top-level declaration declares, as its
     # line and the name; a field's name or a name after a dot is not one.
@@ -134,11 +135,14 @@ BUILD_OPTIONS = ("-O", "ReleaseSafe", "-mcpu=baseline")
 
 
 def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
-    """`command` run to its end, or FactsError when it takes more than `seconds`."""
+    """`command` run to its end, or FactsError when it takes more than `seconds`
+    or cannot start, such as a zig whose interpreter is missing."""
     try:
         return child_process.run(command, timeout_s=seconds, **options)
     except subprocess.TimeoutExpired:
         raise FactsError(f"{' '.join(command[:2])} did not finish in {seconds} s") from None
+    except OSError as error:
+        raise FactsError(f"cannot run {' '.join(command[:2])}: {error.strerror or error}") from None
 
 
 def reason(stderr: bytes) -> str:

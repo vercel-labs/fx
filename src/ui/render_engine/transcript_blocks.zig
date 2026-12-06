@@ -6,6 +6,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
@@ -1914,9 +1915,14 @@ const notice_osc8_close = "\x1b]8;;\x1b\\";
 /// an omission marker after such text writes `link_close` first, so the
 /// marker and what the terminal draws after it stay out of the link.
 pub fn linkOpenAfter(text: []const u8) bool {
+    return openLinkAfter(text) != null;
+}
+
+/// The OSC 8 sequence that opened the link still open after `text`, or null.
+pub fn openLinkAfter(text: []const u8) ?[]const u8 {
     var link: ?[]const u8 = null;
     updateNoticeHyperlinkState(text, &link);
-    return link != null;
+    return link;
 }
 
 pub const link_close = notice_osc8_close;
@@ -1974,12 +1980,14 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
 /// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
 const max_full_url_cells: usize = 40;
 
-/// Host of a notice URL, or the URL itself when it has no host. Userinfo is
-/// dropped, so the shown host is the one the link opens.
+/// Host and port of a notice URL as `url_reader` reads them, or the URL
+/// itself when it reads none. Userinfo is dropped, so the shown host is the
+/// one the link opens.
 fn urlHost(url: []const u8) []const u8 {
-    const authority = text_utils.urlAuthority(url) orelse return url;
-    const host = url[authority.host_start..authority.end];
-    return if (host.len == 0) url else host;
+    return switch (url_reader.read(url)) {
+        .url => |parts| parts.host_and_port,
+        .unreadable => url,
+    };
 }
 
 /// URL an fx OSC 8 opener carries: the payload after its first ';'.

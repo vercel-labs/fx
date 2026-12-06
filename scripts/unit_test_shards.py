@@ -40,7 +40,7 @@ import sys
 from collections import defaultdict
 
 from scripts import zig_facts, zig_text
-from scripts.zig_imports import WHITESPACE, display, string_value
+from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -537,7 +537,7 @@ def run(argv: list[str]) -> int:
         try:
             outside = outside_problems()
         except zig_facts.FactsError as error:
-            print(f"error: {display(str(error))}", file=sys.stderr)
+            show_error("error", error)
             return 2
         found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
         # A problem names paths and imports from the repository.

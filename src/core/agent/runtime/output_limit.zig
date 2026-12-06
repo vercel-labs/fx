@@ -1,7 +1,8 @@
 //! What fx does after a reply that stopped at its output limit.
 //!
 //! A tool call the provider finished before the cut is whole, so fx runs it;
-//! a call cut off mid-arguments never runs. A reply cut before any tool call
+//! a call cut off mid-arguments never runs, nor does one the provider dropped
+//! at the cut, which only the usage shows. A reply cut before any tool call
 //! keeps its text, and the model goes on from where it stopped; a reply cut
 //! before any text spent its limit thinking, and the model is asked to take a
 //! smaller step. Either way fx tells the model in the same turn what was cut,
@@ -64,6 +65,23 @@ pub fn decide(reply: Reply) Action {
     return if (reply.text) .continue_text else .act_now;
 }
 
+/// Output tokens past the streamed text that mark a dropped call, so a few
+/// tokens of counting slack never do.
+const min_dropped_call_tokens: u64 = 1024;
+
+/// Whether a cut reply was writing a tool call that never reached fx. Gemini
+/// through AI Gateway sends a call only once it is whole, so the cut drops the
+/// call it was writing, and only the usage shows it: the reply's output beyond
+/// its reasoning is far more than the text that arrived. Each token of text
+/// holds at least one byte, so more such tokens than streamed bytes is output
+/// that never came. Unknown, so false, when the provider counts no reasoning.
+pub fn droppedToolCall(output_tokens: ?u64, reasoning_tokens: ?u64, streamed_text_bytes: usize) bool {
+    const output = output_tokens orelse return false;
+    const reasoning = reasoning_tokens orelse return false;
+    if (reasoning >= output) return false;
+    return output - reasoning >= @as(u64, streamed_text_bytes) + min_dropped_call_tokens;
+}
+
 test "a cut reply runs its complete calls, asks for smaller steps or the rest, and ends on the third in a row" {
     const Case = struct { earlier: usize, complete: usize, admitted: bool = true, cut: usize, text: bool = false, provider: bool = false, step_left: bool = true, expected: Action };
     const cases = [_]Case{
@@ -97,4 +115,19 @@ test "a cut reply runs its complete calls, asks for smaller steps or the rest, a
         .provider_executed = case.provider,
         .step_left = case.step_left,
     }));
+}
+
+test "a cut reply whose output never arrived dropped a tool call" {
+    const Case = struct { output: ?u64, reasoning: ?u64, text_bytes: usize, expected: bool };
+    const cases = [_]Case{
+        .{ .output = 32_768, .reasoning = 8_636, .text_bytes = 113, .expected = true },
+        .{ .output = 32_768, .reasoning = 8_636, .text_bytes = 0, .expected = true },
+        .{ .output = 32_768, .reasoning = 2_000, .text_bytes = 96_000, .expected = false },
+        .{ .output = 32_768, .reasoning = 32_768, .text_bytes = 0, .expected = false },
+        .{ .output = 32_768, .reasoning = 32_000, .text_bytes = 0, .expected = false },
+        .{ .output = 32_768, .reasoning = null, .text_bytes = 0, .expected = false },
+        .{ .output = null, .reasoning = 100, .text_bytes = 0, .expected = false },
+        .{ .output = 100, .reasoning = 200, .text_bytes = 0, .expected = false },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, droppedToolCall(case.output, case.reasoning, case.text_bytes));
 }

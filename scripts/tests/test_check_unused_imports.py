@@ -6,16 +6,28 @@ import io
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
+from unittest import mock
 
 from scripts import check_unused_imports
 
 
 def unused(source: str) -> list[str]:
     return [item.name for item in check_unused_imports.unused_in("src/a.zig", source)]
+
+
+@contextmanager
+def plain_git(**variables: str):
+    """The environment with no git variable a developer's shell may set, such
+    as GIT_DIR, git's messages in English, and `variables` on top."""
+    with mock.patch.dict(os.environ, {"LC_ALL": "C", **variables}):
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"):
+            os.environ.pop(name, None)
+        yield
 
 
 class CheckUnusedImportsTests(unittest.TestCase):
@@ -112,6 +124,57 @@ class CheckUnusedImportsTests(unittest.TestCase):
     def test_the_line_names_the_import(self) -> None:
         found = check_unused_imports.unused_in("src/a.zig", '//! A file.\n\nconst std = @import("std");\n')
         self.assertEqual(found, [check_unused_imports.UnusedImport("src/a.zig", 3, "std")])
+
+    def test_a_git_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4526: with no git that can start on PATH, such
+        # as one whose interpreter is missing, the check ended with a
+        # FileNotFoundError traceback. Python tries each PATH folder in turn,
+        # so PATH holds only the broken git.
+        with tempfile.TemporaryDirectory() as tmp:
+            git = pathlib.Path(tmp) / "git"
+            git.write_text("#!/no/such/interpreter/for/git\n")
+            git.chmod(0o755)
+            path = os.environ["PATH"]
+            os.environ["PATH"] = tmp
+            try:
+                with self.assertRaises(SystemExit) as raised:
+                    check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
+            finally:
+                os.environ["PATH"] = path
+        self.assertTrue(str(raised.exception.code).startswith("cannot run git ls-files: "), raised.exception.code)
+
+    def test_a_git_listing_that_fails_gives_its_status_and_reason(self) -> None:
+        # The gate of #4536: outside a repository, git ls-files exits 128 and
+        # the check ended with a CalledProcessError traceback.
+        with tempfile.TemporaryDirectory() as tmp, plain_git():
+            with self.assertRaises(SystemExit) as raised:
+                check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
+        message = str(raised.exception.code)
+        self.assertTrue(message.startswith("git ls-files failed with status 128: "), message)
+        self.assertIn("not a git repository", message)
+
+    def test_git_s_message_cannot_drive_the_terminal(self) -> None:
+        # The deep review of #4540: git's message, such as a value from its
+        # config or a path in .git, was printed raw, so its control bytes and
+        # its bytes that are not UTF-8 reached the terminal.
+        cases = {
+            "an OSC 52 sequence": (b"\x1b]52;c;aGk=\x07boom\n", "\\x1b]52;c;aGk=\\x07boom", ("\x1b", "\x07")),
+            "a C1 control": ("fatal: bad value '\u009b2J'\n".encode("utf-8"), "fatal: bad value '\\x9b2J'", ("\x9b",)),
+            "bytes that are not UTF-8": (b"gitdir: /tmp/\xff\xfe\n", "gitdir: /tmp/\\xff\\xfe", ("\udcff", "\udcfe")),
+            "no message": (b"", "", ()),
+        }
+        for case, (stderr, shown, raw) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                git = pathlib.Path(tmp) / "git"
+                git.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.buffer.write({stderr!r})\nsys.exit(128)\n")
+                git.chmod(0o755)
+                with plain_git(PATH=tmp), self.assertRaises(SystemExit) as raised:
+                    check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
+                message = str(raised.exception.code)
+                self.assertEqual("git ls-files failed with status 128: " + shown, message)
+                for char in raw:
+                    self.assertNotIn(char, message)
+                message.encode("utf-8")
 
     def test_files_are_read_from_the_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

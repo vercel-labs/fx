@@ -35,12 +35,14 @@
 //! and START, the byte its declaration starts at.
 //!
 //! `decls` holds each top-level declaration, in source order: its first and
-//! last lines, whether it is a test and whether it is `pub` (1 or 0), and the
-//! name it declares, or null for a test or a `comptime` block. `uses` holds
-//! each name the parser reads as a reference to something in scope, and that
-//! a top-level declaration of this file declares, with its line, in no
-//! order. A field's or a declaration's own name, an enum value, and a name
-//! after a dot are not references.
+//! last lines, whether it is a test and whether code outside the file can
+//! reach it, as `pub` or `export` (1 or 0), and the name it declares, or null
+//! for a test or a `comptime` block. `uses` holds each name the parser reads
+//! as a reference to something in scope, and that a top-level declaration of
+//! this file declares, with its line, in no order. A field's or a
+//! declaration's own name, an enum value, and a name after a dot are not
+//! references. A quoted name, such as `@"wait"`, is held as Zig reads it, so
+//! it is the same name as `wait`.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -505,8 +507,10 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             @intFromBool(named.public),
         });
         if (named.token) |token| {
-            try writeHex(out, tree.tokenSlice(token));
-            try top_names.put(gpa, tree.tokenSlice(token), {});
+            // `@"wait"` and `wait` are one name, as Zig reads them.
+            const name = try source.name(token);
+            try writeHex(out, name);
+            try top_names.put(gpa, name, {});
         } else {
             try out.writeAll("null");
         }
@@ -538,11 +542,12 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         const node = nodeAt(i);
         if (tree.nodeTag(node) != .identifier or field_names.contains(node)) continue;
         const token = tree.nodeMainToken(node);
-        if (!top_names.contains(tree.tokenSlice(token))) continue;
+        const name = try source.name(token);
+        if (!top_names.contains(name)) continue;
         if (uses > 0) try out.writeByte(',');
         uses += 1;
         try out.print("[{d},", .{source.line(token)});
-        try writeHex(out, tree.tokenSlice(token));
+        try writeHex(out, name);
         try out.writeByte(']');
     }
     try out.writeByte(']');
@@ -555,13 +560,24 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     try out.writeAll("}\n");
 }
 
-/// The name token of a top-level declaration and whether it is `pub`; no
+/// The name token of a top-level declaration and whether code outside the
+/// file can reach it: it is `pub`, or `export` gives it to the linker. No
 /// token for a test or a `comptime` block.
 fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIndex, public: bool } {
-    if (tree.fullVarDecl(decl)) |var_decl| return .{ .token = var_decl.ast.mut_token + 1, .public = var_decl.visib_token != null };
+    if (tree.fullVarDecl(decl)) |var_decl| return .{
+        .token = var_decl.ast.mut_token + 1,
+        .public = var_decl.visib_token != null or isExport(tree, var_decl.extern_export_token),
+    };
     var buffer: [1]Ast.Node.Index = undefined;
-    if (tree.fullFnProto(&buffer, decl)) |proto| return .{ .token = proto.name_token, .public = proto.visib_token != null };
+    if (tree.fullFnProto(&buffer, decl)) |proto| return .{
+        .token = proto.name_token,
+        .public = proto.visib_token != null or isExport(tree, proto.extern_export_inline_token),
+    };
     return .{ .token = null, .public = false };
+}
+
+fn isExport(tree: *const Ast, token: ?Ast.TokenIndex) bool {
+    return if (token) |at| tree.tokenTag(at) == .keyword_export else false;
 }
 
 /// How many bytes of a callee or an argument `calls` keeps.

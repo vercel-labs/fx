@@ -7,7 +7,10 @@
 // unfinished, a reply cut off while its only call, an edit_file, was
 // unfinished, a reply cut off right after its only call, a whole read_file,
 // that fx must not run, a reply cut off while it wrote text, which fx keeps
-// for the model to go on from, and a reply cut off while it only reasoned.
+// for the model to go on from, a reply cut off while it only reasoned, and a
+// reply cut off while it wrote a tool call the provider dropped, as Gemini
+// through AI Gateway does, which shows only a short preamble and usage that
+// counts the call: the model's cut_only.
 // The catalog gives the model an output limit as large as its
 // context window, so fx asks for its own bound of 32768 tokens and may raise
 // it to 65536. The driver runs every script up to --depth replies under every
@@ -39,6 +42,9 @@ import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
 
 type Kind = "tool" | "text" | "cut_complete" | "cut_only" | "cut_closed" | "cut_text" | "cut_empty";
+// A reply the gateway serves; each is the model's kind of the same name, but
+// cut_dropped is a cut_only.
+type Served = Kind | "cut_dropped";
 type Carry = "prompt" | "tools" | "ran_note" | "ran_note_again" | "note" | "note_again" | "text_note" | "text_note_again" | "unknown";
 type Outcome = "answered" | "failed_cut" | "step_limit" | "unknown";
 type Observation = {
@@ -60,6 +66,8 @@ type Observation = {
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const KINDS: Kind[] = ["tool", "text", "cut_complete", "cut_only", "cut_closed", "cut_text", "cut_empty"];
+const SERVED: Served[] = [...KINDS, "cut_dropped"];
+const modelKind = (served: Served): Kind => (served === "cut_dropped" ? "cut_only" : served);
 // Every kind the model knows, including one the gateway cannot produce: its
 // client gives a call with no id an id of fx's own.
 const MODEL_KINDS = [...KINDS, "cut_bad_id"];
@@ -109,18 +117,18 @@ function generator(seed: number) {
   };
 }
 
-function scripts(): Array<{ limit: number; script: Kind[] }> {
-  const cases: Array<{ limit: number; script: Kind[] }> = [];
-  const grow = (prefix: Kind[]) => {
+function scripts(): Array<{ limit: number; script: Served[] }> {
+  const cases: Array<{ limit: number; script: Served[] }> = [];
+  const grow = (prefix: Served[]) => {
     if (prefix.length > 0) for (const limit of LIMITS) cases.push({ limit, script: prefix });
     if (prefix.length === options.depth) return;
-    for (const kind of KINDS) grow([...prefix, kind]);
+    for (const kind of SERVED) grow([...prefix, kind]);
   };
   grow([]);
   const next = generator(options.seed);
   for (let i = 0; i < options.random; i++) {
     const length = 4 + Math.floor(next() * 4);
-    const script = Array.from({ length }, () => KINDS[Math.floor(next() * KINDS.length)]!);
+    const script = Array.from({ length }, () => SERVED[Math.floor(next() * SERVED.length)]!);
     cases.push({ limit: LIMITS[Math.floor(next() * LIMITS.length)]!, script });
   }
   return cases;
@@ -166,11 +174,11 @@ function carry(bodies: string[], index: number): Carry {
   return "unknown";
 }
 
-async function runTurn(helpers: any, id: string, limit: number, script: Kind[], scratch: string): Promise<Observation> {
+async function runTurn(helpers: any, id: string, limit: number, script: Served[], scratch: string): Promise<Observation> {
   const { fakeGatewaySse } = helpers;
   const served: Kind[] = [];
   const cutFinish = { type: "finish", finishReason: { unified: "length", raw: "MAX_TOKENS" } };
-  const reply = (kind: Kind, n: number): Response => {
+  const reply = (kind: Served, n: number): Response => {
     switch (kind) {
       case "tool":
         return fakeGatewaySse([
@@ -215,11 +223,19 @@ async function runTurn(helpers: any, id: string, limit: number, script: Kind[], 
           { type: "reasoning-end", id: `r${n}` },
           cutFinish,
         ]);
+      case "cut_dropped":
+        return fakeGatewaySse([
+          { type: "reasoning-start", id: `r${n}` },
+          { type: "reasoning-delta", id: `r${n}`, delta: "planning the edit" },
+          { type: "reasoning-end", id: `r${n}` },
+          { type: "text-delta", id: `t${n}`, delta: "Editing notes.txt in one call." },
+          { ...cutFinish, usage: { outputTokens: { total: BOUND, text: BOUND - 4096, reasoning: 4096 } } },
+        ]);
     }
   };
   const gateway = helpers.startDynamicFakeGateway(() => {
-    const kind: Kind = script[served.length] ?? "text";
-    served.push(kind);
+    const kind: Served = script[served.length] ?? "text";
+    served.push(modelKind(kind));
     return reply(kind, served.length);
   }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 1_000_000 }] });
   const root = mkdtempSync(join(scratch, `${id}-`));

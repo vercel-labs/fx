@@ -895,6 +895,25 @@ const fake_secrets = [_]FakeSecret{
     .{ .token = "Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", .body = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" },
 };
 
+test "hasSecretToken finds the token shapes that maskSecrets masks with no key in front" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const tokens = [_][]const u8{
+        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "x ghp_" ++ repeat("A", 36),
+        "github_pat_abcdefghijklmnopqrstuvwxyz1234",
+        "xoxb-1234567890abcdefghij",
+        "AKIA0123456789ABCDEF",
+        "Bearer " ++ repeat("t", 40),
+    };
+    for (tokens) |token| {
+        try std.testing.expect(hasSecretToken(token));
+        try std.testing.expect(!std.mem.eql(u8, token, try maskSecrets(arena_state.allocator(), token)));
+    }
+    const plain = [_][]const u8{ "", "tok_test_123", "sk-short", "task-abcdefghijklmnopqrstuvwxyz", "AKIA0123" };
+    for (plain) |text| try std.testing.expect(!hasSecretToken(text));
+}
+
 test "maskSecretsInto matches maskSecrets for every secret kind when the buffer is large enough" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2578,14 +2597,6 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
 /// What a redacted value is shown as.
 const redacted_marker = "[redacted]";
 
-/// Where a URL's authority is, from after "://" to the first '/', '?', or
-/// '#', and where its host starts (`urlUserInfoEnd`).
-pub const UrlAuthority = struct {
-    start: usize,
-    host_start: usize,
-    end: usize,
-};
-
 /// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 pub fn isUriScheme(text: []const u8) bool {
     if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
@@ -2593,132 +2604,6 @@ pub fn isUriScheme(text: []const u8) bool {
         if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
     }
     return true;
-}
-
-/// Null for text with no "://", or whose text before its first "://" is not a
-/// scheme, so a `://` later in a password or a query does not make one.
-pub fn urlAuthority(url: []const u8) ?UrlAuthority {
-    const scheme_end = std.mem.find(u8, url, "://") orelse return null;
-    if (!isUriScheme(url[0..scheme_end])) return null;
-    const start = scheme_end + "://".len;
-    const end = firstDelimiter(url, start, "/?#");
-    return .{ .start = start, .host_start = urlUserInfoEnd(url, start, end), .end = end };
-}
-
-/// Where a user name and password that start at `start` end, in a URL whose
-/// authority may end at `end`: after the last '@' before it, as a browser
-/// reads them, so a password with an unescaped '@' stays in them. `start`
-/// when there is no '@'.
-fn urlUserInfoEnd(url: []const u8, start: usize, end: usize) usize {
-    return if (std.mem.findScalarLast(u8, url[start..end], '@')) |at| start + at + 1 else start;
-}
-
-/// `redactUrlForDisplay` for a URL whose host the caller cannot trust, which
-/// also redacts what comes before the last '@' after the scheme: a '/', '?',
-/// or '#' in a password ends the authority before its '@'. Caller owns the
-/// result.
-pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
-    const start = if (urlAuthority(raw_url)) |authority| authority.start else 0;
-    const user_info_end = urlUserInfoEnd(raw_url, start, raw_url.len);
-    if (user_info_end == start) return redactUrlForDisplay(alloc, raw_url);
-    // The user-info cut runs before the query redaction, so a query key cannot hide the '@' that ends a password.
-    const hidden = try std.mem.concat(alloc, u8, &.{ raw_url[0..start], redacted_marker ++ "@", raw_url[user_info_end..] });
-    defer alloc.free(hidden);
-    return redactUrlForDisplay(alloc, hidden);
-}
-
-/// Hides the password of a URL and the values of credential-like query keys.
-/// A port that is not a number is hidden too, since it may be a password, and
-/// the host is never moved. Caller owns the result.
-pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-
-    var query_search_start: usize = 0;
-    if (urlAuthority(raw_url)) |parts| {
-        if (parts.host_start > parts.start) {
-            out.writer.writeAll(raw_url[0..parts.start]) catch return error.OutOfMemory;
-            out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
-            out.writer.writeAll(raw_url[parts.host_start..parts.end]) catch return error.OutOfMemory;
-        } else if (nonNumericPortColon(raw_url[parts.start..parts.end])) |colon| {
-            out.writer.writeAll(raw_url[0 .. parts.start + colon + 1]) catch return error.OutOfMemory;
-            out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
-        } else {
-            out.writer.writeAll(raw_url[0..parts.end]) catch return error.OutOfMemory;
-        }
-        query_search_start = parts.end;
-    } else {
-        const before_query = std.mem.findAny(u8, raw_url, "?#") orelse raw_url.len;
-        if (std.mem.findScalarLast(u8, raw_url[0..before_query], '@')) |at| {
-            out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
-            query_search_start = at + 1;
-        } else {
-            const head_end = std.mem.findAny(u8, raw_url, "?#/") orelse raw_url.len;
-            if (nonNumericPortColon(raw_url[0..head_end])) |colon| {
-                out.writer.writeAll(raw_url[0 .. colon + 1]) catch return error.OutOfMemory;
-                out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
-                query_search_start = head_end;
-            }
-        }
-    }
-
-    try writeRedactedQuery(&out, raw_url[query_search_start..]);
-    return out.toOwnedSlice() catch return error.OutOfMemory;
-}
-
-/// The ':' before a port that is not a number, in a host and port with no user
-/// name: the first ':' after any IPv6 closing ']', so a password that holds a
-/// ':' stays hidden. Null for an empty port or one of only digits.
-fn nonNumericPortColon(host_port: []const u8) ?usize {
-    const from = ipv6HostEnd(host_port);
-    const colon = from + (std.mem.findScalar(u8, host_port[from..], ':') orelse return null);
-    return if (isNonNumericPort(host_port[colon + 1 ..])) colon else null;
-}
-
-/// Where an IPv6 host such as `[::1]` ends, or 0 when `text` does not start
-/// with one. A ']' later in the text, such as in a password, ends nothing.
-fn ipv6HostEnd(text: []const u8) usize {
-    if (!std.mem.startsWith(u8, text, "[")) return 0;
-    return if (std.mem.findScalar(u8, text, ']')) |close| close + 1 else 0;
-}
-
-fn isNonNumericPort(port: []const u8) bool {
-    if (port.len == 0) return false;
-    for (port) |byte| {
-        if (!std.ascii.isDigit(byte)) return true;
-    }
-    return false;
-}
-
-/// Writes `text` with the value of each credential-like query key redacted. The
-/// query runs from the first '?' to the first '#'.
-fn writeRedactedQuery(out: *std.Io.Writer.Allocating, text: []const u8) error{OutOfMemory}!void {
-    const query_marker = std.mem.findScalar(u8, text, '?') orelse {
-        out.writer.writeAll(text) catch return error.OutOfMemory;
-        return;
-    };
-    out.writer.writeAll(text[0 .. query_marker + 1]) catch return error.OutOfMemory;
-
-    const query_end = std.mem.findScalarPos(u8, text, query_marker + 1, '#') orelse text.len;
-    var segment_start = query_marker + 1;
-    while (segment_start < query_end) {
-        // A '&' after the '#' and a '=' in a later segment are not this
-        // segment's.
-        const segment_end = std.mem.findScalarPos(u8, text[0..query_end], segment_start, '&') orelse query_end;
-        const equals = std.mem.findScalarPos(u8, text[0..segment_end], segment_start, '=') orelse segment_end;
-        out.writer.writeAll(text[segment_start..equals]) catch return error.OutOfMemory;
-        if (equals < segment_end) {
-            out.writer.writeByte('=') catch return error.OutOfMemory;
-            if (sensitiveUrlQueryKey(text[segment_start..equals])) {
-                out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
-            } else {
-                out.writer.writeAll(text[equals + 1 .. segment_end]) catch return error.OutOfMemory;
-            }
-        }
-        if (segment_end < query_end) out.writer.writeByte('&') catch return error.OutOfMemory;
-        segment_start = segment_end + 1;
-    }
-    out.writer.writeAll(text[query_end..]) catch return error.OutOfMemory;
 }
 
 pub fn sanitizeAssistantText(text: []const u8) []const u8 {
@@ -2870,6 +2755,19 @@ fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
         if (matchesInlineKey(text, start)) |span| return span;
     }
     return null;
+}
+
+/// Whether `text` holds a credential token that `maskSecrets` masks on its
+/// own, with no key in front: an AWS access key ID, an API key with a known
+/// prefix, a Slack or GitHub token, or a `Bearer ` token. It uses the
+/// matchers and prefix lists that `findSecretSpan` uses, so the token shapes
+/// live in one place (R1.8).
+pub fn hasSecretToken(text: []const u8) bool {
+    for (0..text.len) |start| {
+        if (matchesAwsAccessKey(text, start) != null) return true;
+        if (start + 3 < text.len and matchesInlineKey(text, start) != null) return true;
+    }
+    return false;
 }
 
 /// The starts of the keys and tokens `matchesInlineKey` finds, without
@@ -3094,64 +2992,6 @@ fn sensitiveAssignmentKey(key: []const u8) bool {
         containsIgnoreCase(key, "token") or
         containsIgnoreCase(key, "private_key") or
         containsIgnoreCase(key, "access_key");
-}
-
-fn sensitiveUrlQueryKey(key: []const u8) bool {
-    if (percentDecodedEqlIgnoreCase(key, "sig")) return true;
-    const needles = [_][]const u8{
-        "password",
-        "passwd",
-        "token",
-        "api_key",
-        "apikey",
-        "secret",
-        "authorization",
-        "cookie",
-        "signature",
-        "credential",
-        "access_key",
-        "private_key",
-    };
-    for (needles) |needle| {
-        if (percentDecodedContainsIgnoreCase(key, needle)) return true;
-    }
-    return false;
-}
-
-fn percentDecodedEqlIgnoreCase(text: []const u8, expected: []const u8) bool {
-    var text_index: usize = 0;
-    for (expected) |expected_byte| {
-        const byte = nextPercentDecodedByte(text, &text_index) orelse return false;
-        if (std.ascii.toLower(byte) != std.ascii.toLower(expected_byte)) return false;
-    }
-    return text_index == text.len;
-}
-
-fn percentDecodedContainsIgnoreCase(text: []const u8, needle: []const u8) bool {
-    var start: usize = 0;
-    while (start < text.len) : (start += 1) {
-        var text_index = start;
-        var needle_index: usize = 0;
-        while (needle_index < needle.len) : (needle_index += 1) {
-            const char = nextPercentDecodedByte(text, &text_index) orelse break;
-            if (std.ascii.toLower(char) != std.ascii.toLower(needle[needle_index])) break;
-        } else return true;
-    }
-    return false;
-}
-
-fn nextPercentDecodedByte(text: []const u8, index: *usize) ?u8 {
-    if (index.* >= text.len) return null;
-    if (text[index.*] == '%' and index.* + 2 < text.len) {
-        const high = std.fmt.charToDigit(text[index.* + 1], 16) catch null;
-        const low = std.fmt.charToDigit(text[index.* + 2], 16) catch null;
-        if (high != null and low != null) {
-            index.* += 3;
-            return @intCast(high.? * 16 + low.?);
-        }
-    }
-    defer index.* += 1;
-    return text[index.*];
 }
 
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
@@ -4395,152 +4235,6 @@ test "maskSecretPieces masks every piece of a wrapped value and keeps other byte
 
 test "every saved input of the secret_pieces fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").secret_pieces);
-}
-
-test "redactUrlForDisplay masks credential-like query values" {
-    const alloc = std.testing.allocator;
-    const redacted = try redactUrlForDisplay(
-        alloc,
-        "https://user:pass@example.com/docs?safe=ok&token=abc123&X-Amz-%43redential=credential-value&X-Amz-Signature=signature-value",
-    );
-    defer alloc.free(redacted);
-
-    try std.testing.expectEqualStrings(
-        "https://[redacted]@example.com/docs?safe=ok&token=[redacted]&X-Amz-%43redential=[redacted]&X-Amz-Signature=[redacted]",
-        redacted,
-    );
-}
-
-test "redactUrlForDisplay hides a password that holds an unescaped @" {
-    const alloc = std.testing.allocator;
-    const redacted = try redactUrlForDisplay(alloc, "https://user:p@ss@example.com/docs?token=abc");
-    defer alloc.free(redacted);
-    try std.testing.expectEqualStrings("https://[redacted]@example.com/docs?token=[redacted]", redacted);
-
-    // An '@' in the path is not part of the authority.
-    const path = try redactUrlForDisplay(alloc, "https://example.com/@user/post");
-    defer alloc.free(path);
-    try std.testing.expectEqualStrings("https://example.com/@user/post", path);
-}
-
-test "redactUrlForDisplay hides a user name before a later :// in a query" {
-    const alloc = std.testing.allocator;
-    const url = "user:SECRET@example.com/v1?cb=https://other.com";
-    const display = try redactUrlForDisplay(alloc, url);
-    defer alloc.free(display);
-    try std.testing.expectEqualStrings("[redacted]@example.com/v1?cb=https://other.com", display);
-
-    const no_host = try redactUrlWithNoHost(alloc, url);
-    defer alloc.free(no_host);
-    try std.testing.expectEqualStrings("[redacted]@example.com/v1?cb=https://other.com", no_host);
-}
-
-test "redactUrlForDisplay redacts the query of a URL whose scheme has one slash" {
-    const alloc = std.testing.allocator;
-    const url = "https:/example.com/v1?token=SECRET&next=https://other.com";
-    const display = try redactUrlForDisplay(alloc, url);
-    defer alloc.free(display);
-    try std.testing.expectEqualStrings("https:/example.com/v1?token=[redacted]&next=https://other.com", display);
-
-    const no_host = try redactUrlWithNoHost(alloc, url);
-    defer alloc.free(no_host);
-    try std.testing.expectEqualStrings("https:/example.com/v1?token=[redacted]&next=https://other.com", no_host);
-}
-
-test "redactUrlForDisplay hides credentials before a :// that is not a scheme" {
-    const alloc = std.testing.allocator;
-    const url = "user:SECRET://ss@example.com/v1";
-    const display = try redactUrlForDisplay(alloc, url);
-    defer alloc.free(display);
-    try std.testing.expectEqualStrings("[redacted]@example.com/v1", display);
-
-    const no_host = try redactUrlWithNoHost(alloc, url);
-    defer alloc.free(no_host);
-    try std.testing.expectEqualStrings("[redacted]@example.com/v1", no_host);
-}
-
-test "redactUrlWithNoHost hides a user name and password that hold a '/', '?', or '#'" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://user:pass?x@host/", .shown = "https://[redacted]@host/" },
-        .{ .url = "https://user:pa/ss@127.0.0.1/x", .shown = "https://[redacted]@127.0.0.1/x" },
-        .{ .url = "https://user:pa#ss@host/", .shown = "https://[redacted]@host/" },
-        .{ .url = "https://user:p@ss@127.0.0.1/x?token=abc", .shown = "https://[redacted]@127.0.0.1/x?token=[redacted]" },
-        .{ .url = "https://user:secret@/docs", .shown = "https://[redacted]@/docs" },
-        .{ .url = "user:secret@agentclientprotocol.com/docs", .shown = "[redacted]@agentclientprotocol.com/docs" },
-        .{ .url = "file://srv/share/x", .shown = "file://srv/share/x" },
-    };
-    for (cases) |case| {
-        const shown = try redactUrlWithNoHost(alloc, case.url);
-        defer alloc.free(shown);
-        try std.testing.expectEqualStrings(case.shown, shown);
-    }
-}
-
-test "redactUrlWithNoHost cuts a user name and password before a query key hides their '@'" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://user:pass?token=x@host/", .shown = "https://[redacted]@host/" },
-        .{ .url = "user:pass?sig=x@host/", .shown = "[redacted]@host/" },
-    };
-    for (cases) |case| {
-        const shown = try redactUrlWithNoHost(alloc, case.url);
-        defer alloc.free(shown);
-        try std.testing.expectEqualStrings(case.shown, shown);
-        try std.testing.expect(std.mem.find(u8, shown, "pass") == null);
-    }
-}
-
-test "redactUrlForDisplay shows a port that is not a number as [redacted] and never moves the host" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://user:pass?token=x@host/", .shown = "https://user:[redacted]?token=[redacted]" },
-        .{ .url = "user:SECRETPW?x=@host", .shown = "user:[redacted]?x=@host" },
-        .{ .url = "https://example.com/@user/post", .shown = "https://example.com/@user/post" },
-        .{ .url = "https://user:pw@example.com/docs?token=abc&page=2", .shown = "https://[redacted]@example.com/docs?token=[redacted]&page=2" },
-        .{ .url = "https://example.com:8080/a@b", .shown = "https://example.com:8080/a@b" },
-        .{ .url = "https://evil.com:443?x=a@good.com", .shown = "https://evil.com:443?x=a@good.com" },
-        .{ .url = "https://user:pw@host/?email=a@b.com", .shown = "https://[redacted]@host/?email=a@b.com" },
-        .{ .url = "https://[::1]:8080/x", .shown = "https://[::1]:8080/x" },
-        .{ .url = "https://host:/x", .shown = "https://host:/x" },
-        .{ .url = "mailto:me@example.com", .shown = "[redacted]@example.com" },
-        .{ .url = "localhost:8080/x", .shown = "localhost:8080/x" },
-        .{ .url = "https://user:pa:ss/x", .shown = "https://user:[redacted]/x" },
-        .{ .url = "user:pa:ss/x", .shown = "user:[redacted]/x" },
-        .{ .url = "https://user:pa]ss?x=1", .shown = "https://user:[redacted]?x=1" },
-        .{ .url = "https://user:pa:ss]x", .shown = "https://user:[redacted]" },
-        .{ .url = "user:pa]ss?x=1", .shown = "user:[redacted]?x=1" },
-        .{ .url = "https://[::1]:abc/x", .shown = "https://[::1]:[redacted]/x" },
-    };
-    for (cases) |case| {
-        const shown = try redactUrlForDisplay(alloc, case.url);
-        defer alloc.free(shown);
-        try std.testing.expectEqualStrings(case.shown, shown);
-    }
-}
-
-test "redactUrlForDisplay writes each query segment once" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://host/p?a&b=1", .shown = "https://host/p?a&b=1" },
-        .{ .url = "https://host/p?flag&token=SECRET", .shown = "https://host/p?flag&token=[redacted]" },
-        .{ .url = "https://host/p?a=1#x&y", .shown = "https://host/p?a=1#x&y" },
-        .{ .url = "https://host/p?token=SECRET#frag&x=1", .shown = "https://host/p?token=[redacted]#frag&x=1" },
-        .{ .url = "https://host/p?a&b&c", .shown = "https://host/p?a&b&c" },
-    };
-    for (cases) |case| {
-        const shown = try redactUrlForDisplay(alloc, case.url);
-        defer alloc.free(shown);
-        try std.testing.expectEqualStrings(case.shown, shown);
-    }
-}
-
-test "redactUrlForDisplay preserves benign keys containing sig" {
-    const alloc = std.testing.allocator;
-    const redacted = try redactUrlForDisplay(alloc, "https://example.com/docs?design=blue&sig=secret");
-    defer alloc.free(redacted);
-
-    try std.testing.expectEqualStrings("https://example.com/docs?design=blue&sig=[redacted]", redacted);
 }
 
 test "sanitizeAssistantText strips first-line assistant intro" {

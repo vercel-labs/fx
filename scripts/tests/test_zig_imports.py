@@ -20,6 +20,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from collections.abc import Callable
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports, zig_text
@@ -348,9 +349,28 @@ def names_zig(node: ast.AST, zig_names: set[str]) -> bool:
     )
 
 
-def scope_nodes(body: list[ast.stmt]) -> list[ast.AST]:
-    """Every node of `body`, without the functions and classes in it."""
-    found, stack = [], list(body)
+def is_zig_text(node: ast.AST, text_names: set[str]) -> bool:
+    """Whether `node` is Zig source as text: what `zig_text.read` or
+    `zig_text.decode` gives, a `.text(...)` call such as check_boundaries'
+    `Tree.text`, or a name bound to one."""
+    if isinstance(node, ast.Name):
+        return node.id in text_names
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return False
+    called = node.func
+    if isinstance(called.value, ast.Name) and called.value.id == "zig_text":
+        return called.attr in ("read", "decode")
+    return called.attr == "text" and bool(node.args)
+
+
+def scope_body(scope: ast.AST) -> list[ast.AST]:
+    """The code of a function, a class, or a lambda."""
+    return [scope.body] if isinstance(scope, ast.Lambda) else scope.body
+
+
+def scope_nodes(body: list[ast.AST]) -> list[ast.AST]:
+    """Every node of `body`, without the functions, classes, and lambdas in it."""
+    found, stack = [], [node for node in body if not isinstance(node, SCOPES)]
     while stack:
         node = stack.pop()
         found.append(node)
@@ -358,17 +378,31 @@ def scope_nodes(body: list[ast.stmt]) -> list[ast.AST]:
     return found
 
 
-def zig_names_in(nodes: list[ast.AST], zig_names: set[str]) -> set[str]:
-    """`zig_names` with each name that `nodes` bind to a Zig file, by a for
-    loop or an assignment, through other such names too."""
-    names = set(zig_names)
+def bound_names(target: ast.AST) -> set[str]:
+    """The names an assignment or a loop binds to `target`, one name or each
+    name of a tuple or a list, such as `for number, path in enumerate(...)`.
+    An attribute or an item, such as `self.path`, binds no name."""
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, ast.Starred):
+        return bound_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(bound_names(element) for element in target.elts))
+    return set()
+
+
+def names_bound_in(nodes: list[ast.AST], names: set[str], binds: Callable[[ast.AST, set[str]], bool]) -> set[str]:
+    """`names` with each name that `nodes` bind to a value `binds` accepts, by
+    a for loop or an assignment, through other such names too."""
     while True:
         more = set(names)
         for node in nodes:
-            if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name) and names_zig(node.iter, more):
-                more.add(node.target.id)
-            elif isinstance(node, ast.Assign) and names_zig(node.value, more):
-                more |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+            if isinstance(node, (ast.For, ast.comprehension)) and binds(node.iter, more):
+                more |= bound_names(node.target)
+            elif isinstance(node, ast.Assign) and binds(node.value, more):
+                more |= set().union(*(bound_names(target) for target in node.targets))
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None and binds(node.value, more):
+                more |= bound_names(node.target)
         if more == names:
             return names
         names = more
@@ -382,20 +416,25 @@ def open_mode(call: ast.Call, at: int) -> str | None:
 
 
 def zig_text_reads(source: bytes, shown: str) -> list[str]:
-    """Each place in `source` that reads a Zig file as text without
-    scripts/zig_text.py, as `shown:line: call`: `path.read_text()`,
-    `path.open()`, or `open(path)` through any module, such as `io.open` or
-    `codecs.open`, on a path that names a Zig file, unless its mode is binary
-    or writes. A name bound in a function holds only there; one bound at the
-    top of the file holds in every function."""
+    """Each place in `source` that reads a Zig file as text, or cuts Zig text
+    into lines, without scripts/zig_text.py, as `shown:line: call`:
+    `path.read_text()`, `path.open()`, or `open(path)` through any module,
+    such as `io.open` or `codecs.open`, on a path that names a Zig file,
+    unless its mode is binary or writes; and `.split("\\n")` or
+    `.splitlines()` of Zig text. A name bound in a function, a class, or a
+    lambda holds only there; one bound at the top of the file holds in every
+    one of them."""
     tree = ast.parse(source, filename=shown)
     top = [node for node in tree.body if not isinstance(node, SCOPES)]
-    module_names = zig_names_in(scope_nodes(top), set())
-    bodies = [top] + [node.body for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    module_nodes = scope_nodes(top)
+    module_paths = names_bound_in(module_nodes, set(), names_zig)
+    module_texts = names_bound_in(module_nodes, set(), is_zig_text)
+    bodies = [top] + [scope_body(node) for node in ast.walk(tree) if isinstance(node, SCOPES)]
     found = set()
     for body in bodies:
         nodes = scope_nodes(body)
-        zig_names = zig_names_in(nodes, module_names)
+        zig_names = names_bound_in(nodes, module_paths, names_zig)
+        text_names = names_bound_in(nodes, module_texts, is_zig_text)
         for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
@@ -403,12 +442,16 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
             name = call.attr if isinstance(call, ast.Attribute) else call.id if isinstance(call, ast.Name) else None
             on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
             if name == "read_text" and on_path:
-                found.add(f"{shown}:{node.lineno}: read_text")
+                found.add((node.lineno, "read_text"))
             elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names))):
                 mode = open_mode(node, 0 if on_path else 1)
                 if mode is None or not set(mode) & set("bwax"):
-                    found.add(f"{shown}:{node.lineno}: open")
-    return sorted(found, key=lambda line: int(line.split(":")[1]))
+                    found.add((node.lineno, "open"))
+            elif isinstance(call, ast.Attribute) and is_zig_text(call.value, text_names):
+                written = [arg.value for arg in node.args if isinstance(arg, ast.Constant)]
+                if name == "splitlines" or (name == "split" and written == ["\n"]):
+                    found.add((node.lineno, name))
+    return [f"{shown}:{line}: {call}" for line, call in sorted(found)]
 
 
 class ZigTextTests(unittest.TestCase):
@@ -451,6 +494,44 @@ class ZigTextTests(unittest.TestCase):
             ["x.py:4: read_text", "x.py:7: open", "x.py:10: open", "x.py:14: open", "x.py:15: open", "x.py:19: open"],
             zig_text_reads(source, "x.py"),
         )
+
+    def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
+        # The deep review of #4418: reads in a class body or a lambda, and
+        # names bound by an annotated assignment or a tuple loop target, were
+        # never looked at, and a shown path with a colon crashed the sort.
+        source = textwrap.dedent(
+            """
+            class Theme:
+                text = pathlib.Path("src/theme.zig").read_text()
+            read = lambda: open("src/lib.zig").read()
+            def a(src):
+                path: pathlib.Path = src / "a.zig"
+                path.read_text()
+                for number, name in enumerate(src.glob("*.zig")):
+                    name.read_text()
+            def b(self):
+                self.path = "b.zig"
+                return self.root.read_text()
+            """
+        ).encode()
+        self.assertEqual(["a:b.py:3: read_text", "a:b.py:4: open", "a:b.py:7: read_text", "a:b.py:9: read_text"], zig_text_reads(source, "a:b.py"))
+
+    def test_the_check_finds_zig_text_cut_into_lines_another_way(self) -> None:
+        source = textwrap.dedent(
+            """
+            def a(tree, source):
+                text = tree.text(source)
+                lines = text.split("\\n")
+                more = tree.text(source).splitlines()
+                good = zig_text.lines(tree.text(source))
+                words = text.split(" ")
+            def b(path):
+                return zig_text.read(path).split("\\n")
+            def c(result):
+                return result.stdout.splitlines()
+            """
+        ).encode()
+        self.assertEqual(["x.py:4: split", "x.py:5: splitlines", "x.py:9: split"], zig_text_reads(source, "x.py"))
 
     def test_a_line_ends_only_at_a_line_feed(self) -> None:
         # str.splitlines() would also break at each of these.
@@ -657,6 +738,17 @@ class ToolBuildTests(unittest.TestCase):
         zig_facts._tool = None
         self.assertEqual(first, self.tool())
         self.assertEqual(1, len(self.builds()))
+
+    def test_a_zig_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4512: a zig on PATH whose interpreter is missing
+        # ended the check with an OSError traceback and exit 1.
+        zig = self.cache.parent / "zig"
+        zig.write_text("#!/no/such/interpreter/for/zig\n")
+        zig.chmod(0o755)
+        with mock.patch.object(zig_facts.shutil, "which", return_value=str(zig)):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertIn(f"cannot run {zig} env: ", str(raised.exception))
 
     def test_a_tool_that_cannot_start_fails_with_the_reason(self) -> None:
         # The gate of #4490: a file at the key without its exec bit ended the

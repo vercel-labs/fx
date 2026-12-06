@@ -13003,10 +13003,20 @@ fn processQueuedPromptLoop(
         // finished, or keeps the text it wrote before any call, and the model
         // hears in the same turn what was cut, so it goes on without a person
         // (`tests/tla/agent_runtime/OutputLimit.tla`).
-        const cut_reply: ?CutReplyCalls = if (disposition == .length_limited)
-            try classifyCutReplyCalls(arena, completion.tool_calls, &stream_ctx.tool_starts, stream_ctx.saw_tool_start)
-        else
-            null;
+        const cut_reply: ?CutReplyCalls = if (disposition == .length_limited) blk: {
+            var calls = try classifyCutReplyCalls(arena, completion.tool_calls, &stream_ctx.tool_starts, stream_ctx.saw_tool_start);
+            if (calls.complete.len == 0 and calls.cut == 0 and
+                output_limit.droppedToolCall(completion.usage.output_tokens, completion.usage.reasoning_tokens, partial_assistant.len))
+            {
+                debug_trace.logf("agent", "cut reply dropped a tool call: {?d} output tokens, {?d} reasoning, {d} text bytes arrived", .{
+                    completion.usage.output_tokens,
+                    completion.usage.reasoning_tokens,
+                    partial_assistant.len,
+                });
+                calls.cut = 1;
+            }
+            break :blk calls;
+        } else null;
         const reply_text = std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0;
         const output_limit_action: ?output_limit.Action = if (cut_reply) |calls| output_limit.decide(.{
             .earlier_cuts = output_limit_cuts,
