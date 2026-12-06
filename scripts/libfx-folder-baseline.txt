@@ -88,7 +88,6 @@ src/libfx/permissions/direct_command.zig -> src/core/execution/command_runner.zi
 src/libfx/permissions/direct_command.zig -> src/core/shell_command/command_effect.zig
 src/libfx/permissions/direct_command.zig -> src/core/shell_command/safe_git.zig
 src/libfx/permissions/permissions.zig -> src/core/execution/command_environment.zig
-src/libfx/permissions/permissions.zig -> src/core/output/output_contracts.zig
 src/libfx/permissions/permissions.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/session/session.zig -> src/core/execution/command_contract.zig
 src/libfx/session/session.zig -> src/core/execution/managed_execution.zig
