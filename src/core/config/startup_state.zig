@@ -93,6 +93,10 @@ pub const StartupState = struct {
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     effort: types.ReasoningEffort = .auto,
+    /// The effort a turn uses instead of a launch `--effort` that the model
+    /// does not list: the one the settings chose. Null without a launch
+    /// effort (`AgentTurnSettings.effort_if_unlisted`).
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Owned gateway provider slugs in preference order; empty leaves routing
     /// to the gateway.
     provider_order: [][]const u8 = &.{},
@@ -255,7 +259,12 @@ pub const StartupState = struct {
     /// Applies per-launch turn overrides after session preferences are
     /// configured, so they shape runtime state without rewriting persistence.
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
+        if (effort) |value| {
+            // The first turn checks it against the model's levels, also when
+            // it equals the saved effort, since the person named it.
+            self.effort_if_unlisted = self.effort;
+            self.effort = value;
+        }
         if (fast) |value| {
             self.fast_mode = value;
             // An explicit --fast is bound to the launch model selection so the
@@ -1283,6 +1292,22 @@ test "ultrafast startup separates profile preferences from process overrides" {
         error.InvalidUltrafastOverride,
         loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25),
     );
+}
+
+test "a launch --effort marks the first turn's check, also when it equals the saved effort" {
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    var other = StartupState{ .agent_step_limit = 0, .effort = .literal("low") };
+    other.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(xhigh, other.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("low")), other.effort_if_unlisted);
+
+    var same = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    same.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), same.effort_if_unlisted);
+
+    var none = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    none.applyLaunchTurnOverrides(null, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), none.effort_if_unlisted);
 }
 
 test "host-managed startup skips every local credential source" {

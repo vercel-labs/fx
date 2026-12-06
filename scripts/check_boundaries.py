@@ -45,6 +45,35 @@ UNIT_TEST_LIST = "src/unit_test_files.zig"
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
 
+# tmux's commands and their aliases, longest first, so a shell command's
+# text names one whole. The tmux-door rule reads tmux as a program before one
+# of them. Aliases that are plain English words, such as has, display, new,
+# or set, are left out, so a message such as "tmux has no clipboard here" is
+# not a command; ls, attach, and run stay. The rule cannot read a name built
+# at comptime, such as "tm" ++ "ux", or written with an escape; a review
+# still checks those.
+TMUX_COMMANDS = tuple(
+    sorted(
+        set(
+            (
+                "attach-session attach bind-key break-pane breakp capture-pane capturep choose-tree clear-history "
+                "clearhist copy-mode delete-buffer deleteb detach-client display-message display-panes displayp "
+                "find-window findw has-session join-pane joinp kill-pane killp kill-server kill-session kill-window "
+                "killw last-pane lastp last-window link-window linkw list-buffers lsb list-clients lsc list-commands "
+                "lscm list-keys lsk list-panes lsp list-sessions ls list-windows lsw load-buffer loadb lock-server "
+                "move-pane movep move-window movew new-session new-window neww paste-buffer pasteb pipe-pane pipep "
+                "refresh-client rename-session rename-window renamew resize-pane resizep resize-window resizew "
+                "respawn-pane respawnp respawn-window respawnw rotate-window rotatew run-shell run save-buffer saveb "
+                "select-layout selectl select-pane selectp select-window selectw send-keys set-buffer setb "
+                "set-environment setenv set-hook set-option set-window-option setw show-buffer showb show-environment "
+                "showenv show-messages showmsgs show-options show-window-options showw source-file split-window "
+                "splitw start-server switch-client switchc unbind-key unlink-window unlinkw wait-for"
+            ).split()
+        ),
+        key=lambda name: (-len(name), name),
+    )
+)
+
 
 @dataclass(frozen=True)
 class FrontDoor:
@@ -343,6 +372,45 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
             allowed=("src/core/session_manager",),
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
+        ),
+    ),
+    "tmux-door": (
+        Scan(
+            "src",
+            (
+                # tmux as a program's name: the first word of an argv, also
+                # after env, nice, or the like by name or path, a constant or
+                # a variable set to it, a default or a fallback, a return
+                # value, an argv append, insert, or index, a field named for a
+                # program, or a call argument before its arguments.
+                r'(?:^|\{)\s*"tmux"\s*[,}]',
+                r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
+                r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
+                r'^\s*\w+\s*=\s*"tmux"\s*;',
+                r'\]\s*=\s*"tmux"\s*;',
+                r'\b(?:return|orelse|else|catch)\s+"tmux"',
+                r'\b(?:append|insert)\w*\([^;\n]*"tmux"\s*\)',
+                r'\b(?:program|exe|executable|cmd|command|binary|bin)\s*(?::[^=\n]+)?=\s*"tmux"',
+                r'[(,]\s*"tmux"\s*,\s*&',
+                # tmux by its path: "/usr/bin/tmux".
+                r'/tmux"',
+                # tmux in a shell command's text, in a string or a multiline
+                # string, with a flag, one of its commands, or a shell
+                # variable: "tmux -L x ls", "cd /tmp && tmux kill-server;
+                # true", "tmux clearhist", "tmux $cmd". A command ends at any
+                # character but a letter, a digit, "_", or "-", so "tmux
+                # ls-files" is not "tmux ls". A message that names tmux, such
+                # as "tmux allow-passthrough is off", is not one.
+                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')(?=[^\w-]|$)|\\?"?\$)',
+            ),
+            "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
+            "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
+            "so a test never touches the developer's tmux. Run tmux there:",
+            # Tests too: the test that cleared a live pane's history was one.
+            until_test=False,
+            # The command's name is a string.
+            code_only=False,
+            allowed=("src/ui/tmux_command.zig",),
         ),
     ),
     "toolbox": (

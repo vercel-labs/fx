@@ -263,6 +263,7 @@ pub const Store = struct {
         defer alloc.free(root);
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
             .root = root,
+            .message_types = &message_item_types,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
         const pid = processId();
@@ -9232,6 +9233,13 @@ fn compactedData(page: *const sm.Page) ?[]const u8 {
 
 // ---------------------------------------------------------------------------
 // Encodings (pure)
+
+/// The item types that are messages: what the person sent, what fx answered,
+/// and a steering note. A subagent's report reaches its parent as one of
+/// them, a `user` or a `steering` item. A session's time in `fx -r`, `/resume`, `fx sessions` and ACP
+/// `session/list` is its newest one, so tool calls, recovery notes and the
+/// turn a resume sends again move nothing (D110).
+pub const message_item_types = [_][]const u8{ "user", "assistant", "steering" };
 
 /// The item `type` of each v1 piece kind.
 fn itemType(kind: PieceKind) ?[]const u8 {
@@ -20523,10 +20531,13 @@ test "the picker's listing tells v2's sessions first, before v1's folders, and t
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
     const v1_id = (try v1.fixture("plain", 1))[0];
+    const user_piece = try encodePiece(alloc, .{ .user = .{ .text = "go" } });
+    defer alloc.free(user_piece);
     for ([_][]const u8{ "v2-old", "v2-new" }, [_]u64{ 5000, 6000 }) |id, at| {
         const s = try t.store.manager.openImport(.{ .id = id, .workspace = v1.workspace, .host = .ask, .created_ms = 1000 });
         defer s.release();
-        _ = try s.appendAt(&.{ .turn_started, .turn_committed }, at);
+        // A session's time is its newest message (D110).
+        _ = try s.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = user_piece } }, .turn_committed }, at);
         try s.publishImport();
     }
     const First = struct {
