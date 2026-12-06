@@ -157,6 +157,7 @@ pub const agent_lifecycle = @import("agent/agent.zig").runtime_lifecycle;
 pub const agent_tool_admission = @import("agent/agent.zig").runtime_tool_admission;
 pub const agent_tool_presentation = @import("agent/agent.zig").runtime_tool_presentation;
 pub const assistant_stream = @import("agent/agent.zig").runtime_assistant_stream;
+pub const reply_renderer = @import("agent/agent.zig").runtime_reply_renderer;
 pub const cache_warmer = @import("agent/agent.zig").runtime_cache_warmer;
 pub const effort_anchor = @import("agent/agent.zig").runtime_effort_anchor;
 pub const prompt_context = @import("agent/agent.zig").runtime_prompt_context;

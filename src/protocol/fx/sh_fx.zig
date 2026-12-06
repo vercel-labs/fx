@@ -56,6 +56,12 @@ pub const Extension = enum {
     /// `sh.fx/contextNotice` on an `agent_message_chunk` that carries a context notice's text, so a
     /// client that lists it can hide that text and keep the model's own text.
     context_notice,
+    /// `sh.fx/fxText` on an `agent_message_chunk` that carries text fx wrote, not the model, with
+    /// that text's kind, so a client that lists it can tell it from the model's reply.
+    fx_text,
+    /// `sh.fx/rawText` on a reply's `agent_message_chunk` whose text lost escape sequences, with
+    /// the chunk's raw text as the model sent it.
+    raw_text,
 
     pub fn capabilityName(self: Extension) []const u8 {
         return switch (self) {
@@ -76,11 +82,38 @@ pub const Extension = enum {
             .session_state => "sh.fx/sessionState",
             .list_changes => "sh.fx/listChanges",
             .context_notice => "sh.fx/contextNotice",
+            .fx_text => "sh.fx/fxText",
+            .raw_text => "sh.fx/rawText",
         };
     }
 };
 
 pub const Set = std.EnumSet(Extension);
+
+/// The kind of fx's own text that `sh.fx/fxText` names on an `agent_message_chunk`. A chunk without
+/// the key is the model's reply. A client reads a kind it doesn't know as fx's text of no special kind.
+pub const FxTextKind = enum {
+    /// Why the turn failed.
+    turn_failure,
+    /// The reply fx saves for a turn whose model wrote none, such as "Done.".
+    saved_reply,
+    /// A file change's diff preview.
+    diff_preview,
+    /// The HTTP failure that ended a model request.
+    http_failure,
+    /// A reply that starts again: the text of the attempt before it is dropped.
+    restart,
+
+    pub fn jsonName(self: FxTextKind) []const u8 {
+        return switch (self) {
+            .turn_failure => "turnFailure",
+            .saved_reply => "savedReply",
+            .diff_preview => "diffPreview",
+            .http_failure => "httpFailure",
+            .restart => "restart",
+        };
+    }
+};
 
 /// The extensions a client lists in `clientCapabilities._meta`. Each entry's
 /// value is an object; an entry with any other value doesn't list its

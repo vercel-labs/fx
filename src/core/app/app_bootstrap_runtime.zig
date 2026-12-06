@@ -237,6 +237,10 @@ pub fn Runtime(comptime App: type) type {
                 &app.main_agent,
                 required,
             );
+            // The leader starts once the store is open, before the first session takes its lock.
+            if (comptime @hasField(App, "session_leader")) {
+                if (app.main_agent.session_persistence.v2_store) |store| app.session_leader.start(store);
+            }
         }
 
         fn configureSessionPreferencesDefault(

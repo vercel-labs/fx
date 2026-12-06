@@ -154,6 +154,47 @@ pub fn writeContextNoticeChunk(w: *std.Io.Writer, message_id: []const u8, text: 
     try w.writeAll("},\"_meta\":{\"sh.fx/contextNotice\":{}}}");
 }
 
+/// The `sh.fx/fxText` value of a text or notice fx wrote: its kind, and for a restart the id of the
+/// message whose text the restart drops, when there is one.
+pub const FxTextMeta = struct {
+    kind: sh_fx.FxTextKind,
+    replaces_message_id: ?[]const u8 = null,
+};
+
+fn writeFxTextMeta(w: *std.Io.Writer, meta: FxTextMeta) !void {
+    try w.writeAll("\"_meta\":{\"sh.fx/fxText\":{\"kind\":");
+    try writeJsonStr(meta.kind.jsonName(), w);
+    if (meta.replaces_message_id) |id| {
+        try w.writeAll(",\"replacesMessageId\":");
+        try writeJsonStr(id, w);
+    }
+    try w.writeAll("}}");
+}
+
+/// An agent text chunk that carries text fx wrote: `_meta` names its kind for a client that lists
+/// `sh.fx/fxText`.
+pub fn writeFxTextChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8, meta: FxTextMeta) !void {
+    try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
+    try writeJsonStr(message_id, w);
+    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("},");
+    try writeFxTextMeta(w, meta);
+    try w.writeByte('}');
+}
+
+/// A reply's text chunk whose `content.text` lost escape sequences: `_meta` carries the chunk's raw
+/// text, which can hold terminal control sequences, for a client that lists `sh.fx/rawText`.
+pub fn writeRawTextChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8, raw: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
+    try writeJsonStr(message_id, w);
+    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("},\"_meta\":{\"sh.fx/rawText\":{\"text\":");
+    try writeJsonStr(raw, w);
+    try w.writeAll("}}}");
+}
+
 /// ACP v1 Session Notice: shown to the user, never part of the session's
 /// history. Only for a client that advertised `session.notices`.
 pub fn writeNotice(w: *std.Io.Writer, severity: []const u8, title: []const u8) !void {
@@ -161,6 +202,18 @@ pub fn writeNotice(w: *std.Io.Writer, severity: []const u8, title: []const u8) !
     try writeJsonStr(severity, w);
     try w.writeAll(",\"title\":");
     try writeJsonStr(title, w);
+    try w.writeByte('}');
+}
+
+/// An ACP v1 notice about text fx wrote: its `_meta` names the topic for a client that lists
+/// `sh.fx/fxText`.
+pub fn writeFxTextNotice(w: *std.Io.Writer, severity: []const u8, title: []const u8, meta: FxTextMeta) !void {
+    try w.writeAll("{\"sessionUpdate\":\"notice\",\"severity\":");
+    try writeJsonStr(severity, w);
+    try w.writeAll(",\"title\":");
+    try writeJsonStr(title, w);
+    try w.writeByte(',');
+    try writeFxTextMeta(w, meta);
     try w.writeByte('}');
 }
 

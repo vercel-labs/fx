@@ -97,6 +97,7 @@ const session_store_paths = @import("../libfx/session/session.zig").session_stor
 
 // Session holding lives in session_holding.zig; these names keep their spelling for every caller.
 const holding = @import("session_holding.zig");
+const session_join = @import("session_join.zig");
 pub const holdMain = holding.holdMain;
 pub const closeSession = holding.closeSession;
 const closeAllSessions = holding.closeAllSessions;
@@ -385,6 +386,9 @@ pub const Workspace = struct {
 /// memory, even after the client left. The values are copies taken when the client joined.
 /// `writer` is the connection's writer. It is used only under `audience_mutex` and only while
 /// `gone` is false: the connection's leave sets `gone` under that lock before its frame ends.
+/// The running turn's copy, which `session_join.zig` owns: what a joined client replays.
+pub const RunningCopy = session_join.RunningCopy;
+
 pub const Member = struct {
     connection_id: ConnectionId,
     /// The process host, which outlives every connection.
@@ -435,7 +439,18 @@ pub const Member = struct {
     /// Whether steering updates carry `sh.fx/steerInput`: `fx acp`'s clients
     /// list `sh.fx/promptDelivery`, and a libfx host lists `sh.fx/hostSteering`.
     pub fn sendsSteerInput(self: *const Member) bool {
-        return self.extensions.contains(.prompt_delivery) or self.extensions.contains(.host_steering);
+        return session_join.sendsSteerInputFor(self.extensions);
+    }
+
+    /// The joiner view of this connection, which the running copy's replay reads.
+    pub fn joiner(self: *const Member) session_join.Joiner {
+        return .{
+            .connection_id = self.connection_id,
+            .writer = self.writer,
+            .extensions = self.extensions,
+            .client_notices = self.client_notices,
+            .client_compaction = self.client_compaction,
+        };
     }
 
     /// Frees the record and what it holds. `drop` calls it with the last holder, and a record that
@@ -1862,227 +1877,12 @@ const AudienceSink = struct {
     }
 };
 
-/// What a client that joins a running turn needs to see of it: each update the
-/// turn has sent, in order, with the params each kind of client takes. It is
-/// freed when the save that commits the turn to the log runs, and again when the
-/// turn ends. A joining client reads the log and this copy under
-/// `session_write_mutex`, so it never sees the turn in both.
-pub const RunningCopy = struct {
-    /// Past this many bytes the copy stops: a joiner is told that the earlier
-    /// output is not shown, and no later update of the turn is kept.
-    pub const limit_bytes: usize = 16 << 20;
-
-    pub const Entry = struct {
-        /// A static method name: `session/update` or an `sh.fx` method.
-        method: []const u8,
-        need: Need,
-        /// The params a member takes when `need` covers it.
-        with: []u8,
-        /// The params the other members take; null when they take nothing.
-        without: ?[]u8,
-        /// A user chunk kept as its inputs, in place of `with` and `without`. Replay builds the
-        /// version each joiner's client takes. Null for every other entry.
-        chunk: ?UserChunk = null,
-    };
-
-    /// Why the copy is freed. The save that commits the turn frees it, since the
-    /// log then holds every update the turn sent; the turn's end frees the rest.
-    pub const Reason = enum {
-        /// The save committed the turn to the log.
-        turn_saved,
-        /// The turn ended.
-        turn_ended,
-        /// The session is being destroyed.
-        session_released,
-    };
-
-    entries: std.ArrayList(Entry) = .empty,
-    /// The bytes the entries hold.
-    bytes: usize = 0,
-    /// Entries that were not kept. Once one is dropped, every later entry is
-    /// dropped too, so the copy is always an exact prefix of what the turn sent.
-    dropped: usize = 0,
-    /// The turn's latest progress params. A joiner that lists `sh.fx/turnProgress`
-    /// gets them after the entries.
-    progress: ?[]u8 = null,
-
-    /// Keeps one entry with its own copies of the bytes. Past the limit, or when
-    /// an allocation fails, the entry is dropped and logged.
-    fn add(
-        self: *RunningCopy,
-        alloc: Allocator,
-        method: []const u8,
-        need: Need,
-        with: []const u8,
-        without: ?[]const u8,
-    ) void {
-        // Only a joined connection reads the copy, and one exists only where
-        // `follow_supported` holds, so nothing is kept without it.
-        if (comptime !follow_supported) return;
-        const size = with.len + (if (without) |bytes| bytes.len else 0);
-        if (self.dropped > 0 or self.bytes + size > limit_bytes) return self.drop(method, "limit");
-        const kept_with = alloc.dupe(u8, with) catch return self.drop(method, "out_of_memory");
-        var kept_without: ?[]u8 = null;
-        if (without) |bytes| {
-            kept_without = alloc.dupe(u8, bytes) catch {
-                alloc.free(kept_with);
-                return self.drop(method, "out_of_memory");
-            };
-        }
-        self.entries.append(alloc, .{ .method = method, .need = need, .with = kept_with, .without = kept_without }) catch {
-            alloc.free(kept_with);
-            if (kept_without) |bytes| alloc.free(bytes);
-            return self.drop(method, "out_of_memory");
-        };
-        self.bytes += size;
-    }
-
-    /// Records that an entry was not kept. Only the first drop is logged; the
-    /// later ones are counted in `dropped`, which `release` logs.
-    fn drop(self: *RunningCopy, method: []const u8, reason: []const u8) void {
-        if (self.dropped == 0) debug_trace.logf(
-            "acp",
-            "event=running_copy_dropped method={s} reason={s} kept_bytes={d} later_updates=dropped",
-            .{ method, reason, self.bytes },
-        );
-        self.dropped += 1;
-    }
-
-    /// Keeps one user chunk as its inputs, with its own copies. Past the limit, or when an allocation
-    /// fails, the chunk is dropped and logged, as `add` does.
-    fn addChunk(self: *RunningCopy, alloc: Allocator, chunk: UserChunk) void {
-        // Only a joined connection replays the copy, and one exists only where `follow_supported` holds.
-        if (comptime !follow_supported) return;
-        const size = chunk.size();
-        if (self.dropped > 0 or self.bytes + size > limit_bytes) return self.drop("session/update", "limit");
-        const kept = dupeUserChunk(alloc, chunk) catch return self.drop("session/update", "out_of_memory");
-        self.entries.append(alloc, .{ .method = "session/update", .need = .none, .with = &.{}, .without = null, .chunk = kept }) catch {
-            freeUserChunk(alloc, kept);
-            return self.drop("session/update", "out_of_memory");
-        };
-        self.bytes += size;
-    }
-    /// Keeps `params` as the turn's latest progress, in place of an earlier one.
-    fn setProgress(self: *RunningCopy, alloc: Allocator, params: []const u8) void {
-        // Only a joined connection replays the progress; see `follow_supported`.
-        if (comptime !follow_supported) return;
-        if (self.progress) |current| if (std.mem.eql(u8, current, params)) return;
-        const kept = alloc.dupe(u8, params) catch {
-            debug_trace.logf(
-                "acp",
-                "event=running_copy_dropped method={s} reason=out_of_memory kept_bytes={d}",
-                .{ sh_fx.method.session_turn_progress, self.bytes },
-            );
-            return;
-        };
-        if (self.progress) |old| alloc.free(old);
-        self.progress = kept;
-    }
-
-    /// Frees every entry and the progress. A copy that is freed unsaved logs what
-    /// it held: those updates reached the owner, and no joiner can see them now.
-    fn release(self: *RunningCopy, alloc: Allocator, reason: Reason) void {
-        // Nothing is kept without `follow_supported`, so there is nothing to free.
-        if (comptime !follow_supported) return;
-        if (self.entries.items.len > 0 or self.dropped > 0) {
-            debug_trace.logf(
-                "acp",
-                "event=running_copy_released reason={s} entries={d} bytes={d} dropped={d}",
-                .{ @tagName(reason), self.entries.items.len, self.bytes, self.dropped },
-            );
-        }
-        for (self.entries.items) |entry| {
-            if (entry.chunk) |chunk| {
-                freeUserChunk(alloc, chunk);
-                continue;
-            }
-            alloc.free(entry.with);
-            if (entry.without) |bytes| alloc.free(bytes);
-        }
-        self.entries.deinit(alloc);
-        self.entries = .empty;
-        if (self.progress) |bytes| alloc.free(bytes);
-        self.progress = null;
-        self.bytes = 0;
-        self.dropped = 0;
-    }
-};
-
-/// Copies `chunk` into memory that the running copy owns. Free it with `freeUserChunk`.
-fn dupeUserChunk(alloc: Allocator, chunk: UserChunk) !UserChunk {
-    var owned = UserChunk{ .sender = chunk.sender, .message_id = &.{}, .content = .{ .text = &.{} } };
-    errdefer freeUserChunk(alloc, owned);
-    owned.message_id = try alloc.dupe(u8, chunk.message_id);
-    switch (chunk.content) {
-        .text => |text| owned.content = .{ .text = try alloc.dupe(u8, text) },
-        .image => |image| {
-            owned.content = .{ .image = .{ .media_type = &.{}, .bytes = &.{} } };
-            owned.content.image.media_type = try alloc.dupe(u8, image.media_type);
-            owned.content.image.bytes = try alloc.dupe(u8, image.bytes);
-        },
-        .steer => |steer| {
-            owned.content = .{ .steer = .{ .text = &.{}, .request_id = null, .input_id = null } };
-            owned.content.steer.text = try alloc.dupe(u8, steer.text);
-            owned.content.steer.request_id = if (steer.request_id) |id| try jsonrpc.dupeRequestId(alloc, id) else null;
-            owned.content.steer.input_id = if (steer.input_id) |id| try alloc.dupe(u8, id) else null;
-        },
-    }
-    return owned;
-}
-
-/// Frees a chunk that `dupeUserChunk` made.
-fn freeUserChunk(alloc: Allocator, chunk: UserChunk) void {
-    alloc.free(chunk.message_id);
-    switch (chunk.content) {
-        .text => |text| alloc.free(text),
-        .image => |image| {
-            alloc.free(image.media_type);
-            alloc.free(image.bytes);
-        },
-        .steer => |steer| {
-            alloc.free(steer.text);
-            if (steer.request_id) |id| jsonrpc.freeRequestId(alloc, id);
-            if (steer.input_id) |id| alloc.free(id);
-        },
-    }
-}
-
-/// Whether a prompt from `sender` is not echoed to `member`: the sender sees its own prompt in its own client.
-fn takesPromptFrom(member: *const Member, sender: ?ConnectionId) bool {
-    const id = sender orelse return true;
-    return !connection.sameConnection(member.connection_id, id);
-}
-
-/// Whether `member` takes `chunk` at all. A steer goes to every member; a prompt is not echoed to its sender.
-fn takesUserChunk(member: *const Member, chunk: UserChunk) bool {
-    if (std.meta.activeTag(chunk.content) == .steer) return true;
-    return takesPromptFrom(member, chunk.sender);
-}
-
-/// The `session/update` params of `chunk` for a member that lists `sh.fx/sessionClients` as `listed`
-/// and takes `sh.fx/steerInput` as `steer_input`. `sh.fx/client` names the sender when `listed`.
-/// The caller frees the bytes.
-fn userChunkParams(alloc: Allocator, session_id: []const u8, chunk: UserChunk, listed: bool, steer_input: bool) ![]u8 {
-    const client: ?u64 = if (listed) if (chunk.sender) |sender| connection.clientNumber(sender) else null else null;
-    var update: std.Io.Writer.Allocating = .init(alloc);
-    defer update.deinit();
-    switch (chunk.content) {
-        .text => |text| try acp_types.writeUserMessageChunkFrom(&update.writer, chunk.message_id, text, client),
-        .image => |image| try acp_types.writeUserImageChunkFrom(&update.writer, chunk.message_id, image.media_type, image.bytes, client),
-        .steer => |steer| try acp_types.writeSteeringUserMessageChunk(&update.writer, chunk.message_id, steer.text, steer.request_id, steer.input_id, steer_input, client),
-    }
-    var params: std.Io.Writer.Allocating = .init(alloc);
-    defer params.deinit();
-    try acp_types.writeSessionUpdate(&params.writer, session_id, update.writer.buffered());
-    return params.toOwnedSlice();
-}
-
 /// Whether some member of `session` is a receiver of `chunk` of the given kind.
 fn hasUserChunkReceiver(session: *ActiveSessionState, chunk: UserChunk, listed: bool, steer_input: bool) bool {
     for (session.members.items) |member| {
         if (member.extensions.contains(.session_clients) != listed) continue;
         if (std.meta.activeTag(chunk.content) == .steer and member.sendsSteerInput() != steer_input) continue;
-        if (takesUserChunk(member, chunk)) return true;
+        if (session_join.takesUserChunk(member.joiner(), chunk)) return true;
     }
     return false;
 }
@@ -2097,7 +1897,7 @@ pub fn deliverUserChunk(audience: *Audience, alloc: Allocator, session_id: []con
         for ([_]bool{ true, false }) |steer_input| {
             if (std.meta.activeTag(chunk.content) != .steer and steer_input) continue;
             if (!hasUserChunkReceiver(audience.session, chunk, listed, steer_input)) continue;
-            const params = try userChunkParams(alloc, session_id, chunk, listed, steer_input);
+            const params = try session_join.userChunkParams(alloc, session_id, chunk, listed, steer_input);
             defer alloc.free(params);
             const need: Need = if (std.meta.activeTag(chunk.content) == .steer)
                 .{ .steer_chunk = .{ .listed = listed, .steer_input = steer_input } }
@@ -2115,17 +1915,7 @@ pub fn deliverUserChunk(audience: *Audience, alloc: Allocator, session_id: []con
 
 /// Whether `member` takes the `with` params of an entry that needs `need`.
 fn memberTakes(member: *const Member, need: Need) bool {
-    return switch (need) {
-        .none => true,
-        .extension => |extension| member.extensions.contains(extension),
-        .notices => member.client_notices,
-        .compaction => member.client_compaction,
-        .prompt_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(member, chunk.sender),
-        .steer_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and
-            member.sendsSteerInput() == chunk.steer_input,
-        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
-        .except_sender => |sender| !connection.sameConnection(member.connection_id, sender),
-    };
+    return session_join.memberTakes(member.joiner(), need);
 }
 
 /// Whether the owner or a member of `session` does not take `need`. The caller holds the audience lock.
@@ -2352,35 +2142,12 @@ fn freeSessionCredential(alloc: Allocator, session: *ActiveSessionState) void {
     session.gateway_team = null;
 }
 
-/// What a connection that joins a running turn is told when the copy dropped
-/// part of the turn's output (`RunningCopy.dropped`). The copy keeps the turn's
-/// start, so the part after the limit, up to the join, is what is not shown.
-const partial_copy_notice = "fx kept only the start of this turn's output, so part of it isn't shown.";
-
-/// Replays the running turn's copy to `member`, a connection that joins the
-/// session: each kept update in the version `member` takes, then the latest
-/// progress when `member` lists `sh.fx/turnProgress`, then one notice when the
-/// copy dropped updates. The caller holds the session's `session_write_mutex`
+/// Replays the running turn's copy to `member`, a connection that joins the running turn: each
+/// update the copy kept, in order, then the latest progress when `member` lists `sh.fx/turnProgress`,
+/// then one notice when the copy dropped updates. The caller holds the session's `session_write_mutex`
 /// and `audience_mutex`, so the copy is not changed while it is replayed.
 pub fn replayRunningCopy(member: *Member, alloc: Allocator, session: *ActiveSessionState) !void {
-    // A joined connection replays the copy, and one exists only where `follow_supported` holds.
-    if (comptime !follow_supported) return;
-    const copy = &session.turn.running_copy;
-    for (copy.entries.items) |entry| {
-        if (entry.chunk) |chunk| {
-            if (!takesUserChunk(member, chunk)) continue;
-            const params = try userChunkParams(alloc, session.session_id, chunk, member.extensions.contains(.session_clients), member.sendsSteerInput());
-            defer alloc.free(params);
-            try member.writer.writeNotification(alloc, entry.method, params);
-            continue;
-        }
-        const params = (if (memberTakes(member, entry.need)) entry.with else entry.without) orelse continue;
-        try member.writer.writeNotification(alloc, entry.method, params);
-    }
-    if (member.extensions.contains(.turn_progress)) {
-        if (copy.progress) |params| try member.writer.writeNotification(alloc, sh_fx.method.session_turn_progress, params);
-    }
-    if (copy.dropped > 0) try writePartialCopyNotice(member, alloc, session.session_id);
+    return session_join.replayRunningCopy(member.joiner(), alloc, session.session_id, &session.turn.running_copy);
 }
 
 /// Sends a prompt that starts a turn to every client that has the session open,
@@ -2437,24 +2204,6 @@ fn answerTooDeepFrame(state: *ServerState, alloc: Allocator, too_deep: jsonrpc.T
             .message = "Frame nests too deeply",
         }),
     }
-}
-
-/// Writes the partial-copy notice to `member`: an ACP notice when its client
-/// shows them, otherwise an agent message.
-fn writePartialCopyNotice(member: *Member, alloc: Allocator, session_id: []const u8) !void {
-    var update: std.Io.Writer.Allocating = .init(alloc);
-    defer update.deinit();
-    if (member.client_notices) {
-        try acp_types.writeNotice(&update.writer, "info", partial_copy_notice);
-    } else {
-        var message_id_storage: acp_types.MessageIdBuffer = undefined;
-        const message_id = fx_messages.generateMessageId(&message_id_storage);
-        try acp_types.writeAgentMessageChunk(&update.writer, message_id, partial_copy_notice);
-    }
-    var params: std.Io.Writer.Allocating = .init(alloc);
-    defer params.deinit();
-    try acp_types.writeSessionUpdate(&params.writer, session_id, update.writer.buffered());
-    try member.writer.writeNotification(alloc, "session/update", params.writer.buffered());
 }
 
 /// Removes `follower` from `session`'s followers, and reports whether it was
@@ -7129,9 +6878,10 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// The extensions fx lists at `initialize`. `fx acp` steers through
 /// `session/prompt`; libfx's kernel serves its host's steering, journal, and
 /// tools. Every build sends hooks, tool call identities, permission modes,
-/// model recovery, and turn events to a client that lists them.
+/// model recovery, turn events, the kind of fx's own text, and a reply's raw
+/// text to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {
@@ -7659,7 +7409,7 @@ pub fn closeDecided(session: *ActiveSessionState) bool {
 /// The error a client gets when it joins a session whose close has begun. Once the close ends, a load
 /// opens the session from its log.
 pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
-    return jsonrpc.sessionNotFound("Session is closing; load it again", session_id);
+    return session_join.closingSessionRefused(session_id);
 }
 
 /// Whether the session's close has begun (`beginClose`). Takes the line lock.
