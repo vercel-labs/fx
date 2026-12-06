@@ -241,6 +241,25 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
 
+    def test_a_git_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4526: with no git that can start on PATH, such
+        # as one whose interpreter is missing, the check ended with a
+        # FileNotFoundError traceback and exit 1. Python tries each PATH
+        # folder in turn, so PATH holds only the tools the check needs.
+        tools = self.repo.path.parent / "tools"
+        tools.mkdir()
+        for name in ("bash", "python3", "zig"):
+            found = shutil.which(name)
+            assert found is not None, name
+            (tools / name).symlink_to(found)
+        (tools / "git").write_text("#!/no/such/interpreter/for/git\n")
+        (tools / "git").chmod(0o755)
+        git(self.repo.path, "add", "-A")
+        result = self.repo.check("compactor", env={**os.environ, "PATH": str(tools)}, add=False)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"boundary check: cannot run git ls-files: ", result.stderr)
+
     def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
         # The gate of #4220: with the module folders gone too, the check named
         # a missing folder instead of the missing repository.

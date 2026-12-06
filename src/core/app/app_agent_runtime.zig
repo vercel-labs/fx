@@ -1814,6 +1814,7 @@ pub fn Runtime(comptime App: type) type {
                 .user_hooks = userHooks(app),
                 .trust_required = true,
                 .parent_session_id = run.admission.parent_id,
+                .program_identity = run.programIdentity(),
             };
             return .{
                 .view = app.lifecycle_view,

@@ -113,6 +113,24 @@ class CheckUnusedImportsTests(unittest.TestCase):
         found = check_unused_imports.unused_in("src/a.zig", '//! A file.\n\nconst std = @import("std");\n')
         self.assertEqual(found, [check_unused_imports.UnusedImport("src/a.zig", 3, "std")])
 
+    def test_a_git_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4526: with no git that can start on PATH, such
+        # as one whose interpreter is missing, the check ended with a
+        # FileNotFoundError traceback. Python tries each PATH folder in turn,
+        # so PATH holds only the broken git.
+        with tempfile.TemporaryDirectory() as tmp:
+            git = pathlib.Path(tmp) / "git"
+            git.write_text("#!/no/such/interpreter/for/git\n")
+            git.chmod(0o755)
+            path = os.environ["PATH"]
+            os.environ["PATH"] = tmp
+            try:
+                with self.assertRaises(SystemExit) as raised:
+                    check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
+            finally:
+                os.environ["PATH"] = path
+        self.assertTrue(str(raised.exception.code).startswith("cannot run git ls-files: "), raised.exception.code)
+
     def test_files_are_read_from_the_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

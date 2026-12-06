@@ -239,6 +239,8 @@ def tracked_zig_files(root: Path) -> list[str]:
         ).stdout.decode("utf-8", errors="surrogateescape")
     except subprocess.TimeoutExpired:
         raise SystemExit(f"git ls-files did not finish in {GIT_SECONDS} s") from None
+    except OSError as error:
+        raise SystemExit(f"cannot run git ls-files: {error.strerror or error}") from None
     # A path that is not UTF-8 keeps its bytes, so the file is still read, and
     # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)

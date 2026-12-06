@@ -58,10 +58,11 @@ pub fn run(
             else => return .{ .spawn_failed = try alloc.dupe(u8, "fx could not read its environment") },
         };
     defer env.deinit();
-    // Only the outer fx's chat and this fx's own path here, so the session id
-    // fx inherited from that fx is removed; the hooks engine's own entries,
-    // set next, give the event's.
+    // The event agent's chat and names, as every program of that agent gets
+    // them, so the ones fx inherited from an outer fx are removed.
     try child_env.apply(&env, .{
+        .session_id = request.session_id,
+        .agent = request.agent,
         .parent_session_id = session_layout.outerChat(),
         .executable = self_exe.programPath(),
     });
@@ -534,39 +535,38 @@ test "hook environment adds AI_AGENT and the request entries win" {
     try std.testing.expectEqualStrings("PreToolUse:fx", result.exited.stdout);
 }
 
-test "a hook sees the session its event names, never one fx inherited" {
+test "a hook sees the chat and the subagent its event names, never ones fx inherited" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var env = try testEnv(alloc);
     defer env.deinit();
     try env.put("FX_SESSION_ID", "outer-session");
-    const print_session = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}\"" };
+    try env.put("FX_AGENT", "outer-agent");
+    const print_ids = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}\"" };
 
-    const without = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &print_session,
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, without);
-    try std.testing.expectEqualStrings("unset", without.exited.stdout);
-
-    const with = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &print_session,
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{.{ .name = "FX_SESSION_ID", .value = "own-session" }},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, with);
-    try std.testing.expectEqualStrings("own-session", with.exited.stdout);
+    const cases = [_]struct { session_id: ?[]const u8, agent: ?[]const u8, expected: []const u8 }{
+        .{ .session_id = null, .agent = null, .expected = "unset/unset" },
+        .{ .session_id = "own-session", .agent = null, .expected = "own-session/unset" },
+        .{ .session_id = "chat-1", .agent = "reviewer/helper", .expected = "chat-1/reviewer/helper" },
+        // A subagent whose chat is not saved names no chat.
+        .{ .session_id = "", .agent = "reviewer", .expected = "unset/reviewer" },
+    };
+    for (cases) |case| {
+        const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+            .argv = &print_ids,
+            .stdin = "",
+            .cwd = "/tmp",
+            .session_id = case.session_id,
+            .agent = case.agent,
+            .env = &.{},
+            .timeout_ms = 5000,
+            .stdout_limit = 1024 * 1024,
+            .stderr_limit = 64 * 1024,
+            .cancel = null,
+        });
+        defer freeResult(alloc, result);
+        try std.testing.expectEqualStrings(case.expected, result.exited.stdout);
+    }
 }
 
 test "a hook starts in the directory it is given" {

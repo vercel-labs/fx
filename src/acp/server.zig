@@ -20,6 +20,7 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
 const input_watch = @import("input_watch.zig");
+const catalog_update = @import("catalog_update.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
 const prompt_handler = @import("prompt.zig");
@@ -398,6 +399,10 @@ pub const ServerState = struct {
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
+    /// The client applies `config_option_update` (`clientCapabilities._meta.fx.configOptionUpdates`),
+    /// so setup replies answer before the model catalog and its options follow
+    /// in an update (`catalog_update`). Without it, they wait for the catalog.
+    client_config_option_updates: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
@@ -477,6 +482,10 @@ pub const ServerState = struct {
     /// The v1 roots of the paged `session/list` in progress, owned by `sessions.zig`.
     session_listing: ?sessions.SessionListing = null,
     capability_resolver: gateway_provider.CapabilityResolver = .{},
+    /// The setup reply that waits for the catalog's load, owned here.
+    catalog_follow_up: ?catalog_update.FollowUp = null,
+    /// Wakes the reader when a catalog load ends; closed after the resolver.
+    catalog_wake: catalog_update.Wake = .{},
     terminate_connection: bool = false,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{ .route = .public }),
@@ -584,6 +593,9 @@ pub const ServerState = struct {
         self.host_tools.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
         self.capability_resolver.deinit(self.alloc);
+        // The resolver joined every load that writes to it.
+        self.catalog_wake.close();
+        catalog_update.clear(self);
         var pending = self.pending_outbound.valueIterator();
         while (pending.next()) |entry| {
             if (entry.response) |*response| response.deinit(self.alloc);
@@ -745,7 +757,9 @@ pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provide
         // The credential in use is read under the lock a subagent's refresh publishes under.
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        if (state.active_session) |active| {
+        // Through a pointer: a copy would read the session's cancel flags,
+        // which the reader stores without this lock on `session/cancel`.
+        if (state.active_session) |*active| {
             if (provider != .configured and credentialMatchesProvider(active.credential_source, provider) and
                 credentialReadyAt(
                     active.credential_source,
@@ -1396,8 +1410,11 @@ fn serve(
     // are taken.
     defer reader.deinit();
     state.input_reader = &reader;
+    catalog_update.openWake(&state, &reader);
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
+        catalog_update.sendLanded(&state, alloc);
+        if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
         const line_result = reader.readLine(alloc) catch break;
         if (line_result == null) break;
         const line = switch (line_result.?) {
@@ -3093,6 +3110,9 @@ fn startPromptWithInputId(
     };
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
+    // The turn reads the server's catalog, which the setup reply did not
+    // wait for. Once the turn runs, the reader leaves the catalog alone.
+    catalog_update.beforePrompt(state, alloc);
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
@@ -3250,6 +3270,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     active.reapable.store(true, .seq_cst);
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
+    catalog_update.wakeReader(active.state);
     prompt_test_controls.pauseAfterTerminalWrite();
 }
 
@@ -3419,6 +3440,7 @@ const InitializeRequest = struct {
     client_terminal: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
+    client_config_option_updates: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
@@ -3475,6 +3497,7 @@ fn parseInitializeRequest(
     if (capabilities.object.get("terminal")) |value| {
         request.client_terminal = value == .bool and value.bool;
     }
+    request.client_config_option_updates = acp_types.fxMetaBool(capabilities.object, "configOptionUpdates") orelse false;
     request.client_elicitation = elicitation.parseAcpCapabilities(capabilities);
     if (allow_libfx) {
         if (capabilities.object.get("libfx")) |libfx| {
@@ -3578,6 +3601,11 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
+    // For a client that applies `config_option_update`, only a start model
+    // that nothing chose waits: the catalog's Token Pass marks can choose it.
+    // A chosen model's session answers with what fx holds, and its options
+    // follow the catalog (`catalog_update`).
+    if (state.client_config_option_updates and state.token_pass_start == null) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state);
     settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
 }
@@ -4272,7 +4300,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 .message = "Selected provider is unavailable in this host",
             });
         // Nothing in the reply needs the catalog, so its first load runs
-        // while the client goes on (`awaitFirstCatalogLoad`).
+        // while the client goes on (`awaitFirstCatalogLoad`). Loads wake the
+        // reader only for a client that applies `config_option_update`.
+        state.capability_resolver.load_ended_fd = catalog_update.loadEndedFd(state, request.client_config_option_updates);
         state.capability_resolver.startLoad(state.alloc, startup_catalog, serverCatalogInput(state, null));
         // The checks below read the start model, which the catalog's Token
         // Pass marks can change, so a check that reads the catalog takes its
@@ -4302,6 +4332,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.client_fs_write = request.client_fs_write;
     state.client_terminal = request.client_terminal;
     state.client_notices = request.client_notices;
+    state.client_config_option_updates = request.client_config_option_updates;
     state.client_elicitation = request.client_elicitation;
     state.host_tools.deinit();
     state.host_tools = request.host_tools;
@@ -4890,6 +4921,12 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         }
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing value" });
     };
+    // A change is checked against the model's capabilities, so it takes the
+    // catalog a setup reply did not wait for first. A provider switch loads
+    // the catalog it switches to. EOF or a cancel of the request during the
+    // wait answers it as cancelled, and nothing changes. A client without
+    // `config_option_update` got the catalog with its setup reply.
+    if (state.client_config_option_updates and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -5217,41 +5254,17 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     }
 
     try refreshModelCatalogForOptions(state);
-    const current_model = if (state.active_session) |s| s.model else state.selected_model;
-    const current_mode: []const u8 = if (state.active_session) |s| s.mode else state.cfg.mode_registry.default_mode_id;
+    var options: std.Io.Writer.Allocating = .init(alloc);
+    defer options.deinit();
+    try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try sessions.writeProviderConfigOption(
-            &out.writer,
-            if (state.active_session) |session| session.provider else state.provider,
-            state.configured_providers.definitions,
-        );
-        try out.writer.writeAll(",");
-    }
-    try sessions.writeModelConfigOption(
-        &out.writer,
-        current_model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try sessions.writeModeConfigOption(&out.writer, state.cfg.mode_registry, current_mode);
-    if (sessions.effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try sessions.writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (sessions.fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try sessions.writeFastConfigOption(&out.writer, current);
-    }
-    if (sessions.ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try sessions.writeUltrafastConfigOption(&out.writer, current);
-    }
-    try out.writer.writeAll("]}");
+    try out.writer.writeAll("{\"configOptions\":");
+    try out.writer.writeAll(options.writer.buffered());
+    try out.writer.writeAll("}");
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+    catalog_update.noteSent(state, options.writer.buffered());
 }
 
 /// Loads the catalog when it is due, before a reply that lists its models. A
@@ -5263,10 +5276,22 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 /// request gives up the wait the same way: the request has done its work,
 /// such as opening a chat, so its reply goes out with the catalog fx has.
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
+    refreshModelCatalog(state) catch |err| switch (err) {
+        error.Cancelled => {},
+    };
+}
+
+/// `refreshModelCatalogForOptions` for a request that has not done its work
+/// yet, such as a `session/set_config_option` that checks its change against
+/// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
+/// the request is answered as cancelled.
+fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
-    const active = if (state.active_session) |*session| session else return;
-    const provider = catalogProviderFor(state, active.provider) orelse return;
+    // Not the session's own cancel flag: restoring the same session can leave
+    // it set.
+    var watch = inputWatch(state);
+    const request = sessionCatalogRequest(state, &watch.cancelled) orelse return;
     std.debug.assert(state.active_prompt == null);
     // A refresh replaces the catalog's entries. A working subagent reads its
     // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
@@ -5276,32 +5301,61 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
     // due, and the next call that finds no subagent working makes it. A
     // switch of the provider, which must replace the catalog, does it under
     // `subagent_authority_mutex` in `handleSetConfigOption`.
-    if (state.subagent_host) |subagents| if (!subagents.quiet()) {
-        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+    if (!mayRefreshCatalog(state)) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{request.session_id});
         return;
-    };
-    // Not the session's own cancel flag: restoring the same session can leave
-    // it set.
-    var watch = inputWatch(state);
-    const input: model_catalog.FetchInput = .{
-        .access = if (state.cfg.auth_mode == .host_managed)
-            .host_managed
-        else
-            credentials.catalogAccessForCredentialAndAccount(
-                active.credential_source,
-                active.api_key,
-                state.gateway_team,
-                active.account_id,
-                active.gateway_route,
-            ),
-        .endpoint = state.cfg.gateway_models_path,
-        .cancel_flag = &watch.cancelled,
-    };
-    if (state.capability_resolver.refreshDue(provider, input.access)) watch.start();
+    }
+    if (state.capability_resolver.refreshDue(request.provider, request.input.access)) watch.start();
     defer watch.stop();
-    state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms) catch |err| switch (err) {
-        error.Cancelled => debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{active.session_id}),
+    state.capability_resolver.refreshWithin(state.alloc, request.provider, request.input, gateway_provider.catalog_connect_wait_ms) catch |err| switch (err) {
+        error.Cancelled => {
+            debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{request.session_id});
+            return error.Cancelled;
+        },
     };
+}
+
+/// The active session's catalog request: its provider's catalog and its
+/// credential. Null where no catalog lists models: the web core, the minimal
+/// kernel, no active session, or a provider without a catalog.
+pub const CatalogRequest = struct {
+    session_id: []const u8,
+    provider: model_catalog.Provider,
+    input: model_catalog.FetchInput,
+};
+
+pub fn sessionCatalogRequest(state: *const ServerState, cancel_flag: ?*std.atomic.Value(bool)) ?CatalogRequest {
+    if (comptime host_target.is_wasm) return null;
+    if (state.cfg.minimalKernel()) return null;
+    const active = if (state.active_session) |*session| session else return null;
+    const provider = catalogProviderFor(state, active.provider) orelse return null;
+    return .{
+        .session_id = active.session_id,
+        .provider = provider,
+        .input = .{
+            .access = if (state.cfg.auth_mode == .host_managed)
+                .host_managed
+            else
+                credentials.catalogAccessForCredentialAndAccount(
+                    active.credential_source,
+                    active.api_key,
+                    state.gateway_team,
+                    active.account_id,
+                    active.gateway_route,
+                ),
+            .endpoint = state.cfg.gateway_models_path,
+            .cancel_flag = cancel_flag,
+        },
+    };
+}
+
+/// Whether the server's catalog may change now: not while a subagent works,
+/// as `refreshModelCatalogForOptions` says.
+pub fn mayRefreshCatalog(state: *const ServerState) bool {
+    // libfx starts no subagent host, and its build leaves the check out.
+    if (!state.cfg.allowsNativeTools()) return true;
+    const subagents = state.subagent_host orelse return true;
+    return subagents.quiet();
 }
 
 fn commitActiveSessionProvider(
@@ -6252,6 +6306,33 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     handleInitialize(&state, alloc, &msg) catch |err| try std.testing.expectEqual(error.Cancelled, err);
 }
 
+test "ACP initialize reads configOptionUpdates as listed only for true under clientCapabilities._meta.fx" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { capabilities: []const u8, listed: bool }{
+        .{ .capabilities = "{\"_meta\":{\"fx\":{\"configOptionUpdates\":true}}}", .listed = true },
+        .{ .capabilities = "{\"_meta\":{\"fx\":{\"configOptionUpdates\":false}}}", .listed = false },
+        .{ .capabilities = "{\"_meta\":{\"fx\":{\"configOptionUpdates\":\"true\"}}}", .listed = false },
+        .{ .capabilities = "{\"_meta\":{\"fx\":{}}}", .listed = false },
+        .{ .capabilities = "{\"_meta\":{\"configOptionUpdates\":true}}", .listed = false },
+        .{ .capabilities = "{\"configOptionUpdates\":true}", .listed = false },
+        .{ .capabilities = "{}", .listed = false },
+    };
+    for (cases) |case| {
+        const params = try alloc.print("{{\"protocolVersion\":1,\"clientCapabilities\":{s}}}", .{case.capabilities});
+        defer alloc.free(params);
+        var request = try parseInitializeRequest(alloc, params, false);
+        defer request.deinit(alloc);
+        std.testing.expectEqual(case.listed, request.client_config_option_updates) catch |err| {
+            std.debug.print("capabilities: {s}\n", .{case.capabilities});
+            return err;
+        };
+    }
+    // Params with no capabilities at all.
+    var bare = try parseInitializeRequest(alloc, "{\"protocolVersion\":1}", false);
+    defer bare.deinit(alloc);
+    try std.testing.expect(!bare.client_config_option_updates);
+}
+
 test "ACP initialize reads the fx login from the Keychain once, and every later read still reaches it" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const oauth_session = @import("../core/auth/oauth_session.zig");
@@ -6455,6 +6536,56 @@ test "a session's skills, loaded while the launch folder's still load, are the o
     }
     try std.testing.expect(!names[0]);
     try std.testing.expect(names[1]);
+}
+
+test "ACP initialize reads the fx login once when settings prefer a sign-in of another provider" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const oauth_session = @import("../core/auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    const FailingCatalog = struct {
+        fn fetch(_: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    // The Gateway reads a Codex preference as none, as `initialize` asks it to.
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/settings.json",
+        .data = "{\"provider\":\"gateway\",\"credential_source\":\"chatgpt_subscription\"}",
+    });
+    const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    defer @import("../core/gateway/token_pass_team.zig").clear();
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.provider_set.gateway.model_catalog = .{ .context = null, .fetch_fn = FailingCatalog.fetch, .reports_connection = true };
+    cfg.provider_set.gateway.credits = gateway_provider.unavailable_credits_provider;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .gateway_route = .public,
+    };
+    defer state.deinit();
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    try handleInitialize(&state, alloc, &msg);
+    try std.testing.expect(state.initialized);
+    try std.testing.expectEqualStrings("keychain-access", state.api_key);
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

@@ -7,7 +7,6 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const chat_completions = @import("chat_completions.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 
@@ -95,14 +94,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, &headers, payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;

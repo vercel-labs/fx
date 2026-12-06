@@ -444,6 +444,11 @@ pub fn run(
             .user_hooks = config.user_hooks,
             .trust_required = config.hooks_trust_required,
             .parent_session_id = admission.parent_id,
+            // The same chat and name as the child's programs get (`Context.toolContext`).
+            .program_identity = .{
+                .session_id = config.tool_context.programIdentity().session_id,
+                .agent = turn.child_name,
+            },
         },
         .{
             .system_prompt = child_system_prompt,
