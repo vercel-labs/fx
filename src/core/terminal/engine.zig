@@ -30,7 +30,9 @@ pub const max_reply_effect_bytes: usize = 256;
 pub const max_reply_effect_total_bytes: usize = 4096;
 const max_csi_params: usize = 16;
 const max_csi_intermediates: usize = 2;
-const max_string_bytes: usize = 4096;
+/// The longest OSC or DCS payload the engine reads; a longer one fails the
+/// feed with `error.ControlStringTooLarge`.
+pub const max_string_bytes: usize = 4096;
 const max_sync_bytes: usize = 1024 * 1024;
 const max_pool_entries: usize = 65_535;
 const hyperlink_compact_interval: usize = 256;
