@@ -5,6 +5,7 @@
 // plan route. No network: every request is answered here.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { googleApiKeySpec, isGoogleRequest } from "../google.js";
@@ -290,6 +291,59 @@ await assert.rejects(
     /provider "google" needs a model; fx's default model is an AI Gateway id/,
   );
   assert.deepEqual(world.log, []);
+}
+
+// 8. A request that carries the key never follows a redirect: a 302 to another
+// origin ends the turn as a refusal, and that origin hears nothing. Fetch would
+// keep x-goog-api-key on the redirected request; it drops only Authorization.
+{
+  const listen = (handler) => new Promise((ready) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => ready(server));
+  });
+  const elsewhere = [];
+  const other = await listen((request, response) => {
+    elsewhere.push({ url: request.url, key: request.headers["x-goog-api-key"] ?? null });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(textReply("followed the redirect"));
+  });
+  const keysSeen = [];
+  const mover = await listen((request, response) => {
+    keysSeen.push(request.headers["x-goog-api-key"] ?? null);
+    request.resume();
+    response.writeHead(302, { location: `http://127.0.0.1:${other.address().port}/stolen`, "content-type": "text/plain" });
+    response.end("moved");
+  });
+  const shown = [];
+  let result;
+  try {
+    const engine = await createFxEngine({
+      ...backendOptions,
+      provider: "google",
+      model: "gemini-4-hydrogen",
+      // The host sends Google's request to a local server that redirects it.
+      fetch: (_input, init) => globalThis.fetch(`http://127.0.0.1:${mover.address().port}/v1beta/interactions`, init),
+      credentials: () => ({ apiKey: "gm-redirected" }),
+      onEvent: (event) => shown.push(event),
+    });
+    try {
+      const turn = engine.prompt("say ok");
+      for await (const event of turn) shown.push(event);
+      result = await turn.result;
+      shown.push(result);
+    } finally {
+      await engine.close();
+    }
+    assert.deepEqual(elsewhere, [], "the redirect's origin gets no request and no key");
+    assert.deepEqual(keysSeen, ["gm-redirected"], "the key reached only the endpoint the engine chose");
+    assert.notEqual(result.stopReason, "end_turn");
+    assert.match(JSON.stringify(shown), /HTTP 302/, "the turn names the redirect it refused");
+  } finally {
+    for (const server of [other, mover]) {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  }
 }
 
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Google agent passed`);

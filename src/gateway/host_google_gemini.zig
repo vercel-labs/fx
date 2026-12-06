@@ -11,6 +11,7 @@ const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig")
 const google_gemini = @import("google_gemini.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const host_stream = @import("host_stream_provider.zig");
+const secret = @import("../core/auth/secret.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
@@ -113,8 +114,10 @@ fn mapHttpError(
     request: stream_provider.ModelRequest,
     route: google_gemini.Route,
 ) !stream_provider.Result {
+    // The host holds the key, so fx cannot mask a body that quotes it: every
+    // copy of the body goes back wiped.
     const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-    defer alloc.free(body);
+    defer secret.zeroAndFree(alloc, body);
     var retry_after_buf: [32]u8 = undefined;
     const retry_after_str: ?[]const u8 = if (opened.retry_after_seconds) |secs|
         fmt_rt.bufPrint(&retry_after_buf, "{d}", .{secs}) catch null
@@ -128,7 +131,7 @@ fn mapHttpError(
         retry_after_str,
         request.credential.secret(),
     );
-    defer if (plan.interactive_message) |msg| alloc.free(msg);
+    defer if (plan.interactive_message) |msg| secret.zeroAndFree(alloc, msg);
     const detail = try chat_completions_protocol.redactOwnedErrorBody(
         alloc,
         plan.message,
@@ -238,6 +241,24 @@ test "host Google stream maps a 429 rate-limit body like the CLI path" {
     try std.testing.expectEqualStrings("Rate limited by Gemini; retry in 7 s.", result.failed.detail.?);
     try std.testing.expectEqual(@as(usize, 0), fake.consumed);
     try std.testing.expectEqual(@as(usize, 1), fake.closed);
+}
+
+test "host Google stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The host holds the key, so fx cannot mask it: only wipes keep a body
+    // that quotes it out of the blocks given back.
+    for (FakeTransport.quoting_refusals) |refusal| {
+        var fake = FakeTransport{ .model = "gemini-4-hydrogen", .responses = &.{refusal} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(host_stream.httpStatus(refusal.status), result.failed.http_status);
+        // The detail keeps the body's own text; every other block went back wiped.
+        try scan.expectWiped();
+    }
 }
 
 test "host Google stream refuses non-host credentials and unsupported effort without sending" {
