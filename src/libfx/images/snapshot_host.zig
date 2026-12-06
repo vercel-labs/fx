@@ -4,7 +4,9 @@
 //! opens it itself (`tests/tla/libfx/Sockets.tla` `ImagesThroughSocket`).
 //! Every root that reads, writes or deletes snapshots fills every field; an
 //! empty field answers as a snapshot that is not there: an error of
-//! `error.MissingImageSnapshot`, `false`, `null`, or nothing done.
+//! `error.MissingImageSnapshot`, `false`, `null`, or nothing done. An empty
+//! `measure_file` answers as an image file that is not there, so a request
+//! withholds that image with its note and sends the rest.
 
 const std = @import("std");
 const types = @import("shared").types;
@@ -39,9 +41,10 @@ pub const SnapshotHost = struct {
     /// The base64 bytes an image adds to a request, or null when its size
     /// cannot be read.
     encoded_bytes: ?*const fn (attachment: ImageAttachment) ?usize = null,
-    /// Leaves out of a request the images it cannot send at `max_dimension`,
-    /// each with a note in its place. `cache` and its keys use `cache_alloc`.
-    withhold_oversized: ?*const fn (arena: Allocator, cache_alloc: Allocator, cache: *AttachmentDimensionCache, messages: []const ChatMessage, max_dimension: u32) anyerror!AttachmentProjection = null,
+    /// Reads an image file's pixel size or its size in bytes for the
+    /// withholding rule (`attachment_rules.withholdOversizedAttachments`).
+    /// Empty, every file answers as one that is not there.
+    measure_file: attachment_rules.MeasureFile = null,
 
     pub fn loadVerified(self: SnapshotHost, alloc: Allocator, attachment: ImageAttachment, cancel_flag: ?*std.atomic.Value(bool)) anyerror!VerifiedSnapshot {
         const load = self.load_verified orelse return error.MissingImageSnapshot;
@@ -83,9 +86,10 @@ pub const SnapshotHost = struct {
         return measure(attachment);
     }
 
-    pub fn withholdOversized(self: SnapshotHost, arena: Allocator, cache_alloc: Allocator, cache: *AttachmentDimensionCache, messages: []const ChatMessage, max_dimension: u32) anyerror!AttachmentProjection {
-        const withhold = self.withhold_oversized orelse return error.MissingImageSnapshot;
-        return withhold(arena, cache_alloc, cache, messages, max_dimension);
+    /// Leaves out of a request the images it cannot send at `max_dimension`,
+    /// each with a note in its place. `cache` and its keys use `cache_alloc`.
+    pub fn withholdOversized(self: SnapshotHost, arena: Allocator, cache_alloc: Allocator, cache: *AttachmentDimensionCache, messages: []const ChatMessage, max_dimension: u32) Allocator.Error!AttachmentProjection {
+        return attachment_rules.withholdOversizedAttachments(arena, cache_alloc, cache, messages, max_dimension, self.measure_file);
     }
 
     /// Whether every field is set, as each fx root's host sets them.
@@ -116,10 +120,6 @@ test "an empty snapshot host answers as a snapshot that is not there" {
     empty.cleanupDir("/tmp/fx-image-snapshots-0000000000000000");
     empty.deleteUnreferenced(&.{image}, &.{});
     try std.testing.expectEqual(@as(?usize, null), empty.encodedBytes(image));
-    var cache: AttachmentDimensionCache = .empty;
-    defer cache.deinit(alloc);
-    const messages = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &.{image} }};
-    try std.testing.expectError(error.MissingImageSnapshot, empty.withholdOversized(alloc, alloc, &cache, &messages, 2000));
     // Nothing was written on the image.
     try std.testing.expect(image.inline_data == null);
     try std.testing.expectEqualStrings("/tmp/fx-image-snapshots-0000000000000000/a.png", image.snapshot_path.?);

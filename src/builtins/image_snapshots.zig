@@ -19,7 +19,7 @@ pub const host: images.SnapshotHost = .{
     .cleanup_dir = image_attachments.cleanupSnapshotDir,
     .delete_unreferenced = image_attachments.deleteUnreferencedImageSnapshots,
     .encoded_bytes = image_attachments.attachmentEncodedBytes,
-    .withhold_oversized = withholdOversized,
+    .measure_file = image_attachments.measureFile,
 };
 
 fn loadVerified(alloc: Allocator, attachment: types.ImageAttachment, cancel_flag: ?*std.atomic.Value(bool)) anyerror!images.attachment_rules.VerifiedSnapshot {
@@ -36,16 +36,6 @@ fn inlineCaptured(alloc: Allocator, attachment: *types.ImageAttachment) anyerror
 
 fn createTempDir(alloc: Allocator) anyerror![]u8 {
     return image_attachments.createTempSnapshotDir(alloc);
-}
-
-fn withholdOversized(
-    arena: Allocator,
-    cache_alloc: Allocator,
-    cache: *images.attachment_rules.AttachmentDimensionCache,
-    messages: []const types.ChatMessage,
-    max_dimension: u32,
-) anyerror!images.attachment_rules.AttachmentProjection {
-    return image_attachments.withholdOversizedAttachments(arena, cache_alloc, cache, messages, max_dimension);
 }
 
 test "fx's snapshot host sets every field" {
