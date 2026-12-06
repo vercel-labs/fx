@@ -2466,7 +2466,7 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
-    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.turn_pieces)) {
+    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.request_records)) {
         // A native session continues the turn its log left open, as the same turn.
         const found = (try session.sink.interruptedRequest()) orelse return noInterruptedTurn();
         if (prompt_input.rerun_call_ids.len > 0) {
@@ -3552,12 +3552,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.sink.keeps(.turn_pieces))
-            SessionCallbacks.turnProgress
-        else if (session.sink.libfxJournal() != null)
-            appendJournalToolIntent
-        else
-            null,
+        .append_turn_piece = if (session.sink.keeps(.turn_pieces)) SessionCallbacks.turnProgress else null,
         // ACP leaves a refused or failed turn out of the history, and the host
         // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
         // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
@@ -3570,10 +3565,10 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .cancel_intent = &session.cancel_intent,
-        .recovery_checkpoint = if (session.sink.libfxJournal() != null)
+        .recovery_checkpoint = if (session.sink.keeps(.checkpoints))
             .{
-                .set = setJournalProgress,
-                .clear = clearJournalProgress,
+                .set = SessionCallbacks.requestCheckpoint,
+                .clear = SessionCallbacks.checkpointCleared,
             }
         else
             null,
@@ -3583,7 +3578,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_reasoning_delta = pushReasoningDelta,
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
-        .save_recovery_record = if (session.sink.keeps(.turn_pieces)) SessionCallbacks.requestRecord else null,
+        .save_recovery_record = if (session.sink.keeps(.request_records)) SessionCallbacks.requestRecord else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -4526,17 +4521,17 @@ fn completeAuthorizedToolCallTransport(
     return completeToolCallTransport(ctx, request.call, acp_id, result);
 }
 
-/// Records a finished call's result in a journaled libfx session, so a
-/// crash before the next progress answers it with what the model sees,
-/// its images too, instead of with "may have partly run". Nothing waits for
-/// it. A cancelled call did not finish and stays unanswered.
-fn recordJournalToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult) void {
+/// Gives the session's store a finished call's result (`SessionSink.toolResult`):
+/// a journal keeps it, so a crash before the next checkpoint answers the call
+/// with what the model sees, its images too, instead of with "may have partly
+/// run". Nothing waits for it. A cancelled call did not finish and stays
+/// unanswered.
+fn keepToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult) void {
     if (result.cancelled) return;
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return;
-    journal.recordToolResult(ctx.alloc, session.session_id, .{
+    session.sink.toolResult(.{
         .id = call.id,
         .name = call.name,
         .failed = result.status == .failure,
@@ -4553,7 +4548,7 @@ fn completeToolCallTransport(
     acp_id: []const u8,
     result: ToolExecutionResult,
 ) ToolExecutionResult {
-    recordJournalToolResult(ctx, call, result);
+    keepToolResult(ctx, call, result);
     const shell_text = tool_call_presentation.shellUpdateContentText(
         ctx.alloc,
         call.name,
@@ -4729,6 +4724,41 @@ const SessionCallbacks = session_callbacks.SessionCallbacks(AcpContext, struct {
         const session = if (ctx.state.active_session) |*value| value else return .none;
         return session.sink;
     }
+
+    /// A call the provider runs has no effect here to guard. A call to an
+    /// idempotent tool that does not write runs ahead of its intent: a crash
+    /// before the intent lands only makes the model ask again, and running a
+    /// lookup twice under a new execution id is harmless. Every other call
+    /// waits, so a call with effects is never unrecorded, and an idempotent
+    /// writer keeps the execution id its effect is keyed on: only a stored
+    /// intent reruns a call under the same id.
+    pub fn intentWaits(ctx: *AcpContext, calls: []const ToolCall) bool {
+        const registry = ctx.toolRegistry();
+        for (calls) |call| {
+            const tool = registry.lookup(call.name) orelse continue;
+            if (tool.provider_executed or (tool.host_idempotent and tool.host_concurrent)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn model(ctx: *AcpContext) []const u8 {
+        const session = if (ctx.state.active_session) |*value| value else return "";
+        return session.model;
+    }
+
+    pub fn yieldRequested(ctx: *AcpContext) bool {
+        const session = if (ctx.state.active_session) |*value| value else return false;
+        return hostAskedToYield(session);
+    }
+
+    /// The turn ends here, cancelled or stopped: the libfx steers it never
+    /// placed are withdrawn while they still belong to it, before the clear
+    /// ends it.
+    pub fn turnEnding(ctx: *AcpContext) !void {
+        const session = if (ctx.state.active_session) |*value| value else return;
+        try handBackUnplacedSteersLocked(ctx.alloc, ctx.state.alloc, session);
+    }
 });
 
 /// Where a subagent's captures go: the store's home and the active
@@ -4790,41 +4820,6 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
     const session = if (ctx.state.active_session) |*value| value else return;
     const context = workspaceCaptureContext(session) orelse return;
     session.turn_capture.reach(context, dir, tool_name, &session.session_write_mutex);
-}
-
-/// `AgentRuntimeDeps.append_turn_piece` for a journaled libfx session. The
-/// orchestrator calls it before any call in a batch runs: the calls reach the
-/// journal first, and a batch with a call fx runs itself waits until the host
-/// holds them, unless every such call runs ahead (see below). Finished pieces
-/// travel in `turn_progress` instead.
-fn appendJournalToolIntent(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
-    if (progress.running_calls.len == 0) return;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
-    const registry = ctx.toolRegistry();
-    const waits = for (progress.running_calls) |call| {
-        const tool = registry.lookup(call.name) orelse continue;
-        // A call the provider runs has no effect here to guard. A call to an
-        // idempotent tool that does not write runs ahead of its intent: a
-        // crash before the intent lands only makes the model ask again, and
-        // running a lookup twice under a new execution id is harmless. Every
-        // other call waits, so a call with effects is never unrecorded, and
-        // an idempotent writer keeps the execution id its effect is keyed
-        // on: only a stored intent reruns a call under the same id.
-        if (tool.provider_executed or (tool.host_idempotent and tool.host_concurrent)) continue;
-        break true;
-    } else false;
-    const intent_mark = intent: {
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-        if (!waits) {
-            try journal.append(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
-            break :intent null;
-        }
-        break :intent try journal.appendBarrier(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
-    };
-    if (intent_mark) |mark| return session.sink.store(mark);
 }
 
 /// The wire a libfx journal on this connection reaches its host by: each
@@ -5335,80 +5330,12 @@ fn commitContextCompaction(
     prepared_owned = false;
 }
 
-/// `recovery_checkpoint.set` for a journaled libfx session: the open turn
-/// so far reaches the host before each model request.
-/// The first progress of a turn is a barrier: it holds the prompt, or a
-/// resumed turn's answers for calls a crash left running.
-///
-/// When the host gave the turn a time to stop at and it has passed, the
-/// progress before a model request is where the turn yields: the journal
-/// records the yield, the host stores both, and the request never goes out.
-fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
-    var yields = false;
-    const stop_requested = hostAskedToYield(session);
-    const mark = mark: {
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-        const progress_mark = try journal.appendProgress(ctx.alloc, ctx.state.alloc, session.session_id, checkpoint, session.model);
-        // Only the progress right before a request can yield; a compaction
-        // or a paused retry finishes where it is.
-        const kind: libfx_journal.QuiesceKind = if (!checkpoint.outstanding_reservation)
-            .other
-        else if (checkpoint.cause == .compaction_prepared)
-            .compaction
-        else
-            .request;
-        if (!journal.yieldsAt(io_mod.milliTimestamp(), kind, stop_requested)) break :mark progress_mark;
-        yields = true;
-        break :mark session_sink.Unstored.later(progress_mark, try journal.appendBarrier(ctx.alloc, session.session_id, .turn_yielded));
-    };
-    if (mark) |unstored| session.sink.store(unstored) catch |err| {
-        // The turn commits from this progress as interrupted.
-        if (err == error.Cancelled) try keepCancelledProgress(ctx.state.alloc, session, checkpoint);
-        return err;
-    };
-    if (!yields) return;
-    {
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-        try journal.keepYielded(ctx.state.alloc, checkpoint);
-    }
-    debug_trace.logf("session", "event=libfx_journal_turn_yielded session={s} requested={s}", .{ session.session_id, if (stop_requested) "host" else "deadline" });
-    return error.TurnYielded;
-}
-
 /// Whether the host asked the running turn to stop at its next safe point: a
 /// web host through its import, since the web core reads no ACP message while a
 /// prompt runs, and a native host through `libfx/yield`.
 fn hostAskedToYield(session: *const server.ActiveSessionState) bool {
     if (comptime host_target.is_wasm) return js_host_steering.yieldRequested();
     return session.yield_requested.load(.seq_cst);
-}
-
-fn keepCancelledProgress(session_alloc: Allocator, session: *server.ActiveSessionState, checkpoint: session_codec.RecoveryCheckpoint) !void {
-    var owned = try checkpoint.dupe(session_alloc);
-    errdefer owned.deinit(session_alloc);
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-    if (journal.cancelled_progress) |*old| old.deinit(session_alloc);
-    journal.cancelled_progress = owned;
-}
-
-fn clearJournalProgress(raw_ctx: *anyopaque) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (session.sink.libfxJournal() == null) return error.SessionPersistenceUnavailable;
-    // The turn ends here, cancelled or stopped: the steers it never placed
-    // are withdrawn while they still belong to it, before the clear ends it.
-    try handBackUnplacedSteersLocked(ctx.alloc, ctx.state.alloc, session);
-    try session.sink.dropOpenTurn("cleared");
 }
 
 /// Stores grants on the active ACP session without persisting them.

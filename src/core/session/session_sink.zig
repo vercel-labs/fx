@@ -72,11 +72,16 @@ pub const InputId = union(enum) {
 pub const Fact = enum {
     /// The turn: it opens before the model is asked, and its end is kept.
     turns,
-    /// The open turn's pieces, kept as they finish, and the record of each
-    /// send, which a crash or a close continues from. A journal keeps its
-    /// open turn through its own progress events instead
-    /// (`src/acp/prompt.zig` `setJournalProgress`).
+    /// The calls a turn is about to run, before they run, and the open
+    /// turn's other pieces as they finish (`turnProgress`). A journal keeps
+    /// only the calls: its checkpoints carry the rest.
     turn_pieces,
+    /// The record of each model request, which a crash or a close continues
+    /// that request from (`requestRecord`, `interruptedRequest`).
+    request_records,
+    /// The turn so far, whole, before each model request, which a resume
+    /// continues from (`requestCheckpoint`).
+    checkpoints,
     /// The saved history, which a read visits turn by turn
     /// (`visitHistory`). A journal folds its events into the session's
     /// history when it opens, and keeps no history a read visits.
@@ -109,11 +114,12 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => false,
             .v2 => switch (fact) {
-                .turns, .turn_pieces, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
+                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
+                .checkpoints => false,
             },
             .journal => switch (fact) {
-                .turns, .inputs => true,
-                .turn_pieces, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences => false,
+                .turns, .turn_pieces, .checkpoints, .inputs => true,
+                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences => false,
             },
         };
     }
@@ -134,6 +140,16 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none, .journal => null,
             .v2 => |log| log.id(),
+        };
+    }
+
+    /// The session's id for a trace line: the store's id, or the id the
+    /// host gave a journal's session.
+    pub fn traceId(self: SessionSink) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .v2 => |log| log.id(),
+            .journal => |journaled| journaled.session_id,
         };
     }
 
@@ -175,24 +191,116 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    /// The calls a turn is about to run, and the text of the message that
+    /// issued them (`turnProgress`).
+    pub const Running = struct {
+        calls: []const types.ToolCall = &.{},
+        assistant: ?[]const u8 = null,
+        /// Whether a call must not start before the store holds its intent:
+        /// one with effects. A journal waits for its host only then; the
+        /// session log has written every intent before its call returns.
+        waits: bool = true,
+    };
+
     /// The pieces of the open turn that finished so far and the calls that
     /// run now, with the record for the send that follows: the calls'
-    /// intent is a fact their effects depend on.
+    /// intent is a fact their effects depend on. A journal keeps only the
+    /// calls, as `tool_intent`; its checkpoints carry the finished pieces.
     pub fn turnProgress(
         self: SessionSink,
         user: types.UserTurn,
         execution: types.ExecutionMemory,
         saved_execution: ?types.ExecutionMemory,
-        running: Session.Running,
+        running: Running,
         record: types.RecoveryRecordWrite,
     ) !Unstored {
         switch (self) {
             .none => {},
-            .v2 => |log| try log.appendProgressWithRecord(user, execution, saved_execution, running, record),
-            // A journal does not keep `turn_pieces`.
-            .journal => {},
+            .v2 => |log| try log.appendProgressWithRecord(user, execution, saved_execution, .{ .calls = running.calls, .assistant = running.assistant }, record),
+            .journal => |journaled| {
+                if (running.calls.len == 0) return .stored;
+                const intent: journal_events.Event = .{ .tool_intent = running.calls };
+                if (!running.waits) {
+                    try journaled.log.append(journaled.alloc, journaled.session_id, intent);
+                    return .stored;
+                }
+                return journaled.log.appendBarrier(journaled.alloc, journaled.session_id, intent);
+            },
         }
         return .stored;
+    }
+
+    /// What a turn saved before its next model request (`requestCheckpoint`).
+    pub const Checkpointed = struct {
+        /// The save's mark, which the caller stores before the request.
+        mark: ?Unstored = null,
+        /// The turn stops here for its host, and no request goes out.
+        yields: bool = false,
+    };
+
+    /// The turn so far, whole, before a model request to `model`, as a store
+    /// that keeps `checkpoints` keeps it. `stop_requested` says the host
+    /// asked the turn to stop at its next safe point, and the store checks
+    /// it and the host's time against `now_ms` (`src/core/quiesce/`): a turn
+    /// that stops records its yield with the checkpoint. The session log
+    /// keeps the turn's pieces as they finish instead. The caller holds the
+    /// session's write lock.
+    pub fn requestCheckpoint(
+        self: SessionSink,
+        checkpoint: session_codec.RecoveryCheckpoint,
+        model: []const u8,
+        stop_requested: bool,
+        now_ms: i64,
+    ) !Checkpointed {
+        switch (self) {
+            .none, .v2 => return .{},
+            .journal => |journaled| {
+                const log = journaled.log;
+                const progress_mark = try log.appendProgress(journaled.alloc, journaled.alloc, journaled.session_id, checkpoint, model);
+                // Only the save right before a request can yield; a
+                // compaction or a paused retry finishes where it is.
+                const kind: libfx_journal.QuiesceKind = if (!checkpoint.outstanding_reservation)
+                    .other
+                else if (checkpoint.cause == .compaction_prepared)
+                    .compaction
+                else
+                    .request;
+                if (!log.yieldsAt(now_ms, kind, stop_requested)) return .{ .mark = progress_mark };
+                const yielded = try log.appendBarrier(journaled.alloc, journaled.session_id, .turn_yielded);
+                return .{ .mark = Unstored.later(progress_mark, yielded), .yields = true };
+            },
+        }
+    }
+
+    /// A cancel refused the store of `checkpoint`: the turn commits from it
+    /// as interrupted. Copies what it keeps. The caller holds the session's
+    /// write lock.
+    pub fn checkpointCancelled(self: SessionSink, checkpoint: session_codec.RecoveryCheckpoint) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.keepCancelledProgress(journaled.alloc, checkpoint),
+        }
+    }
+
+    /// The turn stopped at `checkpoint` for its host, which continues it
+    /// later, here or in another process. Copies what it keeps. The caller
+    /// holds the session's write lock.
+    pub fn turnYielded(self: SessionSink, checkpoint: session_codec.RecoveryCheckpoint) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.keepYielded(journaled.alloc, checkpoint),
+        }
+    }
+
+    /// A call's result, which a store that keeps `checkpoints` keeps so a
+    /// crash before the next checkpoint answers the call with it. The
+    /// session log keeps it with the turn's next piece. The caller holds
+    /// the session's write lock.
+    pub fn toolResult(self: SessionSink, result: journal_events.ToolResult) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.recordToolResult(journaled.alloc, journaled.session_id, result),
+        }
     }
 
     /// The recovery record of the send that comes next, or its removal.
@@ -548,14 +656,14 @@ fn testJournalSink(alloc: Allocator, wire: *TestWire) !SessionSink {
     return .{ .journal = .{ .log = log, .alloc = alloc, .session_id = "session-1" } };
 }
 
-test "a journal sink keeps turns and inputs, and gives no id of its own" {
+test "a journal sink keeps turns, their calls and checkpoints, and inputs, and gives no id of its own" {
     const alloc = std.testing.allocator;
     var wire: TestWire = .{};
     defer wire.appended.deinit(alloc);
     const sink = try testJournalSink(alloc, &wire);
     defer sink.close();
     for (std.enums.values(Fact)) |fact| {
-        try std.testing.expectEqual(fact == .turns or fact == .inputs, sink.keeps(fact));
+        try std.testing.expectEqual(fact == .turns or fact == .turn_pieces or fact == .checkpoints or fact == .inputs, sink.keeps(fact));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), sink.id());
     try std.testing.expect(sink.libfxJournal() != null);
@@ -726,8 +834,8 @@ test "src/acp reaches the session log only through the sink" {
 
 /// The journal events that carry the sink's facts, and the journal calls
 /// that write them: only the sink's journal case writes them.
-const journal_facts = [_][]const u8{ "turn_committed", "history_replaced", "input_accepted", "input_withdrawn", "turn_cancelling", "turn_resumed", "turn_progress_cleared" };
-const journal_fact_calls = [_][]const u8{ "noteCancelling", "noteResumed", "clearProgress" };
+const journal_facts = [_][]const u8{ "turn_committed", "history_replaced", "input_accepted", "input_withdrawn", "turn_cancelling", "turn_resumed", "turn_progress_cleared", "tool_intent", "turn_yielded" };
+const journal_fact_calls = [_][]const u8{ "noteCancelling", "noteResumed", "clearProgress", "appendProgress", "recordToolResult", "keepYielded", "keepCancelledProgress" };
 
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;

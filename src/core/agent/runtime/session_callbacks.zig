@@ -1,6 +1,7 @@
 //! The callbacks that save a turn's facts as the runtime reaches them:
 //! `AgentRuntimeDeps.append_turn_piece`, `save_recovery_record`,
-//! `record_usage`, `save_route_recovery_status` and `save_prompt_images`.
+//! `recovery_checkpoint`, `record_usage`, `save_route_recovery_status` and
+//! `save_prompt_images`.
 //! Every native host (`fx acp`, `fx ask` and the TUI) saves them the same
 //! way, under its session's write lock and through the session's sink, so a
 //! host names only where its lock and its sink are. A host that keeps no
@@ -13,6 +14,7 @@ const deps = @import("deps.zig");
 const session_sink = @import("../../session/session_sink.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
+const session_codec = @import("../../session/session_codec.zig");
 
 const Allocator = std.mem.Allocator;
 const SessionSink = session_sink.SessionSink;
@@ -25,6 +27,14 @@ const SessionSink = session_sink.SessionSink;
 ///   lock.
 /// - optionally `fn turnPieceSaved(host: *Host) void`, called under the lock
 ///   after the store holds a turn's piece.
+/// - optionally `fn intentWaits(host: *Host, calls: []const types.ToolCall) bool`:
+///   whether a call in `calls` must not start before the store holds its
+///   intent. Without it, every batch waits.
+/// - for `requestCheckpoint` and `checkpointCleared`: `fn model(host: *Host)
+///   []const u8`, the model the turn's next request goes to, read under the
+///   lock; `fn yieldRequested(host: *Host) bool`, whether the host asked the
+///   turn to stop at its next safe point; and `fn turnEnding(host: *Host) !void`,
+///   called under the lock before a cleared checkpoint ends the open turn.
 pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
     return struct {
         fn hostOf(raw: *anyopaque) *Host {
@@ -42,22 +52,88 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
         pub fn turnProgress(raw: *anyopaque, progress: deps.TurnProgress) !void {
             const host = hostOf(raw);
             const mutex = Access.writeMutex(host) orelse return;
+            const waits = if (comptime @hasDecl(Access, "intentWaits")) progress.running_calls.len != 0 and Access.intentWaits(host, progress.running_calls) else true;
+            const sink, const intent = written: {
+                mutex.lockUncancelable(io_mod.getIo());
+                defer mutex.unlock(io_mod.getIo());
+                const sink = Access.sink(host);
+                if (!sink.keeps(.turn_pieces)) return;
+                const intent = sink.turnProgress(
+                    progress.user,
+                    progress.execution,
+                    progress.saved_execution,
+                    .{ .calls = progress.running_calls, .assistant = progress.running_assistant, .waits = waits },
+                    progress.recovery_record,
+                ) catch |err| {
+                    debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ sink.traceId(), @errorName(err) });
+                    return err;
+                };
+                if (intent == .stored) {
+                    if (comptime @hasDecl(Access, "turnPieceSaved")) Access.turnPieceSaved(host);
+                    return;
+                }
+                break :written .{ sink, intent };
+            };
+            // A journal's host answers on the reader thread, which takes the
+            // lock too, so the wait runs outside it.
+            try sink.store(intent);
+            if (comptime @hasDecl(Access, "turnPieceSaved")) {
+                mutex.lockUncancelable(io_mod.getIo());
+                defer mutex.unlock(io_mod.getIo());
+                Access.turnPieceSaved(host);
+            }
+        }
+
+        /// `recovery_checkpoint.set`: the turn so far reaches a store that
+        /// keeps `checkpoints` before each model request, and its mark is
+        /// stored before the request goes out. A turn whose host asked it to
+        /// stop, or whose time to stop passed, stops at the save right before
+        /// a request: the store records the yield with the checkpoint, and the
+        /// request never goes out (`error.TurnYielded`). A cancel that refuses
+        /// the store leaves the turn to commit from this checkpoint as
+        /// interrupted.
+        pub fn requestCheckpoint(raw: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) !void {
+            const host = hostOf(raw);
+            const mutex = Access.writeMutex(host) orelse return error.SessionPersistenceUnavailable;
+            const stop_requested = Access.yieldRequested(host);
+            const sink, const saved = saved: {
+                mutex.lockUncancelable(io_mod.getIo());
+                defer mutex.unlock(io_mod.getIo());
+                const sink = Access.sink(host);
+                if (!sink.keeps(.checkpoints)) return error.SessionPersistenceUnavailable;
+                break :saved .{ sink, try sink.requestCheckpoint(checkpoint, Access.model(host), stop_requested, io_mod.milliTimestamp()) };
+            };
+            // A journal's host answers on the reader thread, which takes the
+            // lock too, so the wait runs outside it.
+            if (saved.mark) |mark| sink.store(mark) catch |err| {
+                if (err == error.Cancelled) {
+                    mutex.lockUncancelable(io_mod.getIo());
+                    defer mutex.unlock(io_mod.getIo());
+                    try sink.checkpointCancelled(checkpoint);
+                }
+                return err;
+            };
+            if (!saved.yields) return;
+            {
+                mutex.lockUncancelable(io_mod.getIo());
+                defer mutex.unlock(io_mod.getIo());
+                try sink.turnYielded(checkpoint);
+            }
+            debug_trace.logf("session", "event=libfx_journal_turn_yielded session={s} requested={s}", .{ sink.traceId(), if (stop_requested) "host" else "deadline" });
+            return error.TurnYielded;
+        }
+
+        /// `recovery_checkpoint.clear`: the open turn ends here, cancelled or
+        /// stopped, so no resume continues it.
+        pub fn checkpointCleared(raw: *anyopaque) !void {
+            const host = hostOf(raw);
+            const mutex = Access.writeMutex(host) orelse return error.SessionPersistenceUnavailable;
             mutex.lockUncancelable(io_mod.getIo());
             defer mutex.unlock(io_mod.getIo());
             const sink = Access.sink(host);
-            const stored_id = sink.id() orelse return;
-            const intent = sink.turnProgress(
-                progress.user,
-                progress.execution,
-                progress.saved_execution,
-                .{ .calls = progress.running_calls, .assistant = progress.running_assistant },
-                progress.recovery_record,
-            ) catch |err| {
-                debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ stored_id, @errorName(err) });
-                return err;
-            };
-            try sink.store(intent);
-            if (comptime @hasDecl(Access, "turnPieceSaved")) Access.turnPieceSaved(host);
+            if (!sink.keeps(.checkpoints)) return error.SessionPersistenceUnavailable;
+            try Access.turnEnding(host);
+            try sink.dropOpenTurn("cleared");
         }
 
         /// `save_recovery_record`: writes or clears the recovery record on
@@ -194,6 +270,155 @@ test "a saved session keeps the turn's piece and its record, and the hook runs a
     defer reopened.close();
     const interrupted = (try reopened.interruptedRequest()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, &second, &(interrupted.record orelse return error.TestUnexpectedResult));
+}
+
+const libfx_journal = @import("../../session/libfx_journal.zig");
+
+/// A host whose session a libfx journal keeps, on a wire that keeps each
+/// append's params and can refuse a store as a cancel does.
+const JournalHost = struct {
+    mutex: std.Io.Mutex = .init,
+    journal: libfx_journal.Journal = undefined,
+    appended: std.ArrayList(u8) = .empty,
+    stores: usize = 0,
+    stores_under_lock: usize = 0,
+    cancel_stores: bool = false,
+    stop_requested: bool = false,
+    waits: bool = true,
+    ends: usize = 0,
+
+    fn init(self: *JournalHost) void {
+        self.journal = .{ .wire = .{ .context = self, .append_fn = append, .flush_fn = flush } };
+    }
+
+    fn deinit(self: *JournalHost) void {
+        self.journal.deinit(std.testing.allocator);
+        self.appended.deinit(std.testing.allocator);
+    }
+
+    fn append(raw: *anyopaque, _: Allocator, params_json: []const u8) !void {
+        const self: *JournalHost = @ptrCast(@alignCast(raw));
+        try self.appended.appendSlice(std.testing.allocator, params_json);
+        try self.appended.append(std.testing.allocator, '\n');
+    }
+
+    fn flush(raw: *anyopaque, _: Allocator, _: []const u8) !void {
+        const self: *JournalHost = @ptrCast(@alignCast(raw));
+        // The host answers on the reader thread, which takes the lock too.
+        if (self.mutex.tryLock()) self.mutex.unlock(io_mod.getIo()) else self.stores_under_lock += 1;
+        self.stores += 1;
+        if (self.cancel_stores) return error.Cancelled;
+    }
+
+    fn count(self: *const JournalHost, comptime kind: []const u8) usize {
+        return std.mem.count(u8, self.appended.items, "\"type\":\"" ++ kind ++ "\"");
+    }
+
+    const Callbacks = SessionCallbacks(JournalHost, struct {
+        pub fn writeMutex(host: *JournalHost) ?*std.Io.Mutex {
+            return &host.mutex;
+        }
+
+        pub fn sink(host: *JournalHost) SessionSink {
+            return .{ .journal = .{ .log = &host.journal, .alloc = std.testing.allocator, .session_id = "session" } };
+        }
+
+        pub fn intentWaits(host: *JournalHost, _: []const types.ToolCall) bool {
+            return host.waits;
+        }
+
+        pub fn model(_: *JournalHost) []const u8 {
+            return "fake/model";
+        }
+
+        pub fn yieldRequested(host: *JournalHost) bool {
+            return host.stop_requested;
+        }
+
+        pub fn turnEnding(host: *JournalHost) !void {
+            host.ends += 1;
+        }
+    });
+};
+
+fn testCheckpoint(alloc: Allocator) !session_codec.RecoveryCheckpoint {
+    return .{
+        .turn_id = 1,
+        .user = .{ .text = try alloc.dupe(u8, "prompt") },
+        .assistant_source = try alloc.dupe(u8, ""),
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = try alloc.dupe(u8, "fake/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 0,
+        .outstanding_reservation = true,
+    };
+}
+
+test "a journaled turn's calls reach the host before they run, and only a batch with effects waits for it" {
+    var host: JournalHost = .{};
+    host.init();
+    defer host.deinit();
+    var calls = [_]types.ToolCall{.{ .id = @constCast("call-1"), .name = @constCast("lookup"), .arguments_json = @constCast("{}") }};
+    // No running call: nothing to keep.
+    try JournalHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
+    try std.testing.expectEqual(@as(usize, 0), host.appended.items.len);
+    // A batch with effects waits for the host's store, outside the lock.
+    try JournalHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{}, .running_calls = &calls });
+    try std.testing.expectEqual(@as(usize, 1), host.count("tool_intent"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host.appended.items, "\"barrier\":true"));
+    try std.testing.expectEqual(@as(usize, 1), host.stores);
+    try std.testing.expectEqual(@as(usize, 0), host.stores_under_lock);
+    // One that runs ahead of its intent sends it and does not wait.
+    host.waits = false;
+    try JournalHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{}, .running_calls = &calls });
+    try std.testing.expectEqual(@as(usize, 2), host.count("tool_intent"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host.appended.items, "\"barrier\":true"));
+    try std.testing.expectEqual(@as(usize, 1), host.stores);
+}
+
+test "a journaled checkpoint is stored before the request, and a yield stops the turn there with its barrier stored" {
+    const alloc = std.testing.allocator;
+    var host: JournalHost = .{};
+    host.init();
+    defer host.deinit();
+    var checkpoint = try testCheckpoint(alloc);
+    defer checkpoint.deinit(alloc);
+    // The turn's first checkpoint carries the prompt: a barrier.
+    host.journal.startTurn();
+    try JournalHost.Callbacks.requestCheckpoint(&host, checkpoint);
+    try std.testing.expectEqual(@as(usize, 1), host.count("turn_progress"));
+    try std.testing.expectEqual(@as(usize, 1), host.stores);
+    try std.testing.expectEqual(@as(usize, 0), host.stores_under_lock);
+    // Once a request went out, a host's stop request stops the turn at the
+    // save before the next one.
+    host.journal.quiesce.sent = true;
+    host.stop_requested = true;
+    try std.testing.expectError(error.TurnYielded, JournalHost.Callbacks.requestCheckpoint(&host, checkpoint));
+    try std.testing.expectEqual(@as(usize, 1), host.count("turn_yielded"));
+    try std.testing.expectEqual(@as(usize, 2), host.stores);
+    try std.testing.expect(host.journal.pending_resume != null);
+    try std.testing.expect(host.journal.pending_resume_yielded);
+}
+
+test "a cancel that refuses a journaled checkpoint's store keeps it for the interrupted commit, and a clear ends the turn after the host's steers" {
+    const alloc = std.testing.allocator;
+    var host: JournalHost = .{};
+    host.init();
+    defer host.deinit();
+    var checkpoint = try testCheckpoint(alloc);
+    defer checkpoint.deinit(alloc);
+    host.journal.startTurn();
+    host.cancel_stores = true;
+    try std.testing.expectError(error.Cancelled, JournalHost.Callbacks.requestCheckpoint(&host, checkpoint));
+    var kept = host.journal.takeCancelledProgress() orelse return error.TestUnexpectedResult;
+    kept.deinit(alloc);
+    try std.testing.expect(host.journal.progress_open);
+    try JournalHost.Callbacks.checkpointCleared(&host);
+    try std.testing.expectEqual(@as(usize, 1), host.ends);
+    try std.testing.expectEqual(@as(usize, 1), host.count("turn_progress_cleared"));
 }
 
 /// The session log's calls that write the facts these callbacks save.
