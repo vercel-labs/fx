@@ -13180,9 +13180,12 @@ fn processQueuedPromptLoop(
                 try outputLimitNotice(arena, sent_output_limit, ran, raised, lowered_effort != null)
             else
                 try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised, lowered_effort != null);
-            // The notice starts a line of its own after the text it cut, also
-            // when that text came before a tool call the provider dropped.
-            if (reply_text and !stream_ctx.saw_tool_start) try deps.push_text(deps.ctx, .{ .operational = "\n" });
+            // The notice starts a line of its own when the reply's text came
+            // last and did not end its line: cut text, text before a call the
+            // provider dropped, or text after a cut call's start. A tool
+            // start, or a newline at the text's end, already ended the line,
+            // so no blank line follows them.
+            if (reply_text and stream_ctx.textArrivedLast() and !std.mem.endsWith(u8, partial_assistant, "\n")) try deps.push_text(deps.ctx, .{ .operational = "\n" });
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
             // Tool activity ends an answer the model was continuing: its text
