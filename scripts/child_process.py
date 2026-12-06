@@ -283,12 +283,13 @@ class Child:
         Child, then closes it. A child that ends without reading it all loses
         the rest."""
         # A child with no stdin pipe of its own is told so first, whatever
-        # `data` is.
-        pipe = self._take_pipe("stdin")
+        # `data` is, and a refused `data` leaves the pipe to a later feed.
+        pipe = self._pipe_to_give("stdin")
         if isinstance(data, str):
             if not isinstance(pipe, io.TextIOBase):
                 raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
             data = data.encode(pipe.encoding, pipe.errors)
+        self._take_pipe("stdin")
         self._input = memoryview(data)
         if not self._input:
             self._close_pipe("stdin")
@@ -541,10 +542,15 @@ class Child:
         buffer[: len(data)] = data
         return len(data)
 
-    def _take_pipe(self, name: str) -> io.IOBase:
+    def _pipe_to_give(self, name: str) -> io.IOBase:
+        """The child's `name` pipe, if the block has not taken it yet."""
         pipe = self._pipes.get(name)
         if pipe is None or name in self._taken:
             raise ValueError(f"the child has no {name} pipe of its own to give")
+        return pipe
+
+    def _take_pipe(self, name: str) -> io.IOBase:
+        pipe = self._pipe_to_give(name)
         self._taken.add(name)
         return pipe
 
