@@ -2384,7 +2384,8 @@ async function launchOwnServer(
     height: size.height,
   });
   await activeSession.waitForComposer(TIMEOUT);
-  const tmux = (args: string[]) => execFileSync("tmux", ["-L", socketName, ...args], { encoding: "utf8" }).trim();
+  const session = activeSession;
+  const tmux = (args: string[]) => session.run(args, { encoding: "utf8" }).trim();
   return {
     session: activeSession,
     stderrPath,
