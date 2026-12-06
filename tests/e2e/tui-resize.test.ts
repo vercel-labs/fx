@@ -4998,6 +4998,47 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a reply row that wraps where a code span or a link ends in a run of spaces starts at its next word",
+    async () => {
+      // At 40 columns a reply row holds 38: the span ends with "zetaxxx",
+      // and its last space, inside it, does not fit. The span's end sits
+      // between that space and the next.
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "`alpha beta gamma delta epsilon zetaxxx ` omega\n\n" +
+            "[alpha beta gamma delta epsilon zetaxxx ](https://example.com) linknext\n\n" +
+            "SPAN_SPACE_TAIL\n",
+        ),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          AI_GATEWAY_API_KEY: "fake-span-space-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 40,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the spans.");
+      await session.waitForText("SPAN_SPACE_TAIL", TIMEOUT);
+      const rows = (await session.capturePaneGrid()).map((row) => row.trimEnd());
+      const span = rows.indexOf("  alpha beta gamma delta epsilon zetaxxx");
+      expect(span).toBeGreaterThanOrEqual(0);
+      expect(rows[span + 1]).toBe("  omega");
+      const link = rows.indexOf("  alpha beta gamma delta epsilon zetaxxx", span + 1);
+      expect(link).toBeGreaterThan(span);
+      expect(rows[link + 1]).toBe("  linknext");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a custom theme flip recolors inline code and links in prose, table cells, and a hidden agent",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-custom-theme-flip-"));
