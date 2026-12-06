@@ -5635,7 +5635,7 @@ test "exit close skips sessions that already ended" {
 
 /// Starts `sleep 30` and records it as the root of `session`'s exit process
 /// tree, as the exit close's record would. The caller kills and collects it.
-fn recordSleepAsExitTree(session: *Session, io: std.Io) !std.process.Child {
+fn recordSleepAsExitTreeForTest(session: *Session, io: std.Io) !std.process.Child {
     var child = try std.process.spawn(io, .{
         .argv = &.{ "sleep", "30" },
         .stdin = .ignore,
@@ -5678,7 +5678,7 @@ test "a second hang-up for exit keeps the process tree the first one recorded" {
 
     // A closer before this one recorded the tree. The session has no child
     // left to record, so a second record would find nothing and drop it.
-    var child = try recordSleepAsExitTree(&session, io);
+    var child = try recordSleepAsExitTreeForTest(&session, io);
     defer child.kill(io);
     const recorded = session.exit_tree.?.root.?.pid;
 
@@ -5750,7 +5750,7 @@ test "a second closer waits for the first before it uses the exit process tree" 
         );
         defer session.deinitUnlaunched();
         defer if (session.exit_tree) |*tree| tree.deinit();
-        var child = try recordSleepAsExitTree(&session, io);
+        var child = try recordSleepAsExitTreeForTest(&session, io);
         defer child.kill(io);
 
         SecondCloser.session = &session;
