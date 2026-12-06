@@ -51,6 +51,20 @@ fn reviewGateway(
     input: permission_auto_classifier.ProviderInput,
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
+    return reviewGatewayWithStream(alloc, input, request, @ptrCast(&default_stream_ctx), streamGatewayReviewer);
+}
+
+fn reviewGatewayWithStream(
+    alloc: Allocator,
+    input: permission_auto_classifier.ProviderInput,
+    request: permission_auto_classifier.ReviewRequest,
+    stream_ctx: *anyopaque,
+    stream_fn: StreamFn,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    // AI Gateway gets only a sign-in it takes, even from a caller that
+    // skips `Classifier.withProvider` (R4.8). The Jev route below can send
+    // the same sign-in through AI Gateway, so the check comes first.
+    if (permission_auto_classifier.refusedSignIn(.gateway, input.credential_source)) |refused| return refused;
     // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer
     // model. typesafeai/jev selects the TypeSafe System One reviewer; any
     // other value stays on this gateway chat path with that model id. Every
@@ -71,6 +85,8 @@ fn reviewGateway(
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
         .routing = input.gateway_routing,
+        .stream_ctx = stream_ctx,
+        .stream_fn = stream_fn,
     }, alloc, request, selected);
 }
 
@@ -583,6 +599,34 @@ test "gateway automatic reviewer transport is single-attempt" {
     try std.testing.expect(fake.saw_single_attempt_only);
     try std.testing.expect(fake.saw_expected_model_only);
     try std.testing.expect(fake.saw_required_tool_payload);
+}
+
+test "the gateway reviewer sends nothing with a sign-in AI Gateway does not take" {
+    const alloc = std.testing.allocator;
+    for ([_]?types.CredentialSource{ .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .configured, null }) |source| {
+        var fake = FakeStream{ .outcomes = &.{.valid} };
+        const outcome = try reviewGatewayWithStream(alloc, .{
+            .credential = "tok_test_other",
+            .credential_source = source,
+            .endpoint = "https://example.test/chat",
+        }, testRequest(), @ptrCast(&fake), FakeStream.execute);
+        try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, outcome);
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    }
+
+    // AI Gateway's own sign-ins, and one the host manages, are still reviewed.
+    for ([_]types.CredentialSource{ .ai_gateway_api_key, .fx_login, .host_managed }) |source| {
+        var fake = FakeStream{ .outcomes = &.{.valid} };
+        var outcome = try reviewGatewayWithStream(alloc, .{
+            .credential = "tok_test_123",
+            .credential_source = source,
+            .endpoint = "https://example.test/chat",
+        }, testRequest(), @ptrCast(&fake), FakeStream.execute);
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .valid);
+        try std.testing.expectEqual(permission_auto_classifier.Decision.clear, outcome.valid.decision);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    }
 }
 
 test "permission reviewer sends again after a lost connection with a fresh deadline" {

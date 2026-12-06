@@ -4449,9 +4449,6 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     return true;
 }
 
-/// Pure decision for a host-supplied effort override: returns an owned
-/// rejection message naming the model's advertised efforts, or null when the
-/// effort is usable. Caller frees the returned slice.
 /// Applies a host-supplied fast-lane override to sessions created after
 /// initialize. Enabling fast mode requires the selected model to offer a fast
 /// path whenever the catalog resolves; a catalog outage leaves the override in
