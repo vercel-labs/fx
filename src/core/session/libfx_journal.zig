@@ -1,28 +1,46 @@
-//! The ACP side of the libfx journal. A journaled session sends each event
-//! to the host as a `libfx/journal_append` notification, in `seq` order, and
-//! opens from the events the host stored through `libfx/journal_open`.
-//! The events themselves are `core/agent/runtime/journal.zig`'s.
+//! The libfx journal, the session sink's store for a libfx session whose
+//! host keeps a journal (`session_sink.zig`). A journaled session sends each
+//! event to the host as a `libfx/journal_append` notification, in `seq`
+//! order, and opens from the events the host stored through
+//! `libfx/journal_open`. The host connection gives it the `Wire` that
+//! carries both, so nothing here imports `src/acp/` but its JSON string
+//! writer (the test "the session store imports nothing from src/acp" in
+//! `session_sink.zig`). The events themselves are
+//! `core/agent/runtime/journal.zig`'s.
 const std = @import("std");
-const observation = @import("../core/agent/runtime/observation.zig");
-const jsonrpc = @import("jsonrpc.zig");
-const journal = @import("../core/agent/runtime/journal.zig");
-const session_runtime = @import("../core/session/session.zig");
-const session_codec = @import("../core/session/session_codec.zig");
-const types = @import("../core/shared/types.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const quiesce = @import("../core/quiesce/quiesce.zig");
-const continuation = @import("../core/continuation/continuation.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
-const checkpoint_codec = @import("../core/agent/runtime/checkpoint.zig");
-const execution_memory = @import("../core/agent/execution_memory.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const observation = @import("../agent/runtime/observation.zig");
+const writeJsonStr = @import("../../acp/jsonrpc.zig").writeJsonStr;
+const journal = @import("../agent/runtime/journal.zig");
+const session_runtime = @import("session.zig");
+const session_codec = @import("session_codec.zig");
+const session_sink = @import("session_sink.zig");
+const types = @import("../shared/types.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const quiesce = @import("../quiesce/quiesce.zig");
+const continuation = @import("../continuation/continuation.zig");
+const session_adapter = @import("session_adapter.zig");
+const checkpoint_codec = @import("../agent/runtime/checkpoint.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
+const Unstored = session_sink.Unstored;
 
 pub const Event = journal.Event;
 pub const max_load_bytes = journal.max_load_bytes;
 /// What a save of the running turn is for (`Journal.yieldsAt`).
 pub const QuiesceKind = quiesce.Boundary.Kind;
+
+/// How a journal reaches its host. The host connection gives it and outlives
+/// every session on it (`src/acp/prompt.zig` `journalWire`).
+pub const Wire = struct {
+    context: *anyopaque,
+    /// Sends `params_json`, one `libfx/journal_append` notification's params.
+    append_fn: *const fn (context: *anyopaque, alloc: Allocator, params_json: []const u8) anyerror!void,
+    /// Waits until the host holds every event the session `session_id` sent
+    /// so far. `error.Cancelled` when a cancel refused the wait.
+    flush_fn: *const fn (context: *anyopaque, alloc: Allocator, session_id: []const u8) anyerror!void,
+};
 
 /// A host's id for a turn, kept in place so copying a journal copies it.
 pub const TurnId = struct {
@@ -46,8 +64,8 @@ pub const TurnId = struct {
 /// One session's journal. Its owner serializes every call with the
 /// session's write mutex, so events reach the host in `seq` order.
 pub const Journal = struct {
-    /// The connection's writer, which outlives every session on it.
-    writer: *jsonrpc.Writer,
+    /// How events reach the host.
+    wire: Wire,
     cursor: journal.Cursor = .{},
     /// Whether the last progress event still stands, as the fold sees it.
     progress_open: bool = false,
@@ -325,7 +343,7 @@ pub const Journal = struct {
             self.placing_follow_up = null;
         }
         self.clearPlaced(session_alloc);
-        return if (barrier) .{ .seq = seq } else null;
+        return if (barrier) .{ .journal = seq } else null;
     }
 
     /// Sends `event` as the session's next entry, one nothing waits for, so
@@ -341,14 +359,22 @@ pub const Journal = struct {
     pub fn appendBarrier(self: *Journal, alloc: Allocator, session_id: []const u8, event: Event) !Unstored {
         const seq = self.cursor.next_seq;
         try self.write(alloc, session_id, event, true);
-        return .{ .seq = seq };
+        return .{ .journal = seq };
+    }
+
+    /// Waits until the host stores the barrier event `seq` and every event
+    /// before it. The caller has released the session's write lock: the
+    /// host's answer arrives on the reader thread, which takes that lock too.
+    pub fn store(self: *Journal, alloc: Allocator, session_id: []const u8, seq: u64) !void {
+        try self.wire.flush_fn(self.wire.context, alloc, session_id);
+        debug_trace.logf("session", "event=libfx_journal_barrier_stored session={s} seq={d}", .{ session_id, seq });
     }
 
     fn write(self: *Journal, alloc: Allocator, session_id: []const u8, event: Event, barrier: bool) !void {
         var params: std.Io.Writer.Allocating = .init(alloc);
         defer params.deinit();
         try params.writer.writeAll("{\"sessionId\":");
-        try jsonrpc.writeJsonStr(session_id, &params.writer);
+        try writeJsonStr(session_id, &params.writer);
         try params.writer.writeAll(",\"events\":[");
         const next = if (self.storedImages()) |stored|
             try self.cursor.writeNamingImages(&params.writer, event, stored)
@@ -357,7 +383,7 @@ pub const Journal = struct {
         try params.writer.writeByte(']');
         if (barrier) try params.writer.writeAll(",\"barrier\":true");
         try params.writer.writeByte('}');
-        try self.writer.writeNotification(alloc, "libfx/journal_append", params.written());
+        try self.wire.append_fn(self.wire.context, alloc, params.written());
         self.cursor = next;
         // Matches the fold: intents and compaction leave the open turn
         // standing.
@@ -534,23 +560,6 @@ pub const Journal = struct {
     }
 };
 
-/// A barrier event sent to the host and not yet stored. The step that
-/// depends on it waits for the host first (`src/acp/prompt.zig`
-/// `storeJournal`), after the session's write lock is released: the host's
-/// answer arrives on the reader thread, which takes that lock too. Zig
-/// refuses to leave the value unused, and a test below refuses `_ =` of it.
-pub const Unstored = struct {
-    /// The event's `seq`: storing it stores every event before it too.
-    seq: u64,
-
-    /// The later of two marks, the one whose store covers both.
-    pub fn later(a: ?Unstored, b: ?Unstored) ?Unstored {
-        const first = a orelse return b;
-        const second = b orelse return first;
-        return if (second.seq > first.seq) second else first;
-    }
-};
-
 pub const Opened = struct {
     turns: usize,
     /// A crash left a turn open; `resume` continues it.
@@ -636,14 +645,14 @@ fn windowSize(image: types.ImageAttachment) WindowSize {
 fn toolWindowSize(image: types.ToolImage) WindowSize {
     if (image.droppedFromSession()) return .dropped;
     if (image.data.len == 0) return .none;
-    return .{ .bytes = @import("../core/shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch image.data.len };
+    return .{ .bytes = @import("../shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch image.data.len };
 }
 
 /// The name of a tool image's bytes, which one held inline takes when it
 /// leaves the window, so it is saved dropped like a stored one; null for
 /// bytes that are not base64.
 fn inlineToolImageName(alloc: Allocator, data: []const u8) Allocator.Error!?session_codec.ImageName {
-    const decoder = @import("../core/shared/base64_decode.zig").standard;
+    const decoder = @import("../shared/base64_decode.zig").standard;
     const size = decoder.calcSizeForSlice(data) catch return null;
     const bytes = try alloc.alloc(u8, size);
     defer alloc.free(bytes);
@@ -774,7 +783,7 @@ fn countOpenedToolImages(
 pub fn open(
     alloc: Allocator,
     session_alloc: Allocator,
-    writer: *jsonrpc.Writer,
+    wire: Wire,
     runtime: *session_runtime.SessionRuntime,
     events_json: []const u8,
     snapshot: ?[]const u8,
@@ -818,7 +827,7 @@ pub fn open(
     if (folded.history.len > 0) try runtime.agent.restoreHistory(alloc, folded.history);
     if (decoded) |value| runtime.agent.turn_usage = value.usage;
     var state: Journal = .{
-        .writer = writer,
+        .wire = wire,
         .cursor = folded.cursor,
         .progress_open = folded.open_turn != null,
         .open_crashes = folded.open_crashes,
@@ -1008,13 +1017,20 @@ fn persistedResult(alloc: Allocator, call: types.ToolCall, outcome: tool_dispatc
     };
 }
 
+/// A wire that keeps the params of every append, and stores at once.
 const TestCapture = struct {
     frames: std.ArrayList(u8) = .empty,
 
-    fn write(raw: ?*anyopaque, frame: []const u8) !void {
-        const self: *TestCapture = @ptrCast(@alignCast(raw.?));
-        try self.frames.appendSlice(std.testing.allocator, frame);
+    fn wire(self: *TestCapture) Wire {
+        return .{ .context = self, .append_fn = append, .flush_fn = flush };
     }
+
+    fn append(raw: *anyopaque, _: Allocator, params_json: []const u8) !void {
+        const self: *TestCapture = @ptrCast(@alignCast(raw));
+        try self.frames.appendSlice(std.testing.allocator, params_json);
+    }
+
+    fn flush(_: *anyopaque, _: Allocator, _: []const u8) !void {}
 };
 
 fn testProgress(alloc: Allocator) !session_codec.RecoveryCheckpoint {
@@ -1036,8 +1052,7 @@ test "inputs taken for a request that never went out are not placed by the next 
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1053,8 +1068,7 @@ test "a progress places the follow-up its turn runs" {
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer, .follow_ups_waiting = 1, .cursor = .{ .next_seq = 3, .turn = 2 } };
+    var session: Journal = .{ .wire = capture.wire(), .follow_ups_waiting = 1, .cursor = .{ .next_seq = 3, .turn = 2 } };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1062,7 +1076,7 @@ test "a progress places the follow-up its turn runs" {
     try session.placeFollowUp(alloc, "follow-1");
     try std.testing.expectEqual(@as(usize, 1), session.follow_ups_waiting);
     // A progress that places an input is one fx waits for.
-    try std.testing.expectEqual(@as(?Unstored, .{ .seq = 3 }), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
+    try std.testing.expectEqual(@as(?Unstored, .{ .journal = 3 }), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
     try std.testing.expectEqual(@as(usize, 0), session.follow_ups_waiting);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"inputs\":[\"follow-1\"]") != null);
     // Nothing is left to settle when the turn ends.
@@ -1074,8 +1088,7 @@ test "a host's stop request yields the turn at the request save after its first"
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
 
     session.startYieldClock(null);
@@ -1092,8 +1105,7 @@ test "a follow-up whose turn ended before its request is withdrawn, so it never 
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer, .follow_ups_waiting = 1, .cursor = .{ .next_seq = 3, .turn = 2 } };
+    var session: Journal = .{ .wire = capture.wire(), .follow_ups_waiting = 1, .cursor = .{ .next_seq = 3, .turn = 2 } };
     defer session.deinit(alloc);
 
     try session.placeFollowUp(alloc, "follow-1");
@@ -1108,8 +1120,7 @@ test "a turn's id reaches its first progress only, and is the last turn's once t
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1191,8 +1202,7 @@ test "a progress after its turn's first carries only what is new, and the next t
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1226,8 +1236,7 @@ test "a progress after a snapshot that holds its turn carries all of it" {
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1294,7 +1303,6 @@ test "a journal open gives the pending resume the crash count its events fold to
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
 
@@ -1313,7 +1321,7 @@ test "a journal open gives the pending resume the crash count its events fold to
     defer staged.deinit(alloc);
     var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
     defer images.deinit();
-    var state, const opened = try open(alloc, alloc, &writer, &runtime, events.written(), null, false, &images, false, .{});
+    var state, const opened = try open(alloc, alloc, capture.wire(), &runtime, events.written(), null, false, &images, false, .{});
     defer state.deinit(alloc);
     try std.testing.expect(opened.resumable);
     try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
@@ -1322,41 +1330,15 @@ test "a journal open gives the pending resume the crash count its events fold to
     try std.testing.expectEqual(@as(u8, 0), state.pending_resume_crashes);
 }
 
-test "no caller drops a barrier event's mark without storing it" {
-    // A mark reaches `storeJournal` (`Unstored`). Zig refuses an unused
-    // result; this refuses the explicit discard.
-    const sources = [_]struct { name: []const u8, text: []const u8 }{
-        .{ .name = "prompt.zig", .text = @embedFile("prompt.zig") },
-        .{ .name = "server.zig", .text = @embedFile("server.zig") },
-        .{ .name = "libfx_hooks.zig", .text = @embedFile("libfx_hooks.zig") },
-        .{ .name = "libfx_steering.zig", .text = @embedFile("libfx_steering.zig") },
-        .{ .name = "libfx_journal.zig", .text = @embedFile("libfx_journal.zig") },
-    };
-    const marking_calls = [_][]const u8{ ".appendBarrier(", ".noteResumed(", ".appendProgress(" };
-    for (sources) |source| {
-        var lines = std.mem.splitScalar(u8, source.text, '\n');
-        var number: usize = 0;
-        while (lines.next()) |line| {
-            number += 1;
-            const discard = std.mem.find(u8, line, "_ =") orelse continue;
-            for (marking_calls) |call| if (std.mem.find(u8, line[discard..], call) != null) {
-                std.debug.print("{s}:{d} drops a journal mark: {s}\n", .{ source.name, number, line });
-                return error.TestUnexpectedResult;
-            };
-        }
-    }
-}
-
 test "a journal noteResumed appends a barrier turn_resumed event with its count" {
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
 
     const mark = try session.noteResumed(alloc, "session", 2);
-    try std.testing.expectEqual(@as(u64, 1), mark.seq);
+    try std.testing.expectEqual(@as(Unstored, .{ .journal = 1 }), mark);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"events\":[{\"v\":5,\"seq\":1,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{\"crashes\":2}}]") != null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"barrier\":true") != null);
     try std.testing.expectEqual(@as(u64, 2), session.cursor.next_seq);
@@ -1366,8 +1348,7 @@ test "a journal noteCancelling appends one barrier turn_cancelling event, only w
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1400,8 +1381,7 @@ test "a journal refuses a snapshot of a turn that yielded after its cancel (Canc
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer };
+    var session: Journal = .{ .wire = capture.wire() };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
@@ -1424,7 +1404,6 @@ test "a journal open reports a turn its host cancelled as cancelled and still op
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
     var progress = try testProgress(alloc);
     defer progress.deinit(alloc);
 
@@ -1446,7 +1425,7 @@ test "a journal open reports a turn its host cancelled as cancelled and still op
         defer staged.deinit(alloc);
         var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
         defer images.deinit();
-        var state, const opened = try open(alloc, alloc, &writer, &runtime, events.written(), null, false, &images, false, .{});
+        var state, const opened = try open(alloc, alloc, capture.wire(), &runtime, events.written(), null, false, &images, false, .{});
         defer state.deinit(alloc);
         // The turn is still the open one, so `resume` ends it and the host
         // hears that it ended.
@@ -1464,8 +1443,7 @@ test "a turn's first progress waits for the host unless the host stored the prom
     for ([_]bool{ false, true }) |inputs_durable| {
         var capture: TestCapture = .{};
         defer capture.frames.deinit(alloc);
-        var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-        var session: Journal = .{ .writer = &writer, .inputs_durable = inputs_durable };
+        var session: Journal = .{ .wire = capture.wire(), .inputs_durable = inputs_durable };
         defer session.deinit(alloc);
 
         session.startTurn();
@@ -1482,18 +1460,17 @@ test "a resume whose count a cancel kept from the host waits for the progress be
     for ([_]bool{ false, true }) |inputs_durable| {
         var capture: TestCapture = .{};
         defer capture.frames.deinit(alloc);
-        var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-        var session: Journal = .{ .writer = &writer, .inputs_durable = inputs_durable };
+        var session: Journal = .{ .wire = capture.wire(), .inputs_durable = inputs_durable };
         defer session.deinit(alloc);
 
         // As `src/acp/prompt.zig` resumes: the count, a store a cancel
         // refused, and then the turn starts.
         const mark = try session.noteResumed(alloc, "session", 1);
-        try std.testing.expectEqual(@as(u64, 1), mark.seq);
+        try std.testing.expectEqual(@as(Unstored, .{ .journal = 1 }), mark);
         session.storeResumedWithNextProgress();
         session.startTurn();
         const sent = capture.frames.items.len;
-        try std.testing.expectEqual(@as(?Unstored, .{ .seq = 2 }), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
+        try std.testing.expectEqual(@as(?Unstored, .{ .journal = 2 }), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
         try std.testing.expect(std.mem.find(u8, capture.frames.items[sent..], "\"barrier\":true") != null);
     }
 }
@@ -1503,10 +1480,10 @@ test "only the journal's own methods set whether the next progress waits for the
     // (`Journal.barrier_next_progress`), as a turn's start once dropped a
     // resume count's.
     const sources = [_]struct { name: []const u8, text: []const u8 }{
-        .{ .name = "prompt.zig", .text = @embedFile("prompt.zig") },
-        .{ .name = "server.zig", .text = @embedFile("server.zig") },
-        .{ .name = "libfx_hooks.zig", .text = @embedFile("libfx_hooks.zig") },
-        .{ .name = "libfx_steering.zig", .text = @embedFile("libfx_steering.zig") },
+        .{ .name = "prompt.zig", .text = @embedFile("../../acp/prompt.zig") },
+        .{ .name = "server.zig", .text = @embedFile("../../acp/server.zig") },
+        .{ .name = "libfx_hooks.zig", .text = @embedFile("../../acp/libfx_hooks.zig") },
+        .{ .name = "libfx_steering.zig", .text = @embedFile("../../acp/libfx_steering.zig") },
     };
     for (sources) |source| {
         var lines = std.mem.splitScalar(u8, source.text, '\n');
@@ -1598,8 +1575,7 @@ test "the image window drops the oldest history images, and not for an open turn
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer, .image_store = true, .image_window = .{ .max_images = 2 } };
+    var session: Journal = .{ .wire = capture.wire(), .image_store = true, .image_window = .{ .max_images = 2 } };
     defer session.deinit(alloc);
     var images: [3]types.ImageAttachment = undefined;
     for (&images, 0..) |*image, index| image.* = try windowTestImage(alloc, index + 1, 10);
@@ -1658,8 +1634,7 @@ test "the image window counts a turn's tool images after its prompt's, inline on
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
-    var session: Journal = .{ .writer = &writer, .image_store = true, .image_window = .{ .max_images = 2 } };
+    var session: Journal = .{ .wire = capture.wire(), .image_store = true, .image_window = .{ .max_images = 2 } };
     defer session.deinit(alloc);
     var prompts: [2]types.ImageAttachment = undefined;
     for (&prompts, 0..) |*image, index| image.* = try windowTestImage(alloc, index + 1, 10);
