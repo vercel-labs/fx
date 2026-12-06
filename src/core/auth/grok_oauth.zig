@@ -1386,7 +1386,11 @@ test "a Grok refresh frees each token once on fuzzed replies" {
         fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes }),
         // No rotation, and a lifetime below zero.
         fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 1 }, fuzz_seed.value(i64, -1), yes }),
-        // A rotated token whose lifetime added to now nearly overflows, for another account.
+        // A rotated token for the saved account whose lifetime overflows in milliseconds, then one
+        // whose lifetime in milliseconds overflows when added to now: each is refused.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), yes }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), yes }),
+        // The second for another account, which is refused before its lifetime is used.
         fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), no }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);
