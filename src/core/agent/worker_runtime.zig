@@ -16,6 +16,7 @@ const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
+const cancel_marker = @import("../session/cancel_marker.zig");
 const continuation = @import("../continuation/continuation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -962,6 +963,17 @@ pub const WorkerRuntime = struct {
     /// it, so a turn's workspace captures, which watch it, stop only when the
     /// turn is cancelled (D98). Cleared as each turn starts.
     turn_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set only by the person's cancel of the running turn, or a parent's
+    /// cancel of a subagent's work (`noteDurableCancel`), never by a
+    /// shutdown, a close, or a session switch. The turn's session writes its
+    /// durable cancel mark once it is set (D108, `Session.watchCancel`), and
+    /// a close saves no clean record for the turn's request
+    /// (`AgentRuntimeDeps.cancel_intent`). Cleared as each turn starts.
+    cancel_intent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by the turn's session once its cancel mark is synced, so the
+    /// transcript may say "Cancelled" (`tests/tla/recovery/Resume.tla`
+    /// ShownCancelKept). Cleared as each turn starts.
+    cancel_mark_synced: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set when the user answers a request that waits for them; the request's
     /// recovery reads and clears it (`RequestRecovery.continue_flag`).
     recovery_continue_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1351,6 +1363,26 @@ pub const WorkerRuntime = struct {
                 null,
             ),
         );
+    }
+
+    /// The person cancelled the running turn, or a parent cancelled a
+    /// subagent's work: on top of the cancel itself, the turn's session
+    /// writes the cancel's durable mark. It only sets a flag and wakes the
+    /// session's cancel marker, one write(2), so the input thread never
+    /// waits on the disk (D108). The caller still asks for the cancel.
+    pub fn noteDurableCancel(self: *WorkerRuntime) void {
+        self.cancel_intent.store(true, .seq_cst);
+        cancel_marker.wake();
+    }
+
+    fn clearPersonCancel(self: *WorkerRuntime) void {
+        self.cancel_intent.store(false, .seq_cst);
+        self.cancel_mark_synced.store(false, .seq_cst);
+    }
+
+    /// The running turn's cancel mark is synced: "Cancelled" may show.
+    pub fn cancelMarkSynced(self: *const WorkerRuntime) bool {
+        return self.cancel_mark_synced.load(.seq_cst);
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -1822,6 +1854,7 @@ pub const WorkerRuntime = struct {
         }
         self.direct_steering_closed = false;
         self.turn_cancel_requested.store(false, .seq_cst);
+        self.clearPersonCancel();
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
@@ -3159,6 +3192,7 @@ pub const WorkerRuntime = struct {
         if (self.queued_context_compaction) |task| {
             self.queued_context_compaction = null;
             self.turn_cancel_requested.store(false, .seq_cst);
+            self.clearPersonCancel();
             self.worker_cancel_requested.store(false, .seq_cst);
             self.worker_processing = true;
             self.began_work = true;
@@ -3235,6 +3269,7 @@ pub const WorkerRuntime = struct {
         job.history = job_history;
         self.steering_cancel_turn_id = null;
         self.turn_cancel_requested.store(false, .seq_cst);
+        self.clearPersonCancel();
         self.worker_cancel_requested.store(false, .seq_cst);
         self.dropContinueSelectionLocked();
         self.worker_processing = true;
@@ -3308,6 +3343,7 @@ pub const WorkerRuntime = struct {
         if (self.worker_processing or self.worker_stop_requested) return false;
         self.direct_steering_closed = false;
         self.turn_cancel_requested.store(false, .seq_cst);
+        self.clearPersonCancel();
         self.worker_cancel_requested.store(false, .seq_cst);
         self.worker_processing = true;
         self.began_work = true;
@@ -4675,6 +4711,33 @@ fn recoveryContinuationAdmission(
     queued_count: usize,
 ) bool {
     return queued_count == 0 and !processing;
+}
+
+test "a person's cancel sets the flag the turn's session marks by, a shutdown never does, and the next turn starts without it (D108)" {
+    const alloc = std.testing.allocator;
+    var shut = WorkerRuntime{};
+    defer shut.deinit(alloc);
+    try std.testing.expect(shut.beginDirectProcessing(1));
+    shut.requestShutdown();
+    try std.testing.expect(shut.isCancelRequested());
+    try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
+    shut.finishProcessing();
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(1));
+    runtime.noteDurableCancel();
+    runtime.requestInteractiveCancel();
+    try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
+    // The turn's session sets this once the mark is synced.
+    runtime.cancel_mark_synced.store(true, .seq_cst);
+    try std.testing.expect(runtime.cancelMarkSynced());
+    runtime.finishProcessing();
+    // A flag set for an ended turn never marks the next one.
+    try std.testing.expect(runtime.beginDirectProcessing(2));
+    try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!runtime.cancelMarkSynced());
+    runtime.finishProcessing();
 }
 
 test "recovery continuation admission requires an empty idle worker" {

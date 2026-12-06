@@ -2200,7 +2200,9 @@ pub fn closeOpenTurns() usize {
     var marked: usize = 0;
     var node = open_registry.first;
     while (node) |current| : (node = current.next) {
-        const session: *Session = @fieldParentPtr("open_node", current);
+        // The node is a `Session` field, so the session's alignment holds;
+        // on wasm32 the node alone has less.
+        const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
         if (session.markClosing()) marked += 1;
     }
     return marked;
@@ -2231,7 +2233,9 @@ fn markCancelledTurns() usize {
     var missing: usize = 0;
     var node = open_registry.first;
     while (node) |current| : (node = current.next) {
-        const session: *Session = @fieldParentPtr("open_node", current);
+        // The node is a `Session` field, so the session's alignment holds;
+        // on wasm32 the node alone has less.
+        const session: *Session = @alignCast(@fieldParentPtr("open_node", current));
         if (session.markCancelled() == .busy) missing += 1;
     }
     return missing;
@@ -2289,6 +2293,10 @@ pub const Session = struct {
     /// turn. Atomic, because the cancel marker reads it before it takes this
     /// session's lock.
     cancel_intent: std.atomic.Value(?*const std.atomic.Value(bool)) = .init(null),
+    /// The host's flag that this session sets once the open turn's cancel
+    /// mark is synced, so the host may say "Cancelled"
+    /// (`watchCancelSynced`). Atomic, as `cancel_intent` is.
+    cancel_synced: std.atomic.Value(?*std.atomic.Value(bool)) = .init(null),
     /// This session holds the cancel marker (`watchCancel`) until it ends.
     watches_cancel: bool = false,
     /// The open turn carries its `turn_cancelling` mark, or the mark's
@@ -3578,6 +3586,15 @@ pub const Session = struct {
         }
     }
 
+    /// `watchCancel`, and the session sets `synced` once the cancel's mark
+    /// is synced, for a host that shows "Cancelling" until then
+    /// (`tests/tla/recovery/Resume.tla` ShownCancelKept). `synced` outlives
+    /// the session, and the host clears it before it opens the next turn.
+    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *std.atomic.Value(bool)) void {
+        self.cancel_synced.store(synced, .release);
+        self.watchCancel(flag);
+    }
+
     const MarkResult = enum { none, written, busy };
 
     /// For the cancel marker: writes the open turn's cancel mark when its
@@ -3642,6 +3659,7 @@ pub const Session = struct {
             return;
         };
         debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d}", .{ self.id(), self.last_turn });
+        if (self.cancel_synced.load(.acquire)) |synced| synced.store(true, .seq_cst);
         write_test_controls.noteCancelMarkSynced();
     }
 
@@ -11425,6 +11443,35 @@ test "a close writes a cancelled turn's mark itself when the marker has not (D10
     try testing.expectEqual(@as(usize, 0), closeOpenTurns());
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), closing_type));
+}
+
+test "a subagent's cancelled turn gets its mark in the child's own log, and the host learns it is synced (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    const alloc = testing.allocator;
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    try parent.commitTurn(assistantTurn("delegate this", "delegated"), types.ConversationLanguage.default());
+    const child_id = "1786460757753-kid";
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }});
+    const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", testSeed(&model));
+    defer child.close();
+    try child.appendProgress(.{ .text = @constCast("child work") }, .{}, .{});
+    var cancelled = std.atomic.Value(bool).init(false);
+    var synced = std.atomic.Value(bool).init(false);
+    child.watchCancelSynced(&cancelled, &synced);
+    // A parent's stop of the child's work, or the person's Esc on its screen.
+    cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, child_id, .turn_cancelling));
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, parent.id(), .turn_cancelling));
+    // `tests/tla/recovery/Resume.tla` ShownCancelKept: the host may say
+    // "Cancelled" now.
+    try testing.expect(synced.load(.seq_cst));
 }
 
 test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {
