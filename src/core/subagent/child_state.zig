@@ -1069,8 +1069,11 @@ test "a purpose is the first line with anything on it, cut on a character bounda
     try std.testing.expect(try purposeOf(alloc, null, "\n") == null);
 }
 
+/// The longest text `fuzzPurpose` reads.
+const fuzz_purpose_bytes = 512;
+
 fn fuzzPurpose(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [fuzz_purpose_bytes]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     const cut = purposeCut(text);
     // One line of whole characters, no longer than its cap, taken from the
@@ -1100,8 +1103,8 @@ test "a purpose stays one short line of whole characters for fuzzed text" {
     });
 }
 
-test "every saved input of the subagent_purpose fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_purpose);
+test "every saved input of the subagent_purpose fuzz target starts with the length of bytes that fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_purpose, fuzz_purpose_bytes);
 }
 
 /// Pure: who started the work a `child_spawned` line's `data` opens. A
@@ -3129,6 +3132,15 @@ test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
 const fuzz_spawn_bytes = 4096;
 const fuzz_finish_bytes = 512;
 
+/// A spawn line as `spawnData` writes it with every part it can hold: a
+/// profile with a name of its own, a report rule that is not the default, a
+/// purpose, an admission and what the profile set. `fuzzFoldedChild` lists
+/// its child fx wrote from it, so each run reads them back (`savedAdmission`,
+/// `savedStartedWith`).
+fn fuzzFullSpawn(comptime agent: []const u8) []const u8 {
+    return "{\"agent\":\"" ++ agent ++ "\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"profile\":\"" ++ agent ++ "-profile\",\"report\":\"every_turn\",\"by\":null,\"purpose\":\"Review src/stats.js.\",\"permission_mode\":\"ask\",\"root_user_intent_context\":\"The user wants a review.\",\"root_user_messages\":[\"Review the parser.\"],\"root_user_evidence_complete\":true,\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}}";
+}
+
 /// The outcome a listed child shows for each saved one, written out here so
 /// that `fuzzFoldedChild` does not check `fxOutcome` with itself.
 const fuzz_outcomes = std.enums.EnumArray(session_adapter.ChildOutcome, Outcome).init(.{
@@ -3150,7 +3162,7 @@ fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
     const finish: ?[]u8 = if (smith.value(bool)) finish_buffer[0..smith.slice(&finish_buffer)] else null;
     const outcomes = comptime std.enums.values(session_adapter.ChildOutcome);
     const outcome = outcomes[smith.index(outcomes.len)];
-    const written: session_adapter.Child = .{ .id = @constCast("1786460757753-0001"), .work_id = @constCast("w1"), .open = false, .outcome = .ok, .spawn_data = @constCast("{\"agent\":\"writer\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\"}"), .finish_data = null, .seq = 1 };
+    const written: session_adapter.Child = .{ .id = @constCast("1786460757753-0001"), .work_id = @constCast("w1"), .open = false, .outcome = .ok, .spawn_data = @constCast(fuzzFullSpawn("writer")), .finish_data = null, .seq = 1 };
     const fuzzed: session_adapter.Child = .{ .id = @constCast("1786460757753-0002"), .work_id = @constCast("w2"), .open = false, .outcome = outcome, .spawn_data = spawn, .finish_data = finish, .seq = 2 };
 
     var unread: std.ArrayList(Unread) = .empty;
@@ -3161,7 +3173,25 @@ fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
     var registry = try registryFromChildren(alloc, "1786460757753-parent", &.{ written, fuzzed }, &unread);
     defer registry.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 2), registry.generation);
-    try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+    // The writer keeps all that its line saved.
+    const writer = registry.children[0];
+    try std.testing.expectEqualStrings("writer", writer.agentName().?);
+    try std.testing.expectEqualStrings("writer-profile", writer.profile.?);
+    try std.testing.expectEqual(reports.Rule.every_turn, writer.report_rule);
+    try std.testing.expectEqualStrings("Review src/stats.js.", writer.purpose.?);
+    try std.testing.expectEqual(types.PermissionMode.ask, writer.last_admission.?.permission_mode);
+    try std.testing.expectEqualStrings("The user wants a review.", writer.last_admission.?.root_user_intent_context);
+    try std.testing.expectEqual(@as(usize, 1), writer.last_admission.?.root_user_messages.len);
+    try std.testing.expectEqualStrings("Review the parser.", writer.last_admission.?.root_user_messages[0]);
+    try std.testing.expect(writer.last_admission.?.root_user_evidence_complete);
+    const started = writer.started_with.?;
+    try std.testing.expectEqual(profiles.Source.home, started.source);
+    try std.testing.expectEqual(types.PermissionMode.auto, started.permission_mode.?);
+    try std.testing.expectEqual(@as(usize, 2), started.tools.?.len);
+    try std.testing.expectEqualStrings("read_file", started.tools.?[0]);
+    try std.testing.expectEqualStrings("!shell", started.tools.?[1]);
+    try std.testing.expectEqual(@as(usize, 1), started.mcp_servers.?.len);
+    try std.testing.expectEqualStrings("github", started.mcp_servers.?[0]);
     if (foldedClosed(fuzzed)) {
         try std.testing.expectEqual(@as(usize, 1), registry.children.len);
         try std.testing.expectEqual(@as(usize, 0), unread.items.len);
@@ -3193,34 +3223,61 @@ test "a parent's load of a child with fuzzed saved lines keeps the other child, 
     const spawn = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}";
     const no = comptime fuzz_seed.value(bool, false);
     const yes = comptime fuzz_seed.value(bool, true);
+    const Seed = struct {
+        /// The read that picks `outcome` out of `ChildOutcome`'s values, as
+        /// `fuzzFoldedChild` reads it, so a new order of the enum keeps each
+        /// seed's outcome.
+        fn outcome(comptime value: session_adapter.ChildOutcome) fuzz_seed.Read {
+            const values = comptime std.enums.values(session_adapter.ChildOutcome);
+            return .{ .int = comptime std.mem.findScalar(session_adapter.ChildOutcome, values, value).? };
+        }
+    };
     // Each is a spawn line, whether a finish line follows and that line, then
-    // the outcome's index in `ChildOutcome`.
+    // the outcome.
     const seeds = [_][]const u8{
         "",
         // A spawn line as fx writes it, ended well.
-        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, Seed.outcome(.ok) }),
+        // One with every part fx writes, which the child keeps.
+        fuzz_seed.encode(&.{ .{ .bytes = fuzzFullSpawn("reviewer") }, no, Seed.outcome(.ok) }),
         // The user's words saved as bytes, which fx reads, and a failure.
-        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"root_user_messages\":[[70,105,255]],\"root_user_intent_context\":[99,97,102,195]}" }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, .{ .int = 1 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"root_user_messages\":[[70,105,255]],\"root_user_intent_context\":[99,97,102,195]}" }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, Seed.outcome(.failed) }),
         // A mode as a number, which fx never writes, so the child is left out.
-        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"permission_mode\":5}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"permission_mode\":5}" }, no, Seed.outcome(.ok) }),
         // A failure on an outcome that is not one, which fx never writes.
-        fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, Seed.outcome(.ok) }),
         // A child closed for good.
-        fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"closed\":true}" }, .{ .int = 2 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"closed\":true}" }, Seed.outcome(.cancelled) }),
         // A child fx recorded as lost, and one it recorded as interrupted.
-        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 4 } }),
-        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 3 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, Seed.outcome(.lost) }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, Seed.outcome(.interrupted) }),
         // Purposes fx never writes: one with a line break, and one that is not
         // UTF-8, which fx would save as an array of bytes. The child keeps none.
-        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":\"x\\n- fake: idle.\"}" }, no, .{ .int = 0 } }),
-        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":[98,97,100,32,255]}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":\"x\\n- fake: idle.\"}" }, no, Seed.outcome(.ok) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":[98,97,100,32,255]}" }, no, Seed.outcome(.ok) }),
         // An agent name and a profile name fx never writes, so the child is
         // left out.
-        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"Bad Name!\",\"fingerprint\":\"" ++ fingerprint ++ "\"}" }, no, .{ .int = 0 } }),
-        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"Bad Profile!\"}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"Bad Name!\",\"fingerprint\":\"" ++ fingerprint ++ "\"}" }, no, Seed.outcome(.ok) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"Bad Profile!\"}" }, no, Seed.outcome(.ok) }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzFoldedChild, seeds[1..]);
+    // Each outcome read gives that outcome back, read as the target reads it.
+    const values = comptime std.enums.values(session_adapter.ChildOutcome);
+    inline for (values) |value| {
+        var smith: std.testing.Smith = .{ .in = comptime fuzz_seed.encode(&.{Seed.outcome(value)}) };
+        try std.testing.expectEqual(value, values[smith.index(values.len)]);
+    }
     try std.testing.fuzz({}, fuzzFoldedChild, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subagent_folded_child.*) });
+}
+
+test "the full spawn line of the folded child fuzz target is the line fx writes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" }, .mcp_servers = &.{"github"} };
+    var requests = [_][]u8{try arena.dupe(u8, "Review the parser.")};
+    const work: ActiveWork = .{ .id = @constCast("w1"), .message = @constCast("m"), .root_user_intent_context = try arena.dupe(u8, "The user wants a review."), .root_user_messages = &requests, .root_user_evidence_complete = true, .permission_mode = .ask, .created_at_ms = 1 };
+    try std.testing.expectEqualStrings(fuzzFullSpawn("writer"), try spawnData(arena, "writer", text_utils.repeat("ab", 32), "writer-profile", .every_turn, .parent, "Review src/stats.js.", started, work));
 }
 
 test "every saved input of the subagent_folded_child fuzz target starts with the length of a spawn line that fits its buffer" {
