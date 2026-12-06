@@ -8469,7 +8469,7 @@ const continued_type = "turn_continued";
 /// The item types that mark a turn as continuing an earlier one. The list
 /// counts the earlier turn and not this one, so a turn a crash cut off and
 /// fx sent again counts once (D111).
-pub const continuation_item_types = [_][]const u8{continued_type};
+const continuation_item_types = [_][]const u8{continued_type};
 const continued_extends_data = "{\"extends\":true}";
 /// The mark the closer writes into an open turn when fx is closed (`closeOpenTurns`).
 /// A launch reads it as a close, not a death (`interruptedRequest`).

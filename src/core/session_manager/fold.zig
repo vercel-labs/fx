@@ -185,7 +185,9 @@ pub const State = struct {
     /// The turns the list counts: each that ended, but a turn that
     /// continues an earlier one, which the earlier one already counts (D111).
     pub fn listedTurns(state: *const State) u64 {
-        return state.committed + state.interrupted - state.continued;
+        // Saturating: an older snapshot counted from lines that disagree
+        // with it must not crash a listing (R3.1).
+        return (state.committed +| state.interrupted) -| state.continued;
     }
 
     fn endContinuation(state: *State) void {
@@ -497,6 +499,10 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
             .seq = try c.req(u64, "seq"),
         });
     }
+    // A turn continues another only once it ended, so more continued turns
+    // than ended ones, or counts that overflow, are a damaged snapshot (R3.1).
+    const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
+    if (state.continued > ended) return error.BadBody;
     return .{ .state = state, .counts_continued = continued != null };
 }
 
@@ -946,4 +952,24 @@ test "input_accepted, input_delivered, and input_withdrawn plan and apply inside
     try testing.expectEqual(@as(u64, 0), state.interrupted);
     try testing.expectEqual(@as(?Interruption, null), state.last_interrupted);
     try testing.expectEqual(@as(u64, 7), state.last_seq);
+}
+
+test "a snapshot with more continued turns than ended ones, or counts that overflow, is damaged, and the listed count never underflows (D111, R3.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tail = ",\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
+    for ([_][]const u8{
+        "{\"open_turn\":null,\"last_turn\":2,\"committed\":1,\"interrupted\":0,\"continued\":2",
+        "{\"open_turn\":null,\"last_turn\":2,\"committed\":18446744073709551615,\"interrupted\":1,\"continued\":0",
+    }) |head| {
+        const raw = try std.mem.concat(arena.allocator(), u8, &.{ head, tail });
+        try testing.expectError(error.BadBody, decodeSnapshotState(testing.allocator, arena.allocator(), raw));
+    }
+    var decoded = try decodeState(testing.allocator, arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ "{\"open_turn\":null,\"last_turn\":3,\"committed\":2,\"interrupted\":1,\"continued\":3", tail }));
+    defer decoded.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), decoded.listedTurns());
+    const mismatched: State = .{ .committed = 1, .interrupted = 0, .continued = 3 };
+    try testing.expectEqual(@as(u64, 0), mismatched.listedTurns());
+    const huge: State = .{ .committed = std.math.maxInt(u64), .interrupted = 1 };
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), huge.listedTurns());
 }

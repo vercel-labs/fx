@@ -1643,7 +1643,8 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         state = decoded.state;
         // A snapshot an older fx wrote does not say how many turns continue
         // earlier ones: count them once from the lines before it (D111).
-        if (!decoded.counts_continued) {
+        // With no continuation types named, no turn continues another.
+        if (!decoded.counts_continued and env.options.continuation_types.len > 0) {
             const counted = try countContinued(env, file, line1_end, snap.end);
             state.continued = counted.continued;
             state.open_turn_continues = counted.open_turn_continues;
@@ -2924,14 +2925,21 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
                 fork_seq = if (c.forked_from) |o| o.seq else 0;
             },
             .snapshot => |snap| {
-                var decoded = fold.decodeState(gpa, arena.allocator(), snap.state) catch |err| switch (err) {
+                const read = fold.decodeSnapshotState(gpa, arena.allocator(), snap.state) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.BadBody => {
                         result.bad_snapshots += 1;
                         continue;
                     },
                 };
+                var decoded = read.state;
                 defer decoded.deinit(gpa);
+                // A snapshot an older fx wrote holds no continued count; open
+                // counts it from the lines before, as this replay did (D111).
+                if (!read.counts_continued) {
+                    decoded.continued = state.continued;
+                    decoded.open_turn_continues = state.open_turn_continues;
+                }
                 decoded.last_seq = state.last_seq;
                 decoded.clean_exit = state.clean_exit;
                 // A snapshot copied from a fork's source carries its children.
@@ -3404,6 +3412,58 @@ const session_tests = struct {
         var listed = try session_mod.readSummary(&t.env, id);
         defer listed.deinit(gpa);
         try testing.expectEqual(listed.created_ms, listed.updated_ms);
+    }
+
+    test "fx doctor reads a snapshot an older fx wrote without the continued counts as whole (D111)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const continued: fold.Event = .{ .item = .{ .type = "turn_continued", .data = "{}" } };
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        // An ended continued turn, then an open one.
+        _ = try s.append(&.{ .turn_started, continued, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, continued });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        // Write every snapshot again as an older fx did, without the counts.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        var rewrote: usize = 0;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |text| {
+            if (text.len == 0) continue;
+            if (std.mem.find(u8, text, "\"kind\":\"snapshot\"") == null) {
+                try rewritten.appendSlice(gpa, text);
+                try rewritten.append(gpa, '\n');
+                continue;
+            }
+            const line = try std.mem.concat(gpa, u8, &.{ text, "\n" });
+            defer gpa.free(line);
+            var older = try gpa.dupe(u8, try log_mod.checkFrame(line));
+            defer gpa.free(older);
+            for ([_][]const u8{ ",\"continued\":0", ",\"continued\":1", ",\"open_turn_continues\":true" }) |field| {
+                const next = try std.mem.replaceOwned(u8, gpa, older, field, "");
+                gpa.free(older);
+                older = next;
+            }
+            try testing.expect(std.mem.find(u8, older, "continue") == null);
+            try log_mod.appendFramed(gpa, &rewritten, older);
+            rewrote += 1;
+        }
+        try testing.expect(rewrote >= 3);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+        try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
     }
 
     test "a second writer gets Busy while the first holds the session" {
