@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 from collections.abc import Sequence
 
 from scripts import unit_test_shards
@@ -34,7 +35,7 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     rewrite_sparse_constants,
 )
-from scripts.pgso.runner import run_checked
+from scripts.pgso.runner import run_checked, show
 from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
@@ -324,7 +325,7 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
         ) from error
-    print(f"::warning title=Unit tests passed only on retry::{', '.join(first['failed_tests']) or first['error']}")
+    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{', '.join(first['failed_tests']) or first['error']}\n")
     return {**summary, "retried": True, "first_attempt": first}
 
 
