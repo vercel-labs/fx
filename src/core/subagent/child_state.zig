@@ -603,6 +603,13 @@ pub const Store = struct {
         return self.children.save(alloc, registry);
     }
 
+    /// Waits until a save or a close changes the registry, or until
+    /// `deadline` passes. Hold the lock, as for a load: the wait releases it
+    /// and takes it again.
+    pub fn waitForChange(self: Store, deadline: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        return self.children.changed.waitTimeout(io_mod.getIo(), &self.children.lock, deadline);
+    }
+
     /// Closes idle child `child_id` for good under work id `work_id`, as
     /// `V2Children.close` does. Hold the lock, as for a load and its save.
     pub fn close(self: Store, child_id: []const u8, work_id: []const u8) !void {
@@ -634,6 +641,9 @@ pub const V2Children = struct {
     workspace: []const u8,
     /// Held across a load, a change and its save, as v1's `children.lock`.
     lock: std.Io.Mutex = .init,
+    /// Signaled after each save and close changes the registry, for a wait
+    /// that holds `lock` (`Store.waitForChange`).
+    changed: std.Io.Condition = .init,
     /// Guards `registry` and `seeds`, so an unlocked load never sees a swap.
     state: std.Io.Mutex = .init,
     registry: ?Registry = null,
@@ -712,6 +722,7 @@ pub const V2Children = struct {
         try self.parent.appendChildLines(lines);
         current.deinit(self.alloc);
         self.registry = copy;
+        self.changed.broadcast(io_mod.getIo());
     }
 
     /// Closes idle child `child_id` for good: appends `closeLines` under
@@ -746,6 +757,7 @@ pub const V2Children = struct {
         }
         self.alloc.free(current.children);
         current.children = kept;
+        self.changed.broadcast(io_mod.getIo());
     }
 
     /// The name closed child `child_id` had, from the close in the parent's
@@ -3374,6 +3386,94 @@ test "v2 children live in the parent's log and come back after a reopen (D22)" {
     try std.testing.expectEqualStrings("work-1", child.last_work_id.?);
     try std.testing.expectEqual(Outcome.completed, child.last_outcome.?);
     try std.testing.expectEqual(@as([32]u8, @splat(0x11)), child.last_request_fingerprint.?);
+}
+
+/// A thread that waits, holding the registry's lock, until the registry
+/// lists `child_id` or no longer does (`listed`), on `Store.waitForChange`.
+/// `holds` is set once it has the lock, so a change made after it can only
+/// land while it waits.
+const RegistryWaiter = struct {
+    store: Store,
+    child_id: []const u8,
+    listed: bool,
+    holds: std.Io.Event = .unset,
+    reached: bool = false,
+
+    const limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
+    fn run(self: *RegistryWaiter) void {
+        const io = io_mod.getIo();
+        const deadline = limit.toDeadline(io);
+        var lock = self.store.acquireLock();
+        defer lock.release();
+        self.holds.set(io);
+        while (true) {
+            var registry = self.store.load(std.testing.allocator) catch return;
+            const listed = registry.findById(self.child_id) != null;
+            registry.deinit(std.testing.allocator);
+            if (listed == self.listed) break;
+            self.store.waitForChange(deadline) catch return;
+        }
+        self.reached = true;
+    }
+};
+
+test "a wait for a registry change wakes on each save and each close" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestParent = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+    const store = t.stateStore();
+    const reviewer = "1786460757753-rev";
+    var registry = blk: {
+        var lock = store.acquireLock();
+        defer lock.release();
+        // Nothing changes, so a wait runs out.
+        const short: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } };
+        try std.testing.expectError(error.Timeout, store.waitForChange(short));
+        break :blk try store.load(alloc);
+    };
+    defer registry.deinit(alloc);
+    var first = try testWork(alloc, "work-1", 0x11);
+    defer first.deinit(alloc);
+
+    // A save while the other thread waits wakes it.
+    var saved: RegistryWaiter = .{ .store = store, .child_id = reviewer, .listed = true };
+    {
+        const waiter = try std.Thread.spawn(.{}, RegistryWaiter.run, .{&saved});
+        defer waiter.join();
+        try saved.holds.waitTimeout(io, RegistryWaiter.limit);
+        var lock = store.acquireLock();
+        defer lock.release();
+        try registry.appendPersistent(alloc, reviewer, "reviewer", "", first);
+        try store.save(alloc, registry);
+    }
+    if (!saved.reached) {
+        std.debug.print("SaveNeverSignalled: no signal said that the registry listed the child\n", .{});
+        return error.SaveNeverSignalled;
+    }
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        try registry.finish(alloc, reviewer, "work-1", .completed, null);
+        try store.save(alloc, registry);
+    }
+
+    // So does a close.
+    var closed: RegistryWaiter = .{ .store = store, .child_id = reviewer, .listed = false };
+    {
+        const waiter = try std.Thread.spawn(.{}, RegistryWaiter.run, .{&closed});
+        defer waiter.join();
+        try closed.holds.waitTimeout(io, RegistryWaiter.limit);
+        var lock = store.acquireLock();
+        defer lock.release();
+        try store.close(reviewer, "fxclose:" ++ reviewer);
+    }
+    if (!closed.reached) {
+        std.debug.print("CloseNeverSignalled: no signal said that the registry dropped the child\n", .{});
+        return error.CloseNeverSignalled;
+    }
 }
 
 test "a closed v2 child is gone for good, and an older fx still reads its log" {
