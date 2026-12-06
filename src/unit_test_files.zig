@@ -127,7 +127,6 @@ test {
     _ = @import("core/app/input_paste_runtime.zig");
     _ = @import("core/app/input_selection_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
-    _ = @import("core/app/launch_effort_runtime.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
