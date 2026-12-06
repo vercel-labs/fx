@@ -367,6 +367,14 @@ MCAcpTuiLeader AcpTuiLeader-release-before-commit CopyHoldsUntilCommit
 MCAcpTuiLeader AcpTuiLeader-release-before-commit-others -
 MCAcpTuiLeader AcpTuiLeader-release-outside-hold CommitAndReleaseTogether
 MCAcpTuiLeader AcpTuiLeader-release-outside-hold-others -
+MCAcpTuiLeader AcpTuiLeader-delivery-skips-copy DropIsNoted
+MCAcpTuiLeader AcpTuiLeader-delivery-skips-copy-others -
+MCAcpTuiLeader AcpTuiLeader-copy-one-kind OwnKind
+MCAcpTuiLeader AcpTuiLeader-copy-one-kind-others -
+MCAcpTuiLeader AcpTuiLeader-prompt-not-in-copy LoadSeesAll
+MCAcpTuiLeader AcpTuiLeader-prompt-not-in-copy-others -
+MCAcpTuiLeader AcpTuiLeader-command-not-held HeldWhileRunning
+MCAcpTuiLeader AcpTuiLeader-command-not-held-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
