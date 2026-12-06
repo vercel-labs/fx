@@ -1156,6 +1156,8 @@ pub fn Commands(comptime App: type) type {
             // in the sessions this launch opens later.
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.process_effort_override = null;
+                agent.session_persistence.launch_effort_choice = null;
+                agent.session_persistence.launch_choices.effort = null;
             }
             agent.worker.syncQueuedPromptEffort(agent.effort);
 

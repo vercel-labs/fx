@@ -256,8 +256,9 @@ pub const StartupState = struct {
         }
     }
 
-    /// Applies per-launch turn overrides after session preferences are
-    /// configured, so they shape runtime state without rewriting persistence.
+    /// Applies the launch's turn flags to this launch's runtime state. The
+    /// configured preferences keep their pre-flag values; the sessions keep
+    /// the flags as the person's choices (`Persistence.launch_choices`).
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
         if (effort) |value| {
             // The first turn checks it against the model's levels, also when
@@ -278,9 +279,9 @@ pub const StartupState = struct {
         if (self.ultrafast_mode) self.fast_mode = false;
     }
 
-    /// Applies per-launch `--provider-order`/`--provider-strict` flags. Like
-    /// the turn overrides, flags shape this launch only and never rewrite
-    /// stored settings.
+    /// Applies per-launch `--provider-order`/`--provider-strict` flags.
+    /// Routing flags shape this launch only and are never saved, on every
+    /// host.
     pub fn applyLaunchProviderRouting(self: *StartupState, alloc: Allocator, order: ?[]const []const u8, strict: ?bool) !void {
         if (order) |slugs| {
             const owned = try alloc.alloc([]const u8, slugs.len);

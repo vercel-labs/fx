@@ -687,9 +687,60 @@ pub fn Runtime(comptime App: type) type {
         /// `/new`, the model the launch chose with `--model`, `--provider`, or
         /// `FX_MODEL`, which the first instance takes through the app's
         /// selection at startup. An instance's
-        /// model is its own session preference, and its fresh session still
-        /// saves the one it started with, its profile's or the configured one,
-        /// as the first instance's does.
+        /// model is its own session preference. Its fresh session saves the
+        /// model the launch's `--model` or `--provider` chose
+        /// (`launch_choices`), else the one it started with, its profile's or
+        /// the configured one, as the first instance's does; `FX_MODEL` is
+        /// never saved.
+        /// Keeps a copy of what the launch's flags chose for `agent`'s
+        /// sessions (`session_codec.runChoices`), in place of the one before.
+        /// Its `--effort` waits in `launch_effort_choice` until a turn's check
+        /// accepts it (`saveLaunchEffort`).
+        pub fn adoptLaunchChoices(app: *App, agent: *AppAgent, choices: session_codec.RunChoices) !void {
+            const persistence = &agent.session_persistence;
+            const model = if (choices.model) |value| try app.alloc.dupe(u8, value) else null;
+            if (persistence.launch_choices.model) |old| app.alloc.free(old);
+            persistence.launch_choices = choices;
+            persistence.launch_choices.model = model;
+            persistence.launch_choices.provider_not_kept = null;
+            persistence.launch_choices.effort = null;
+            persistence.launch_effort_choice = choices.effort;
+        }
+
+        /// A turn's check accepted the launch `--effort` (#4479): the session
+        /// keeps it as the person's choice, and so does every session this
+        /// launch starts or resumes later. Only the effort changes.
+        pub fn saveLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+            agent.session_persistence.launch_choices.effort = effort;
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            preferences.effort = effort;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            saved.effort = effort;
+            v2.setPreferences(saved) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Saves `agent`'s session preferences into its open session.
+        fn saveSessionPreferences(app: *App, agent: *AppAgent) void {
+            const preferences = agent.session_persistence.session_preferences orelse return;
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            v2.setPreferences(preferences) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// A preference save failed, so the session keeps what it saved
+        /// before, and the person is told.
+        fn warnPreferenceSaveFailed(app: *App, agent: *AppAgent, err: anyerror) void {
+            // The warning is best effort: the failed save has nothing to
+            // undo, and the session goes on with what it saved.
+            warnDegraded(app, agent, err) catch {};
+        }
+
         pub fn applyProcessModelOverride(app: *App, agent: *AppAgent) !void {
             const model = agent.session_persistence.process_model_override orelse return;
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
@@ -954,6 +1005,9 @@ pub fn Runtime(comptime App: type) type {
                     if (profile.effort) |effort| preferences.effort = effort;
                 }
             }
+            // A session that carries the preferences of the one before has
+            // the launch's flags in them already, with any change made since.
+            if (carried == null) try takeLaunchChoices(app.alloc, &preferences, agent.session_persistence.launch_choices);
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
@@ -984,8 +1038,10 @@ pub fn Runtime(comptime App: type) type {
         /// `carried`, when given, is what the new session starts with in
         /// place of the workspace's preferences, as in `beginFresh`.
         fn beginFreshJsHostSession(app: *App, agent: *AppAgent, carried: ?session_codec.DurableSessionPreferences) !void {
-            const preferences = carried orelse agent.session_persistence.workspace_preferences orelse
+            const seed = carried orelse agent.session_persistence.workspace_preferences orelse
                 return error.SessionPreferencesUnavailable;
+            // Borrows the launch's model; both copies below own theirs.
+            const preferences = if (carried == null) seed.withRunChoices(agent.session_persistence.launch_choices) else seed;
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
@@ -1709,6 +1765,7 @@ pub fn Runtime(comptime App: type) type {
             };
             loaded_owned = false;
             loaded = undefined;
+            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
                 // A reload here reads as a close: this host keeps no session log to count crashes in.
@@ -2807,12 +2864,18 @@ pub fn Runtime(comptime App: type) type {
                 state.permission_state,
             );
             updateStaleShellHandles(app, agent, state.history);
+            // The launch's flags are the person's choices for the session it
+            // resumes too, so they replace what the session saved, and the
+            // session keeps them. Borrows the launch's model.
+            const choices = agent.session_persistence.launch_choices;
+            const preferences = state.preferences.withRunChoices(choices);
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
-                state.preferences,
+                preferences,
             );
-            try restoreRuntimePreferences(app, agent, state.preferences);
+            try restoreRuntimePreferences(app, agent, preferences);
+            if (choices.any()) saveSessionPreferences(app, agent);
 
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
@@ -7259,8 +7322,10 @@ pub fn Runtime(comptime App: type) type {
                 std.heap.c_allocator,
                 provider_runtime.modelOf(app, agent),
             );
-            // Launch flags (fx --effort/--fast) win over the resumed session's
-            // stored preferences for this launch, without rewriting them.
+            // The launch's flags are in `preferences` already, and the session
+            // keeps them (`launch_choices`). A launch profile's effort and an
+            // environment value, such as `FX_ULTRAFAST`, win here for this
+            // launch only.
             const effective_effort = agent.session_persistence.process_effort_override orelse preferences.effort;
             const effective_fast_mode = agent.session_persistence.process_fast_override orelse preferences.fast_mode;
             const effective_ultrafast_mode = resolveUltrafastMode(
@@ -7341,6 +7406,18 @@ fn replacePreferences(
     const replacement = try source.dupe(alloc);
     if (target.*) |*current| current.deinit(alloc);
     target.* = replacement;
+}
+
+/// `preferences` with what the launch's flags chose, in place. Owns its
+/// model, as `preferences` does.
+fn takeLaunchChoices(alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_codec.RunChoices) !void {
+    const model = if (choices.model) |value| try alloc.dupe(u8, value) else null;
+    const next = preferences.withRunChoices(choices);
+    if (model) |owned| {
+        alloc.free(preferences.model);
+        preferences.* = next;
+        preferences.model = owned;
+    } else preferences.* = next;
 }
 
 fn resolveUltrafastMode(preference: bool, process_override: ?bool) bool {
@@ -8247,6 +8324,98 @@ test "js-host resume restores transcript context preferences and revision" {
         "revision-1",
         app.agent().session_persistence.js_host_session.?.revision.?,
     );
+}
+
+test "a launch's flags replace what a resumed session saved, and the session keeps them" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{
+        .state = try makeJsHostTestState(alloc, "restored-session", "remember this prompt", "remembered reply"),
+        .updated_at_ms = 99,
+    };
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    // `fx --resume --model flag/model --no-fast`, with FX_ULTRAFAST=1 in its
+    // environment.
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "startup/model",
+        .process_override,
+        "flag/model",
+        .auto,
+        false,
+        false,
+        false,
+        true,
+        null,
+        false,
+        null,
+    );
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .model = "flag/model", .fast_mode = false });
+    app.agent().session_persistence.js_host_store = fake.store();
+    app.requested_resume = .last;
+
+    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+
+    const preferences = app.agent().session_persistence.session_preferences.?;
+    try std.testing.expectEqualStrings("flag/model", preferences.model);
+    try std.testing.expect(!preferences.fast_mode);
+    // The session's own effort stays, and Ultrafast from the environment is
+    // this launch's only.
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), preferences.effort);
+    try std.testing.expect(!preferences.ultrafast_mode);
+    // The test app's profile turns the host's commits off; the snapshot it
+    // would commit holds the choices.
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "preferences", .keep);
+    const saved = fake.committed_state.?.preferences;
+    try std.testing.expectEqualStrings("flag/model", saved.model);
+    try std.testing.expect(!saved.fast_mode and !saved.ultrafast_mode);
+    try std.testing.expectEqualStrings("flag/model", app.selected_model.items);
+    try std.testing.expect(!app.fast_mode);
+}
+
+test "a new session keeps the launch's flags, and its --effort only once a turn accepts it" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const agent = (&app).agent();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        agent,
+        .gateway,
+        "startup/model",
+        .user_global,
+        "startup/model",
+        .auto,
+        false,
+        false,
+        false,
+        null,
+        .literal("low"),
+        null,
+        null,
+    );
+    try Runtime(TestApp).adoptLaunchChoices(&app, agent, .{ .effort = .literal("low"), .ultrafast_mode = true });
+    agent.session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, agent, null);
+
+    const persistence = &agent.session_persistence;
+    try std.testing.expect(persistence.session_preferences.?.ultrafast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, persistence.session_preferences.?.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, persistence.workspace_preferences.?.effort);
+    try std.testing.expect(persistence.launch_effort_choice.?.eql(.literal("low")));
+
+    Runtime(TestApp).saveLaunchEffort(&app, agent, .literal("low"));
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), persistence.session_preferences.?.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), persistence.launch_choices.effort.?);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, agent, "preferences", .keep);
+    const saved = fake.committed_state.?.preferences;
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), saved.effort);
+    try std.testing.expect(saved.ultrafast_mode);
 }
 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn

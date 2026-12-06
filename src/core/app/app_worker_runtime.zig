@@ -643,14 +643,22 @@ pub fn Runtime(comptime App: type) type {
         /// Shows the effort a turn settled for a launch `--effort`
         /// (`WorkerRuntime.settleLaunchEffort`) as the session's, unless the
         /// person chose an effort since. A launch effort that the model did
-        /// not list is not tried again in the sessions this launch opens.
+        /// not list is not tried again in the sessions this launch opens, and
+        /// no session keeps it; one the turn accepted is the session's
+        /// choice, which it saves (`saveLaunchEffort`).
         fn applySettledLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
-            const launch = agent.session_persistence.process_effort_override orelse return;
-            if (!launch.eql(effort)) agent.session_persistence.process_effort_override = null;
+            const persistence = &agent.session_persistence;
+            const launch = persistence.process_effort_override orelse return;
+            const choice = persistence.launch_effort_choice;
+            persistence.launch_effort_choice = null;
+            if (!launch.eql(effort)) persistence.process_effort_override = null;
             if (!agent.effort.eql(launch)) return;
             agent.effort = effort;
             app.shell.render_requests.request(.footer);
+            if (choice) |chosen| if (chosen.eql(effort)) {
+                app_session_runtime.Runtime(App).saveLaunchEffort(app, agent, effort);
+            };
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
