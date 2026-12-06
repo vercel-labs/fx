@@ -401,8 +401,9 @@ def read_result(out_dir: pathlib.Path, target: str) -> dict:
         return not_started
     try:
         result = json.loads(path.read_bytes())
-    except ValueError:
-        # Not JSON, such as a file cut short, or bytes that are not UTF-8.
+    except (OSError, ValueError):
+        # A file that cannot be read, or not JSON, such as a file cut short
+        # or bytes that are not UTF-8.
         result = None
     if not _is_result(result):
         return {**not_started, "unreadable": True}
@@ -414,13 +415,17 @@ def _is_result(value: object) -> bool:
     `fuzz_target` writes."""
     if not isinstance(value, dict):
         return False
+    rounds = value.get("rounds")
     timeout = value.get("round_timeout_seconds", 0)
     reproducer = value.get("reproducer")
     return (
         all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
-        and isinstance(value.get("rounds"), int)
+        # JSON's true and false load as bool, which isinstance counts as int.
+        and isinstance(rounds, int)
+        and not isinstance(rounds, bool)
         # JSON can hold NaN and Infinity, which int() refuses.
         and isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
         and math.isfinite(timeout)
         and (reproducer is None or isinstance(reproducer, str))
     )

@@ -278,6 +278,17 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertNotIn(b"Traceback", result.stderr)
         self.assertIn(b"boundary check: cannot run git ls-files: ", result.stderr)
 
+    def test_a_git_failure_with_no_message_gives_its_status_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        cases = {"no message": (b"", "git ls-files failed with status 128"), "a message": (b"fatal: x\n", "git ls-files failed with status 128: fatal: x")}
+        for case, (stderr, message) in cases.items():
+            with self.subTest(case):
+                done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+                with mock.patch.object(check_boundaries.child_process, "run", return_value=done):
+                    with self.assertRaises(check_boundaries.CheckError) as raised:
+                        check_boundaries.Tree(self.repo.path).files("src")
+                self.assertEqual(message, str(raised.exception))
+
     def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
         # The gate of #4220: with the module folders gone too, the check named
         # a missing folder instead of the missing repository.

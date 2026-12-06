@@ -171,7 +171,9 @@ class CheckUnusedImportsTests(unittest.TestCase):
                 with plain_git(PATH=tmp), self.assertRaises(SystemExit) as raised:
                     check_unused_imports.tracked_zig_files(pathlib.Path(tmp))
                 message = str(raised.exception.code)
-                self.assertEqual("git ls-files failed with status 128: " + shown, message)
+                # The deep review of #4577: an empty message left ": " at
+                # the end.
+                self.assertEqual("git ls-files failed with status 128" + (f": {shown}" if shown else ""), message)
                 for char in raw:
                     self.assertNotIn(char, message)
                 message.encode("utf-8")

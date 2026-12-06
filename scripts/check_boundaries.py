@@ -589,7 +589,7 @@ class Tree:
             raise CheckError(f"cannot run git ls-files: {error.strerror or error}") from None
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
-            raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
+            raise CheckError(f"git ls-files failed with status {result.returncode}" + (f": {reason}" if reason else ""))
         names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
         self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
