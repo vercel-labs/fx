@@ -1048,6 +1048,19 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  test("a settings connection the server refuses with HTTP 401 names settings.json in the fx ask error", async () => {
+    const f = fixture(() => Response.json({ error: { message: "unauthorized" } }, { status: 401 }));
+    try {
+      const result = await runFx(["ask", "--no-save", "--provider", "remote", "--model", "remote-model", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, FX_TEST_PROVIDER_TOKEN: "refused-provider-token" },
+        timeoutMs: 20000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toBe("fx ask: configured provider authentication failed · HTTP 401; check the connection's auth in ~/.fx/settings.json\n");
+    } finally { f.close(); }
+  }, 60000);
+
   test("a settings connection whose bearer variable is unset names settings.json in fx ask and fx doctor", async () => {
     const f = fixture();
     try {

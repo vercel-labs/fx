@@ -1916,6 +1916,12 @@ fn runPromptWithRunFlags(
     });
 }
 
+/// The custom connection `provider` names, when `definitions` holds it.
+fn connectionDefinition(definitions: []const configured_provider.Definition, provider: model_provider.ProviderId) ?*const configured_provider.Definition {
+    if (provider != .configured) return null;
+    return (configured_provider.Registry{ .definitions = definitions }).get(provider.label());
+}
+
 fn missingCredentialResult(
     alloc: Allocator,
     options: RunOptions,
@@ -1926,8 +1932,7 @@ fn missingCredentialResult(
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
     };
-    const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
-    const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
+    const message = (try status.missingHelpFor(alloc, .cli, connectionDefinition(definitions, provider))).?;
     defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
@@ -4657,7 +4662,7 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
     ctx.auth_failure = auth_failure;
     const message = if (auth_failure) |failure|
-        try failure.renderText(ctx.alloc)
+        try failure.renderTextFor(ctx.alloc, connectionDefinition(ctx.cfg.provider_set.definitions, ctx.provider))
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
     defer ctx.alloc.free(message);

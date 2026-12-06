@@ -11,6 +11,7 @@ const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const model_provider = @import("../core/config/model_provider.zig");
+const configured_provider = @import("../core/config/configured_provider.zig");
 const host = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
@@ -587,6 +588,14 @@ const AcpContext = struct {
     /// lock when it starts. Null for a prompt's own context, which reads the
     /// session's: a prompt and a switch of the provider never overlap.
     route: ?*ModelRoute = null,
+
+    /// The custom connection this turn's provider names, when the server holds its definition.
+    fn configuredDefinition(self: *const AcpContext) ?*const configured_provider.Definition {
+        const session = if (self.state.active_session) |*active| active else return null;
+        const provider = self.routeView(session).provider;
+        if (provider != .configured) return null;
+        return (configured_provider.Registry{ .definitions = self.state.cfg.provider_set.definitions }).get(provider.label());
+    }
 
     /// What this turn reads of the session's model route.
     fn routeView(self: *const AcpContext, session: *const server.ActiveSessionState) RouteView {
@@ -5709,7 +5718,7 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     var buf: [1024]u8 = undefined;
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
     const owned_message = if (auth_failure) |failure|
-        try failure.renderText(ctx.alloc)
+        try failure.renderTextFor(ctx.alloc, ctx.configuredDefinition())
     else
         null;
     defer if (owned_message) |message| ctx.alloc.free(message);
@@ -7850,6 +7859,47 @@ test "ACP auth failure emits a valid detail-free JSON-RPC notification" {
     try std.testing.expect(std.mem.find(u8, captured, "access-token-secret") == null);
     try std.testing.expect(std.mem.find(u8, captured, "provider rejected") == null);
     try std.testing.expect(std.mem.find(u8, captured, "\x1b") == null);
+}
+
+test "ACP auth failure for a custom connection names its mod in the agent text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-configured-auth-failure.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = .{ .stdout = capture };
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    state.cfg.provider_set.definitions = mod_registry.definitions;
+    state.active_session.?.provider = model_provider.parse("vault").?;
+    state.active_session.?.credential_source = .configured;
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_http_error(deps.ctx, .unauthorized, "provider rejected access-token-secret", .configured);
+    try capture.sync(io_mod.getIo());
+
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-configured-auth-failure.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 16 * 1024);
+    defer alloc.free(captured);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, captured, .{});
+    defer parsed.deinit();
+    const update = parsed.value.object.get("params").?.object.get("update").?.object;
+    try std.testing.expectEqualStrings(
+        "configured provider authentication failed · HTTP 401; check the connection's auth in mod demo-kit",
+        update.get("content").?.object.get("text").?.string,
+    );
+    try std.testing.expect(std.mem.find(u8, captured, "access-token-secret") == null);
 }
 
 test "ACP tool updates preserve typed permission failures without truncation" {

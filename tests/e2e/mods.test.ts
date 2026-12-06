@@ -990,6 +990,24 @@ describe("mod providers", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("a mod connection the server refuses with HTTP 401 names its mod in the fx ask error", async () => {
+    const f = fixture(() => Response.json({ error: { message: "unauthorized" } }, { status: 401 }));
+    try {
+      const manifest = glmManifest(f.settings.providers.local.base_url, null);
+      (manifest.providers as Record<string, Record<string, unknown>>).glm.auth = { type: "bearer", env: "GLM_TOKEN" };
+      const folder = makeModFolder(f, "glm", manifest);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      const result = await runFx(["ask", "--no-save", "--provider", "glm", "--model", MODEL, "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, GLM_TOKEN: "glm-token-refused" },
+        timeoutMs: 20000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toBe("fx ask: configured provider authentication failed · HTTP 401; check the connection's auth in mod glm\n");
+    } finally { f.close(); }
+  }, 60000);
+
   test("a mod's provider runs its sign-in program inside the mod and sends the token", async () => {
     const f = fixture(body => completion(body.model, "mod reply"));
     try {

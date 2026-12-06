@@ -238,6 +238,18 @@ pub const FailureSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
+    /// `renderText`, and for a custom connection also the place its auth is set:
+    /// the mod it came from, or settings.json (`config_runtime.connectionAuthHome`).
+    /// Built-in sources keep their text. Caller owns the text.
+    pub fn renderTextFor(self: FailureSnapshot, alloc: Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
+        const text = try self.renderText(alloc);
+        if (self.source != .configured) return text;
+        defer alloc.free(text);
+        const where = try config_runtime.connectionAuthHome(alloc, definition);
+        defer alloc.free(where);
+        return try alloc.print("{s}; check the connection's auth in {s}", .{ text, where });
+    }
+
     /// Returns owned JSON containing only the shared auth-failure facts.
     pub fn renderJson(self: FailureSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -5907,6 +5919,39 @@ test "missingHelpFor names a connection's mod or settings.json, by where the con
     const moved = (try configured.missingHelpFor(alloc, .cli, settings_registry.get("vault"))).?;
     defer alloc.free(moved);
     try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json; no other provider was selected.", moved);
+}
+
+test "a custom connection's HTTP 401 names where its auth is set: its mod, settings.json, or both when unknown, and FX_HOME moves the path" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+    const failure = FailureSnapshot.fromHttp(.unauthorized, .configured).?;
+
+    const from_mod = try failure.renderTextFor(alloc, mod_registry.get("vault"));
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("configured provider authentication failed · HTTP 401; check the connection's auth in mod demo-kit", from_mod);
+    const from_settings = try failure.renderTextFor(alloc, settings_registry.get("vault"));
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("configured provider authentication failed · HTTP 401; check the connection's auth in ~/.fx/settings.json", from_settings);
+    const unknown = try failure.renderTextFor(alloc, null);
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("configured provider authentication failed · HTTP 401; check the connection's auth in ~/.fx/settings.json or its mod", unknown);
+
+    const built_in = try (FailureSnapshot.fromHttp(.unauthorized, .ai_gateway_api_key).?).renderTextFor(alloc, null);
+    defer alloc.free(built_in);
+    try std.testing.expectEqualStrings("AI_GATEWAY_API_KEY authentication failed · HTTP 401", built_in);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try failure.renderTextFor(alloc, settings_registry.get("vault"));
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("configured provider authentication failed · HTTP 401; check the connection's auth in $FX_HOME/settings.json", moved);
 }
 
 test "auth status snapshot preserves display team and surface-specific missing help" {
