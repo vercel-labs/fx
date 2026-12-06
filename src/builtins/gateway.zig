@@ -1412,7 +1412,11 @@ pub fn executeGatewayWorker(
         .{ .role = .system, .content = web_search_system_prompt },
         .{ .role = .user, .content = request.query },
     };
-    const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, tools_json, &messages, request.max_output_tokens);
+    // The search worker is a model request on AI Gateway, so it is routed as
+    // a side request: under provider_strict it sends the `only` list. The
+    // search backends it calls are search engines, not model providers.
+    const options = request.gateway_routing.apply(.{}, .side);
+    const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, tools_json, &messages, options, request.max_output_tokens);
     defer alloc.free(payload);
 
     var delivery = gateway_client.DeliveryCertainty.init();
@@ -1912,6 +1916,37 @@ test "provider search result drops unsafe citation urls" {
     try std.testing.expectEqualStrings("https://example.com/docs", hits[0].url);
 }
 
+test "the web search worker sends the strict provider list, and no order alone" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const order = [_][]const u8{"azure"};
+    for ([_]struct { routing: model_capabilities.GatewayRouting, only: bool }{
+        .{ .routing = .{ .order = &order, .strict = true }, .only = true },
+        .{ .routing = .{ .order = &order }, .only = false },
+        .{ .routing = .{}, .only = false },
+    }) |case| {
+        var fake = FakeStream{};
+        var response = try executeGatewayWorker(alloc, .{
+            .api_key = "key",
+            .model = "provider/model",
+            .retry_count = 1,
+            .chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model",
+            .stream_ctx = @ptrCast(&fake),
+            .stream_fn = FakeStream.execute,
+        }, .{
+            .backend = exa_search_backend_id,
+            .query = "latest Zig release",
+            .max_results = 1,
+            .cancel_flag = &cancel_flag,
+            .gateway_routing = case.routing,
+        }, null, null);
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        try std.testing.expectEqual(case.only, fake.saw_only_azure);
+        try std.testing.expect(!fake.saw_order);
+    }
+}
+
 fn expectGatewayWorkerAdapterExecutes(backend: web_search_contract.SearchBackendId) !void {
     const alloc = std.testing.allocator;
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -2190,6 +2225,8 @@ const FakeStream = struct {
     saw_output_bound: bool = false,
     saw_required_tool_choice: bool = false,
     saw_expected_provider_tool: bool = false,
+    saw_only_azure: bool = false,
+    saw_order: bool = false,
 
     fn execute(
         raw_ctx: *anyopaque,
@@ -2220,6 +2257,8 @@ const FakeStream = struct {
         self.saw_inner_prompt = std.mem.find(u8, payload, "Research the user's query with the web_search tool and preserve sources for citation.") != null;
         self.saw_output_bound = std.mem.find(u8, payload, "\"maxOutputTokens\":4096") != null;
         self.saw_required_tool_choice = std.mem.find(u8, payload, "\"toolChoice\":{\"type\":\"required\"}") != null;
+        self.saw_only_azure = std.mem.find(u8, payload, "\"only\":[\"azure\"]") != null;
+        self.saw_order = std.mem.find(u8, payload, "\"order\":[") != null;
         const tool_name = if (self.saw_exa)
             "exa_search"
         else if (self.saw_parallel)

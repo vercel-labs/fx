@@ -479,8 +479,9 @@ pub const AgentRuntimeDeps = struct {
     /// whether the catalog was read. Null: the host sets no launch effort.
     read_capabilities_for_launch_effort: ?*const fn (ctx: *anyopaque, model: []const u8) anyerror!model_capabilities.CatalogRead = null,
     /// Tells the host the effort the turn that checked the launch effort
-    /// runs at, so its later turns run at it too.
-    settle_launch_effort: ?*const fn (ctx: *anyopaque, effort: types.ReasoningEffort) void = null,
+    /// runs at, so its later turns run at it too, and whether the model
+    /// refused the launch effort.
+    settle_launch_effort: ?*const fn (ctx: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void = null,
     /// The failure that keeps the model catalog down, so capability drops are
     /// provenance-attributed instead of silent and the notice can name the
     /// cause. Returns null while the catalog loads, after it loaded, or when a

@@ -121,14 +121,14 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 /// Returns only when no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
-        // The terminal's hang-up never reached a sign-in helper or git in a
-        // group of its own, and releasing the terminal next puts SIGHUP's
-        // default back, so stop every child first, each by how it stops, as
-        // a close does (`tests/tla/process_group/ProcessGroup.tla`
-        // `ForeignRestore`, `tests/tla/recovery/HeadlessClose.tla`
-        // StopsByKind). The terminals are left to the shutdown that follows,
-        // which ends each by its own stop once fx gave its own terminal back.
-        _ = process_group.stopEvery(process_group.stop_every_wait_ms, .{ .terminals = false });
+        // The terminal's hang-up never reached a sign-in helper, git, or a
+        // hook in a group of its own, nor a terminal's job-control command,
+        // and releasing the terminal next puts SIGHUP's default back. So the
+        // close's own stop runs first: no child starts from here on, and every
+        // one stops by how it stops, terminals included
+        // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
+        // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
+        _ = process_group.stopEvery(process_group.stop_every_wait_ms);
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
@@ -246,6 +246,9 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     cfg.shell.history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(cfg.alloc);
     cfg.shell.layout = minimalLayout();
     try cfg.shell.initBacking(cfg.alloc);
+    // From here every byte fx writes to the terminal goes through the shell's
+    // one writer, after the bytes a busy terminal is still owed.
+    cfg.terminal.tty_writer = .{ .shell = cfg.shell, .metrics = cfg.metrics };
 
     var state = try startup_state.loadInteractiveStartupState(
         cfg.alloc,
@@ -513,6 +516,7 @@ fn shutdownInteractiveShellWithOptions(
     record_tape.shutdown();
     holdBeforeDisableRawMode();
     finishLeavingInteractiveMode(terminal, shell, metrics);
+    terminal.tty_writer = null;
     terminal.uninstallResizeSignal();
     if (uninstall_close_handlers) uninstallAbnormalExitHandlers();
 }
@@ -870,9 +874,7 @@ pub fn approvalInlineRestoreTransition(
 pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
-    terminal.alternate_screen_owner = .none;
-    terminal.alternate_frame_layout = .{};
-    shell.forgetScreenPaintCut();
+    setAlternateScreenOwner(terminal, shell, .none);
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -956,8 +958,7 @@ pub fn handoffFullTranscriptToApproval(
             .full => "full",
         }},
     );
-    terminal.alternate_screen_owner = .file_approval;
-    terminal.alternate_frame_layout = .{};
+    setAlternateScreenOwner(terminal, shell, .file_approval);
 }
 
 fn setFullTranscriptProjection(
@@ -994,9 +995,7 @@ fn enterAlternateScreen(
     if (terminal.alternate_screen_owner == owner) return;
     if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
     // Keep the flag set if the write fails so shutdown still attempts a restore.
-    terminal.alternate_screen_owner = owner;
-    terminal.alternate_frame_layout = .{};
-    shell.forgetScreenPaintCut();
+    setAlternateScreenOwner(terminal, shell, owner);
     try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
 }
 
@@ -1012,8 +1011,22 @@ fn leaveAlternateScreen(
     );
     try writeLifecycleTerminalBytes(shell, metrics, restore);
     terminal.alternate_mouse_tracking_active = false;
-    terminal.alternate_screen_owner = .none;
+    setAlternateScreenOwner(terminal, shell, .none);
+}
+
+/// Every change of the alternate screen's owner goes through here. The new
+/// owner starts with no frame layout and no kept paint: a paint cut on one
+/// screen never resumes on another (`TranscriptRuntime.writeScreenFrame`).
+fn setAlternateScreenOwner(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    owner: shell_runtime.AlternateScreenOwner,
+) void {
+    terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
+    const kept = shell.screen_paint_cut.items.len;
+    if (kept > 0) debug_trace.logf("terminal", "screen paint cut dropped bytes={d} reason=alternate_screen_owner_change owner={s}", .{ kept, @tagName(owner) });
+    shell.forgetScreenPaintCut();
 }
 
 fn setAlternateScreenMouseTracking(
@@ -2101,4 +2114,78 @@ test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs
     master.?.close(io_mod.getIo());
     master = null;
     try std.testing.expectError(error.TerminalHungUp, writeLifecycleTerminalBytes(&shell, &metrics, "abc"));
+}
+
+test "every change of the alternate screen's owner drops a kept paint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-changes.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    const kept = "\x1b[?25l\x1b[1;1Hrow one";
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try handoffFullTranscriptToApproval(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try enterCatalogMenuScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+}
+
+test "an owner change that drops a kept paint traces what it dropped and why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-trace.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    // Nothing kept: the change drops nothing and says nothing.
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, "\x1b[?25l\x1b[1;1Hrow one");
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
+    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change owner=none") != null);
 }

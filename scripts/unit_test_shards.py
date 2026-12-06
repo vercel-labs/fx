@@ -56,7 +56,7 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             'root_source_file = b.path("src/core/session_manager/api.zig")',
             "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
-            "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
+            "const run_session_manager_tests = runTests(b, session_manager_tests);",
             "test_step.dependOn(&run_session_manager_tests.step);",
         ),
     ),
@@ -65,7 +65,7 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             'root_source_file = b.path("src/core/session_manager/api.zig")',
             "const session_manager_hook_tests = b.addTest(.{ .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora), });",
-            "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
+            "const run_session_manager_hook_tests = runTests(b, session_manager_hook_tests);",
             "test_step.dependOn(&run_session_manager_hook_tests.step);",
         ),
     ),
@@ -73,7 +73,7 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         "fuzz_seed.zig",
         (
             'root_source_file = b.path("src/fuzz_seed.zig")',
-            "test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);",
+            "test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);",
         ),
     ),
     "zig build test-flight-recorder-lab": (
@@ -81,7 +81,7 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             '.root_source_file = b.path("src/core/flight_recorder/lab.zig")',
             "const flight_recorder_lab_tests = b.addTest(.{ .root_module = flight_recorder_lab.root_module, });",
-            "const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);",
+            "const run_flight_recorder_lab_tests = runTests(b, flight_recorder_lab_tests);",
             "test_step.dependOn(&run_flight_recorder_lab_tests.step);",
         ),
     ),

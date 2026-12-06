@@ -99,6 +99,11 @@ pub const InvalidReason = enum {
     /// The review cleared an action, but its reviewer did not read the whole
     /// of the user's stored answers to an earlier question (`StoredReads`).
     stored_answers_unread,
+    /// `provider_strict` keeps AI Gateway requests with the listed providers,
+    /// and the review's request cannot carry the list
+    /// (`GatewayRouting.restricts`), so it is not sent. Only the
+    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint gives it.
+    routing_restricted,
 
     pub fn is_malformed_completion(self: InvalidReason) bool {
         return switch (self) {

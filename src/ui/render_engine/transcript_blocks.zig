@@ -6,6 +6,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
@@ -978,7 +979,7 @@ pub fn formatCompactCommandStatus(
             alloc.dupe(u8, line);
     }
 
-    const prefix = display_width.prefixByWidthIgnoringAnsi(line, cols - 1);
+    const prefix = display_width.cutPrefixIgnoringAnsi(line, cols - 1);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
@@ -1914,9 +1915,14 @@ const notice_osc8_close = "\x1b]8;;\x1b\\";
 /// an omission marker after such text writes `link_close` first, so the
 /// marker and what the terminal draws after it stay out of the link.
 pub fn linkOpenAfter(text: []const u8) bool {
+    return openLinkAfter(text) != null;
+}
+
+/// The OSC 8 sequence that opened the link still open after `text`, or null.
+pub fn openLinkAfter(text: []const u8) ?[]const u8 {
     var link: ?[]const u8 = null;
     updateNoticeHyperlinkState(text, &link);
-    return link != null;
+    return link;
 }
 
 pub const link_close = notice_osc8_close;
@@ -1974,12 +1980,14 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
 /// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
 const max_full_url_cells: usize = 40;
 
-/// Host of a notice URL, or the URL itself when it has no host. Userinfo is
-/// dropped, so the shown host is the one the link opens.
+/// Host and port of a notice URL as `url_reader` reads them, or the URL
+/// itself when it reads none. Userinfo is dropped, so the shown host is the
+/// one the link opens.
 fn urlHost(url: []const u8) []const u8 {
-    const authority = text_utils.urlAuthority(url) orelse return url;
-    const host = url[authority.host_start..authority.end];
-    return if (host.len == 0) url else host;
+    return switch (url_reader.read(url)) {
+        .url => |parts| parts.host_and_port,
+        .unreadable => url,
+    };
 }
 
 /// URL an fx OSC 8 opener carries: the payload after its first ';'.
@@ -4438,6 +4446,21 @@ test "a malformed link escape does not stop the link tracker" {
     try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;\x07bb"));
 }
 
+test "openLinkAfter returns the sequence that opened the link still open" {
+    const bel = "\x1b]8;id=1;https://example.com\x07";
+    const st = "\x1b]8;;https://other.example\x1b\\";
+    try std.testing.expect(openLinkAfter("") == null);
+    try std.testing.expect(openLinkAfter("aa") == null);
+    // The whole sequence, with its parameters and terminator.
+    try std.testing.expectEqualStrings(bel, openLinkAfter("aa" ++ bel ++ "bb").?);
+    // A later link takes its place.
+    try std.testing.expectEqualStrings(st, openLinkAfter(bel ++ "aa" ++ st ++ "bb").?);
+    // A close ends it.
+    try std.testing.expect(openLinkAfter(bel ++ "aa\x1b]8;;\x1b\\bb") == null);
+    // A malformed escape changes nothing.
+    try std.testing.expectEqualStrings(st, openLinkAfter(st ++ "aa\x1b]8;bad\x1b\\bb").?);
+}
+
 test "tool status cuts read past a malformed link escape" {
     const alloc = std.testing.allocator;
     // The preview still closes the link that opens after a malformed escape.
@@ -4475,6 +4498,12 @@ test "compact tool status closes a link that its cut leaves open before the mark
         .{
             .text = "\x1b]8;id=1;https://example.com\x07aaaaaaaaaa",
             .want = "\x1b]8;id=1;https://example.com\x07aaaaa\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
+        // A style that starts right at the cut is left out with its text,
+        // so the marker is plain and needs no reset.
+        .{
+            .text = "aaaaa\x1b[1mbbbb",
+            .want = "aaaaa\u{2026}",
         },
         // The text closes its link before the cut, so no second close.
         .{

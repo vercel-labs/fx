@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -226,6 +227,9 @@ pub const CommitError = error{
 pub const HostedRelease = struct {
     count: std.atomic.Value(u32) = .init(0),
     released: std.Io.Event = .unset,
+    /// Tests only: set once `waitReleased` waits for a hold, for a test that
+    /// lets go only after the waiter waits.
+    waiting: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
 
     pub fn hold(self: *HostedRelease) void {
         _ = self.count.fetchAdd(1, .acq_rel);
@@ -252,6 +256,7 @@ pub const HostedRelease = struct {
             self.released.reset();
             // A release between the check and the reset is not lost.
             if (!self.held()) return true;
+            if (comptime builtin.is_test) self.waiting.set(io_mod.getIo());
             self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
                 .raw = .fromMilliseconds(50),
                 .clock = .awake,
@@ -265,9 +270,15 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     try std.testing.expect(hosted.waitReleased(0));
     hosted.hold();
     try std.testing.expect(!hosted.waitReleased(20));
+    // That wait set `waiting`: the releaser lets go only once the next wait
+    // waits. Its own limit is longer than the waiter's, so a waiter that never
+    // says it waits fails the test at the waiter's limit.
+    hosted.waiting.reset();
     const Releaser = struct {
         fn run(target: *HostedRelease) void {
-            io_mod.sleep(10 * std.time.ns_per_ms);
+            // A timeout lets go anyway: by then the waiter's own, shorter
+            // limit has failed the test, and the release lets it end.
+            target.waiting.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
             target.release();
         }
     };

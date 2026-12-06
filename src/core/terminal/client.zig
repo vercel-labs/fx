@@ -2360,6 +2360,232 @@ fn readPid(fixture: *LiveTerminalFixture, name: []const u8) !std.posix.pid_t {
     return testing_pid.parse(bytes);
 }
 
+/// The owner the late-stop test's terminal starts: it leaves the terminal's
+/// process group and session, as a server that calls setsid does, opens the
+/// `late-alive` pipe, names a file after itself, and idles until it is
+/// resumed after a stop. Then it starts 20 processes as fast as it can, each
+/// recorded in `pids/` before the owner moves it to a group of its own and
+/// writes a byte to the `launched` pipe, and it stops itself: the stop that
+/// lands late. Each holds `late-alive` open and ignores the hangup, so the
+/// pipe ends only when the kill has ended all of them.
+const late_owner_script =
+    \\import os, signal, time
+    \\signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    \\if os.fork() == 0:
+    \\    go = []
+    \\    signal.signal(signal.SIGCONT, lambda *_: go.append(1))
+    \\    os.setsid()
+    \\    alive = os.open("late-alive", os.O_WRONLY)
+    \\    moved = os.open("launched", os.O_WRONLY)
+    \\    open("pids/%d" % os.getpid(), "w").close()
+    \\    open("owner-%d" % os.getpid(), "w").close()
+    \\    print("OWNER_" + "READY", flush=True)
+    \\    while not go:
+    \\        time.sleep(0.005)
+    \\    for _ in range(20):
+    \\        pid = os.fork()
+    \\        if pid == 0:
+    \\            os.close(moved)
+    \\            signal.alarm(30)
+    \\            signal.pause()
+    \\            os._exit(0)
+    \\        open("pids/%d" % pid, "w").close()
+    \\        try:
+    \\            os.setpgid(pid, pid)
+    \\        except OSError:
+    \\            pass
+    \\        os.write(moved, b"x")
+    \\    os.kill(os.getpid(), signal.SIGSTOP)
+    \\    while True:
+    \\        try:
+    \\            os.wait()
+    \\        except ChildProcessError:
+    \\            break
+    \\    os._exit(0)
+    \\while True:
+    \\    try:
+    \\        os.wait()
+    \\    except ChildProcessError:
+    \\        break
+;
+
+/// What `landLateInTerminal` looks in: the late-stop test's folder and the
+/// read end of the pipe its owner writes a byte to for each process it moves.
+/// The test's thread sets them before the kill, which reads them.
+var late_owner_dir: ?std.Io.Dir = null;
+var late_moved_fd: std.posix.fd_t = -1;
+var late_stop_fired = false;
+
+/// The `native_session.test_after_stop` hook of the late-stop test. It undoes
+/// the stop the kill just sent the owner, as a stop that lands late does, and
+/// returns once the owner has moved two processes, so the kill goes on while
+/// the owner has started processes that no list made before the stop holds.
+fn landLateInTerminal(root: std.posix.pid_t) void {
+    _ = root;
+    if (late_stop_fired) return;
+    const dir = late_owner_dir orelse return;
+    var owner: ?std.posix.pid_t = null;
+    var it = dir.iterate();
+    while (it.next(io_mod.getIo()) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "owner-")) continue;
+        owner = testing_pid.parse(entry.name["owner-".len..]) catch null;
+    }
+    late_stop_fired = true;
+    std.posix.kill(owner orelse return, .CONT) catch return;
+    var moved: usize = 0;
+    const deadline = io_mod.milliTimestamp() + 5_000;
+    while (moved < 2) {
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return;
+        var fds = [_]std.posix.pollfd{.{ .fd = late_moved_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, @intCast(left)) catch return) == 0) return;
+        var bytes: [8]u8 = undefined;
+        const n = std.posix.read(late_moved_fd, &bytes) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return,
+        };
+        moved += n;
+    }
+}
+
+/// How many processes `dir` records by pid.
+fn recordedCount(dir: std.Io.Dir) !usize {
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io_mod.getIo())) |entry| {
+        _ = testing_pid.parse(entry.name) catch continue;
+        count += 1;
+    }
+    return count;
+}
+
+/// Kills every process `dir` records by pid, so a test that fails leaves
+/// none of them running.
+fn killRecordedLeftovers(dir: std.Io.Dir) void {
+    var it = dir.iterate();
+    while (it.next(io_mod.getIo()) catch null) |entry| {
+        const pid = testing_pid.parse(entry.name) catch continue;
+        std.posix.kill(pid, .KILL) catch {};
+    }
+}
+
+test "killing a terminal ends what a process outside its group started before its stop landed" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "owner.py", .data = late_owner_script });
+    try fixture.tmp.dir.createDir(std.testing.io, "pids", .default_dir);
+    var pids = try fixture.tmp.dir.openDir(std.testing.io, "pids", .{ .iterate = true });
+    defer pids.close(std.testing.io);
+    defer killRecordedLeftovers(pids);
+    var moved: LaunchSignal = undefined;
+    try moved.init(fixture.home);
+    defer moved.deinit();
+    var alive: LifeSignal = undefined;
+    try alive.init(fixture.home, "late-alive");
+    defer alive.deinit();
+    var owner_dir = try fixture.tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true });
+    defer owner_dir.close(std.testing.io);
+    late_owner_dir = owner_dir;
+    defer late_owner_dir = null;
+    late_moved_fd = moved.read_fd;
+    defer late_moved_fd = -1;
+    late_stop_fired = false;
+    native_session.test_after_stop = &landLateInTerminal;
+    defer native_session.test_after_stop = null;
+
+    const session_id = try fixture.start("python3 ./owner.py");
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "OWNER_READY");
+    var signaled = try fixture.run(.{ .signal = .{
+        .session_id = session_id,
+        .signal = .kill,
+        .authority = fixture.claim(),
+    } });
+    defer signaled.deinit(alloc);
+    if (signaled.view() != .success) {
+        std.debug.print("the kill did not succeed\n", .{});
+        return error.TestKillFailed;
+    }
+    if (!late_stop_fired) {
+        std.debug.print("the kill never reached its stop\n", .{});
+        return error.TestLateStopNotReached;
+    }
+    _ = try fixture.waitForExit(session_id);
+
+    // The owner started processes after the first list, and every process
+    // that held the pipe open is gone.
+    const recorded = try recordedCount(pids);
+    if (recorded <= 2) {
+        std.debug.print("the owner recorded {d} processes\n", .{recorded});
+        return error.TestOwnerStartedTooFew;
+    }
+    alive.waitGone(5_000) catch |err| {
+        std.debug.print("a process the owner started outlived the kill: {s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
+/// Set by `landRootLate` once it has undone the kill's first stop.
+var root_stop_undone = false;
+
+/// The `native_session.test_after_stop` hook of the root late-stop test. It
+/// undoes the first stop the kill sends the terminal's root, as a stop that
+/// lands late does, so the root runs on while the kill lists the tree.
+fn landRootLate(root: std.posix.pid_t) void {
+    if (root_stop_undone) return;
+    root_stop_undone = true;
+    std.posix.kill(root, .CONT) catch return;
+}
+
+test "killing a terminal waits for its root's stop to land, also when nothing runs under the root" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ fixture.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal_host");
+    root_stop_undone = false;
+    native_session.test_after_stop = &landRootLate;
+    defer native_session.test_after_stop = null;
+
+    // The program takes the shell's place, so the root has no process under
+    // it and only the root's own stop keeps it from starting one.
+    const session_id = try fixture.start("printf 'ROOT_%s\\n' READY; exec sleep 30");
+    defer alloc.free(session_id);
+    try fixture.waitForMatch(session_id, "ROOT_READY");
+    var signaled = try fixture.run(.{ .signal = .{
+        .session_id = session_id,
+        .signal = .kill,
+        .authority = fixture.claim(),
+    } });
+    defer signaled.deinit(alloc);
+    if (signaled.view() != .success) {
+        std.debug.print("the kill did not succeed\n", .{});
+        return error.TestKillFailed;
+    }
+    if (!root_stop_undone) {
+        std.debug.print("the kill never reached its stop\n", .{});
+        return error.TestLateStopNotReached;
+    }
+    _ = try fixture.waitForExit(session_id);
+
+    // The first round waited for the root, which still ran, and said so; the
+    // next round's stop landed.
+    debug_trace.shutdown();
+    const trace = try fixture.tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    const count = std.mem.count(u8, trace, "1 of the processes it started had not stopped after 100 ms");
+    if (count != 1) std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expectEqual(@as(usize, 1), count);
+}
+
 test "closing owned terminals for exit ends a child the shell started after the process tree was recorded" {
     try expectExitEndsLateChild(.drains_first, .forked);
 }

@@ -3,21 +3,50 @@
 Each child starts in its own process group, so stopping the group also stops
 what the child started, such as the fuzzer processes of `zig build fuzz` or a
 grandchild that holds the output pipes open. `started` gives a `Child` for a
-`with` block. The `Child` owns the group, the child's pipes, the threads that
-read or write them, and, on the main thread, the script's handlers of Ctrl-C,
-SIGTERM, and SIGHUP (R3.9). `run` needs a time limit (R2.3).
+`with` block. The `Child` owns the group, the child's pipes, and, on the main
+thread, the script's handlers of Ctrl-C, SIGTERM, and SIGHUP (R3.9). It starts
+no thread: while the block waits in the Child (`wait`, `stop`, `finish`, or a
+read of `stream`), one pump on the block's own thread moves the child's output
+and input and sees the child end. `run` needs a time limit (R2.3), and every
+time limit holds whatever the child writes: the pump looks at its deadline
+before each wait, and `wait(0)`, the one look that does not wait, is a call of
+its own. Every time limit of a script is checked by `check_time_limit`.
 
 A child in its own group does not get the terminal's Ctrl-C or a signal sent
-to the script's group, so the script passes them on. While a `Child` lives, a
-signal does two things only: it is recorded, and the child's group gets
-SIGTERM, so the wait for the child ends. Leaving the block stops and reaps the
-group, closes the pipes, gives the threads a bounded time to end, puts the
-script's handlers back, and only then raises each recorded signal again, in
-the order it came, to the handler the script had. A signal that comes while
-the group stops, or while the threads end, cuts that wait short: the group
-gets SIGKILL at once, and the threads are left. Ctrl-C raises
-KeyboardInterrupt, a handler of the script's own runs, such as pgso's
-`cancellation_guard`, and a signal with its default action ends the script.
+to the script's group, so the Child passes them on:
+
+- While the Child lives, its handler of each of the three signals does
+  nothing. Python writes the signal's number to the Child's wake pipe as the
+  signal comes, and the pump reads it there, so a signal never cuts the
+  Child's work in the middle.
+- The Child swaps those handlers in, and back, with the three signals held
+  (`Handlers`, `_signals_held`): one that comes during a swap waits until the
+  swap is whole, and the Child then takes it itself.
+- The first signal stops the group: SIGTERM, then SIGKILL once the child ends
+  or STOP_GRACE_SECONDS pass. The call that the block waits in then ends as it
+  says: `wait` gives True, and a read of `stream` meets the end.
+- A second signal kills the group at once, and the reads end, whoever holds
+  the other end of a pipe.
+- Leaving the block stops and reaps the group, closes every pipe, puts the
+  script's handlers back, and only then raises each signal it got again, in
+  the order it came, to the handler the script had. One function reads every
+  signal (`_take_signals`): those in the wake pipe first, then those held,
+  which came later. Two that came in one hold go in number order, since the
+  system keeps no order for them. The signals stay held until each one got
+  is raised again, so one that comes after the close took the held ones
+  runs after all of them (`_replay`). Ctrl-C raises
+  KeyboardInterrupt, a handler of the script's own runs, such as pgso's
+  `cancellation_guard`, and a signal with its default action ends the script.
+
+Python runs signal handlers only on the main thread, so all of this holds only
+for a Child there. A Child on another thread swaps no handler and gets a
+signal only when a handler of the script's own on the main thread passes it on
+(`pass_on`), as `cancellation_guard` does; it then stops its group the same
+way, and raises nothing again.
+
+The pump sees the child end without reaping it, by `pidfd_open` on Linux and
+by kqueue on macOS, so the group is signalled only while its id is still the
+child's.
 
 `scripts/tests/test_child_process.py` fails when a script starts a child
 another way.
@@ -25,32 +54,36 @@ another way.
 
 from __future__ import annotations
 
+import argparse
 import codecs
 import contextlib
+import functools
 import io
 import math
 import os
 import select
+import selectors
 import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 # How long a stopped group has to end after SIGTERM, before SIGKILL.
 STOP_GRACE_SECONDS = 5
-# How long leaving a block waits for its threads once the group has ended. A
-# thread still reading then reads a pipe that a process outside the group
-# holds open; it is left to end, and to close that pipe, when that process
-# does.
-THREAD_GRACE_SECONDS = 5
-# How much a reading thread asks for at a time.
-READ_BYTES = 4096
+# How long leaving a block reads what is left of the output the Child reads,
+# once the group has ended. A process outside the group can hold a pipe open;
+# the pipe is then closed with the rest unread.
+DRAIN_GRACE_SECONDS = 5
+# How much the pump reads from a pipe at a time.
+READ_BYTES = 32768
+# A write of at most this much to a pipe that has room never waits.
+WRITE_BYTES = getattr(select, "PIPE_BUF", 512)
 
 _PASSED_ON = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
-# A test sets this to run code at each named step of a `Child`'s life, such
-# as sending a signal at that exact step (`scripts/tests/test_child_process.py`).
+# A test sets this to run code at each named step, such as sending a signal at
+# that exact step (`scripts/tests/test_child_process.py`).
 _step_hook: Callable[[str], None] | None = None
 
 
@@ -59,11 +92,165 @@ def _step(name: str) -> None:
         _step_hook(name)
 
 
+def check_time_limit(seconds: object) -> float:
+    """`seconds`, when it is a time limit of some seconds (R2.3); else
+    ValueError, for None, a bool, NaN, infinity, zero, or less. Every time
+    limit of a script is checked here: a child's, and each option and file
+    value that gives one (`time_limit_option`)."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"a time limit must be some seconds, not {seconds!r}")
+    return float(seconds)
+
+
+def time_limit_option(text: str) -> float:
+    """A command-line option's time limit, as `check_time_limit` checks it:
+    the `type` of an argparse option."""
+    try:
+        return check_time_limit(float(text))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+@contextlib.contextmanager
+def _signals_held() -> Iterator[None]:
+    """Holds Ctrl-C, SIGTERM, and SIGHUP on this thread for the block: one
+    that comes waits, and its handler runs as the block ends. On the main
+    thread, the one where Python runs handlers, no handler of theirs runs
+    inside the block, since the scripts start no other thread that the
+    system could give them to."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, _PASSED_ON)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+class Handlers:
+    """Handlers of the passed-on signals in place of the script's own, while
+    it is entered, on the main thread; off it, where Python sets none, it
+    changes nothing. Each swap, in and back, runs with the signals held, so a
+    signal finds either the old handlers or the new ones, never some of each.
+    A new handler raises nothing, or first puts the old ones back with
+    `restore`: then a signal that comes as the block ends, before the swap
+    back holds the signals, still leaves nothing swapped."""
+
+    def __init__(self, handlers: Mapping[int, Callable[[int, object], None]], wakeup_fd: int | None = None) -> None:
+        self._new = dict(handlers)
+        self._wakeup_fd = wakeup_fd
+        self._old: dict[int, object] = {}
+        self._old_wakeup = -1
+        # Whether the swap in set the wakeup fd, so the swap back puts the
+        # old one back only then.
+        self._wakeup_swapped = False
+        self._swapped = False
+
+    def __enter__(self) -> Handlers:
+        with _signals_held():
+            self.swap_in()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.restore()
+
+    def restore(self) -> None:
+        """Puts the script's handlers back; once, however often it is called."""
+        with _signals_held():
+            self.swap_back()
+
+    def swap_in(self) -> None:
+        """The swap in, for a caller that holds the signals."""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        self._swapped = True
+        try:
+            if self._wakeup_fd is not None:
+                self._old_wakeup = signal.set_wakeup_fd(self._wakeup_fd, warn_on_full_buffer=False)
+                self._wakeup_swapped = True
+            for signum, handler in self._new.items():
+                _step(f"swapping {signal.Signals(signum).name}")
+                # Kept first, so that the swap back puts it back even when
+                # the next line fails.
+                self._old[signum] = signal.getsignal(signum)
+                signal.signal(signum, handler)
+        except BaseException:
+            self.swap_back()
+            raise
+
+    def swap_back(self) -> None:
+        """The swap back, for a caller that holds the signals."""
+        if not self._swapped:
+            return
+        self._swapped = False
+        for signum, handler in self._old.items():
+            _step(f"restoring {signal.Signals(signum).name}")
+            signal.signal(signum, handler)
+        if self._wakeup_swapped:
+            self._wakeup_swapped = False
+            signal.set_wakeup_fd(self._old_wakeup)
+
+    def signals(self) -> tuple[int, ...]:
+        """The signals whose handlers this swaps."""
+        return tuple(self._old)
+
+
+# Each Child off the main thread, which `pass_on` tells of a signal. Changed
+# under the lock, which a signal's handler can take again on the same thread.
+_off_main: dict[int, Child] = {}
+_off_main_lock = threading.RLock()
+
+
+def pass_on(signum: int) -> None:
+    """Tells each Child off the main thread of `signum`, a signal that the
+    main thread got. A handler of the script's own calls it, as pgso's
+    `cancellation_guard` does, since Python gives a signal only to the main
+    thread. A Child is listed only while its wake pipe is open."""
+    with _off_main_lock:
+        for child in _off_main.values():
+            with contextlib.suppress(BlockingIOError):
+                os.write(child._wake_write, bytes([signum]))
+
+
+class _Reader:
+    """The take of one output pipe that the pump reads (`Child.read`), with
+    the decoder of a pipe in text mode."""
+
+    def __init__(self, pipe: io.IOBase, take: Callable[[str | bytes], None], errors: str) -> None:
+        self.take = take
+        self.decoder = None
+        if isinstance(pipe, io.TextIOWrapper):
+            self.decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(pipe.encoding)(errors=errors), translate=True)
+
+    def give(self, data: bytes) -> None:
+        """Gives `data` to the take; b"" is the pipe's end."""
+        if self.decoder is None:
+            if data:
+                self.take(data)
+        elif text := self.decoder.decode(data, final=not data):
+            self.take(text)
+
+
+class _Stream(io.RawIOBase):
+    """One output pipe that the block reads itself (`Child.stream`)."""
+
+    def __init__(self, child: Child, name: str, deadline: float) -> None:
+        super().__init__()
+        self._child = child
+        self._name = name
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: memoryview) -> int:
+        return self._child._read_stream(self._name, buffer, self._deadline)
+
+
 class Child:
     """One child process in its own group, and all that it holds, for the
-    `with` block of `started`. Only the `Child` signals, waits for, and reaps
-    the child: it signals the group only while the child is not yet reaped,
-    since a reaped child's group id can name another group."""
+    `with` block of `started`. Only the Child signals, waits for, and reaps
+    the child, and it signals the group only while the child is not yet
+    reaped, since a reaped child's group id can name another group. Use it on
+    the thread that started it."""
 
     def __init__(self) -> None:
         self.process: subprocess.Popen | None = None
@@ -73,231 +260,370 @@ class Child:
         self.exited_at: float | None = None
         # How many signals came, each one counted, so a wait can see one more.
         self._received = 0
-        self._handlers: dict[int, object] = {}
+        self._thread = threading.current_thread()
+        self._on_main = self._thread is threading.main_thread()
+        self._handlers: Handlers | None = None
+        self._selector: selectors.BaseSelector | None = None
+        self._wake_read: int | None = None
+        self._wake_write: int | None = None
+        # What tells the pump that the child ended: a pidfd, or a kqueue.
+        self._exit_watch: object | None = None
+        # The child's pipes that are still open, by name; leaving closes them.
+        self._pipes: dict[str, io.IOBase] = {}
+        self._taken: set[str] = set()
+        self._readers: dict[str, _Reader] = {}
+        self._input = memoryview(b"")
         self._exited = False
-        self._reaping = False
+        self._stopping = False
+        self._kill_at = 0.0
+        self._killed = False
         self._reaped = False
         self._finished = False
-        # The pipes that no thread of the `Child` reads or writes: the block
-        # uses them on its own thread, and leaving the block closes them.
-        self._pipes: list[io.IOBase] = []
-        # The threads whose work has not ended, each taken off by itself
-        # under `_wake_lock`; those still here once the block is left are
-        # left running.
-        self._threads: list[threading.Thread] = []
-        self._watcher: threading.Thread | None = None
-        # The watcher, each thread as it ends, and the signal handler write a
-        # byte here, and a wait reads it, so a wait ends at once on any.
-        self._wake_read, self._wake_write = os.pipe()
-        os.set_blocking(self._wake_read, False)
-        os.set_blocking(self._wake_write, False)
-        # A thread left running wakes under this lock, so that it never
-        # writes to the wake pipe once it is closed, when its number can name
-        # another file. The handler takes no lock; it runs only while the
-        # pipe is open.
-        self._wake_lock = threading.Lock()
-        self._wake_closed = False
-        # The wake pipe of the script before this `Child` (`_take_signals`).
-        self._old_wakeup: int | None = None
+        # The signal mask that `_close` held the signals from, which `_replay`
+        # puts back.
+        self._held_mask: set[int] | None = None
 
     @property
     def signal(self) -> int | None:
         """The first signal the block got, or None."""
+        self._take_signals()
         return self.signals[0] if self.signals else None
 
     def read(self, name: str, take: Callable[[str | bytes], None]) -> None:
-        """Reads the child's `name` pipe, "stdout" or "stderr", on a thread of
-        its own until the pipe ends, and gives each chunk to `take` as it
-        comes: text for a pipe in text mode, with line ends as `subprocess`
-        gives them, else bytes. The thread owns the pipe and closes it."""
+        """Reads the child's `name` pipe, "stdout" or "stderr", while the
+        block waits in the Child, and gives each chunk to `take` as it comes,
+        on the block's thread: text for a pipe in text mode, with line ends as
+        `subprocess` gives them, else bytes."""
         pipe = self._take_pipe(name)
-        self._run_thread(_read_all, pipe, take)
+        self._readers[name] = _Reader(pipe, take, self._text_errors)
+        self._selector.register(pipe.fileno(), selectors.EVENT_READ, functools.partial(self._read_some, name))
 
     def collect(self, name: str) -> Callable[[], str | bytes]:
         """Reads the child's `name` pipe as `read` does, and gives a function
         that returns all that was read so far."""
-        empty = "" if isinstance(getattr(self.process, name), io.TextIOBase) else b""
+        empty = "" if isinstance(self._pipes.get(name), io.TextIOBase) else b""
         chunks: list[str | bytes] = []
         self.read(name, chunks.append)
         return lambda: empty.join(chunks)
 
     def feed(self, data: str | bytes) -> None:
-        """Writes `data` to the child's stdin on a thread of its own, then
-        closes it. A child that ends without reading it all loses the rest."""
+        """Writes `data` to the child's stdin while the block waits in the
+        Child, then closes it. A child that ends without reading it all loses
+        the rest."""
+        if isinstance(data, str) and not isinstance(self._pipes.get("stdin"), io.TextIOBase):
+            raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
         pipe = self._take_pipe("stdin")
-        self._run_thread(_write_all, pipe, data)
+        if isinstance(data, str):
+            data = data.encode(pipe.encoding, self._text_errors)
+        self._input = memoryview(data)
+        if not self._input:
+            self._close_pipe("stdin")
+            return
+        self._selector.register(pipe.fileno(), selectors.EVENT_WRITE, self._write_some)
+
+    def stream(self, name: str, timeout_s: float) -> io.BufferedReader:
+        """The child's `name` pipe as a file that the block reads itself, such
+        as for `tarfile`. Each read waits in the Child, so the rest moves
+        meanwhile. Once the block got a signal, a read stops the group and
+        meets the end. The whole stream has `timeout_s` seconds: a read after
+        that raises TimeoutError."""
+        deadline = time.monotonic() + check_time_limit(timeout_s)
+        self._take_pipe(name)
+        return io.BufferedReader(_Stream(self, name, deadline), READ_BYTES)
 
     def wait(self, timeout_s: float) -> bool:
-        """Whether the child ended within `timeout_s` seconds. When the
-        script gets a signal, the child is stopped, so the wait ends once it
-        has, after STOP_GRACE_SECONDS at most."""
-        deadline = time.monotonic() + timeout_s
-        while not self._exited:
-            if self.signals:
-                self.stop()
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            _step("waiting")
-            self._sleep(remaining)
-        return True
+        """Whether the child ended within `timeout_s` seconds; zero looks
+        without a wait. When the block gets a signal, the child is stopped,
+        so the wait ends once it has: after STOP_GRACE_SECONDS at most, or at
+        once on a second signal."""
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s < 0:
+            raise ValueError(f"a wait takes some seconds or none, not {timeout_s!r}")
+        if timeout_s == 0:
+            self._look()
+        else:
+            self._pump(lambda: self._exited or bool(self.signals), time.monotonic() + timeout_s)
+        if self.signals:
+            self.stop()
+            return True
+        return self._exited
 
     def stop(self) -> None:
         """Stops the child and every process left in its group, and reaps the
         child: SIGTERM, then SIGKILL once the child ends or STOP_GRACE_SECONDS
-        pass. Once the child is reaped, it does nothing."""
+        pass, or at once on a second signal. Once the child is reaped, it does
+        nothing."""
         if self.process is None or self._reaped:
             return
-        received = self._received
-        self._signal_group(signal.SIGTERM)
-        _step("stopping")
-        self._wait_until(time.monotonic() + STOP_GRACE_SECONDS, received)
+        if not self._exited:
+            if not self._stopping:
+                self._terminate()
+            _step("stopping")
+            self._pump(lambda: self._exited, None)
+        # What is left of the group, such as a grandchild, ends with the
+        # child, while the group's id is still the child's.
         self._signal_group(signal.SIGKILL)
-        self._wait_until(None)
-        self._reaping = True
         self.process.wait()
         self._reaped = True
-        if self._watcher is not None:
-            self._watcher.join()
+        self._close_exit_watch()
 
     def finish(self) -> None:
-        """Ends what the block began: stops and reaps the group, closes the
-        pipes the block used, and waits up to THREAD_GRACE_SECONDS for the
-        threads. Leaving the block does this too, once."""
+        """Ends what the block began: stops and reaps the group, reads what is
+        left of the output the Child reads, for DRAIN_GRACE_SECONDS at most and
+        not at all once the block got a signal, and closes every pipe. Leaving
+        the block does this too, once."""
         if self._finished:
             return
         self._finished = True
-        self.stop()
-        for pipe in self._pipes:
-            # Input not yet written has nobody to read it now.
-            with contextlib.suppress(BrokenPipeError):
-                pipe.close()
-        self._pipes = []
-        received = self._received
-        _step("joining")
-        deadline = time.monotonic() + THREAD_GRACE_SECONDS
-        while self._running():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or self._received > received:
-                break
-            self._sleep(remaining)
-
-    def _running(self) -> bool:
-        """Whether a thread of the block has work that has not ended."""
-        with self._wake_lock:
-            return bool(self._threads)
-
-    def _take_pipe(self, name: str) -> io.IOBase:
-        pipe = getattr(self.process, name)
-        if pipe is None or pipe not in self._pipes:
-            raise ValueError(f"the child has no {name} pipe of its own to give")
-        self._pipes.remove(pipe)
-        return pipe
-
-    def _run_thread(self, target: Callable[..., None], *args: object) -> None:
-        def run() -> None:
-            try:
-                target(*args)
-            finally:
-                # Off the list before its wake, under the same lock, so a
-                # wait that the wake ends finds it gone; the thread itself
-                # can still be alive for a while after.
-                with self._wake_lock:
-                    self._threads.remove(thread)
-                    if not self._wake_closed:
-                        self._wake()
-
-        thread = threading.Thread(target=run, daemon=True)
-        with self._wake_lock:
-            self._threads.append(thread)
         try:
-            thread.start()
-        except BaseException:
-            with self._wake_lock:
-                self._threads.remove(thread)
-            raise
+            self.stop()
+            # Input not yet written has nobody to read it now.
+            self._close_pipe("stdin")
+            _step("draining")
+            if self._readers and self.signal is None:
+                received = self._received
+                self._pump(lambda: not self._readers or self._received > received, time.monotonic() + DRAIN_GRACE_SECONDS)
+        finally:
+            self._close_pipes()
+
+    def _receive(self, _signum: int, _frame: object) -> None:
+        """The handler of a passed-on signal while the Child lives. It does
+        nothing, so it cuts nothing: Python has already written the signal's
+        number to the wake pipe, where the pump reads it."""
+
+    def _take_signals(self, held: tuple[int, ...] = ()) -> None:
+        """Notes each passed-on signal that came, in the order it came, on the
+        Child's own thread: first each one whose number waits in the wake
+        pipe, which came before the signals were held, then each of `held`
+        that waits while they are held, which came after. It is the one
+        reader of both, so no caller can take them in another order. Two of
+        `held` that both wait are taken in number order, since the system
+        keeps no order for them."""
+        if threading.current_thread() is not self._thread:
+            return
+        while self._wake_read is not None:
+            try:
+                data = os.read(self._wake_read, READ_BYTES)
+            except BlockingIOError:
+                break
+            if not data:
+                break
+            for number in data:
+                if number in _PASSED_ON:
+                    self._note(number)
+        if held and self._on_main:
+            for signum in sorted(signal.sigpending() & set(held)):
+                signal.sigwait({signum})
+                self._note(signum)
+
+    def _note(self, signum: int) -> None:
+        self._received += 1
+        if signum not in self.signals:
+            self.signals.append(signum)
+
+    def _open(self) -> None:
+        """Makes what the Child needs before the child starts, with the
+        signals held, so that each thing has its owner from the moment it is
+        made."""
+        with _signals_held():
+            self._wake_read, self._wake_write = os.pipe()
+            os.set_blocking(self._wake_read, False)
+            os.set_blocking(self._wake_write, False)
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self._wake_read, selectors.EVENT_READ, self._take_signals)
+            if self._on_main:
+                # A signal the script ignores stays ignored.
+                ours = {signum: self._receive for signum in _PASSED_ON if _passes_on(signal.getsignal(signum))}
+                self._handlers = Handlers(ours, wakeup_fd=self._wake_write)
+                self._handlers.swap_in()
+                # A signal that came during the swap waits, held. The Child
+                # takes it here, as the close takes one, so the system's own
+                # order for held signals, which differs between systems,
+                # decides nothing.
+                self._take_signals(self._handlers.signals())
+            else:
+                with _off_main_lock:
+                    _off_main[id(self)] = self
 
     def _start(self, argv: Sequence[str | os.PathLike[str]], options: dict[str, object]) -> None:
+        # How `read` decodes and `feed` encodes a pipe in text mode: with the
+        # block's `errors`, or, when it named none, with "surrogateescape". A
+        # child's output is outside text, and a strict decode would fail at
+        # the first byte that is not UTF-8 and lose the rest; this way the
+        # bytes stay, `display` in `scripts/zig_imports.py` shows them as
+        # \\xNN, and text read from one child goes to another unchanged. A
+        # name the block gives is its own, even an empty one, as `subprocess`
+        # takes it.
+        errors = options.get("errors")
+        self._text_errors = "surrogateescape" if errors is None else str(errors)
         self.process = subprocess.Popen(argv, start_new_session=True, **options)
-        self._pipes = [pipe for pipe in (self.process.stdin, self.process.stdout, self.process.stderr) if pipe is not None]
-        watcher = threading.Thread(target=self._watch, daemon=True)
+        self._pipes = {name: pipe for name in ("stdin", "stdout", "stderr") if (pipe := getattr(self.process, name)) is not None}
         try:
-            watcher.start()
+            self._watch_exit()
         except BaseException:
             # Nothing would see the child end, so leaving the block does not
             # wait for it: it kills the group at once and reaps the child.
             self._exited = True
             raise
-        self._watcher = watcher
-        # A signal that came while the child started could not stop it yet.
-        if self.signals:
-            self._signal_group(signal.SIGTERM)
 
-    def _watch(self) -> None:
-        """Waits for the child to end without reaping it, so its group id
-        stays its own until `stop` reaps it."""
-        with contextlib.suppress(ChildProcessError):
-            # Raised when the child was reaped already: it has ended.
-            os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT)
-        self.exited_at = time.monotonic()
-        self._exited = True
-        self._wake()
-
-    def _receive(self, signum: int, _frame: object) -> None:
-        """The handler of a passed-on signal while the `Child` lives: it only
-        records the signal and stops the group, so it never raises in the
-        middle of the `Child`'s work."""
-        self._received += 1
-        if signum not in self.signals:
-            self.signals.append(signum)
-        if self.process is not None and not self._reaping:
-            self._signal_group(signal.SIGTERM)
-        self._wake()
-
-    def _take_signals(self) -> None:
-        """Puts `_receive` in place of each passed-on handler that is the
-        default or a function, on the main thread, where Python runs signal
-        handlers. A signal the script ignores stays ignored."""
-        if threading.current_thread() is not threading.main_thread():
+    def _watch_exit(self) -> None:
+        pid = self.process.pid
+        if hasattr(os, "pidfd_open"):
+            self._exit_watch = os.pidfd_open(pid)
+            self._selector.register(self._exit_watch, selectors.EVENT_READ, self._note_exit)
             return
-        # The system can give a signal to any thread, such as a reader in
-        # its read, while this thread waits on the wake pipe. Python then
-        # writes the signal's number to the pipe, so the wait ends at once
-        # and the handler runs.
-        self._old_wakeup = signal.set_wakeup_fd(self._wake_write, warn_on_full_buffer=False)
-        for signum in _PASSED_ON:
-            handler = signal.getsignal(signum)
-            if handler is signal.SIG_DFL or callable(handler):
-                # Kept first, so that leaving puts it back even when a signal
-                # comes between the two lines.
-                self._handlers[signum] = handler
-                signal.signal(signum, self._receive)
-                _step("installing")
-
-    def _end(self) -> None:
-        """Leaves the block: `finish`, then the script's handlers back, then
-        each recorded signal raised again to them."""
+        if not hasattr(select, "kqueue"):
+            raise OSError("this system has no way to see a child end without reaping it")
+        self._exit_watch = select.kqueue()
         try:
-            if self.process is not None:
-                self.finish()
+            self._exit_watch.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)], 0, 0)
+        except ProcessLookupError:
+            # The child ended already. It stays a zombie, its id its own,
+            # until `stop` reaps it.
+            self._note_exit()
+            return
+        self._selector.register(self._exit_watch.fileno(), selectors.EVENT_READ, self._note_exit)
+
+    def _note_exit(self) -> None:
+        if self._exited:
+            return
+        self._exited = True
+        self.exited_at = time.monotonic()
+        self._unregister(self._exit_fd())
+
+    def _exit_fd(self) -> int | None:
+        if self._exit_watch is None:
+            return None
+        return self._exit_watch if isinstance(self._exit_watch, int) else self._exit_watch.fileno()
+
+    def _close_exit_watch(self) -> None:
+        watch, self._exit_watch = self._exit_watch, None
+        if watch is None:
+            return
+        self._unregister(watch if isinstance(watch, int) else watch.fileno())
+        if isinstance(watch, int):
+            os.close(watch)
+        else:
+            watch.close()
+
+    def _terminate(self) -> None:
+        self._signal_group(signal.SIGTERM)
+        self._stopping = True
+        self._kill_at = time.monotonic() + STOP_GRACE_SECONDS
+
+    def _act(self) -> None:
+        """Stops the group for the signals noted so far: the first starts a
+        stop, and a second kills the group at once. A stop whose grace has
+        passed kills the group too."""
+        self._take_signals()
+        if self.process is None or self._exited:
+            return
+        if self.signals and not self._stopping:
+            self._terminate()
+        if self._stopping and not self._killed and (self._received >= 2 or time.monotonic() >= self._kill_at):
+            self._signal_group(signal.SIGKILL)
+            self._killed = True
+
+    def _pump(self, done: Callable[[], bool], deadline: float | None) -> bool:
+        """Moves the child's output and input, and notes its end and each
+        signal, until `done()` or until `deadline` passes (None: no deadline);
+        whether `done()`. The deadline is looked at before each wait, so a
+        pipe that stays readable, or a child that writes all the time, keeps
+        nothing going past it. `_look` is the one look that does not wait."""
+        while True:
+            self._act()
+            if done():
+                return True
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                return False
+            timeout = None if deadline is None else deadline - now
+            if self._stopping and not self._killed and not self._exited:
+                until_kill = max(self._kill_at - now, 0.0)
+                timeout = until_kill if timeout is None else min(timeout, until_kill)
+            _step("waiting")
+            for key, _events in self._selector.select(timeout):
+                key.data()
+
+    def _look(self) -> None:
+        """One look that does not wait (`wait(0)`): moves what is ready now,
+        and notes the child's end and each signal."""
+        self._act()
+        for key, _events in self._selector.select(0):
+            key.data()
+        self._act()
+
+    def _read_some(self, name: str) -> None:
+        reader = self._readers[name]
+        data = os.read(self._pipes[name].fileno(), READ_BYTES)
+        if not data:
+            self._close_pipe(name)
+        reader.give(data)
+
+    def _write_some(self) -> None:
+        try:
+            written = os.write(self._pipes["stdin"].fileno(), self._input[:WRITE_BYTES])
+        except BrokenPipeError:
+            # The child closed its stdin: nobody reads the rest.
+            written = len(self._input)
+        self._input = self._input[written:]
+        if not self._input:
+            self._close_pipe("stdin")
+
+    def _read_stream(self, name: str, buffer: memoryview, deadline: float) -> int:
+        """One read of the `name` pipe for `stream`: what came before
+        `deadline`, the end once the block got a signal, or TimeoutError once
+        the deadline has passed, however much the child still writes."""
+        pipe = self._pipes.get(name)
+        if pipe is None:
+            return 0
+        fd = pipe.fileno()
+        got: list[bytes] = []
+        # Read only while the block asks, so that output it has not asked for
+        # waits in the pipe.
+        self._selector.register(fd, selectors.EVENT_READ, lambda: got.append(os.read(fd, len(buffer))))
+        try:
+            self._pump(lambda: bool(got) or bool(self.signals), deadline)
         finally:
-            _step("restoring")
-            for signum, handler in self._handlers.items():
-                signal.signal(signum, handler)
-            if self._old_wakeup is not None:
-                signal.set_wakeup_fd(self._old_wakeup)
-            # The watcher writes to the wake pipe until the child ends, and
-            # a thread left running checks under the lock.
-            if self._watcher is None or not self._watcher.is_alive():
-                with self._wake_lock:
-                    self._wake_closed = True
-                    os.close(self._wake_read)
-                    os.close(self._wake_write)
-            for signum in self.signals:
-                signal.raise_signal(signum)
+            self._unregister(fd)
+        if not got:
+            if self.signals:
+                self.stop()
+                return 0
+            raise TimeoutError(f"the child's {name} did not end within its time limit")
+        data = got[0]
+        if not data:
+            self._close_pipe(name)
+        buffer[: len(data)] = data
+        return len(data)
+
+    def _take_pipe(self, name: str) -> io.IOBase:
+        pipe = self._pipes.get(name)
+        if pipe is None or name in self._taken:
+            raise ValueError(f"the child has no {name} pipe of its own to give")
+        self._taken.add(name)
+        return pipe
+
+    def _unregister(self, fd: int | None) -> None:
+        if fd is not None and self._selector is not None:
+            with contextlib.suppress(KeyError, ValueError):
+                self._selector.unregister(fd)
+
+    def _close_pipe(self, name: str) -> None:
+        pipe = self._pipes.pop(name, None)
+        if pipe is None:
+            return
+        self._readers.pop(name, None)
+        self._unregister(pipe.fileno())
+        with contextlib.suppress(BrokenPipeError):
+            pipe.close()
+
+    def _close_pipes(self) -> None:
+        for name in list(self._pipes):
+            self._close_pipe(name)
 
     def _signal_group(self, signum: int) -> None:
+        if self._reaped:
+            return
         try:
             os.killpg(self.process.pid, signum)
         except (ProcessLookupError, PermissionError):
@@ -305,69 +631,81 @@ class Child:
             # signal to a group of zombies with EPERM.
             pass
 
-    def _wake(self) -> None:
-        with contextlib.suppress(BlockingIOError):
-            os.write(self._wake_write, b"\0")
-
-    def _sleep(self, seconds: float | None) -> None:
-        """Waits up to `seconds` (None for no limit) for a wake."""
-        ready, _, _ = select.select([self._wake_read], [], [], seconds)
-        if ready:
-            with contextlib.suppress(BlockingIOError):
-                os.read(self._wake_read, 4096)
-
-    def _wait_until(self, deadline: float | None, received: int | None = None) -> None:
-        """Waits until the child ends, until `deadline` passes, or, given the
-        count of signals `received` before, until another signal comes."""
-        while not self._exited:
-            if received is not None and self._received > received:
-                return
-            if deadline is None:
-                self._sleep(None)
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            self._sleep(remaining)
-
-
-def _read_all(pipe: io.IOBase, take: Callable[[str | bytes], None]) -> None:
-    # `read` of a pipe waits for all it asks for, or for the pipe's end, so
-    # each read takes what the pipe has now.
-    try:
-        if isinstance(pipe, io.TextIOWrapper):
-            raw = pipe.buffer
-            decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(pipe.encoding)(errors=pipe.errors), translate=True)
-        else:
-            raw, decoder = pipe, None
-        read = getattr(raw, "read1", raw.read)
-        while chunk := read(READ_BYTES):
-            if decoder is None:
-                take(chunk)
-            elif text := decoder.decode(chunk):
-                take(text)
-        if decoder is not None and (text := decoder.decode(b"", final=True)):
-            take(text)
-    finally:
-        pipe.close()
-
-
-def _write_all(pipe: io.IOBase, data: str | bytes) -> None:
-    with contextlib.suppress(BrokenPipeError):
+    def _close(self) -> None:
+        """Closes all that the Child holds, reaps a child that `finish` left,
+        and puts the script's handlers back, all with the signals held, so
+        that no handler of the script's runs before all of it is done. It
+        leaves them held: `_replay` raises the recorded ones again first."""
+        self._held_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _PASSED_ON)
+        _step("closing")
         try:
-            pipe.write(data)
+            self._close_pipes()
+            if self.process is not None and not self._reaped:
+                # `finish` did not end, such as when a take raised.
+                self._signal_group(signal.SIGKILL)
+                self.process.wait()
+                self._reaped = True
         finally:
-            pipe.close()
+            swapped = ()
+            if self._handlers is not None:
+                swapped = self._handlers.signals()
+                self._handlers.swap_back()
+            self._take_signals(swapped)
+            with _off_main_lock:
+                _off_main.pop(id(self), None)
+            self._close_exit_watch()
+            if self._selector is not None:
+                self._selector.close()
+                self._selector = None
+            for fd in (self._wake_read, self._wake_write):
+                if fd is not None:
+                    os.close(fd)
+            self._wake_read = self._wake_write = None
+            _step("closed")
+
+    def _replay(self) -> None:
+        """Raises each recorded signal again, in the order it came, to the
+        script's handler, on the main thread, and then lets go of the signals
+        that `_close` held. Each one is raised while they are held, and let go
+        alone, so its handler runs before the next one is raised; one that
+        came after the close took the held signals waits, held, until every
+        one before it has run."""
+        mask, self._held_mask = self._held_mask, None
+        try:
+            if self._on_main:
+                for signum in self.signals:
+                    signal.raise_signal(signum)
+                    # Python runs the handler as the signal is let go.
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+        finally:
+            if mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def _end(self) -> None:
+        """Leaves the block: `finish`, then `_close`, then `_replay`."""
+        try:
+            try:
+                if self.process is not None:
+                    self.finish()
+            finally:
+                self._close()
+        finally:
+            self._replay()
+
+
+def _passes_on(handler: object) -> bool:
+    return handler is signal.SIG_DFL or callable(handler)
 
 
 @contextlib.contextmanager
 def started(argv: Sequence[str | os.PathLike[str]], **options: object) -> Iterator[Child]:
     """`argv` started in its own process group, with `subprocess.Popen`'s
     `options`, as a `Child` for the block. Leaving the block, by any way,
-    ends the `Child` as the module's docstring says."""
+    ends the Child as the module's docstring says."""
     child = Child()
     try:
-        child._take_signals()
+        child._open()
         _step("starting")
         child._start(argv, options)
         _step("started")
@@ -388,8 +726,7 @@ def run(
     stderr captured unless `options` names them. When it runs past
     `timeout_s`, its group is stopped and TimeoutExpired carries the output
     read so far."""
-    if timeout_s is None or not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise ValueError(f"a child needs a time limit of some seconds, not {timeout_s!r}")
+    check_time_limit(timeout_s)
     options.setdefault("stdout", subprocess.PIPE)
     options.setdefault("stderr", subprocess.PIPE)
     if input is not None:

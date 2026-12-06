@@ -256,12 +256,13 @@ const SystemSignalEffects = struct {
         defer alloc.free(path);
         var file = (try openLinuxProcFile(path)) orelse return;
         defer file.close(io_mod.getIo());
-        var buffer: [64 * 1024]u8 = undefined;
-        const read_len = readLinuxChildrenFile(file, &buffer) catch |err| switch (err) {
+        var listed: std.ArrayList(u8) = .empty;
+        defer listed.deinit(alloc);
+        readLinuxChildrenFile(alloc, file, &listed) catch |err| switch (err) {
             error.ProcessNotFound => return,
             else => return err,
         };
-        var children = std.mem.tokenizeAny(u8, buffer[0..read_len], " \t\r\n");
+        var children = std.mem.tokenizeAny(u8, listed.items, " \t\r\n");
         while (children.next()) |pid_text| {
             const pid = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch continue;
             try out.append(alloc, pid);
@@ -434,6 +435,85 @@ pub const Tracker = struct {
         self.stopProcessesWith(null, SystemSignalEffects);
     }
 
+    /// Whether `stopUntilNoneNew` ended on a listing that found nothing new,
+    /// or after its last round with processes that still started more.
+    pub const StopRounds = enum { settled, kept_growing };
+
+    /// How `stopUntilNoneNew` runs, and what its trace lines name.
+    pub const StopRoundsOptions = struct {
+        /// The scope of its trace lines.
+        trace_scope: []const u8,
+        /// Names the tree in its trace lines, such as "check 4242".
+        subject: []const u8,
+        max_rounds: usize = 8,
+        /// The longest one round waits for its stops to land.
+        land_ms: i64 = 100,
+        /// Test builds only: runs with the root's pid right after each
+        /// round's stops are sent, and right after each listing after them.
+        after_stop: ?*const fn (root: std.posix.pid_t) void = null,
+        after_relisting: ?*const fn (root: std.posix.pid_t) void = null,
+        /// Test builds only: answers for `processIsStopped`.
+        stop_probe: ?*const fn (pid: std.posix.pid_t) anyerror!bool = null,
+    };
+
+    /// Stops every tracked process, waits until each stop has landed, and
+    /// lists the tree of `root` again, until a listing finds no process it
+    /// did not have. kill(2) only queues a SIGSTOP, so a process can start
+    /// another after a listing that came before its stop landed, such as a
+    /// server in a group of its own; once every listed process has stopped,
+    /// a listing that finds nothing new has found everything. Each round
+    /// waits at most `land_ms`, and after `max_rounds` the caller kills what
+    /// the tracker has.
+    pub fn stopUntilNoneNew(self: *Tracker, root: std.posix.pid_t, options: StopRoundsOptions) StopRounds {
+        for (0..options.max_rounds) |_| {
+            self.stopAll();
+            if (options.after_stop) |hook| hook(root);
+            const running = self.waitForStops(options.land_ms, options.stop_probe);
+            if (running > 0) debug_trace.logfDynamic(options.trace_scope, "{s}: {d} of the processes it started had not stopped after {d} ms; listing them again anyway", .{ options.subject, running, options.land_ms });
+            const known = self.processes.items.len;
+            self.refresh(root) catch |err| debug_trace.logfDynamic(options.trace_scope, "{s}: could not list the processes it started again err={s}", .{ options.subject, @errorName(err) });
+            if (options.after_relisting) |hook| hook(root);
+            if (self.processes.items.len == known) return .settled;
+        }
+        debug_trace.logfDynamic(options.trace_scope, "{s}: what it started still started more after {d} stops; killing what the listings found", .{ options.subject, options.max_rounds });
+        return .kept_growing;
+    }
+
+    /// Waits, `land_ms` at most, until every tracked process, the root among
+    /// them, has stopped, exited, or is gone, and returns how many still ran
+    /// when it stopped waiting: 0 once every stop has landed. One whose state
+    /// cannot be read counts as running. `stop_probe`, in tests, answers for
+    /// `processIsStopped`.
+    pub fn waitForStops(
+        self: *const Tracker,
+        land_ms: i64,
+        stop_probe: ?*const fn (pid: std.posix.pid_t) anyerror!bool,
+    ) usize {
+        const limit = io_mod.milliTimestamp() + land_ms;
+        while (true) {
+            // `stopAll` stops the root too, and a root whose stop has not
+            // landed can still start a process the next listing misses.
+            var running: usize = 0;
+            if (self.root) |root| running += self.stillRuns(root, stop_probe);
+            for (self.processes.items) |process| running += self.stillRuns(process, stop_probe);
+            if (running == 0 or io_mod.milliTimestamp() >= limit) return running;
+            // Nothing says when a stop lands, so it looks again each
+            // millisecond.
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+    }
+
+    /// 1 when `process` has not exited and does not read as stopped, else 0.
+    fn stillRuns(
+        self: *const Tracker,
+        process: TrackedProcess,
+        stop_probe: ?*const fn (pid: std.posix.pid_t) anyerror!bool,
+    ) usize {
+        if (process.exited) return 0;
+        const stopped = if (stop_probe) |probe| probe(process.pid) else processIsStopped(self.alloc, process.pid);
+        return @intFromBool(!(stopped catch false));
+    }
+
     pub fn signalOutsideProcessGroup(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -462,6 +542,11 @@ pub const Tracker = struct {
         );
     }
 
+    /// A SIGKILL stops every tracked process first and kills the same list.
+    /// The stops only need to be queued: no listed process can run user code
+    /// once its kill lands, so a queued stop is enough for what this pass
+    /// does. A process a listed one starts before its stop lands is not on
+    /// the list; finding it is the caller's job (`stopUntilNoneNew`).
     fn signalProcessesWith(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -619,6 +704,9 @@ pub const Tracker = struct {
         return self.anyAttachedAliveWith(command_session, SystemSignalEffects);
     }
 
+    /// Stops, kills, and resumes the attached processes on a fixed list, as
+    /// `signalProcessesWith` does, with the same limit: a process started
+    /// before its parent's stop landed is the caller's to find.
     fn signalAttachedWith(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -1355,12 +1443,19 @@ fn inspectSession(pid: std.posix.pid_t) SessionState {
 
 extern "c" fn getsid(pid: std.posix.pid_t) std.posix.pid_t;
 
-fn readLinuxChildrenFile(file: std.Io.File, buffer: []u8) !usize {
+/// Reads a task's whole `children` list into `out`. It is a seq file, and
+/// one read returns at most about a page of it, so it reads until the end.
+fn readLinuxChildrenFile(alloc: Allocator, file: std.Io.File, out: *std.ArrayList(u8)) !void {
     if (comptime builtin.target.os.tag != .linux) return error.ProcessTreeUnsupported;
     while (true) {
-        const result = std.posix.system.read(file.handle, buffer.ptr, buffer.len);
+        try out.ensureUnusedCapacity(alloc, 4096);
+        const room = out.unusedCapacitySlice();
+        const result = std.posix.system.read(file.handle, room.ptr, room.len);
         switch (std.posix.errno(result)) {
-            .SUCCESS => return @intCast(result),
+            .SUCCESS => {
+                if (result == 0) return;
+                out.items.len += @intCast(result);
+            },
             .INTR => continue,
             .SRCH, .NOENT => return error.ProcessNotFound,
             else => return error.ProcessTreeInspectionFailed,
@@ -1908,6 +2003,52 @@ const UnreadableProcessEffects = struct {
     }
 };
 
+test "a listing finds every child of a process with more children than one read of its list returns" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    // The parent starts 1,500 children, then writes a byte to a named pipe.
+    // One read of its `children` list returns at most about a page, which
+    // 1,500 pids of 4 digits or more do not fit in. Each child ends by itself
+    // after a minute, in case the test does not.
+    var ready_path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const ready_path = try std.mem.printSentinel(&ready_path_buf, "{s}/ready", .{dir}, 0);
+    const fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    if (fifo.mkfifo(ready_path, 0o600) != 0) return error.PipeFailed;
+    const ready = std.c.open(ready_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+    if (ready < 0) return error.PipeFailed;
+    defer _ = std.c.close(ready);
+    const script =
+        \\import os, signal, sys
+        \\for _ in range(1500):
+        \\    if os.fork() == 0:
+        \\        signal.alarm(60)
+        \\        signal.pause()
+        \\        os._exit(0)
+        \\os.write(os.open(sys.argv[1], os.O_WRONLY), b"x")
+        \\signal.pause()
+    ;
+    var child = try std.process.spawn(io, .{ .argv = &.{ "/usr/bin/env", "python3", "-c", script, ready_path }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+    defer child.kill(io);
+    var fds = [_]std.posix.pollfd{.{ .fd = ready, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((try std.posix.poll(&fds, 30_000)) == 0) return error.TestChildrenNeverStarted;
+    var tree = try Tracker.init(alloc);
+    defer tree.deinit();
+    defer _ = tree.signalAll(.KILL);
+    try tree.refresh(child.id.?);
+    var live: usize = 0;
+    for (tree.processes.items) |process| {
+        if (!process.exited) live += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1500), live);
+}
+
 test "a scan skips a child it cannot read and still tracks its sibling" {
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
@@ -2445,6 +2586,28 @@ test "a stopped child, an exited child, and a gone pid count as stopped, and a r
     try std.testing.expect(try processIsStopped(alloc, pid));
     _ = try running.wait(io);
     try std.testing.expect(try processIsStopped(alloc, pid));
+}
+
+fn testStillRunning(pid: std.posix.pid_t) anyerror!bool {
+    _ = pid;
+    return false;
+}
+
+test "the stop wait counts a root whose stop has not landed, as it counts the processes it lists" {
+    var tracker = Tracker{ .alloc = std.testing.allocator };
+    defer tracker.deinit();
+    // A wait of 0 ms looks once, so a process that still runs is counted
+    // without a wait.
+    try std.testing.expectEqual(@as(usize, 0), tracker.waitForStops(0, &testStillRunning));
+    // A root with nothing under it, such as a program a terminal runs with
+    // exec: only its own stop keeps it from starting more.
+    tracker.root = .{ .pid = 10, .identity = .{ .linux_start_ticks = 10 } };
+    try std.testing.expectEqual(@as(usize, 1), tracker.waitForStops(0, &testStillRunning));
+    try tracker.processes.append(std.testing.allocator, .{ .pid = 11, .identity = .{ .linux_start_ticks = 11 } });
+    try std.testing.expectEqual(@as(usize, 2), tracker.waitForStops(0, &testStillRunning));
+    // An exited root has no stop to wait for.
+    tracker.root.?.exited = true;
+    try std.testing.expectEqual(@as(usize, 1), tracker.waitForStops(0, &testStillRunning));
 }
 
 test "a kill resumes the processes it stopped but did not kill" {

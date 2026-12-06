@@ -2509,9 +2509,9 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
     if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = session_commands.Commands(App).fastModeOf(app, agents.screenAgentOf(app));
     if (comptime agents.hasAgentField(App, "worker") and
-        @hasField(@TypeOf(agents.screenAgentOf(app).worker), "agent_turn_settings"))
+        @hasDecl(@TypeOf(agents.screenAgentOf(app).worker), "ultrafastMode"))
     {
-        snapshot.ultrafast_mode = agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode;
+        snapshot.ultrafast_mode = agents.screenAgentOf(app).worker.ultrafastMode();
     }
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
         const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
@@ -2727,7 +2727,7 @@ fn applyFastSettingNow(app: anytype, enabled: bool) !void {
 }
 
 fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode) {
+    if (enabled != agents.screenAgentOf(app).worker.ultrafastMode()) {
         try session_commands.Commands(@TypeOf(app.*)).applyUltrafastChange(app, agents.screenAgentOf(app), enabled);
     }
 }

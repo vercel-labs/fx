@@ -3255,4 +3255,107 @@ describe("a custom connection as a run's choice", () => {
       expect(last()).toEqual({ model: "local-model", authorization: null });
     } finally { f.close(); }
   });
+
+  test("fx ask under FX_PROVIDER keeps neither the provider nor its --model, says so, and the session goes on with its own pair, new or resumed", async () => {
+    const f = fixture();
+    try {
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ model: f.requests.at(-1)!.body.model, authorization: f.requests.at(-1)!.authorization });
+      const note = "fx ask: note: --model remote-model is not kept for this session: it ran on remote from FX_PROVIDER, which applies to this run only\n";
+
+      // A new session: the run goes to remote, the session keeps the settings' pair.
+      const fresh = await ask(["--model", "remote-model", "first"], { FX_PROVIDER: "remote" });
+      expect(fresh.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(fresh.stderr).toContain(note);
+      expect((await ask(["--resume", "last", "second"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      // A resumed session: the same, and it keeps the pair it had.
+      const resumed = await ask(["--resume", "last", "--model", "remote-model", "third"], { FX_PROVIDER: "remote" });
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(resumed.stderr).toContain(note);
+      expect((await ask(["--resume", "last", "fourth"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+      // Every request went to a provider the person chose, with its own sign-in.
+      expect(f.requests.every((request) => request.path === "/v1/chat/completions")).toBe(true);
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("a --model under a settings provider with no saved model is kept with that provider, so a resume goes back to it", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[]) => runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      const last = () => ({ path: f.requests.at(-1)!.path, model: f.requests.at(-1)!.body?.model, authorization: f.requests.at(-1)!.authorization });
+
+      const first = await ask(["--model", "remote-model", "first"]);
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(first.stderr).not.toContain("is not kept");
+      // The person's default moves to local; the saved session still runs on remote.
+      f.settings.provider = "local";
+      f.save();
+      const resumed = await ask(["--resume", "last", "second"]);
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      // Nothing went to AI Gateway.
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
+
+  // A new session keeps the settings' provider with no model when the
+  // settings name no model for it: never this run's FX_MODEL, and never AI
+  // Gateway (R4.7). A resume then acts as a new run with the same settings.
+  test("FX_MODEL under a settings provider with no saved model leaves a new session on that provider with no model, so a resume needs a model again", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ path: f.requests.at(-1)!.path, model: f.requests.at(-1)!.body?.model, authorization: f.requests.at(-1)!.authorization });
+      const notSelected = 'fx ask: no model is selected for this connection; save one under "models" in ~/.fx/settings.json, or set a model for this run with --model or FX_MODEL\n';
+      // The provider and model the session's newest `prefs` line saved.
+      const saved = () => {
+        const [id] = rootSessionIds(f.home);
+        const prefs = endedLogLines(f.home, id!).filter((line: any) => line.kind === "set" && line.key === "prefs");
+        const value = (prefs.at(-1) as any).value;
+        // A custom connection is saved by its name and its binding.
+        return { provider: value.provider?.name ?? value.provider, model: value.model };
+      };
+
+      const first = await ask(["first"], { FX_MODEL: "remote-model" });
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(saved()).toEqual({ provider: "remote", model: "" });
+      const sent = f.requests.length;
+
+      // With the same settings and no FX_MODEL, the resume stops as a new run does.
+      const bare = await ask(["--resume", "last", "second"]);
+      expect(bare.code).toBe(1);
+      expect(bare.stderr).toContain(notSelected);
+      // The default moves to local: the session still needs a model of its own provider.
+      f.settings.provider = "local";
+      f.save();
+      const moved = await ask(["--resume", "last", "third"]);
+      expect(moved.code).toBe(1);
+      expect(moved.stderr).toContain(notSelected);
+      // Neither sent anything, to any provider.
+      expect(f.requests.length).toBe(sent);
+
+      // With FX_MODEL again, the resume runs on the session's provider, and
+      // the session still keeps no model.
+      const again = await ask(["--resume", "last", "fourth"], { FX_MODEL: "remote-model" });
+      expect(again.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(saved()).toEqual({ provider: "remote", model: "" });
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
 });

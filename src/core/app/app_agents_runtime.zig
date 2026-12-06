@@ -39,6 +39,7 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -673,6 +674,9 @@ pub const Handoffs = struct {
     /// every slot thread waiting for a hand-off is released.
     closed: bool = false,
     posts: std.ArrayList(*Post) = .empty,
+    /// Signaled under `mutex` when a slot thread queues a post or withdraws
+    /// one, for a test that waits for the list to change.
+    changed: std.Io.Condition = .init,
     /// Children's reports for the agents that own their hosts, in the order
     /// they were posted.
     reports: std.ArrayList(*ReportPost) = .empty,
@@ -867,6 +871,7 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         // A cancel that is already set never queues the post, so the main loop cannot take it.
         if (handoffs.closed or cancel.load(.seq_cst)) return error.Cancelled;
         try handoffs.posts.append(handoff_alloc, post);
+        handoffs.changed.broadcast(io_mod.getIo());
     }
     while (true) {
         switch (post.state.load(.acquire)) {
@@ -904,6 +909,7 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
     defer handoffs.mutex.unlock(io_mod.getIo());
     for (handoffs.posts.items, 0..) |item, index| if (item == post) {
         _ = handoffs.posts.orderedRemove(index);
+        handoffs.changed.broadcast(io_mod.getIo());
         return true;
     };
     return false;
@@ -4530,13 +4536,15 @@ pub fn Runtime(comptime App: type) type {
             endRun(run, outcome);
         }
 
-        /// The user stops a subagent's turn on its own screen (Esc, or
-        /// cancelling its approval or question) while it works for its
-        /// parent: the other agents' messages waiting in its queue are
-        /// dropped, and its parent's host drops those waiting there
-        /// (`subagent_tool_host.Runtime.userStopped`). A turn the user
-        /// started there has no parent's messages behind it.
+        /// The user stops a turn on its screen (Esc, cancelling its approval
+        /// or question, or a subagent card's cancel): the turn's own log
+        /// keeps the cancel, main's or a subagent's (D108). For a subagent's
+        /// turn while it works for its parent, the other agents' messages
+        /// waiting in its queue are dropped, and its parent's host drops
+        /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
+        /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
@@ -4750,12 +4758,11 @@ pub fn Runtime(comptime App: type) type {
         /// unchanged and the caller still owns `run`.
         pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            const settings = try worker_runtime.AgentTurnSettings.forChild(
+            const settings = try (firstInstance(app) orelse &app.main_agent).worker.childTurnSettings(
                 std.heap.c_allocator,
-                (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings,
                 .{
                     .effort = run.admission.effort,
-                    .fast_mode = child.agent.worker.agent_turn_settings.fast_mode,
+                    .fast_mode = child.agent.worker.fastMode(),
                     .ultrafast_allowed = run.admission.ultrafast_mode,
                 },
             );
@@ -4919,26 +4926,43 @@ test "a slot thread's hand-off returns once the main loop takes it" {
     var post = Post{ .turn = undefined };
     var stopping = std.atomic.Value(bool).init(false);
     const Loop = struct {
-        fn take(box: *Handoffs, stop: *std.atomic.Value(bool)) void {
-            while (!stop.load(.acquire)) {
-                box.mutex.lockUncancelable(io_mod.getIo());
-                if (box.posts.pop()) |taken| {
-                    taken.settle(.taken);
-                    box.mutex.unlock(io_mod.getIo());
-                    return;
-                }
-                box.mutex.unlock(io_mod.getIo());
-                io_mod.sleep(std.time.ns_per_ms);
-            }
+        box: *Handoffs,
+        stop: *const std.atomic.Value(bool),
+
+        pub fn done(self: @This()) bool {
+            return self.stop.load(.acquire) or self.box.posts.items.len > 0;
+        }
+
+        /// Takes the post once `postAndWait` queues it, which broadcasts
+        /// `changed`. A post that never shows cancels the hand-off, so the
+        /// test fails instead of waiting forever.
+        fn take(box: *Handoffs, stop: *const std.atomic.Value(bool), give_up: *std.atomic.Value(bool)) void {
+            const io = io_mod.getIo();
+            box.mutex.lockUncancelable(io);
+            defer box.mutex.unlock(io);
+            const posted = cond_wait.waitUntil(io, &box.changed, &box.mutex, subagent_tool_host.test_wait_limit, @This(){ .box = box, .stop = stop }) catch false;
+            if (posted) if (box.posts.pop()) |taken| return taken.settle(.taken);
+            give_up.store(true, .seq_cst);
         }
     };
+    // The post goes in only once the loop waits, so the loop takes it only
+    // through the broadcast `postAndWait` sends with it.
+    var loop_waits: cond_wait.TestWaker = .{ .condition = &handoffs.changed, .mutex = &handoffs.mutex };
+    loop_waits.watch();
+    defer loop_waits.unwatch();
     // The loop thread joins once when this block ends, so a failing step below
-    // cannot leave it running; the loop waits for a post, so a failed post stops
-    // it before the join.
+    // cannot leave it running: a failed step sets `stopping` and wakes the
+    // loop's wait before the join.
     {
-        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping });
+        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping, &cancel });
         defer thread.join();
-        errdefer stopping.store(true, .release);
+        errdefer {
+            handoffs.mutex.lockUncancelable(io_mod.getIo());
+            stopping.store(true, .release);
+            handoffs.changed.broadcast(io_mod.getIo());
+            handoffs.mutex.unlock(io_mod.getIo());
+        }
+        loop_waits.waiting.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit) catch return error.LoopNeverWaited;
         try postAndWait(&handoffs, &post, &cancel);
     }
     try std.testing.expectEqual(Post.State.taken, post.state.load(.acquire));

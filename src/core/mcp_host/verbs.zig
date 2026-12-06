@@ -449,28 +449,109 @@ pub const Context = struct {
     kept_sign_outs: ?KeptSignOutRetry = null,
 };
 
+/// Asks whether the CLI's terminal hung up. The check may look at the
+/// terminal itself and record what it saw, so its context is mutable.
+const HangUpProbe = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) bool,
+};
+
 const KeptSignOutRetry = struct {
     transport: oauth_transport.Provider,
     /// Runs before the first revocation goes out.
     notice: ?auth_oauth.BeforeRevocation = null,
+    /// The CLI's terminal hang-up, which also cancels `transport`'s requests.
+    /// Once it reports one, the verb ends quietly after the retry.
+    hung_up: ?HangUpProbe = null,
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
     /// kept it already did. Sign-outs fx dropped before it could revoke them
-    /// get one line on `err`.
-    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) void {
+    /// get one line on `err`. A hang-up says nothing and ends the verb
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) error{TerminalHungUp}!void {
         const r = retry orelse return;
         const outcome = kept_sign_outs.retry(alloc, home, r.transport, r.notice);
         if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
             debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
-        if (outcome.dropped == 0) return;
-        const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = "MCP" };
-        err.print("fx: {f}\n", .{notice}) catch |write_err| {
-            debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported count={d} err={s}", .{ outcome.dropped, @errorName(write_err) });
+        tellDropped(r.hung_up, outcome.dropped, err) catch {
+            // Nobody heard of the dropped count the retry took, so it goes
+            // back for the next retry to tell. Only a hang-up ends the verb;
+            // a line that failed on a live terminal leaves it to go on.
+            kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            if (hungUp(r.hung_up)) return error.TerminalHungUp;
         };
     }
+
+    fn hungUp(hung_up: ?HangUpProbe) bool {
+        const probe = hung_up orelse return false;
+        return probe.check(probe.context);
+    }
+
+    /// Tells `err` how many MCP sign-outs fx dropped before it could revoke
+    /// them, and flushes it here, so a line that never reached the terminal
+    /// is known before the retry's count is gone. Fails when the terminal hung
+    /// up, or when the line could not be written or flushed. The CLI's `err`
+    /// empties its buffer before it writes, so a failed line is never written
+    /// later, and the stream takes the verb's next line as before.
+    fn tellDropped(hung_up: ?HangUpProbe, dropped: u32, err: *Writer) error{NotTold}!void {
+        if (hungUp(hung_up)) return error.NotTold;
+        if (dropped == 0) return;
+        const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
+        err.print("fx: {f}\n", .{notice}) catch return notTold(dropped);
+        err.flush() catch return notTold(dropped);
+    }
+
+    fn notTold(dropped: u32) error{NotTold} {
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d}", .{dropped});
+        return error.NotTold;
+    }
 };
+
+const TestHangUp = struct {
+    gone: bool,
+
+    fn probe(self: *TestHangUp) HangUpProbe {
+        return .{ .context = self, .check = check };
+    }
+
+    fn check(context: *anyopaque) bool {
+        const self: *TestHangUp = @ptrCast(@alignCast(context));
+        return self.gone;
+    }
+};
+
+/// A stream that takes a line into its buffer and fails when it is flushed,
+/// as the CLI's stderr does on a terminal that closed.
+fn failAtFlush(_: *Writer, _: []const []const u8, _: usize) Writer.Error!usize {
+    return error.WriteFailed;
+}
+
+test "the dropped MCP sign-outs are told and flushed on a working terminal, and kept back when they cannot be" {
+    const line = "fx: 3 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    var live: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var told: Writer = .fixed(&buffer);
+    try KeptSignOutRetry.tellDropped(live.probe(), 3, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+    // Nothing dropped: nothing to tell, and no probe set: no hang-up to see.
+    try KeptSignOutRetry.tellDropped(null, 0, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+
+    // The line fits the buffer, but its flush fails.
+    var held: [256]u8 = undefined;
+    var closed: Writer = .{ .vtable = &.{ .drain = failAtFlush }, .buffer = &held };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(live.probe(), 3, &closed));
+
+    // The terminal hung up: nothing is written, even with nothing dropped.
+    var gone: TestHangUp = .{ .gone = true };
+    var unused_buffer: [256]u8 = undefined;
+    var unused: Writer = .fixed(&unused_buffer);
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 3, &unused));
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 0, &unused));
+    try testing.expectEqual(@as(usize, 0), unused.buffered().len);
+}
 
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
 /// success, 1 for a failure, 2 for a usage mistake. `call` has more; see
@@ -1080,7 +1161,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     }
     // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1293,7 +1374,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // The sign-out just kept is leased to this fx, so this retry leaves it
     // and sends only older ones.
     try c.out.flush();
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     return 0;
 }
 
@@ -1369,7 +1450,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
     }
     // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1438,7 +1519,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
                     try fmt_rt.print(c.out, "Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
                 } else try fmt_rt.print(c.out, "Signed in to {s}.\n", .{try safe(arena, name)});
                 try c.out.flush();
-                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+                try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
                 return 0;
             }
             try fmt_rt.print(c.err, "Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });

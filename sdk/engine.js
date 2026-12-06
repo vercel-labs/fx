@@ -2485,7 +2485,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           // no later start continues it (`tests/tla/sdk/CancelMark.tla`
           // `SaidAfterMark`). A turn fx cannot end here, because the core
           // stopped or the resume failed, stays open, and the result says it
-          // yielded: `resume({ cancelled: true })` ends it later.
+          // yielded, as for any yielded turn.
           let ended = false;
           if (!closing) {
             try {

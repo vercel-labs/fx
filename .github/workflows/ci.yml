@@ -182,6 +182,9 @@ jobs:
       - name: Check session log writer boundary
         run: ./scripts/check-session-log-writer-boundary.sh
 
+      - name: Check gateway routing boundary
+        run: ./scripts/check-gateway-routing-boundary.sh
+
       - name: Check process door boundary
         run: ./scripts/check-process-door-boundary.sh
 
@@ -190,6 +193,9 @@ jobs:
 
       - name: Check tmux door boundary
         run: ./scripts/check-tmux-door-boundary.sh
+
+      - name: Check turn settings boundary
+        run: ./scripts/check-turn-settings-boundary.sh
 
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
@@ -1763,6 +1769,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
@@ -1777,6 +1784,7 @@ jobs:
             scripts/check-thread-start-boundary.sh
             scripts/check-tmux-door-boundary.sh
             scripts/check-toolbox-boundary.sh
+            scripts/check-turn-settings-boundary.sh
             scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh

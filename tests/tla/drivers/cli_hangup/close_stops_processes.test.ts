@@ -162,8 +162,10 @@ test("the model's CloseStop verdicts", async () => {
 
 // `tty-hup` is a tty command that ignores SIGHUP, so only the terminal's
 // own stop (hang-up, grace, kill of what is left in its session) ends it,
-// never a hang-up of its pty alone.
-type Kind = "foreground" | "background" | "tty" | "tty-hup" | "hook" | "mcp";
+// never a hang-up of its pty alone. `tty-job` runs its work as a job of its
+// own, in a process group of its own as job control makes one, so not even
+// the launcher's watchdog, which kills the shell's group, reaches it.
+type Kind = "foreground" | "background" | "tty" | "tty-hup" | "tty-job" | "hook" | "mcp";
 type Host = "ask" | "acp" | "tui";
 
 type Run = {
@@ -186,7 +188,9 @@ type Run = {
 // seconds later, unless the close stopped it.
 function slowScript(run: Run, kind: Kind = "foreground"): string {
   const body = `touch ${shellQuote(run.started)}; sleep 3; touch ${shellQuote(run.finished)}`;
-  return kind === "tty-hup" ? `trap '' HUP; echo $$ > ${shellQuote(run.shellPid)}; ${body}` : body;
+  if (kind === "tty-hup") return `trap '' HUP; echo $$ > ${shellQuote(run.shellPid)}; ${body}`;
+  if (kind === "tty-job") return `trap '' HUP; echo $$ > ${shellQuote(run.shellPid)}; set -m; ( ${body} ) & wait $!`;
+  return body;
 }
 
 // `endTurn`: the turn's next request, after a command yielded, ends the turn
@@ -243,6 +247,7 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
         return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 250 });
       case "tty":
       case "tty-hup":
+      case "tty-job":
         return helpers.fakeShellRun(CALL_ID, slowScript(run, kind), { yield_time_ms: 250, tty: true });
       case "hook":
         return helpers.fakeShellRun(CALL_ID, "true");
@@ -561,25 +566,29 @@ test("fx ask's SIGINT cancel ends a tty command that ignores SIGHUP, at once", a
 const BLOCK_SIGHUP =
   "python3 -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); os.execvp(sys.argv[1], sys.argv[1:])'";
 
-// #4350's deep review, bugs 1 and 2 (HeadlessClose.tla StopsByKind): the
-// interactive app's window closes while no turn runs and a tty command runs
-// on in its terminal. fx starts with SIGHUP blocked, so it sees the hang-up
-// first and stops its processes itself (closeOnHangup with no turn running).
-// Each stops by its own kind: the terminal by its own stop, which ends the
+// #4350's deep review, bugs 1 and 2 (HeadlessClose.tla StopsByKind), and
+// #4464's deep review, bug 2 (ProcessGroup.tla HangupStop): the interactive
+// app's window closes while no turn runs and a tty command's job runs on in
+// its terminal, in a process group of its own and ignoring SIGHUP. In the
+// blocked form fx starts with SIGHUP blocked, so it sees the hang-up first
+// and stops its processes itself (closeOnHangup with no turn running). Each
+// stops by its own kind: the terminal by its own stop, which ends the
 // command. On #4350's head the hang-up SIGKILLed the terminal's launcher
 // first, the terminal was lost, and the command ran on after fx ended.
 //
-// The plain form closes the window with SIGHUP free, as a person does. There
-// fx can end by SIGHUP before its own stop runs, which leaves a job-control
-// command running (FXC-426), so that form checks only the clean stderr: on
-// macOS the terminal's release once answered ENOENT, and fx printed it as an
-// unexpected errno.
+// The plain form closes the window with SIGHUP free, as a person does: fx
+// may see the hang-up before the signal, and its stop then ends the
+// terminal before fx gives SIGHUP's default back, so the command ends in
+// that form too (#4464's deep review, bug 2: the idle hang-up left the
+// terminals to the shutdown, after the default came back). Both forms need a
+// clean stderr: on macOS the terminal's release once answered ENOENT, and fx
+// printed it as an unexpected errno.
 for (const form of ["blocked", "plain"] as const)
 test.skipIf(!tmuxAvailable())(form === "blocked"
   ? "the interactive app's idle hang-up ends a tty command that ignores SIGHUP"
-  : "the interactive app's window close, with SIGHUP free, leaves a clean stderr", async () => {
+  : "the interactive app's window close, with SIGHUP free, ends a tty command that ignores SIGHUP and leaves a clean stderr", async () => {
   const idle = "TTY_COMMAND_RUNS_ON";
-  const run = await startRun("tui", "tty-hup", idle);
+  const run = await startRun("tui", "tty-job", idle);
   // With no turn running, the hang-up runs no closer.
   delete run.env.FX_TEST_CLOSER_FINISH_HELD;
   delete run.env.FX_TEST_CLOSER_FINISH_RELEASE;
@@ -606,9 +615,17 @@ test.skipIf(!tmuxAvailable())(form === "blocked"
     const ranAfterEnd = await eventually(() => existsSync(run.finished), 4_000);
     const launcherFirstMs = await terminal();
     mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
-    writeFileSync(join(artifacts, "close-stops-processes", `tui-idle-hangup-tty-hup-${form}.trace.log`), lines(run.trace).join("\n"));
+    writeFileSync(join(artifacts, "close-stops-processes", `tui-idle-hangup-tty-job-${form}.trace.log`), lines(run.trace).join("\n"));
     expect(readFileSync(join(run.root, "tui-stderr.log"), "utf8")).toBe("");
-    if (form === "plain") return;
+    // The terminals stop in the pass, before fx gives back its terminal and
+    // SIGHUP's default; a close by SIGHUP releases nothing.
+    const traced = lines(run.trace);
+    const stopped = traced.findIndex((line) => line.includes("event=close_terminals_ended"));
+    const released = traced.findIndex((line) => line.includes("name=terminal_released"));
+    expect({ rule: "HangupStop", stoppedBeforeRelease: stopped >= 0 && (released < 0 || stopped < released) }).toEqual({
+      rule: "HangupStop",
+      stoppedBeforeRelease: true,
+    });
     expect({ rule: "StopsByKind", ranAfterEnd, launcherEndedFirst: launcherFirstMs >= 100 }).toEqual({
       rule: "StopsByKind",
       ranAfterEnd: false,

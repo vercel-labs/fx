@@ -82,7 +82,24 @@ pub const GatewayRouting = struct {
         routed.provider_strict = sends and self.strict;
         return routed;
     }
+
+    /// Whether the routing keeps AI Gateway requests with the listed
+    /// providers: `provider_strict` with a list, which `apply` sends as the
+    /// `only` list. A request that cannot carry the list, such as a
+    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint, must not
+    /// go. Strict with no list restricts nothing, as `apply` then sends none.
+    pub fn restricts(self: GatewayRouting) bool {
+        return self.strict and self.order.len > 0;
+    }
 };
+
+test "only a strict routing with a list restricts a request" {
+    const order = [_][]const u8{"azure"};
+    try std.testing.expect((GatewayRouting{ .order = &order, .strict = true }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .order = &order }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .strict = true }).restricts());
+    try std.testing.expect(!GatewayRouting.on(.codex, &order, true).restricts());
+}
 
 test "the agent's requests send the order, and other requests send only a strict list" {
     const order = [_][]const u8{ "azure", "anthropic" };
@@ -380,8 +397,34 @@ test "request output limit bounds full-window catalog limits" {
     }
 }
 
+/// Whether a model's levels can refuse `effort`. The default effort names no
+/// level, so every model takes it: no host checks it against a catalog, or
+/// waits for one to check it.
+pub fn effortNeedsCatalog(effort: types.ReasoningEffort) bool {
+    return !effort.isDefault();
+}
+
+/// The mark a launch `--effort` puts on a session's turn settings
+/// (`AgentTurnSettings.effort_if_unlisted`): `own`, the effort the session
+/// runs at without the flag, which the turn that checks `launch` runs at
+/// when the model does not list it. Null when `launch` needs no check
+/// (`effortNeedsCatalog`), so no turn waits for the catalog.
+pub fn launchEffortMark(launch: types.ReasoningEffort, own: types.ReasoningEffort) ?types.ReasoningEffort {
+    return if (effortNeedsCatalog(launch)) own else null;
+}
+
+test "only a launch effort that names a level marks the turn's check" {
+    const low = types.ReasoningEffort.literal("low");
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), launchEffortMark(.literal("xhigh"), low));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), launchEffortMark(low, low));
+    // `--effort default`, `auto`, and `adaptive` all parse to the default.
+    for ([_][]const u8{ "default", "auto", "adaptive" }) |name| {
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), launchEffortMark(types.ReasoningEffort.parse(name).?, low));
+    }
+}
+
 pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.ReasoningEffort) bool {
-    if (effort.isDefault()) return true;
+    if (!effortNeedsCatalog(effort)) return true;
     for (capabilities.reasoning_efforts.slice()) |option| {
         if (option.eql(effort)) return true;
     }
@@ -484,6 +527,15 @@ pub const EffortVerdict = union(enum) {
 pub const CatalogRead = struct {
     capabilities: Capabilities,
     catalog_read: bool,
+};
+
+/// What the turn that checked a launch effort settled: the effort it runs
+/// at, and whether the model refused the launch effort, which no later
+/// session of the launch tries again. A refused effort can equal the one
+/// the turn runs at, such as a launch effort equal to the session's own.
+pub const SettledLaunchEffort = struct {
+    effort: types.ReasoningEffort,
+    refused: bool,
 };
 
 /// The one decision on an effort the person chose: `catalog_read` says

@@ -383,8 +383,8 @@ pub fn run(
             .fast_mode = config.tool_context.fast_mode,
             .ultrafast_mode = ultrafast_mode,
             .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
+            .provider_order = config.tool_context.provider_order,
+            .provider_strict = config.tool_context.provider_strict,
         },
     };
     // The profile the child started in, cached when its admission resolved.
@@ -480,8 +480,8 @@ pub fn run(
             .fast_mode = config.tool_context.fast_mode,
             .ultrafast_mode = ultrafast_mode,
             .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
+            // The child's own provider decides, not its parent's.
+            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
             .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
@@ -671,7 +671,19 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .cancel_intent = watchChildCancel(context),
     };
+}
+
+/// A stop or a cancel of the child's work sets the flag of the worker that
+/// runs its turn (`WorkerRuntime.noteDurableCancel`), and the child's own
+/// session writes the cancel's durable mark by it, in the child's log
+/// (D108). A hosted run's child agent saves its turns, and wires its own.
+fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
+    const child = context.turn.child orelse return null;
+    const worker = context.turn.workerRuntime();
+    child.watchCancel(&worker.cancel_intent);
+    return &worker.cancel_intent;
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {

@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked
+from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -218,12 +218,11 @@ def _parse_scenario(
         )
 
     timeout_seconds = values.get("timeout_seconds")
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or timeout_seconds <= 0
-    ):
-        raise PgsoError(f"scenario {name} timeout must be positive")
+    try:
+        # JSON can give NaN and Infinity too.
+        child_process.check_time_limit(timeout_seconds)
+    except ValueError as error:
+        raise PgsoError(f"scenario {name} timeout_seconds: {error}") from None
     requires_tmux = values.get("requires_tmux")
     if not isinstance(requires_tmux, bool):
         raise PgsoError(f"scenario {name} requires_tmux must be a boolean")
@@ -716,10 +715,10 @@ def _run_scenarios(
                                 environment,
                                 state,
                             )
-                            print(
+                            show(
+                                sys.stderr,
                                 f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {scenario.name}",
-                                file=sys.stderr,
+                                f"after isolated state reset: {scenario.name}\n",
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -889,15 +888,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     corpus = load_corpus(arguments.manifest)
     if not arguments.list:
         parser.error("only --list is supported by this module")
-    for scenario in corpus.scenarios:
-        source = scenario.test_file or "direct"
-        print(f"training\t{scenario.name}\t{source}")
-    for scenario in corpus.verification_scenarios:
-        source = scenario.test_file or "direct"
-        print(f"verification\t{scenario.name}\t{source}")
-    print("intentional exclusions:")
-    for test_file, reason in corpus.intentional_exclusions:
-        print(f"{test_file}\t{reason}")
+    lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+    lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+    lines.append("intentional exclusions:")
+    lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
+    try:
+        show_result("".join(f"{line}\n" for line in lines))
+    except PgsoError as error:
+        show(sys.stderr, f"{error}\n")
+        return 1
     return 0
 
 

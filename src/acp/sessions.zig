@@ -175,11 +175,7 @@ pub fn handleNewLibfxSession(
         .credential_source = state.credential_source,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .max_tool_result_bytes = state.max_tool_result_bytes,
-        .fast_mode = state.fast_mode,
-        .ultrafast_mode = state.ultrafast_mode,
-        .effort = state.effort,
-        .first_call_tool_choice = state.first_call_tool_choice,
+        .turn_settings = state.turn_settings,
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
@@ -233,11 +229,7 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .max_tool_result_bytes = state.max_tool_result_bytes,
-        .fast_mode = state.fast_mode,
-        .ultrafast_mode = state.ultrafast_mode,
-        .effort = state.effort,
-        .first_call_tool_choice = state.first_call_tool_choice,
+        .turn_settings = state.turn_settings,
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
@@ -271,8 +263,8 @@ pub fn commitWasmSessionLocked(alloc: Allocator, session: *server.ActiveSessionS
     alloc.free(next.preferences.model);
     next.preferences.model = model;
     next.preferences.provider = session.provider;
-    next.preferences.effort = session.effort;
-    next.preferences.fast_mode = session.fast_mode;
+    next.preferences.effort = session.turn_settings.effort;
+    next.preferences.fast_mode = session.turn_settings.fast_mode;
     // Ultrafast keeps its durable baseline, not the process-local request.
 
     const revision = try js_host_session_store.commit(alloc, next, session.wasm_revision);
@@ -299,7 +291,7 @@ pub fn commitWasmUltrafastPreference(alloc: Allocator, session: *server.ActiveSe
         durable.preferences.ultrafast_mode = previous;
         return err;
     };
-    session.ultrafast_mode = ultrafast;
+    session.turn_settings.ultrafast_mode = ultrafast;
 }
 
 test "ACP ultrafast WASM saves preserve baselines and failed preference writes roll back" {
@@ -352,11 +344,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .workspace_root = "/workspace",
         .api_key = "",
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .ultrafast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(4),
@@ -369,7 +357,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     try commitWasmSession(alloc, &active);
     try std.testing.expect(Host.stored_ultrafast);
     try std.testing.expect(active.wasm_state.?.preferences.ultrafast_mode);
-    try std.testing.expect(!active.ultrafast_mode);
+    try std.testing.expect(!active.turn_settings.ultrafast_mode);
     try commitWasmUltrafastPreference(alloc, &active, false);
     try std.testing.expect(!Host.stored_ultrafast);
     try std.testing.expect(!active.wasm_state.?.preferences.ultrafast_mode);
@@ -379,7 +367,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
             if (status == -2) error.SessionRevisionConflict else error.SessionStoreUnavailable,
             commitWasmUltrafastPreference(alloc, &active, true),
         );
-        try std.testing.expect(!active.ultrafast_mode);
+        try std.testing.expect(!active.turn_settings.ultrafast_mode);
         try std.testing.expect(!active.wasm_state.?.preferences.ultrafast_mode);
         try std.testing.expect(!Host.stored_ultrafast);
         try std.testing.expect(Host.expected_revision_matched);
@@ -387,15 +375,15 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     }
     Host.status = 0;
     try commitWasmUltrafastPreference(alloc, &active, true);
-    try std.testing.expect(active.ultrafast_mode);
+    try std.testing.expect(active.turn_settings.ultrafast_mode);
     try std.testing.expect(active.wasm_state.?.preferences.ultrafast_mode);
     Host.status = -2;
     try std.testing.expectError(error.SessionRevisionConflict, commitWasmUltrafastPreference(alloc, &active, false));
-    try std.testing.expect(active.ultrafast_mode);
+    try std.testing.expect(active.turn_settings.ultrafast_mode);
     try std.testing.expect(active.wasm_state.?.preferences.ultrafast_mode);
     try std.testing.expect(Host.stored_ultrafast);
     Host.status = 0;
-    active.ultrafast_mode = false;
+    active.turn_settings.ultrafast_mode = false;
     try commitWasmSession(alloc, &active);
     try std.testing.expect(Host.stored_ultrafast);
 }
@@ -512,8 +500,8 @@ fn startV2Session(
         .preferences = .{
             .provider = state.provider,
             .model = state.configured_model,
-            .effort = state.effort,
-            .fast_mode = state.fast_mode,
+            .effort = state.turn_settings.effort,
+            .fast_mode = state.turn_settings.fast_mode,
             .ultrafast_mode = state.configured_ultrafast_mode,
         },
         .language = session_runtime.ConversationLanguage.default(),
@@ -546,9 +534,9 @@ fn startV2Session(
         .sink = sink,
         .model = model_copy,
         .provider = state.provider,
-        .fast_mode = state.fast_mode,
-        .ultrafast_mode = state.ultrafast_mode,
-        .effort = state.effort,
+        .fast_mode = state.turn_settings.fast_mode,
+        .ultrafast_mode = state.turn_settings.ultrafast_mode,
+        .effort = state.turn_settings.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
         .client_system_prompt = start.client_system_prompt.*,
@@ -683,11 +671,11 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .max_tool_result_bytes = state.max_tool_result_bytes,
-        .fast_mode = loaded.state.preferences.fast_mode,
-        .ultrafast_mode = restoredUltrafastMode(state, loaded.state.preferences.ultrafast_mode),
-        .effort = loaded.state.preferences.effort,
-        .first_call_tool_choice = state.first_call_tool_choice,
+        .turn_settings = sessionTurnSettings(state, .{
+            .fast_mode = loaded.state.preferences.fast_mode,
+            .ultrafast_mode = restoredUltrafastMode(state, loaded.state.preferences.ultrafast_mode),
+            .effort = loaded.state.preferences.effort,
+        }),
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
@@ -902,6 +890,15 @@ fn handleRestoreSession(
         state.selected_model
     else
         durable.preferences.model;
+    // A session saved with no model (`session_codec.no_model`) loads only
+    // with one for this run, as a new session with the same settings does.
+    if (effective_model.len == 0) {
+        const missing = config_runtime.modelNotSelectedError(effective_provider) orelse error.ConfiguredModelNotSelected;
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = config_runtime.modelNotSelectedMessage(missing).?,
+        });
+    }
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
@@ -1290,8 +1287,8 @@ fn freshAcpState(
         .preferences = .{
             .provider = state.provider,
             .model = model,
-            .effort = state.effort,
-            .fast_mode = state.fast_mode,
+            .effort = state.turn_settings.effort,
+            .fast_mode = state.turn_settings.fast_mode,
             .ultrafast_mode = state.configured_ultrafast_mode,
         },
         .history = history,
@@ -1302,6 +1299,23 @@ fn freshAcpState(
 
 fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
     return state.process_ultrafast_override orelse preference;
+}
+
+/// What a saved session keeps of its own turn settings.
+const SavedTurnSettings = struct {
+    fast_mode: bool,
+    ultrafast_mode: bool,
+    effort: types.ReasoningEffort,
+};
+
+/// A resumed session's turn settings: the server's, with the speeds and
+/// effort the session saved.
+fn sessionTurnSettings(state: *const server.ServerState, saved: SavedTurnSettings) server.AgentTurnSettings {
+    var settings = state.turn_settings;
+    settings.fast_mode = saved.fast_mode;
+    settings.ultrafast_mode = saved.ultrafast_mode;
+    settings.effort = saved.effort;
+    return settings;
 }
 
 const SessionActivation = struct {
@@ -1368,11 +1382,11 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .max_tool_result_bytes = state.max_tool_result_bytes,
-        .fast_mode = activation.fast_mode,
-        .ultrafast_mode = activation.ultrafast_mode,
-        .effort = activation.effort,
-        .first_call_tool_choice = state.first_call_tool_choice,
+        .turn_settings = sessionTurnSettings(state, .{
+            .fast_mode = activation.fast_mode,
+            .ultrafast_mode = activation.ultrafast_mode,
+            .effort = activation.effort,
+        }),
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = activation.session_rt,
@@ -2468,7 +2482,7 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
         bundle.fallbackModelCapabilities(active.model),
     );
     if (capabilities.reasoning_efforts.len == 0) return null;
-    return .{ .efforts = capabilities.reasoning_efforts, .current = active.effort };
+    return .{ .efforts = capabilities.reasoning_efforts, .current = active.turn_settings.effort };
 }
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
@@ -2481,7 +2495,7 @@ pub fn fastConfigState(state: *server.ServerState) ?bool {
         bundle.fallbackModelCapabilities(active.model),
     );
     if (!capabilities.supports_fast_mode) return null;
-    return active.fast_mode;
+    return active.turn_settings.fast_mode;
 }
 
 pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
@@ -2516,7 +2530,7 @@ pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
         bundle.fallbackModelCapabilities(active.model),
     );
     if (!model_capabilities.ultrafastSupported(capabilities, active.provider, active.model)) return null;
-    return active.ultrafast_mode;
+    return active.turn_settings.ultrafast_mode;
 }
 
 pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
@@ -3660,7 +3674,6 @@ fn initAcpSessionTestState(
         .selected_model = selected_model,
         .configured_model = configured_model,
         .agent_step_limit = 8,
-        .max_tool_result_bytes = 64 * 1024,
     };
 }
 
@@ -3893,7 +3906,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             state.cfg.home_override = home_path;
             state.configured_ultrafast_mode = baseline;
             state.process_ultrafast_override = process;
-            state.ultrafast_mode = process orelse baseline;
+            state.turn_settings.ultrafast_mode = process orelse baseline;
             state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
             var msg = jsonrpc.Message{
                 .id = .{ .integer = 1 },
@@ -3902,7 +3915,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             };
             try handleNewSession(&state, arena, &msg);
             const active = &state.active_session.?;
-            try std.testing.expectEqual(process orelse baseline, active.ultrafast_mode);
+            try std.testing.expectEqual(process orelse baseline, active.turn_settings.ultrafast_mode);
             const v2 = active.sink.v2;
             const preferences = try v2.currentPreferences(arena);
             try std.testing.expectEqual(baseline, preferences.ultrafast_mode);
@@ -3916,7 +3929,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
                 msg.params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{id});
                 try restore(&state, arena, &msg);
                 const resumed = &state.active_session.?;
-                try std.testing.expectEqual(process orelse baseline, resumed.ultrafast_mode);
+                try std.testing.expectEqual(process orelse baseline, resumed.turn_settings.ultrafast_mode);
                 const saved = (try resumed.sink.v2.currentPreferences(arena)).ultrafast_mode;
                 try std.testing.expectEqual(baseline, saved);
             }
@@ -4699,10 +4712,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .workspace_root = workspace_path,
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -4811,10 +4821,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .workspace_root = workspace_path,
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
@@ -4898,10 +4905,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .workspace_root = workspace_path,
         .api_key = &.{},
         .agent_step_limit = 1,
-        .max_tool_result_bytes = 1024,
-        .fast_mode = false,
-        .effort = .auto,
-        .first_call_tool_choice = .auto,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
