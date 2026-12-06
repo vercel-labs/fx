@@ -1,0 +1,16 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m build.sh\u001b[0m",
+      "end failed ● Exited 2\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m build.sh\u001b[0m"
+    ],
+    "story_call_+1": [
+      "progress ● Editing\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m",
+      "end completed ● Edited\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m \u001b[38;5;252m+1\u001b[0m \u001b[38;5;245m/\u001b[0m \u001b[38;5;252m-1\u001b[0m"
+    ],
+    "story_call_+2": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m build.sh\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m build.sh\u001b[0m"
+    ]
+  }
+]

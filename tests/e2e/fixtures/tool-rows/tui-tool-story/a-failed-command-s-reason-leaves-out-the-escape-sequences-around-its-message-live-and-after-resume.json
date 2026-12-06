@@ -1,0 +1,17 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m styled-build.sh\u001b[0m",
+      "end failed ● Exited 1\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m styled-build.sh\u001b[0m"
+    ],
+    "story_call_+1": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m linked-check.sh\u001b[0m",
+      "end failed ● Exited 1\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m linked-check.sh\u001b[0m"
+    ],
+    "story_call_+2": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m bel-linked-check.sh\u001b[0m",
+      "end failed ● Exited 1\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m bel-linked-check.sh\u001b[0m"
+    ]
+  },
+  {}
+]

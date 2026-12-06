@@ -1,0 +1,21 @@
+[
+  {
+    "land": [
+      "progress ● lander working\u001b[0m \u001b[38;5;245m· [story-child] Land block B.\u001b[0m",
+      "end completed ● sent to lander\u001b[0m \u001b[38;5;245m· [story-child] Land block B.\u001b[0m"
+    ],
+    "wait_+0": [
+      "progress ● waiting for lander\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for lander"
+    ],
+    "wait_+1": [
+      "progress ● waiting for lander\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for lander"
+    ],
+    "wait_lander": [
+      "progress ● waiting for lander\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for lander"
+    ]
+  },
+  {}
+]

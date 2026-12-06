@@ -1,0 +1,17 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msed\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-n\u001b[39m\u001b[38;5;245m 1,2p desktop/src/main.ts\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-c\u001b[39m\u001b[38;5;245m export desktop/src/window.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msed\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-n\u001b[39m\u001b[38;5;245m 1,2p desktop/src/main.ts\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-c\u001b[39m\u001b[38;5;245m export desktop/src/window.ts\u001b[0m"
+    ],
+    "story_call_+1": [
+      "progress ● Reading\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m",
+      "end completed ● Read\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m"
+    ],
+    "story_call_+2": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msed\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-n\u001b[39m\u001b[38;5;245m 3p desktop/src/window.ts\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-c\u001b[39m\u001b[38;5;245m export desktop/src/main.ts\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msed\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-n\u001b[39m\u001b[38;5;245m 3p desktop/src/window.ts\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-c\u001b[39m\u001b[38;5;245m export desktop/src/main.ts\u001b[0m"
+    ]
+  },
+  {}
+]

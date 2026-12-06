@@ -662,6 +662,11 @@ pub const Session = struct {
         return s.inner.onDisk();
     }
 
+    /// The sequence number of the log's last record: the count of its records.
+    pub fn lastSeq(s: Session) u64 {
+        return s.inner.lastSeq();
+    }
+
     /// An owned copy of the folded state; free with `State.deinit`.
     pub fn state(s: Session, gpa: std.mem.Allocator) error{OutOfMemory}!State {
         return s.inner.stateCopy(gpa);

@@ -16,9 +16,30 @@ pub const CommandOutputText = struct {
     pending: [text_utils.max_incomplete_utf8_tail]u8 = undefined,
     pending_len: u8 = 0,
 
+    /// The text of one update, and the command's bytes it stands for. Caller owns both.
+    pub const Sent = struct {
+        text: []u8,
+        bytes: []u8,
+
+        pub fn deinit(self: Sent, alloc: Allocator) void {
+            alloc.free(self.text);
+            alloc.free(self.bytes);
+        }
+    };
+
     /// The text to send for `chunk` after the bytes held from the chunk
     /// before. Caller owns the result.
     pub fn append(self: *CommandOutputText, alloc: Allocator, chunk: []const u8) ![]u8 {
+        const sent = try self.appendWithBytes(alloc, chunk);
+        alloc.free(sent.bytes);
+        return sent.text;
+    }
+
+    /// The text `append` sends for `chunk`, and the command's bytes that text
+    /// stands for: the bytes held from the chunk before and `chunk`, without
+    /// the end it now holds. Joined in order, the bytes of a stream's updates
+    /// are its exact bytes.
+    pub fn appendWithBytes(self: *CommandOutputText, alloc: Allocator, chunk: []const u8) !Sent {
         const joined: ?[]u8 = if (self.pending_len > 0)
             try std.mem.concat(alloc, u8, &.{ self.pending[0..self.pending_len], chunk })
         else
@@ -27,16 +48,27 @@ pub const CommandOutputText = struct {
         const raw: []const u8 = joined orelse chunk;
         const end = raw.len - text_utils.incompleteUtf8Tail(raw);
         const text = try text_utils.dupeValidUtf8(alloc, raw[0..end]);
+        errdefer alloc.free(text);
+        const bytes = try alloc.dupe(u8, raw[0..end]);
         self.pending_len = @intCast(raw.len - end);
         @memcpy(self.pending[0..self.pending_len], raw[end..]);
-        return text;
+        return .{ .text = text, .bytes = bytes };
     }
 
     /// The held bytes, escaped, once the stream ends. Caller owns the result.
     pub fn finish(self: *CommandOutputText, alloc: Allocator) ![]u8 {
+        const sent = try self.finishWithBytes(alloc);
+        alloc.free(sent.bytes);
+        return sent.text;
+    }
+
+    /// The text `finish` sends, and the held bytes it stands for.
+    pub fn finishWithBytes(self: *CommandOutputText, alloc: Allocator) !Sent {
         const text = try text_utils.dupeValidUtf8(alloc, self.pending[0..self.pending_len]);
+        errdefer alloc.free(text);
+        const bytes = try alloc.dupe(u8, self.pending[0..self.pending_len]);
         self.pending_len = 0;
-        return text;
+        return .{ .text = text, .bytes = bytes };
     }
 };
 

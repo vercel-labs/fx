@@ -24,6 +24,13 @@
 (* release before the next start, join, or the end of the run. Each        *)
 (* one has a comment saying why it cannot let a wrong run pass.            *)
 (*                                                                         *)
+(* With Outbox TRUE (fx acp's join now), a load or a resume is the join's  *)
+(* first hold (ORestore), which fixes its replay; the joiner's own thread  *)
+(* (OWalk), its second hold (OLive) and its connection's drain thread      *)
+(* (Drain) are hidden steps too. The driver waits for each answer before   *)
+(* its next step, so the first hold falls between the observations around *)
+(* it.                                                                     *)
+(*                                                                         *)
 (* NotDone is violated when every observation has been matched.            *)
 (***************************************************************************)
 EXTENDS AcpJoin, AcpJoinObs, Naturals, Sequences
@@ -60,7 +67,27 @@ HiddenSave == phase = "running" /\ NextOp = "end" /\ Save
 HiddenRelease ==
     phase = "ending" /\ NextOp \in {"start", "load", "resume", "finish"} /\ Release
 
-Hidden == HiddenSave \/ HiddenRelease
+\* The outbox join's steps after its first hold, and the drain. Each one only moves
+\* frames the model already fixed: OWalk queues the replay that ORestore fixed and the
+\* load or resume observation checked, OLive queues the pending frames after it, and
+\* Drain hands the queue's head to the client. None changes the owner, the turn, or
+\* what a joiner is sent, only when it arrives, and a finish compares the joiner's
+\* whole stream with what fx wrote, so they cannot let a wrong frame or order pass.
+HiddenOutbox == Outbox /\ \E j \in Joiners : OWalk(j) \/ OLive(j) \/ Drain(j)
+
+Hidden == HiddenSave \/ HiddenRelease \/ HiddenOutbox
+
+\* A load or a resume as the model takes it, with its observed items up to the answer.
+\* With Outbox it is the first hold, whose fixed replay must be those items.
+Joined(j, load, seq) ==
+    IF Outbox
+    THEN ORestore(j, load) /\ Keep(replay'[j], TailSet) = seq
+    ELSE IF load THEN Load(j) /\ Keep(got'[j], TailSet) = seq
+    ELSE Resume(j) /\ Keep(got'[j], TailSet) = seq
+
+\* At the end of the run fx has written every frame it queued for the joiner, tails
+\* aside, so the model holds none in its connection's queue or its pending outbox.
+NothingQueued(j) == Keep(fifo[j] \o pend[j], TailSet) = <<>>
 
 \* One observed step, as the model takes it. Any other operation matches nothing.
 \* A send's item must be the item the turn sends next. A join's items, with the
@@ -69,14 +96,15 @@ ClientStep(o) ==
     CASE o.op = "start" -> Start
       [] o.op = "send" -> (Send /\ SendItem = o.seq[1])
       [] o.op = "end" -> (SendTail /\ turn = o.n)
-      [] o.op = "load" -> (Load(J(o.who)) /\ Keep(got'[J(o.who)], TailSet) = o.seq)
-      [] o.op = "resume" -> (Resume(J(o.who)) /\ Keep(got'[J(o.who)], TailSet) = o.seq)
+      [] o.op = "load" -> Joined(J(o.who), TRUE, o.seq)
+      [] o.op = "resume" -> Joined(J(o.who), FALSE, o.seq)
       [] o.op = "load_refused" -> RefusedJoin(J(o.who))
       [] o.op = "resume_refused" -> RefusedJoin(J(o.who))
       [] o.op = "close" -> Close(J(o.who))
       [] o.op = "change_refused" -> FollowerChange(J(o.who))
       [] o.op = "finish" ->
-            (joiner[J(o.who)] # "out" /\ Keep(got[J(o.who)], TailSet) = o.seq /\ UNCHANGED vars)
+            (joiner[J(o.who)] # "out" /\ Keep(got[J(o.who)], TailSet) = o.seq
+             /\ NothingQueued(J(o.who)) /\ UNCHANGED vars)
       [] OTHER -> FALSE
 
 TraceNext ==

@@ -49,6 +49,7 @@
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
         "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
         "sh.fx/rawText": { "$ref": "#/$defs/Capability" },
+        "sh.fx/toolPresentation": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -86,6 +87,7 @@
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
         "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
         "sh.fx/rawText": { "$ref": "#/$defs/Capability" },
+        "sh.fx/toolPresentation": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -257,10 +259,16 @@
         "truncated": { "description": "fx cut the preview to its limits.", "type": "boolean" },
         "preview": { "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
         "review": {
-          "description": "With `full` in the request: the changed lines with 5 lines of context, as fx's full transcript shows.",
+          "description": "With `full` in the request, and on a tool card's diff: the changed lines with 5 lines of context, as fx's full transcript shows. Up to 4 MiB of rows per file, each row counted as its text and one byte more. A turn diff's answer holds no more than a 6 MiB message holds; a tool card's diff sends the rest in reviewRows.",
           "type": "array",
           "items": { "$ref": "#/$defs/DiffLine" }
-        }
+        },
+        "displayPath": { "description": "On a tool card's diff: the path fx's terminal shows for the file, as the call named it, or as fx resolved it for a file outside the project. It can hold control bytes, so a client makes it safe before it shows it.", "type": "string", "minLength": 1 },
+        "pathBase64": { "description": "On a tool card's diff: the path's own bytes in base64, only when they are not valid UTF-8; the path then writes each such byte as the text \\xNN.", "type": "string", "contentEncoding": "base64", "minLength": 1 },
+        "displayPathBase64": { "description": "On a tool card's diff: the display path's own bytes in base64, only when they are not valid UTF-8; the display path then writes each such byte as the text \\xNN.", "type": "string", "contentEncoding": "base64", "minLength": 1 },
+        "created": { "description": "On a tool card's diff: the file did not exist before the change. Absent means it existed. Always true when present.", "const": true },
+        "reviewTruncated": { "description": "fx left out review rows at its limits. Always true when present.", "const": true },
+        "reviewOmittedRows": { "description": "How many review rows fx left out.", "type": "integer", "minimum": 1 }
       },
       "required": ["path", "additions", "deletions", "truncated", "preview"]
     },
@@ -268,7 +276,8 @@
       "description": "One line of a file change's preview or review.",
       "type": "object",
       "properties": {
-        "op": { "type": "string", "enum": ["context", "add", "remove"] },
+        "op": { "description": "context, add, remove, or elision. Later ops may follow, so this is a string, not an enum; a client skips a row whose op it doesn't know.", "type": "string", "minLength": 1 },
+        "count": { "description": "For an elision: how many lines it leaves out, when fx knows.", "type": "integer", "minimum": 1 },
         "oldLine": { "type": "integer", "minimum": 1 },
         "newLine": { "type": "integer", "minimum": 1 },
         "text": { "type": "string" }
@@ -389,7 +398,8 @@
       "description": "The value of sh.fx/fxText in the _meta of an agent_message_chunk or a notice that carries text fx wrote, not the model. A chunk without the key is the model's reply; on a notice, kind is its topic. Peers ignore fields they don't know, and read a kind they don't know as fx's text of no special kind.",
       "type": "object",
       "properties": {
-        "kind": { "description": "Which of fx's texts the chunk or notice carries: turnFailure, savedReply, diffPreview, httpFailure, or restart. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "kind": { "description": "Which of fx's texts the chunk or notice carries: turnFailure, savedReply, diffPreview, httpFailure, restart, contextNotice, or sessionNotice. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "topic": { "description": "For a sessionNotice: the notice's topic, such as served model.", "type": "string", "minLength": 1 },
         "replacesMessageId": { "description": "For a restart: the messageId of the message whose text the restart drops. Absent when no text of the reply came before it.", "type": "string", "minLength": 1 }
       },
       "required": ["kind"]
@@ -401,6 +411,147 @@
         "text": { "description": "The chunk's text as the model sent it. JSON escapes its control bytes, such as \\u001b.", "type": "string" }
       },
       "required": ["text"]
+    },
+    "ToolCall": {
+      "description": "The value of sh.fx/toolCall in the _meta of a tool_call update, and of the tool_call_update that gives a card its outcome. Only a client that lists both sh.fx/toolCall and sh.fx/toolPresentation gets the card's presentation: provisional, activity, group, replaces, target, path, placement, progress and outcome. No field holds fx's row text, a glyph, or a terminal escape sequence. Each of those is left out when fx doesn't know it. Peers ignore fields they don't know.",
+      "type": "object",
+      "properties": {
+        "internal": { "description": "The call is fx's own bookkeeping step.", "type": "boolean" },
+        "mcp": {
+          "description": "The MCP server and its own tool name, for an MCP call.",
+          "type": "object",
+          "properties": {
+            "server": { "description": "The MCP server, by its configured name.", "type": "string" },
+            "tool": { "description": "The tool's own name on that server.", "type": "string" }
+          },
+          "required": ["server", "tool"]
+        },
+        "provisional": { "description": "A card for a call whose arguments still stream, before the call starts. Always true when present.", "const": true },
+        "output": {
+          "description": "On each tool_call_update with a command's output: the stream the chunk came on, and the command's exact bytes for the chunk in base64 when its content.text differs from them. A client joins a stream's bytes in order before it decodes them, and escapes or strips control bytes before it shows them. On a tool_call_update of its own with no content, complete says the call's output ended.",
+          "type": "object",
+          "properties": {
+            "stream": { "description": "stdout or stderr, on an update with a chunk of output. Later streams may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "rawBase64": { "description": "The command's exact bytes for this chunk, in base64.", "type": "string", "contentEncoding": "base64" },
+            "complete": { "description": "The call returned, and its output ended where fx's terminal ends the call's output block. A command that still runs can send more output after it. Always true when present.", "const": true }
+          }
+        },
+        "diff": { "description": "An edit's file change, on a tool_call_update of its own when the edit commits its file, before the completed update. Its review rows that one 6 MiB message cannot hold follow in reviewRows.", "$ref": "#/$defs/FileChange" },
+        "reviewRows": { "description": "The next review rows of the file change in diff, on a tool_call_update of its own. A client appends them, in order, to the rows it has.", "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
+        "resultTextPart": { "description": "The next part of the outcome's resultText, on a tool_call_update of its own. A client appends it to the text it has.", "type": "string" },
+        "resultTextContinues": { "description": "Beside outcome or resultTextPart: more of the result text follows in a later tool_call_update with resultTextPart. Always true when present.", "const": true },
+        "reviewContinues": { "description": "Beside diff or reviewRows: more review rows follow in a later tool_call_update with reviewRows. Always true when present.", "const": true },
+        "progress": {
+          "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",
+          "type": "object",
+          "properties": {
+            "phase": { "description": "fetching, converting, searching, or resultsReceived. Later phases may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "url": { "description": "The URL the fetch reads.", "type": "string" },
+            "query": { "description": "The search's query.", "type": "string" },
+            "results": { "description": "How many results the search got.", "type": "integer", "minimum": 0 }
+          },
+          "required": ["phase"]
+        },
+        "activity": { "description": "What the call does, as fx's terminal names it, such as read, edit, or command. Later activities may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "group": { "description": "The cards that one step started after its text share a group, which fx's terminal shows under one header.", "type": "string", "minLength": 1 },
+        "replaces": { "description": "The toolCallId of the provisional card that this card takes the place of.", "type": "string", "minLength": 1 },
+        "target": { "description": "What the call works on, such as a file, a command, or a search, as fx names it, with its control bytes written as visible text.", "type": "string" },
+        "path": { "description": "The file that the call reads or changes, or its target, as fx resolved it.", "type": "string", "minLength": 1 },
+        "pathBase64": { "description": "The path's own bytes in base64, only when they are not valid UTF-8; the path then writes each such byte as the text \\xNN.", "type": "string", "contentEncoding": "base64", "minLength": 1 },
+        "placement": { "description": "Where an admitted shell command runs: on this machine, in the kept remote sandbox, or in a fresh isolated sandbox.", "enum": ["local", "remote", "isolated"] },
+        "displayTarget": { "description": "The display target fx resolved for the call, such as a prepared file change's path, a terminal session's command, or the subagents a call concerning all of them names, with its secrets masked. Sent whenever fx has one, even when it equals target; left out when the call has none.", "type": "string" },
+        "argumentIntegrity": { "description": "malformedJson when the call's arguments were not JSON, nonObjectJson when they were JSON but not an object. Absent means they were valid. Later values may follow, so this is a string, not an enum; a client treats a value it doesn't know as not valid.", "type": "string", "minLength": 1 },
+        "mcpToolAvailable": { "description": "The call's tool is a dynamic tool that fx offered in the step and that its MCP host had when fx started the call. Left out when it is not such a tool, or the tool was gone. Always true when present.", "const": true },
+        "invokedTool": { "description": "On a provisional card: the tool the model invoked when the card shows the call as another one, such as toolbox for a toolbox run that the card shows as the tool it runs.", "type": "string", "minLength": 1 },
+        "providerLabel": { "description": "On a provisional card: the label the model's provider gave the call when its arguments ended (for fx's Gateway, the first string in them), with its secrets masked. It can hold control bytes, so a client makes it safe before it shows it.", "type": "string" },
+        "outcome": {
+          "description": "How the call ended, as facts, on the tool_call_update that gives the card its outcome. The client words the row itself.",
+          "type": "object",
+          "properties": {
+            "kind": { "description": "completed, denied, cancelled, failed, or deferred. Later kinds may follow, so this is a string, not an enum; a client shows a card whose kind it doesn't know without that detail.", "type": "string", "minLength": 1 },
+            "reason": { "description": "A fact beyond the kind: timedOut, outputCaptureFailed, stillRunning, started, conditionMet, waitLimitReached, stoppedWaiting, endedWithFx, invalidJson, nonObjectArguments, cutOff, connectionInterrupted, unchanged, notExecuted, userDenied, policyDenied, autoDenied, reviewCaution, reviewEvidenceIncomplete, reviewUnavailable, permissionRequired, invalidRequest, pathOutsideWorkspace, unsupportedHost, shellUnavailable, ptyUnavailable, startupFailed, processIdentityUnavailable, sessionLost, sessionNotFound, invalidLifecycle, authorityDenied, authorityRetired, leaseConflict, cursorGap, screenUnavailable, protocolIncompatible, capacityExceeded. Later reasons may follow, so this is a string, not an enum; a client shows a card whose reason it doesn't know without that detail.", "type": "string", "minLength": 1 },
+            "cause": { "description": "Why fx did not run the call, beside the reason notExecuted: scopedInstructionsPending, targetChanged, targetUnavailable, fileMutationTargetChanged, notFileMutation, fileMutationDecodeFailed, liveAuthorityDenied, liveAuthorityUnavailable. Later causes may follow, so this is a string, not an enum; a client shows a card whose cause it doesn't know without that detail.", "type": "string", "minLength": 1 },
+            "exitCode": { "description": "The exit code of the command or shell action.", "type": "integer" },
+            "signal": { "description": "The signal that stopped the command or shell action.", "type": "integer", "minimum": 0 },
+            "message": { "description": "The tool's own text about the end, such as why it failed: secrets masked and control bytes written as visible text. fx can cut it at 256 bytes.", "type": "string" },
+            "notice": { "description": "A shell call's notice lines, joined by newlines: the tool's own text, as fx keeps it for a person, without the line about startup files.", "type": "string", "minLength": 1 },
+            "invalidFields": { "description": "How many fields of a shell request were invalid.", "type": "integer", "minimum": 0 },
+            "commandEnded": { "description": "A shell check found its command ended. Always true when present.", "const": true },
+            "fetch": {
+              "description": "What a web fetch got.",
+              "type": "object",
+              "properties": {
+                "url": { "description": "The URL it fetched.", "type": "string" },
+                "bytes": { "description": "The bytes it got.", "type": "integer", "minimum": 0 },
+                "httpStatus": { "description": "The HTTP status of the answer.", "type": "integer", "minimum": 0 },
+                "durationMs": { "description": "How long the fetch took.", "type": "integer", "minimum": 0 },
+                "cacheHit": { "description": "fx answered from its cache.", "type": "boolean" },
+                "artifact": { "description": "Whether fx stored the page as an artifact.", "enum": ["stored", "unavailable"] }
+              },
+              "required": ["url", "bytes", "httpStatus", "durationMs", "cacheHit"]
+            },
+            "search": {
+              "description": "How many searches a web search ran, and for how long.",
+              "type": "object",
+              "properties": {
+                "searches": { "description": "The searches it ran.", "type": "integer", "minimum": 0 },
+                "durationMs": { "description": "How long they took.", "type": "integer", "minimum": 0 }
+              },
+              "required": ["searches", "durationMs"]
+            },
+            "mcpToolAvailable": { "description": "The call's tool is a dynamic tool that fx offered in the step and that its MCP host still had when the call ended. Left out when it is not such a tool, or the tool was gone by then. Always true when present.", "const": true },
+            "subagent": {
+              "description": "For a subagent call, what its result says, as the facts fx's terminal words the call's row from. Each field is left out when the result does not say it.",
+              "type": "object",
+              "properties": {
+                "ok": { "description": "The result's ok.", "type": "boolean" },
+                "roster": { "description": "The subagents a successful result lists, in order.", "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "delivery": { "description": "Where a message went: queued, applied, or notApplied. Later values may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+                "pending": { "description": "The subagent still runs. Always true when present.", "const": true },
+                "started": { "description": "The call started its subagent. Always true when present.", "const": true },
+                "status": {
+                  "description": "The subagent's session title, model, effort and context use when its turn ended.",
+                  "type": "object",
+                  "properties": {
+                    "title": { "description": "The subagent's session title.", "type": "string" },
+                    "model": { "description": "The model the subagent used.", "type": "string" },
+                    "effort": { "description": "The reasoning effort the subagent used: auto or the effort's name.", "type": "string", "minLength": 1 },
+                    "inputTokens": { "description": "How much of its context the subagent used, in tokens.", "type": "integer", "minimum": 0 },
+                    "contextWindow": { "description": "The size of the subagent's context window, in tokens.", "type": "integer", "minimum": 0 }
+                  },
+                  "required": ["model", "effort", "inputTokens"]
+                }
+              }
+            },
+            "outputFile": { "description": "For a shell call: the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as sh.fx/commandResult's outputFile. A name, not a path.", "type": "string", "minLength": 1 },
+            "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 },
+            "outputUnavailable": { "description": "For a shell call: fx could not save its whole output. Absent when no saved output applies, or when outputFile names it.", "const": true },
+            "resultFile": { "description": "The name under which fx saved a large result whole in the session's store on the host that runs fx. A name with no path separator, never a path.", "type": "string", "minLength": 1, "pattern": "^[^/\\\\:]+$" },
+            "artifactFile": { "description": "For a denied or cancelled command: the name under which fx saved the output it printed in the session's store on the host that runs fx. A name with no path separator, never a path.", "type": "string", "minLength": 1, "pattern": "^[^/\\\\:]+$" },
+            "openedRecord": {
+              "description": "For a read_tool_result call that reopened a saved call: what that call did and the one argument that names it, with its secrets masked.",
+              "type": "object",
+              "properties": {
+                "kind": { "description": "What the saved call did.", "enum": ["read", "search", "run", "fetch", "edit", "write", "mcp"] },
+                "target": { "description": "The one argument that names the saved call, with its secrets masked. It can hold control bytes.", "type": "string" }
+              },
+              "required": ["kind", "target"]
+            },
+            "resultText": { "description": "The call's result as fx's terminal keeps it for the card's row and its full view, or its first part when resultTextContinues is set. Left out when that result is empty.", "type": "string" }
+          },
+          "required": ["kind"]
+        },
+        "preview": {
+          "description": "For a subagent call that ran together with others, what its finished result says, on a tool_call_update of its own before the call's outcome, which replaces it. The client words the row itself.",
+          "type": "object",
+          "properties": {
+            "kind": { "description": "completed or failed. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "errorCode": { "description": "The result's error_code, as the result writes it. fx's terminal words a failed row by child_busy, feedback_capacity, operation_conflict, override_after_create, child_cancelled, child_interrupted and child_lost; other codes may come, and a client words a row whose code it doesn't know as a plain failure.", "type": "string", "minLength": 1 },
+            "subagent": { "description": "What the result says, with the same fields as outcome.subagent.", "type": "object" }
+          },
+          "required": ["kind"]
+        }
+      }
     }
   }
 }
