@@ -66,7 +66,7 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
     if (display_width.visibleWidthIgnoringAnsi(row) <= cols) return .{ .bytes = row };
 
     const marker = omissionMarker(cols);
-    const prefix = display_width.prefixByWidthIgnoringAnsi(row, @as(usize, cols) - marker.len);
+    const prefix = display_width.cutPrefixIgnoringAnsi(row, @as(usize, cols) - marker.len);
     // A link that the cut leaves open would take in the marker, so it closes first.
     const close: []const u8 = if (transcript_blocks.linkOpenAfter(prefix)) transcript_blocks.link_close else "";
     const allocation = try alloc.alloc(u8, prefix.len + close.len + marker.len);
@@ -604,6 +604,11 @@ test "activity label cuts close a link that the cut leaves open before the marke
     const one_row = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aaaaaaaaaaaaaaaa" ++ close, 10);
     defer one_row.deinit(alloc);
     try std.testing.expectEqualStrings("\u{2022} " ++ link ++ "aaaaa" ++ close ++ "...", one_row.bytes);
+    // The cut falls right where the link opens: the link is the text the
+    // cut leaves out, so it neither opens nor closes before the marker.
+    const at_link = try previewActivityRowLabel(alloc, "\u{2022} aaaaa" ++ link ++ "bbbb" ++ close, 10);
+    defer at_link.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} aaaaa...", at_link.bytes);
 
     // The last of 2 rows ends inside the link that the first row opened.
     const leading = try wrappedStaticActivityLabel(alloc, "\u{2713} " ++ link ++ "aaaa bbbb cccc dddd eeee" ++ close, 10, 2, false);

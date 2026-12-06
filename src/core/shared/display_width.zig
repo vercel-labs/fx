@@ -247,6 +247,51 @@ pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
     return text[0..i];
 }
 
+/// The prefix of `text` that fits in `max_width` columns, for a cut that a
+/// marker follows. Unlike `prefixByWidthIgnoringAnsi`, which keeps every
+/// sequence before the first unit that does not fit, the sequences right
+/// before that unit, and zero-width marks right after them, go with it and
+/// stay out: a style or a link that opens for the text the cut leaves out
+/// does not reach the marker. When the whole text fits, it is the prefix.
+pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
+    if (max_width == 0) return "";
+
+    var width: usize = 0;
+    var cut: usize = 0;
+    while (cut < text.len) {
+        var unit_start = cut;
+        while (unit_start < text.len) {
+            if (text[unit_start] == 0x1b) {
+                unit_start = ansiSequenceEnd(text, unit_start);
+                continue;
+            }
+            // Only after a sequence: a mark right after a drawn unit is that
+            // unit's.
+            const marks_end = if (unit_start > cut) zeroWidthMarksEnd(text, unit_start) else unit_start;
+            if (marks_end == unit_start) break;
+            unit_start = marks_end;
+        }
+        if (unit_start >= text.len) return text;
+        const unit = displayUnitAt(text, unit_start);
+        if (unit.byte_len == 0 or unit.cell_width > max_width - width) break;
+        width += unit.cell_width;
+        cut = unit_start + unit.byte_len;
+    }
+    return text[0..cut];
+}
+
+/// The end of the zero-width units that start at `start` in `text`, before
+/// the next sequence.
+fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len and text[end] != 0x1b) {
+        const unit = displayUnitAt(text, end);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
+    }
+    return end;
+}
+
 pub noinline fn suffixByWidth(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return text[text.len..];
 
@@ -765,6 +810,22 @@ test "prefixByWidthIgnoringAnsi keeps opening OSC-8 attached to visible bytes" {
     const out = prefixByWidthIgnoringAnsi(text, 2);
     try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(out));
     try std.testing.expect(std.mem.find(u8, out, "\x1b]8;;file:///x\x1b\\") != null);
+}
+
+test "cutPrefixIgnoringAnsi leaves out the sequences of the unit that does not fit" {
+    // A style, a link, and a mark that start the text the cut leaves out.
+    try std.testing.expectEqualStrings("ab", cutPrefixIgnoringAnsi("ab\x1b[1mcd", 2));
+    try std.testing.expectEqualStrings("ab", cutPrefixIgnoringAnsi("ab\x1b]8;;file:///x\x1b\\\x1b[4mcd\x1b[24m\x1b]8;;\x1b\\", 2));
+    try std.testing.expectEqualStrings("ab", cutPrefixIgnoringAnsi("ab\x1b[1m\u{0301}cd", 2));
+    // A wide unit that does not fit leaves out its style too.
+    try std.testing.expectEqualStrings("abc", cutPrefixIgnoringAnsi("abc\x1b[1m\u{6f22}", 4));
+    // Sequences before a unit that fits stay, and a mark right after a drawn
+    // unit is that unit's.
+    try std.testing.expectEqualStrings("a\x1b[1mb", cutPrefixIgnoringAnsi("a\x1b[1mbc", 2));
+    try std.testing.expectEqualStrings("a\u{0301}", cutPrefixIgnoringAnsi("a\u{0301}b", 1));
+    // A text that fits keeps its end.
+    try std.testing.expectEqualStrings("ab\x1b[0m", cutPrefixIgnoringAnsi("ab\x1b[0m", 2));
+    try std.testing.expectEqualStrings("", cutPrefixIgnoringAnsi("\x1b[31mhello", 0));
 }
 
 test "prefixByWidthIgnoringAnsi returns empty on zero budget" {
