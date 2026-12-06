@@ -5,9 +5,11 @@ another way."""
 
 from __future__ import annotations
 
+import argparse
 import ast
 import contextlib
 import gc
+import io
 import os
 import pathlib
 import select
@@ -23,6 +25,7 @@ import warnings
 from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
+from scripts.pgso import distributed
 from scripts.zig_imports import display
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -199,17 +202,14 @@ class ChildProcessTests(Scratch):
         self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
 
     def test_text_that_is_not_utf8_is_kept_and_shown_as_bytes(self) -> None:
-        # A reading thread that stops on the bytes would go to excepthook.
-        stopped: list[threading.ExceptHookArgs] = []
-        with mock.patch.object(threading, "excepthook", stopped.append):
-            done = child_process.run(["sh", "-c", r"printf 'out \376\n'; printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True)
-            named = child_process.run(["sh", "-c", r"printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True, errors="replace")
-        self.assertEqual([], stopped)
+        # A strict decode would raise UnicodeDecodeError here, in the caller,
+        # and the text would be lost.
+        done = child_process.run(["sh", "-c", r"printf 'out \376\n'; printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True)
+        named = child_process.run(["sh", "-c", r"printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True, errors="replace")
         self.assertEqual(("out \udcfe\n", "bad \udcff byte\n"), (done.stdout, done.stderr))
         self.assertEqual("bad \\xff byte", display(done.stderr.strip()))
         # A caller that names its own `errors` keeps them.
         self.assertEqual("bad \ufffd byte\n", named.stderr)
-
 
     def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
         # As `subprocess.run` refuses it.
@@ -245,6 +245,27 @@ class ChildProcessTests(Scratch):
     def test_run_needs_a_time_limit(self) -> None:
         with self.assertRaises(TypeError):
             child_process.run(["true"])
+
+    def test_text_read_from_one_child_goes_to_another_unchanged(self) -> None:
+        # The deep review of #4577: `read` kept the byte as a surrogate, but
+        # `feed` encoded with the pipe's strict errors and raised
+        # UnicodeEncodeError.
+        read = child_process.run(["sh", "-c", r"printf 'bad \377\n'"], timeout_s=10, text=True).stdout
+        self.assertEqual("bad \udcff\n", read)
+        fed = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read)
+        self.assertEqual(["62", "61", "64", "20", "ff", "0a"], fed.stdout.split())
+        # A caller that names its own `errors` keeps them for the input too.
+        named = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read, errors="replace")
+        self.assertEqual(["62", "61", "64", "20", "3f", "0a"], named.stdout.split())
+
+    def test_an_empty_errors_name_is_the_caller_s_as_subprocess_takes_it(self) -> None:
+        # The deep review of #4577: "" counted as no name, so the output was
+        # decoded with "surrogateescape" where `subprocess` refuses the name.
+        argv = ["sh", "-c", r"printf 'bad \377\n'"]
+        with self.assertRaises(LookupError):
+            subprocess.run(argv, capture_output=True, text=True, errors="", timeout=10)
+        with self.assertRaises(LookupError):
+            child_process.run(argv, timeout_s=10, text=True, errors="")
 
     def test_a_time_limit_stops_a_grandchild_that_holds_the_pipes(self) -> None:
         pid_file = self.folder / "pid"
@@ -494,6 +515,8 @@ class SignalTests(Scratch):
         "restoring SIGINT",
         "restoring SIGTERM",
         "restoring SIGHUP",
+        # After the close took the held signals, while it still holds them.
+        "closed",
     )
     # How long a block waits for a child that only a signal ends.
     WAIT_SECONDS = 0.5
@@ -537,6 +560,13 @@ class SignalTests(Scratch):
                 child = None
                 gc.collect()
                 self.assertEqual([], [str(warning.message) for warning in caught if issubclass(warning.category, ResourceWarning)])
+
+    def quiet_block(self, pid_file: pathlib.Path, seconds: float) -> None:
+        """A child that only a signal ends, with no pipe of the Child's: the
+        end reads no output, so a signal whose number waits in the wake pipe
+        waits there until the close."""
+        with child_process.started(["sh", "-c", GRANDCHILD, "sh", str(pid_file)]) as child:
+            child.wait(seconds)
 
     def assert_nothing_left(self, pid_file: pathlib.Path, fds: set[str]) -> None:
         if pid_file.exists() and pid_file.read_text().strip():
@@ -649,6 +679,89 @@ class SignalTests(Scratch):
             self.block(pid_file)
         self.assertEqual([signal.SIGHUP, signal.SIGINT], calls)
         self.assert_nothing_left(pid_file, fds)
+
+    def test_a_signal_still_in_the_wake_pipe_is_raised_before_one_the_close_holds(self) -> None:
+        # The deep review of #4559 (B2): SIGTERM at draining, then SIGINT at
+        # closing, raised SIGINT first, since the close took the held signal
+        # before the one still in the wake pipe.
+        class Stopped(Exception):
+            pass
+
+        def stop(signum: int, _frame: object) -> None:
+            raise Stopped(signum)
+
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, stop)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        raised = None
+        try:
+            with self.signals_at(("draining", signal.SIGTERM), ("closing", signal.SIGINT)):
+                self.quiet_block(pid_file, self.WAIT_SECONDS)
+        except (Stopped, KeyboardInterrupt) as error:
+            # Caught here, so a SIGINT raised first fails this test alone.
+            raised = type(error).__name__
+        self.assertEqual("Stopped", raised, "SIGTERM came first, so its handler runs first")
+        self.assert_nothing_left(pid_file, fds)
+
+    # The steps that run with the signals held, each set in one hold that the
+    # Child takes them in: two signals that both come in one hold are raised
+    # in number order, since the system keeps no order for signals it holds.
+    # One that comes at "closed", after the close took them, waits until the
+    # ones before it have run; two that both come there go in the system's
+    # order.
+    HELD_TOGETHER = (
+        frozenset({"swapping SIGINT", "swapping SIGTERM", "swapping SIGHUP"}),
+        frozenset({"closing", "restoring SIGINT", "restoring SIGTERM", "restoring SIGHUP"}),
+    )
+
+    def test_two_signals_at_every_pair_of_steps_are_raised_again_in_the_order_they_came(self) -> None:
+        # One signal at each step could not show the order that the deep
+        # review of #4559 (B2) found reversed, nor one that comes after the
+        # close took the held signals, which ran before them (the #4595 gate).
+        calls: list[int] = []
+        for number in self.originals:
+            signal.signal(number, lambda signum, _frame: calls.append(signum))
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        waiting = self.STEPS.index("waiting")
+        for first_at, first_step in enumerate(self.STEPS):
+            for second_step in self.STEPS[first_at:]:
+                # A signal before the wait ends it before its first look.
+                if second_step == "waiting" and first_at < waiting:
+                    continue
+                if first_step == second_step == "closed":
+                    continue
+                for first, second in ((signal.SIGHUP, signal.SIGINT), (signal.SIGINT, signal.SIGHUP)):
+                    with self.subTest(first=f"{first.name} at {first_step}", second=f"{second.name} at {second_step}"):
+                        calls.clear()
+                        pid_file = self.folder / f"{first_step}-{second_step}-{first.name}"
+                        fds = set(os.listdir("/dev/fd"))
+                        with self.signals_at((first_step, first), (second_step, second)):
+                            self.quiet_block(pid_file, 0.2)
+                        held = any(first_step in steps and second_step in steps for steps in self.HELD_TOGETHER)
+                        expected = sorted((first, second)) if held else [first, second]
+                        self.assertEqual([number.name for number in expected], [signal.Signals(number).name for number in calls])
+                        self.assert_nothing_left(pid_file, fds)
+
+    def test_a_swap_in_that_fails_keeps_the_wakeup_fd_the_script_had(self) -> None:
+        # The deep review of #4559 (follow-up 2): a swap in whose wake pipe
+        # the system refused set the script's wakeup fd to none as it backed
+        # out.
+        theirs = os.pipe()
+        os.set_blocking(theirs[1], False)
+        # Left blocking, which set_wakeup_fd refuses.
+        refused = os.pipe()
+        self.addCleanup(lambda: [os.close(fd) for fd in (*theirs, *refused)])
+        before = signal.set_wakeup_fd(theirs[1])
+        try:
+            with self.assertRaises(ValueError):
+                with child_process.Handlers({signal.SIGHUP: lambda *_: None}, wakeup_fd=refused[1]):
+                    pass
+            self.assertEqual(self.originals[signal.SIGHUP], signal.getsignal(signal.SIGHUP))
+        finally:
+            kept = signal.set_wakeup_fd(before)
+        self.assertEqual(theirs[1], kept)
 
     def test_two_signals_before_the_stop_kill_the_group_at_once(self) -> None:
         # The deep review of #4503 (follow-up 3): two signals that came before
@@ -836,6 +949,45 @@ class TimeLimitTests(Scratch):
             # Zero looks without a wait.
             self.assertTrue(child.wait(10))
             self.assertTrue(child.wait(0))
+
+    def test_a_stream_ends_at_its_limit_while_the_child_writes_all_the_time(self) -> None:
+        # The deep review of #4559 (B1): a pipe that stayed readable was read
+        # past the limit, 1.50 s against 0.25 s.
+        with child_process.started(["yes"], stdout=subprocess.PIPE) as child:
+            stream = child.stream("stdout", 0.25)
+            began = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "did not end within its time limit"):
+                while time.monotonic() - began < 5:
+                    stream.read(4096)
+                    # A reader slower than the child, as tarfile writing to
+                    # disk is slower than git archive: `yes` fills the pipe
+                    # again, so it is readable at every look.
+                    time.sleep(0.01)
+            self.assertLess(time.monotonic() - began, 0.25 + 1)
+
+    def test_a_poll_sees_a_child_that_has_ended(self) -> None:
+        with child_process.started(["true"]) as child:
+            # Waits for the child to end and leaves it for the Child to reap.
+            os.waitid(os.P_PID, child.process.pid, os.WEXITED | os.WNOWAIT)
+            self.assertTrue(child.wait(0))
+
+    def test_every_time_limit_option_takes_only_some_seconds(self) -> None:
+        # The deep review of #4559 (follow-up 1): pgso's measure and
+        # fuzz_nightly's options took NaN and infinity.
+        for text in ("0", "-1", "nan", "inf", "x"):
+            with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
+                child_process.time_limit_option(text)
+        self.assertEqual(1.5, child_process.time_limit_option("1.5"))
+        for option in ("--budget-seconds", "--round-timeout-seconds"):
+            for text in ("0", "nan", "inf"):
+                with self.subTest(option=option, text=text), contextlib.redirect_stderr(io.StringIO()) as shown, self.assertRaises(SystemExit):
+                    fuzz_nightly.main(["run", "--target", "t", "--out", str(self.folder), option, text])
+                self.assertIn("a time limit must be some seconds", shown.getvalue())
+        for text in ("0", "nan", "inf"):
+            arguments = ["measure", "--candidate-dir", "c", "--output-dir", "o", "--kind", "startup", "--name", "n", "--timeout-seconds", text]
+            with self.subTest(measure=text), contextlib.redirect_stderr(io.StringIO()) as shown, self.assertRaises(SystemExit):
+                distributed._parser().parse_args(arguments)
+            self.assertIn("a time limit must be some seconds", shown.getvalue())
 
     def test_check_boundaries_fails_when_git_does_not_end(self) -> None:
         self.fake("git", "exec sleep 20")

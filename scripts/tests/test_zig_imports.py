@@ -737,9 +737,9 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
 def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
     """Whether `text` holds no outside text that display() did not show: a
     written string or number, a name that holds only such text
-    (`safe_names`), the module's doc, a display() call, or an f-string or a
-    sum made of those, where a part that formats a whole number, such as
-    `{status:d}`, counts too."""
+    (`safe_names`), the module's doc, a display() call, or an f-string, a
+    sum, or a conditional made of those, where a part that formats a whole
+    number, such as `{status:d}`, counts too."""
     if isinstance(text, ast.Constant):
         return True
     if isinstance(text, ast.Name) and text.id in safe_names:
@@ -750,6 +750,9 @@ def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
         return all(isinstance(part, ast.Constant) or (isinstance(part, ast.FormattedValue) and (shown_safely(part.value, safe_names) or writes_digits(part))) for part in text.values)
     if isinstance(text, ast.BinOp) and isinstance(text.op, ast.Add):
         return shown_safely(text.left, safe_names) and shown_safely(text.right, safe_names)
+    # `a if c else b` writes one of its two texts.
+    if isinstance(text, ast.IfExp):
+        return shown_safely(text.body, safe_names) and shown_safely(text.orelse, safe_names)
     # `__doc__`, or a part of it, such as `__doc__.split("Usage:")[1]`.
     while isinstance(text, (ast.Attribute, ast.Subscript, ast.Call)):
         text = text.func if isinstance(text, ast.Call) else text.value
@@ -934,12 +937,14 @@ class StderrTests(unittest.TestCase):
                     print(item, file=sys.stderr)
                 raise SystemExit(f"status {error.returncode:d}: {reason}")
                 raise SystemExit(f"status {error.returncode}")
+                raise SystemExit(f"status {error.returncode:d}" + (f": {reason}" if reason else ""))
+                raise SystemExit(f"status {error.returncode:d}" + (f": {given}" if given else ""))
             if __name__ == "__main__":
                 sys.exit(main())
                 raise SystemExit(main())
             '''
         ).encode()
-        self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f"], raw_stderr_writes(source, "x.py"))
+        self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f", "x.py:24: f"], raw_stderr_writes(source, "x.py"))
 
 
 class ImportPathTests(unittest.TestCase):
@@ -1143,6 +1148,24 @@ class ToolBuildTests(unittest.TestCase):
             with self.assertRaises(zig_facts.FactsError) as raised:
                 zig_facts.tool()
         self.assertIn(f"cannot run {zig} env: ", str(raised.exception))
+
+    def test_a_zig_failure_with_no_message_gives_its_status_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        def failing(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
+            if command[1] == "env":
+                return self.fake_zig(command, seconds, **options)
+            return subprocess.CompletedProcess(command, 1, b"", b" \n")
+
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", failing):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertEqual(f"zig build-exe {zig_facts.SOURCE.name} failed with status 1", str(raised.exception))
+        env = subprocess.CompletedProcess(["zig", "env"], 3, b"", b"")
+        with mock.patch.object(zig_facts.shutil, "which", return_value="/z/zig"), mock.patch.object(zig_facts, "zig_run", return_value=env):
+            with self.assertRaises(zig_facts.FactsError) as raised:
+                zig_facts.tool()
+        self.assertEqual("zig env failed with status 3", str(raised.exception))
+        self.assertEqual("x failed with status 2: why", zig_facts.failed("x", 2, b"why\n"))
 
     def test_a_tool_that_cannot_start_fails_with_the_reason(self) -> None:
         # The gate of #4490: a file at the key without its exec bit ended the

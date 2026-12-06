@@ -671,7 +671,19 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .cancel_intent = watchChildCancel(context),
     };
+}
+
+/// A stop or a cancel of the child's work sets the flag of the worker that
+/// runs its turn (`WorkerRuntime.noteDurableCancel`), and the child's own
+/// session writes the cancel's durable mark by it, in the child's log
+/// (D108). A hosted run's child agent saves its turns, and wires its own.
+fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
+    const child = context.turn.child orelse return null;
+    const worker = context.turn.workerRuntime();
+    child.watchCancel(&worker.cancel_intent);
+    return &worker.cancel_intent;
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {

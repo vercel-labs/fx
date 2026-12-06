@@ -1346,6 +1346,28 @@ test "a cancelled work's cause is the user's stop, else fx's quit, else unknown"
     try std.testing.expectEqual(none, owner.cancelCause(.interrupted, false));
 }
 
+test "a stop or cancel of a child's work keeps its cancel in the child's log, and a shutdown does not (D108)" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    for ([_]bool{ false, true }) |hosted| {
+        var cancelled = worker_runtime.WorkerRuntime{};
+        defer cancelled.deinit(alloc);
+        var child_id = "child".*;
+        var slot: Slot = .{ .owner = &owner, .child_id = &child_id, .worker = &cancelled, .work_id = "work", .hosted = hosted };
+        stopTurn(&slot, .cancel);
+        try std.testing.expect(cancelled.cancel_intent.load(.seq_cst));
+        try std.testing.expect(cancelled.isTurnCancelRequested());
+
+        var shut = worker_runtime.WorkerRuntime{};
+        defer shut.deinit(alloc);
+        slot.worker = &shut;
+        stopTurn(&slot, .shutdown);
+        try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
+        try std.testing.expect(shut.isCancelRequested());
+    }
+}
+
 test "child feedback deduplicates operations and bounds queued receipts" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
@@ -2208,6 +2230,9 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
     // a work with no worker yet too.
     slot.owner.noteStartChange();
     const worker = slot.worker orelse return;
+    // A stop or a cancel of the child's work is one the child's own log
+    // keeps, so no later start continues the turn; a shutdown is not (D108).
+    if (how == .cancel) worker.noteDurableCancel();
     if (slot.hosted) return worker.requestTurnCancel();
     switch (how) {
         .cancel => worker.requestCancel(),

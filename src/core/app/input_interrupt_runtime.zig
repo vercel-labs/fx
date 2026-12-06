@@ -151,20 +151,33 @@ pub fn InterruptRuntime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
+            // A turn whose session keeps the cancel's mark says "Cancelling…"
+            // until the mark is synced; the worker's tick then says
+            // "Cancelled" (D108, `tests/tla/recovery/Resume.tla`
+            // ShownCancelKept). A turn with no saved session has nothing a
+            // later start could continue, so it says "Cancelled" at once.
+            const mark_due = cancelMarkDue(agent);
             if (tool_active) {
-                _ = try shell_runtime.presentActiveToolCancellation(
-                    app.alloc,
-                    &app.shell,
-                );
+                _ = if (mark_due)
+                    try shell_runtime.presentActiveToolCancelling(app.alloc, &app.shell)
+                else
+                    try shell_runtime.presentActiveToolCancellation(app.alloc, &app.shell);
             } else {
                 if (comptime @hasField(App, "metrics")) {
-                    try shell_runtime.writeTurnCancellation(
-                        app.alloc,
-                        &app.shell,
-                        &app.metrics,
-                        true,
-                    );
+                    if (mark_due) {
+                        try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics);
+                    } else {
+                        try shell_runtime.writeTurnCancellation(
+                            app.alloc,
+                            &app.shell,
+                            &app.metrics,
+                            true,
+                        );
+                    }
                 }
+            }
+            if (comptime @hasField(AppAgent, "cancel_notice")) {
+                if (mark_due) agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = if (tool_active) .tool_rows else .line };
             }
             if (tool_active) {
                 app.shell.render_requests.request(.footer);
@@ -172,6 +185,15 @@ pub fn InterruptRuntime(comptime App: type) type {
             }
             agent.stream = .{};
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Whether the turn's session writes the cancel's durable mark, so
+        /// the transcript waits for it before it says "Cancelled".
+        pub fn cancelMarkDue(agent: *AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(AppAgent, "cancel_notice") or
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return false;
+            return agent.session_persistence.v2 != null;
         }
 
         pub fn traceInterruptRequested(app: *App, agent: *AppAgent, source: []const u8) void {

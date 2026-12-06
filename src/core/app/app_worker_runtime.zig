@@ -1,6 +1,7 @@
 const std = @import("std");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
@@ -1091,6 +1092,7 @@ pub fn Runtime(comptime App: type) type {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             try drainEvents(app, agent, event_handlers, budget_ns);
             syncState(app, agent, event_handlers.tool_lifecycle);
+            try finishCancelNotice(app, agent);
 
             const now_ms = io_mod.milliTimestamp();
             const advanced = advanceVisibleAnimation(
@@ -1100,6 +1102,42 @@ pub fn Runtime(comptime App: type) type {
                 now_ms,
             );
             if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
+        }
+
+        /// Says "Cancelled" for a cancel whose transcript says "Cancelling…",
+        /// once the turn's cancel mark is synced or the worker is done with
+        /// the turn, whose own end is saved by then (D108,
+        /// `tests/tla/recovery/Resume.tla` ShownCancelKept). A turn's tools'
+        /// rows that its end already finished keep what the end showed.
+        fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
+            if (comptime !@hasField(AppAgent, "cancel_notice") or
+                !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
+            const notice = agent.cancel_notice orelse return;
+            const turn_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
+            if (!agent.worker.cancelMarkSynced() and !turn_done) return;
+            agent.cancel_notice = null;
+            // The line belongs to the screen that showed it; a view that
+            // moved on to another agent rebuilds this one's when it comes back.
+            if (agents.screenAgentOf(app) != agent) return;
+            const Shell = @TypeOf(app.shell);
+            switch (notice.shown_on) {
+                .tool_rows => if (comptime @hasDecl(Shell, "presentActiveToolCancellation")) {
+                    _ = try app.shell.presentActiveToolCancellation(app.alloc);
+                },
+                .line => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "finishTurnCancelling")) {
+                    try app.shell.finishTurnCancelling(app.alloc, &app.metrics);
+                },
+                .question => if (comptime @hasField(App, "metrics") and @hasDecl(Shell, "replaceTrailingTranscriptLine") and
+                    @hasDecl(App, "appendReplaceableTranscriptLineClassified"))
+                {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelled");
+                    defer app.alloc.free(text);
+                    if (!try app.shell.replaceTrailingTranscriptLine(app.alloc, &app.metrics, text)) {
+                        _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                    }
+                },
+            }
+            app.shell.render_requests.request(.footer);
         }
 
         /// Keeps frames coming while the footer shows a loading marker, such

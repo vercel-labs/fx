@@ -1043,13 +1043,24 @@ fn lifecycleTerminalLine(
     kind: types.ToolOutcomeKind,
     summary: []const u8,
 ) ![]u8 {
+    return lifecycleTerminalLineAsking(alloc, kind, summary, kind == .cancelled);
+}
+
+/// `lifecycleTerminalLine`, with the cancel's follow-up question only when
+/// `asks`. The caller owns the returned line.
+fn lifecycleTerminalLineAsking(
+    alloc: Allocator,
+    kind: types.ToolOutcomeKind,
+    summary: []const u8,
+    asks: bool,
+) ![]u8 {
     const marker = lifecycleMarker(kind);
     const prefix_end = leadingSgrPrefixEnd(summary);
     const has_marker = std.mem.startsWith(u8, summary[prefix_end..], "●");
     const cancelled = kind == .cancelled;
     const text_style = if (cancelled) ui_render.hint_style else "";
     const text_reset = if (cancelled) ui_render.reset_style else "";
-    const follow_up = if (cancelled) " · What can fx do differently?" else "";
+    const follow_up = if (asks) " · What can fx do differently?" else "";
     const normalized = if (has_marker)
         try alloc.print(
             "{s}{s}{s}{s}{s}{s}{s}{s}",
@@ -12912,6 +12923,51 @@ pub const TranscriptRuntime = struct {
             .tool_status,
         );
     }
+
+    /// Writes "Cancelling…" as the transcript's replaceable last line, for
+    /// a turn whose cancel's durable mark is not synced yet;
+    /// `finishTurnCancelling` then says "Cancelled"
+    /// (`tests/tla/recovery/Resume.tla` ShownCancelKept).
+    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
+        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+        defer alloc.free(line);
+        _ = try transcript_store.appendReplaceableTranscriptLineClassified(self, alloc, metrics, line, .turn_cancellation);
+    }
+
+    /// Changes `writeTurnCancelling`'s line to "Cancelled" in place while it
+    /// is still the last line, and writes "Cancelled" below otherwise. One
+    /// cancel asks what fx can do differently once: below a later line, the
+    /// "Cancelling…" line above already asked.
+    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
+        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
+        defer alloc.free(line);
+        if (try transcript_store.replaceTrailingTranscriptLine(self, alloc, metrics, line)) {
+            try self.syncTranscriptWindow(alloc);
+            return;
+        }
+        const below = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", false);
+        defer alloc.free(below);
+        try transcript_writer.writeTranscriptClassified(self, alloc, metrics, below, true, .turn_cancellation);
+    }
+
+    /// Shows "Cancelling…" on the running tools' rows while the cancel's
+    /// mark is not synced yet. It marks nothing presented, so
+    /// `presentActiveToolCancellation` still shows "Cancelled" on them.
+    pub fn presentActiveToolCancelling(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        const focused = self.notebook.lifecycle_state.focusedRecord() orelse return false;
+        const active = try self.notebook.lifecycle_state.collectFallbackRecords(alloc, focused.id.turn_id);
+        defer alloc.free(active);
+        if (active.len == 0) return false;
+        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+        defer alloc.free(line);
+        const updates = try alloc.alloc(transcript_store.LifecycleEntryUpdate, active.len);
+        defer alloc.free(updates);
+        for (active, updates) |entry, *update| update.* = .{ .entry_id = entry.record.entry_id, .bytes = line };
+        try transcript_store.replacePinnedToolStatusesAtomic(self, alloc, updates, 0, null);
+        return true;
+    }
+
+    pub const cancelling_label = "Cancelling\u{2026}";
 
     pub fn writeTurnCancellation(
         self: *TranscriptRuntime,

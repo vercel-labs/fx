@@ -648,6 +648,21 @@ pub fn presentActiveToolCancellation(
     return shell.presentActiveToolCancellation(alloc);
 }
 
+pub fn presentActiveToolCancelling(alloc: Allocator, shell: anytype) !bool {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "presentActiveToolCancelling")) return false;
+    return shell.presentActiveToolCancelling(alloc);
+}
+
+pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
+    try shell.writeTurnCancelling(alloc, metrics);
+}
+
+pub fn finishTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics) !void {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "finishTurnCancelling")) return;
+    try shell.finishTurnCancelling(alloc, metrics);
+}
+
 pub fn writeTurnCancellation(
     alloc: Allocator,
     shell: anytype,

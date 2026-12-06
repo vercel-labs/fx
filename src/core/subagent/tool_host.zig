@@ -3422,7 +3422,11 @@ pub const Runtime = struct {
         const index = self.findTurnWorkLocked(child_id) orelse return false;
         const work = &self.turn_works.items[index];
         work.stopped_by = .parent;
-        if (work.worker) |worker| worker.requestTurnCancel();
+        if (work.worker) |worker| {
+            // The child's own log keeps the stop's cancel (D108).
+            worker.noteDurableCancel();
+            worker.requestTurnCancel();
+        }
         return true;
     }
 

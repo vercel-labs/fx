@@ -146,8 +146,11 @@ def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.C
         raise FactsError(f"cannot run {' '.join(command[:2])}: {error.strerror or error}") from None
 
 
-def reason(stderr: bytes) -> str:
-    return stderr.decode("utf-8", "surrogateescape").strip()
+def failed(what: str, returncode: int, stderr: bytes) -> str:
+    """The message for `what` that ended with `returncode`, with the reason
+    from its stderr when it gave one."""
+    reason = stderr.decode("utf-8", "surrogateescape").strip()
+    return f"{what} failed with status {returncode}" + (f": {reason}" if reason else "")
 
 
 def tool() -> Path:
@@ -160,7 +163,7 @@ def tool() -> Path:
         raise FactsError("zig is not on PATH; the check reads Zig files with Zig's own parser")
     env = zig_run([zig, "env"], ZIG_ENV_SECONDS)
     if env.returncode != 0:
-        raise FactsError(f"zig env failed with status {env.returncode}: {reason(env.stderr)}")
+        raise FactsError(failed("zig env", env.returncode, env.stderr))
     output = env.stdout.decode("utf-8", "surrogateescape")
     named, version = zon_string(output, "global_cache_dir"), zon_string(output, "version")
     if named is None or version is None:
@@ -198,7 +201,7 @@ def tool() -> Path:
                 ]
                 result = zig_run(command, BUILD_SECONDS, cwd=scratch)
                 if result.returncode != 0:
-                    raise FactsError(f"zig build-exe {SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
+                    raise FactsError(failed(f"zig build-exe {SOURCE.name}", result.returncode, result.stderr))
                 os.replace(built, binary)
         except OSError as error:
             raise FactsError(f"cannot build {SOURCE.name} into {binary.parent}: {error.strerror or error}") from None
@@ -234,7 +237,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             # reason, not a traceback.
             raise FactsError(f"cannot run {SOURCE.name} from {program}: {error.strerror or error}") from None
         if result.returncode != 0:
-            raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
+            raise FactsError(failed(SOURCE.name, result.returncode, result.stderr))
         lines = output.read_bytes().splitlines()
     found = {}
     for line in lines:

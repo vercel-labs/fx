@@ -219,12 +219,11 @@ def _parse_scenario(
         )
 
     timeout_seconds = values.get("timeout_seconds")
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or timeout_seconds <= 0
-    ):
-        raise PgsoError(f"scenario {name} timeout must be positive")
+    try:
+        # JSON can give NaN and Infinity too.
+        child_process.check_time_limit(timeout_seconds)
+    except ValueError as error:
+        raise PgsoError(f"scenario {name} timeout_seconds: {error}") from None
     requires_tmux = values.get("requires_tmux")
     if not isinstance(requires_tmux, bool):
         raise PgsoError(f"scenario {name} requires_tmux must be a boolean")

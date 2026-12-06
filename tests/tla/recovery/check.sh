@@ -59,6 +59,8 @@
 #   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
 #   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
+#   shows-cancelled-at-esc  Esc shows "Cancelled" before the mark is
+#                       synced                                             ShownCancelKept
 #   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
 #   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
 #                       tools
@@ -264,6 +266,7 @@ Resume resume-mutation-tools-run-unsaved ToolsRunSaved
 Resume resume-mutation-tools-run-unsaved-later ToolsRunSaved
 Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
+Resume resume-mutation-shows-cancelled-at-esc ShownCancelKept
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting

@@ -100,6 +100,10 @@ const InitOptions = struct {
     /// `steering`; the manager only compares names (D17). Must outlive the
     /// manager.
     message_types: []const []const u8 = &.{},
+    /// The item types that mark a turn as continuing an earlier one; the
+    /// list counts the earlier turn and not the one that continues it
+    /// (D111). fx passes `turn_continued`. Must outlive the manager.
+    continuation_types: []const []const u8 = &.{},
 };
 
 const NewOptions = struct {
@@ -199,6 +203,7 @@ pub const Manager = struct {
                     .snapshot_every_bytes = options.snapshot_every_bytes,
                     .index_compact_bytes = options.index_compact_bytes,
                     .message_types = options.message_types,
+                    .continuation_types = options.continuation_types,
                 },
                 .diagnostics = options.diagnostics,
             },
@@ -710,7 +715,7 @@ pub const Session = struct {
             // The newest message's time, else the created time, as a
             // rebuild computes it (D20, D110).
             .updated_ms = if (st.updated_ms != 0) st.updated_ms else created_ms,
-            .turns = st.committed + st.interrupted,
+            .turns = st.listedTurns(),
         };
     }
 };
@@ -1019,6 +1024,7 @@ const api_tests = struct {
             f.manager = try api.Manager.init(gpa, io, .{
                 .root = f.root,
                 .message_types = &test_message_types,
+                .continuation_types = &.{"turn_continued"},
                 .diagnostics = f.recorder.sink(),
                 .lock_wait_ms = 50,
                 .index_compact_bytes = index_compact_bytes,
@@ -2422,9 +2428,14 @@ const api_tests = struct {
                 try testing.expectEqual(want[1], peeked.state.updated_ms);
                 var listed = try m.list(gpa, .all, null, 10);
                 defer listed.deinit();
+                var found = false;
                 for (listed.items) |item| {
-                    if (std.mem.eql(u8, item.id, want[0])) try testing.expectEqual(want[1], item.updated_ms);
+                    if (!std.mem.eql(u8, item.id, want[0])) continue;
+                    try testing.expect(!found);
+                    found = true;
+                    try testing.expectEqual(want[1], item.updated_ms);
                 }
+                try testing.expect(found);
             }
         }
     }
@@ -2488,6 +2499,52 @@ const api_tests = struct {
         const last = (try m.lastOpened(gpa, "/w", .app)) orelse return error.TestUnexpectedResult;
         defer gpa.free(last);
         try testing.expectEqualStrings(id, last);
+    }
+
+    test "a turn a crash cut off counts once, whether fx sends it again or the person moves on (D111)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const continued: api.Event = .{ .item = .{ .type = "turn_continued", .data = "{\"crashes\":1}" } };
+        var ids: [2][]u8 = undefined;
+        for (&ids, 0..) |*id, case| {
+            const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try s.append(&.{ .turn_started, user_item, piece, .turn_committed });
+            id.* = try gpa.dupe(u8, s.id());
+            // fx is killed in the second turn.
+            _ = try s.append(&.{ .turn_started, user_item });
+            s.inner.abandon();
+            const r = try m.openResume(.{ .target = .{ .id = id.* }, .workspace = "/w", .host = .app });
+            defer r.release();
+            // The open ends the cut-off turn: two turns ended.
+            var repaired = try r.state(gpa);
+            defer repaired.deinit(gpa);
+            try testing.expectEqual(@as(u64, 2), repaired.listedTurns());
+            if (case == 0) {
+                // fx sends the cut-off turn again: the same turn, not a third.
+                _ = try r.append(&.{ .turn_started, continued, piece, .turn_committed });
+            } else {
+                // The person sends a new message instead: a third turn.
+                _ = try r.append(&.{ .turn_started, user_item, piece, .turn_committed });
+            }
+        }
+        defer for (ids) |id| gpa.free(id);
+        for (0..3) |pass| {
+            // Then from the logs alone, and after an open with no turn.
+            if (pass == 1) _ = try m.rebuild();
+            if (pass == 2) (try m.openResume(.{ .target = .{ .id = ids[0] }, .workspace = "/w", .host = .app })).release();
+            var listed = try m.list(gpa, .all, null, 10);
+            defer listed.deinit();
+            try expectListedSet(listed.items, &.{ ids[0], ids[1] });
+            for (listed.items) |item| {
+                const want: u64 = if (std.mem.eql(u8, item.id, ids[0])) 2 else 3;
+                try testing.expectEqual(want, item.turns);
+                var peeked = try m.peek(gpa, item.id);
+                defer peeked.deinit(gpa);
+                try testing.expectEqual(want, peeked.state.listedTurns());
+            }
+        }
     }
 
     test "a steering note is a message, and so is a person's message alone (D110)" {

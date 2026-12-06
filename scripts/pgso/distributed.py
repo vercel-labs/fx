@@ -13,6 +13,7 @@ import sys
 import uuid
 from collections.abc import Mapping, Sequence
 
+from scripts import child_process
 from scripts.pgso.corpus import (
     Corpus,
     CorpusRunError,
@@ -1352,7 +1353,7 @@ def _parser() -> argparse.ArgumentParser:
     measurement.add_argument("--name", required=True)
     measurement.add_argument("--hyperfine", default="hyperfine")
     measurement.add_argument("--samples", type=int, default=50)
-    measurement.add_argument("--timeout-seconds", type=float, default=1800)
+    measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
 
     aggregate = subparsers.add_parser("aggregate")
     _add_common(aggregate)

@@ -95,7 +95,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     parser.add_argument("--samples", type=int, default=50)
-    parser.add_argument("--timeout-seconds", type=float, default=1800)
+    parser.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--bun", default="bun")
     parser.add_argument("--hyperfine", default="hyperfine")
@@ -149,10 +149,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         return arguments
     if arguments.command == "report":
         return arguments
-    try:
-        child_process.check_time_limit(arguments.timeout_seconds)
-    except ValueError as error:
-        parser.error(f"--timeout-seconds: {error}")
     if arguments.command == "all" and arguments.samples < 50:
         parser.error("--samples must be at least 50 for qualification")
     return arguments

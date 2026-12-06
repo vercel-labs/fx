@@ -2851,6 +2851,71 @@ test("a session's time is its newest message: a later turn with no message moves
   }
 }, TIMEOUT * 2);
 
+test("a turn a crash cut off and fx sent again counts once in fx sessions (D111)", async () => {
+  const fixture = createFixture("fx-v2-turn-once-");
+  const gateway = replyToLatest([["First ask.", "First answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["First ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, turns: entry.history_len }));
+    };
+    expect(await listed()).toEqual([{ id, turns: 1 }]);
+
+    // A second turn a crash cut off, the open's repair, and the turn fx sent
+    // again, which starts with its continuation marker.
+    const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+    const last = kept.at(-1)!.seq;
+    const ts = kept.at(-1)!.ts + 1_000;
+    const turn = Math.max(...kept.map((line: any) => line.turn ?? 0)) + 1;
+    rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+      line,
+      { v: 1, seq: 0, ts, kind: "turn_started", turn },
+      { v: 1, seq: 0, ts, kind: "item", turn, type: "user", data: { text: "Second ask." } },
+      { v: 1, seq: 0, ts: ts + 1, kind: "turn_interrupted", turn, reason: "crash" },
+      { v: 1, seq: 0, ts: ts + 2, kind: "turn_started", turn: turn + 1 },
+      { v: 1, seq: 0, ts: ts + 2, kind: "item", turn: turn + 1, type: "turn_continued", data: { crashes: 1 } },
+      { v: 1, seq: 0, ts: ts + 2, kind: "item", turn: turn + 1, type: "assistant", data: { text: "Second answer." } },
+      { v: 1, seq: 0, ts: ts + 2, kind: "turn_committed", turn: turn + 1 },
+    ]);
+    // A log fx cannot read keeps its old entry (D107): the edit must read whole.
+    const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+    expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    expect(await listed()).toEqual([{ id, turns: 2 }]);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a whole session with turn lines and no message lists at its created time (D110)", async () => {
+  const fixture = createFixture("fx-v2-no-message-");
+  const gateway = replyToLatest([["Quiet ask.", "Quiet answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["Quiet ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const created = logLines(fixture.home, id)[0]!.ts;
+    // Every message becomes a note fx does not count as one, a minute after
+    // the session began, so only its turn lines and notes are newer.
+    rebuildLog(fixture.home, id, (line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)
+      ? { ...line, type: "note", ts: created + 60_000 }
+      : line);
+    const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+    expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    const result = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(result.code).toBe(0);
+    const sessions = JSON.parse(result.stdout).sessions;
+    expect(sessions.map((entry: any) => entry.id)).toEqual([id]);
+    expect(sessions[0].created_at_ms).toBe(created);
+    expect(sessions[0].updated_at_ms).toBe(created);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
   const fixture = createFixture("fx-v2-continue-worked-");
   const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);
