@@ -8784,7 +8784,9 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
 /// Runs the main loop's pass over the hand-offs until `posts` are all on
 /// the list (`all_queued`) or none is (`all_withdrawn`), waking on the
 /// list's own signal (`Handoffs.changed`), at most `test_wait_limit`.
-fn waitForHandoffs(app: *App, posts: []app_agents_runtime.Post, want: enum { all_queued, all_withdrawn }) !void {
+/// Returns how many of `posts` it saw on the list, under the list's lock,
+/// so the test checks the state the wait ended on.
+fn waitForHandoffs(app: *App, posts: []app_agents_runtime.Post, want: enum { all_queued, all_withdrawn }) !usize {
     const io = io_mod.getIo();
     const deadline = subagent_tool_host.test_wait_limit.toDeadline(io);
     while (true) {
@@ -8798,8 +8800,8 @@ fn waitForHandoffs(app: *App, posts: []app_agents_runtime.Post, want: enum { all
             }
         }
         switch (want) {
-            .all_queued => if (queued == posts.len) return,
-            .all_withdrawn => if (queued == 0) return,
+            .all_queued => if (queued == posts.len) return queued,
+            .all_withdrawn => if (queued == 0) return queued,
         }
         app.child_handoffs.changed.waitTimeout(io, &app.child_handoffs.mutex, deadline) catch return switch (want) {
             .all_queued => error.PostsNeverAllQueued,
@@ -8862,10 +8864,10 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
             started += 1;
         }
         // The loop holds the runs while the threads post them.
-        try waitForHandoffs(&app, &posts, .all_queued);
+        try std.testing.expectEqual(posts.len, try waitForHandoffs(&app, &posts, .all_queued));
         for (&cancels) |*cancel| cancel.store(true, .seq_cst);
         // The loop keeps holding runs while each thread withdraws its own.
-        try waitForHandoffs(&app, &posts, .all_withdrawn);
+        try std.testing.expectEqual(@as(usize, 0), try waitForHandoffs(&app, &posts, .all_withdrawn));
         for (threads[0..started]) |thread| thread.join();
         started = 0;
         for (results) |result| try std.testing.expectEqual(@as(?anyerror, error.Cancelled), result);
