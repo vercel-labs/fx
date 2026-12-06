@@ -45,6 +45,34 @@ UNIT_TEST_LIST = "src/unit_test_files.zig"
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
 
+# tmux's commands and their aliases, longest first, so a shell command's
+# text names one whole. The tmux-door rule reads tmux as a program before one
+# of them. It cannot read a name built at comptime, such as "tm" ++ "ux", or
+# written with an escape; a review still checks those.
+TMUX_COMMANDS = tuple(
+    sorted(
+        set(
+            (
+                "attach-session attach bind-key bind break-pane breakp capture-pane capturep choose-tree "
+                "clear-history clearhist copy-mode delete-buffer deleteb detach-client detach display-message "
+                "display display-panes displayp find-window findw has-session has join-pane joinp kill-pane killp "
+                "kill-server kill-session kill-window killw last-pane lastp last-window link-window linkw "
+                "list-buffers lsb list-clients lsc list-commands lscm list-keys lsk list-panes lsp list-sessions ls "
+                "list-windows lsw load-buffer loadb lock-server lock move-pane movep move-window movew new-session "
+                "new new-window neww paste-buffer pasteb pipe-pane pipep refresh-client refresh rename-session "
+                "rename rename-window renamew resize-pane resizep resize-window resizew respawn-pane respawnp "
+                "respawn-window respawnw rotate-window rotatew run-shell run save-buffer saveb select-layout selectl "
+                "select-pane selectp select-window selectw send-keys send set-buffer setb set-environment setenv "
+                "set-hook set-option set set-window-option setw show-buffer showb show-environment showenv "
+                "show-messages showmsgs show-options show show-window-options showw source-file source "
+                "split-window splitw start-server start switch-client switchc unbind-key unbind unlink-window "
+                "unlinkw wait-for wait"
+            ).split()
+        ),
+        key=lambda name: (-len(name), name),
+    )
+)
+
 
 @dataclass(frozen=True)
 class FrontDoor:
@@ -199,34 +227,6 @@ ACTS = (
     r"std\.(?:Io|fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
     r"std\.debug\.print",
     r"Allocator",
-)
-
-# tmux's commands and their aliases, longest first, so a shell command's
-# text names one whole. The tmux-door rule reads tmux as a program before one
-# of them. It cannot read a name built at comptime, such as "tm" ++ "ux", or
-# written with an escape; a review still checks those.
-TMUX_COMMANDS = tuple(
-    sorted(
-        set(
-            (
-                "attach-session attach bind-key bind break-pane breakp capture-pane capturep choose-tree "
-                "clear-history clearhist copy-mode delete-buffer deleteb detach-client detach display-message "
-                "display display-panes displayp find-window findw has-session has join-pane joinp kill-pane killp "
-                "kill-server kill-session kill-window killw last-pane lastp last-window link-window linkw "
-                "list-buffers lsb list-clients lsc list-commands lscm list-keys lsk list-panes lsp list-sessions ls "
-                "list-windows lsw load-buffer loadb lock-server lock move-pane movep move-window movew new-session "
-                "new new-window neww paste-buffer pasteb pipe-pane pipep refresh-client refresh rename-session "
-                "rename rename-window renamew resize-pane resizep resize-window resizew respawn-pane respawnp "
-                "respawn-window respawnw rotate-window rotatew run-shell run save-buffer saveb select-layout selectl "
-                "select-pane selectp select-window selectw send-keys send set-buffer setb set-environment setenv "
-                "set-hook set-option set set-window-option setw show-buffer showb show-environment showenv "
-                "show-messages showmsgs show-options show show-window-options showw source-file source "
-                "split-window splitw start-server start switch-client switchc unbind-key unbind unlink-window "
-                "unlinkw wait-for wait"
-            ).split()
-        ),
-        key=lambda name: (-len(name), name),
-    )
 )
 
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor | StartDoor, ...]] = {
