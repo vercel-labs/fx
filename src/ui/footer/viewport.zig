@@ -314,6 +314,23 @@ test "a composed row that the frame cannot hold is freed, so no push leaks it" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsAsThePlannerDoes, .{});
 }
 
+/// Pushes rows as the `/mcp` menu's rows are pushed (`paint_plan.zig`): a
+/// `defer` frees each row again after its push, taken or not.
+fn pushRowsFreedAgainAfterThePush(alloc: Allocator) !void {
+    var frame = ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    for (0..3) |index| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try row.appendSlice(alloc, "row");
+        try frame.pushComposedRow(alloc, @intCast(index + 1), &row);
+    }
+}
+
+test "a push leaves the row it took or freed empty, so freeing it again frees nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsFreedAgainAfterThePush, .{});
+}
+
 test "committed footer geometry maps pointer cells into its input window" {
     const geometry = Geometry{
         .top = 4,
