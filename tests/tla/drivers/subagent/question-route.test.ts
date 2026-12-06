@@ -11,7 +11,7 @@
 // an accepted walk must be rejected.
 //
 //   bun test ./tests/tla/drivers/subagent/question-route.test.ts
-//   FX_BIN=<binary>   drives another build; fx before the change fails every walk
+//   FX_TLA_BIN=<binary>   drives another build; fx before the change fails every walk
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

@@ -11614,7 +11614,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
             14 => {
                 // The terminal stays busy for a few frames and takes only a
                 // few bytes of each, so the bytes fx owes drain across frames
-                // while new cuts come (`tests/tla/flow_ledger/FlowLedger.tla`
+                // while new cuts come (`tests/tla/flow_ledger/OwedQueue.tla`
                 // OwedInOrder). Later frames find it reading again.
                 var tty = transcript_io.TestTty{ .file = h.file };
                 h.shell.test_tty = &tty;
