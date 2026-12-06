@@ -329,7 +329,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "The compactor may import only shared basics; hand anything else in through its API:",
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
-            + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig"),
+            + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
     ),
     "continuation": (
