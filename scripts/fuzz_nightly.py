@@ -70,6 +70,10 @@ STATUS_MISSING_TEST = "missing-test"
 STATUS_ZERO_COVERAGE = "zero-coverage"
 
 COVERAGE_LINE = re.compile(r"^Coverage:\s+(?:\d+/\d+\s+->\s+)?(?P<covered>\d+)/(?P<total>\d+)\b")
+# The lines of the report `zig build fuzz --fuzz=N` prints at its end: its
+# header, then one entry for each fuzz test it heard from.
+REPORT_HEADER = "======= FUZZING REPORT ======="
+REPORT_ENTRY = 'Fuzz test: "'
 
 
 class FuzzNightlyError(Exception):
@@ -163,6 +167,18 @@ def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Ou
 
 
 def classify(outcome: Outcome, test: str) -> str:
+    """How one `zig build fuzz` run of `test` ended. A run that exits 0 found
+    no failure, and its report names each fuzz test it heard from: a report
+    that names only other tests, or no report, is missing-test.
+
+    A report with no entry at all is a clean run. Zig 0.17's build runner
+    (`lib/compiler/Maker/Step/Run.zig`, `FuzzTestRunner.listen`) stops reading
+    the test process once its stderr ends, so the message that names the test
+    can be left unread when the process exits right after it sends it, as a
+    one-iteration run can. A filter that selects no fuzz test cannot cause it:
+    the build stops with `no fuzz tests found` and a nonzero exit, a build
+    error. `scripts/tests/test_fuzz_nightly.py` checks in every pull request
+    that each registered target names one fuzz test its binary reaches."""
     if outcome.returncode is None:
         return STATUS_HANG
     lines = outcome.output.splitlines()
@@ -170,9 +186,12 @@ def classify(outcome: Outcome, test: str) -> str:
         return STATUS_FAILURE
     if outcome.returncode != 0:
         return STATUS_BUILD_ERROR
-    if not any(line.startswith('Fuzz test: "') and test in line for line in lines):
-        return STATUS_MISSING_TEST
-    return STATUS_OK
+    entries = [line for line in lines if line.startswith(REPORT_ENTRY)]
+    if any(test in line for line in entries):
+        return STATUS_OK
+    if not entries and REPORT_HEADER in lines:
+        return STATUS_OK
+    return STATUS_MISSING_TEST
 
 
 def has_nonzero_coverage(output: str) -> bool:

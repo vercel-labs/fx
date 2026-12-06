@@ -46,6 +46,15 @@ Runs: 0 -> 4113
 ==============================
 """
 
+# What Zig 0.17.1 printed, with exit status 0, for a one-iteration build of
+# a registered target whose test exists: the build runner did not read the
+# message that names the test before the test process exited.
+EMPTY_REPORT = """\
+======= FUZZING REPORT =======
+Values are accumulated across multiple runs when preserving the cache.
+==============================
+"""
+
 # What Zig 0.17 prints, with exit status 0, when fuzzing finds a failure.
 FAILED_ROUND = (
     "error: test 'gateway.sse.test.provider framing fuzzes chunk-invariant event data' "
@@ -177,6 +186,16 @@ class ClassifyTests(unittest.TestCase):
     def test_round_without_the_registered_test_is_reported(self) -> None:
         self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test))
 
+    def test_a_report_that_names_only_other_tests_is_missing_test(self) -> None:
+        other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
+        self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test))
+
+    def test_a_report_with_no_entry_is_a_clean_run(self) -> None:
+        self.assertEqual("ok", classify(Outcome(EMPTY_REPORT, 0), TARGET.test))
+        # A run that fails is still a failure, report or not.
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND.replace(CLEAN_ROUND, EMPTY_REPORT), 0), TARGET.test))
+        self.assertEqual("build-error", classify(Outcome(EMPTY_REPORT, 1), TARGET.test))
+
 
 class RecoverInputsTests(unittest.TestCase):
     def test_reads_inputs_from_fuzzer_files_when_the_saved_crash_is_empty(self) -> None:
@@ -258,6 +277,17 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertIn("--fuzz=1", runner.calls[0])
             self.assertIn(f"--fuzz={TARGET.iterations}", runner.calls[1])
             self.assertEqual([900, 600], runner.timeouts)
+
+    def test_a_build_whose_report_has_no_entry_goes_on_to_fuzz(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome(EMPTY_REPORT, 0), Outcome(CLEAN_ROUND, 0)])
+
+            result = fuzz_target(TARGET, root, root / "out", budget=0, runner=runner, clock=lambda: 0)
+
+            self.assertEqual("ok", result["status"])
+            self.assertEqual(1, result["rounds"])
+            self.assertEqual(2, len(runner.calls))
 
     def test_a_build_that_runs_out_of_time_is_a_build_error_not_a_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
