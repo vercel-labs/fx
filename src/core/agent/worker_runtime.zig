@@ -230,10 +230,11 @@ const Misclassified = struct {
 };
 
 /// The first field of `Startup` that is neither a field of `AgentTurnSettings`
-/// nor listed in `outside`, or the first entry of `outside` with no reason,
-/// one that repeats an earlier entry, or one that names no field of `Startup`
-/// or one `AgentTurnSettings` carries; null when every field has exactly one
-/// place.
+/// nor listed in `outside`, or the first entry of `outside` that repeats an
+/// earlier entry, names no field of `Startup`, names one `AgentTurnSettings`
+/// carries, or gives no reason, only spaces; null when every field has
+/// exactly one place. An entry with more than one problem is named for the
+/// first of them in that order: an entry to remove needs no reason.
 fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
@@ -242,12 +243,12 @@ fn misclassifiedSetting(comptime Startup: type, comptime outside: []const Outsid
         } else return .{ .field = name, .problem = .unplaced };
     }
     for (outside, 0..) |entry, index| {
-        if (entry.reason.len == 0) return .{ .field = entry.field, .problem = .no_reason };
         for (outside[0..index]) |earlier| {
             if (std.mem.eql(u8, earlier.field, entry.field)) return .{ .field = entry.field, .problem = .repeated };
         }
         if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
         if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
+        if (std.mem.trim(u8, entry.reason, " \t\r\n").len == 0) return .{ .field = entry.field, .problem = .no_reason };
     }
     return null;
 }
@@ -1108,6 +1109,12 @@ pub const WorkerRuntime = struct {
     typed_turn_id: u64 = 0,
     pending_question_shared: ?OwnedQuestionBatch = null,
     pending_question_response: QuestionResponse = .pending,
+    /// The settings the next turns start with. Only this file reads or
+    /// changes them, under `worker_mutex`, because the worker thread changes
+    /// them while a turn runs (`settleLaunchEffort`); hosts use the locked
+    /// methods, such as `fastMode`, `turnSettingsCopy`, and the
+    /// `syncQueuedPrompt` setters. `scripts/check-turn-settings-boundary.sh`
+    /// refuses a read or write anywhere else.
     agent_turn_settings: AgentTurnSettings = .{},
     active_agent_turn_settings: ?AgentTurnSettings = null,
     active_turn_selection: ?ActiveTurnSelection = null,
@@ -3832,6 +3839,36 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.ultrafast_mode = enabled;
         for (self.queued_prompts.items) |*prompt| prompt.agent_settings.ultrafast_mode = enabled;
+    }
+
+    /// Whether the next turns run in fast mode.
+    pub fn fastMode(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.fast_mode;
+    }
+
+    /// Whether the next turns ask for ultrafast mode.
+    pub fn ultrafastMode(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.ultrafast_mode;
+    }
+
+    /// A copy of the next turns' settings that owns its lists; the caller
+    /// frees it with `deinit`.
+    pub fn turnSettingsCopy(self: *WorkerRuntime, alloc: std.mem.Allocator) std.mem.Allocator.Error!AgentTurnSettings {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agent_turn_settings.clone(alloc);
+    }
+
+    /// A child run's settings made from this worker's next turns' settings
+    /// (`AgentTurnSettings.forChild`); the caller frees them with `deinit`.
+    pub fn childTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, child: AgentTurnSettings.Child) std.mem.Allocator.Error!AgentTurnSettings {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return AgentTurnSettings.forChild(alloc, self.agent_turn_settings, child);
     }
 
     /// Gives the next turns an effort the person chose, which was checked
@@ -9984,6 +10021,36 @@ test "the turn settings guard names an entry listed twice or with no reason" {
     try std.testing.expect(found_no_reason != null);
     try std.testing.expectEqualStrings("monitor", found_no_reason.?.field);
     try std.testing.expectEqualStrings("no_reason", @tagName(found_no_reason.?.problem));
+}
+
+test "the turn settings guard refuses a reason of spaces and names an entry to remove before its missing reason" {
+    const Classified = struct { fast_mode: bool, theme: u8, monitor: bool };
+    const Case = struct { outside: []const OutsideSetting, field: []const u8, problem: []const u8 };
+    const cases = [_]Case{
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = " \t\r\n" } },
+            .field = "monitor",
+            .problem = "no_reason",
+        },
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = "a host service" }, .{ .field = "gone_field", .reason = "" } },
+            .field = "gone_field",
+            .problem = "stale",
+        },
+        .{
+            .outside = &.{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "monitor", .reason = "a host service" }, .{ .field = "theme", .reason = "" } },
+            .field = "theme",
+            .problem = "repeated",
+        },
+    };
+    inline for (cases) |case| {
+        // Runtime copies, so a guard that finds nothing fails the check, not the build.
+        var found: ?Misclassified = comptime misclassifiedSetting(Classified, case.outside);
+        _ = &found;
+        try std.testing.expect(found != null);
+        try std.testing.expectEqualStrings(case.field, found.?.field);
+        try std.testing.expectEqualStrings(case.problem, @tagName(found.?.problem));
+    }
 }
 
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {

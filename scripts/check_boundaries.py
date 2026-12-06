@@ -98,7 +98,8 @@ class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`, and none declares a container-level variable, mutable
     global state, when `globals` is set: before each file's first top-level
-    test, on its line too, when `until_test` is set, and in the part of each
+    test, on its line too, when `until_test` is set, or on every line outside
+    a top-level test when `outside_tests` is set, and in the part of each
     file that `view` names, as Zig's tokenizer reads it: "code", outside
     comments and strings; "strings", its strings alone; "code_and_strings",
     all but its comments; or "text", every byte. The files and folders
@@ -111,6 +112,7 @@ class Scan:
     view: str = "code"
     globals: bool = False
     allowed: tuple[str, ...] = ()
+    outside_tests: bool = False
 
 
 @dataclass(frozen=True)
@@ -525,6 +527,19 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
         Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
+    "turn-settings": (
+        Scan(
+            "src",
+            (r"\.agent_turn_settings\b",),
+            "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
+            "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
+            "turnSettingsCopy, or a syncQueuedPrompt setter:",
+            # Production code below a file's first test, too; a test sets up a
+            # worker that runs no thread.
+            outside_tests=True,
+            allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+    ),
 }
 
 
@@ -785,9 +800,11 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         searched = view_of(rule.view, facts, text)
         # Above the tests is every byte before the first top-level test, so
         # code on its line before it counts too.
-        end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
+        end = facts.tests_start if rule.until_test and not rule.outside_tests and facts.tests_start is not None else len(searched)
         above = zig_text.lines(zig_text.decode(searched[:end]))
         hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.outside_tests:
+            hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
         if rule.globals:
             hits |= {line for line, start in facts.globals if start < end}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
