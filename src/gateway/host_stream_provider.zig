@@ -352,6 +352,42 @@ pub fn readErrorBody(
     return readBody(alloc, transport, handle, max_error_body_bytes, request.cancel_flag, request.deadline, request.cooperative_pulse);
 }
 
+/// The failure for a request the provider refused, from the `body` that
+/// `readErrorBody` read, which this takes over. The body can quote the
+/// credential the request sent, so the detail masks it as the direct paths'
+/// details do, and the raw body goes back wiped. The result owns the detail.
+pub fn refusedFailure(alloc: Allocator, opened: OpenedPost, request: stream_provider.ModelRequest, body: []u8) Allocator.Error!stream_provider.Result {
+    const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body);
+    return .{ .failed = .{
+        .kind = kind,
+        .http_status = opened.status,
+        .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+        .retry_after_seconds = opened.retry_after_seconds,
+        .ownership = .owned,
+    } };
+}
+
+test "a refusal's detail masks the credential its body quotes, and the raw body goes back wiped" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    const request = fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription } });
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"token SECRET_MARK was refused\"}}",
+        "{\"error\":{\"message\":\"token \\u0053ECRET_MARK was refused\"}}",
+        "token SECRET_MARK was refused",
+    }) |raw| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try refusedFailure(alloc, .{ .handle = 1, .status = .unauthorized }, request, try alloc.dupe(u8, raw));
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "was refused") != null);
+        // Freed through the scan too: a detail that kept the token would count.
+        result.deinit(alloc);
+        try scan.expectWiped();
+    }
+}
+
 pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
 /// Names why a `HostStreamReader` stopped with `error.ReadFailed`.

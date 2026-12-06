@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import types
 import time
@@ -138,6 +139,99 @@ class PgsoPipelineTests(unittest.TestCase):
             },
             evidence,
         )
+
+    def test_llvm_function_name_decodes_backslashes_quotes_and_high_bytes(self) -> None:
+        from scripts.pgso.pipeline import parse_llvm_function_name
+
+        # Includes a literal backslash followed by hex digits (`\\8d`), a quote
+        # escape (`\22`), a Zig-style `\x8d` escape (`\\x8d`), and UTF-8 bytes >= 0x80.
+        expected = r'core.shared.cold_blob.LazyBlob("blob"[0..4],"\x8d\8d' + "\u0347\u00e9" + '")'
+        ir_line = (
+            'define internal fastcc void @"'
+            r'core.shared.cold_blob.LazyBlob(\22blob\22[0..4],\22\\x8d\\8d\CD\87\C3\A9\22)'
+            '"() unnamed_addr #12 {\n'
+        )
+        self.assertEqual(expected, parse_llvm_function_name(ir_line))
+        self.assertEqual("plain.name_1$2", parse_llvm_function_name("define void @plain.name_1$2() {\n"))
+        self.assertEqual("dash-name", parse_llvm_function_name("define void @dash-name() {\n"))
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"core.Wrap(@import(\\22std\\22))" @actual_target() #0 {\n'
+            ),
+        )
+        self.assertEqual(
+            "actual_target",
+            parse_llvm_function_name(
+                'define internal %"trailing\\\\" @actual_target() #0 {\n'
+            ),
+        )
+
+        ir = self.root / "escaped-profile-use.ll"
+        ir.write_text(
+            ir_line
+            + "  call void @outlined_ir_func_0()\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @outlined_ir_func_0() { ret void }\n",
+            encoding="utf-8",
+        )
+        symbols = (
+            f"l_{expected} t 10 0\n"
+            "_outlined_ir_func_0 t 20 0\n"
+        )
+        ordered, evidence = order_outlined_ir_helpers((f"l_{expected}",), symbols, ir)
+        self.assertEqual((f"l_{expected}", "_outlined_ir_func_0"), ordered)
+        self.assertEqual({"outlined_helpers": 1, "profile_ranked_outlined_helpers": 1}, evidence)
+
+        for bad_line in (
+            "define void @() {\n",
+            'define void @"bad\\ZZ"() {\n',
+            'define void @"bad\\ZZ"() section "@fake(" #0 {\n',
+            'define void () section "@fake(" #0 {\n',
+            'define void @"dangling\\"() {\n',
+            'define void @"bad_utf8_\\8D\\FF"() {\n',
+        ):
+            with self.subTest(bad_line=bad_line), self.assertRaises(PgsoError):
+                parse_llvm_function_name(bad_line)
+
+    def test_llvm_function_name_round_trips_through_real_llvm_dis(self) -> None:
+        from scripts.pgso.pipeline import parse_llvm_function_name
+
+        llvm_bin = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+        llvm_as = llvm_bin / "llvm-as"
+        llvm_dis = llvm_bin / "llvm-dis"
+        if not llvm_as.is_file() or not llvm_dis.is_file():
+            self.skipTest("pinned LLVM 22 llvm-as/llvm-dis not installed")
+
+        original = r'cold_blob.LazyBlob("pack",\x8d\8d\22' + "\u0347\u00e9)"
+        encoded = "".join(
+            "\\\\"
+            if byte == 0x5C
+            else (chr(byte) if 0x20 <= byte <= 0x7E and byte != 0x22 else f"\\{byte:02X}")
+            for byte in original.encode("utf-8")
+        )
+        src_ll = self.root / "roundtrip.ll"
+        bc = self.root / "roundtrip.bc"
+        src_ll.write_text(
+            '%"core.Wrap(@import(\\22std\\22))" = type { i8 }\n'
+            f'define internal %"core.Wrap(@import(\\22std\\22))" @"{encoded}"() {{\n'
+            '  ret %"core.Wrap(@import(\\22std\\22))" zeroinitializer\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run([str(llvm_as), str(src_ll), "-o", str(bc)], check=True)
+        disassembled = subprocess.run(
+            [str(llvm_dis), str(bc), "-o", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        define_lines = [line for line in disassembled.splitlines() if line.startswith("define ")]
+        self.assertEqual(1, len(define_lines), disassembled)
+        self.assertIn("\\\\", define_lines[0])
+        self.assertIn("\\22", define_lines[0])
+        self.assertEqual(original, parse_llvm_function_name(define_lines[0]))
 
     def test_temporal_order_rejects_ambiguous_empty_or_malformed_input(self) -> None:
         for order, symbols in (
@@ -857,7 +951,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -953,7 +1047,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),

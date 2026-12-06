@@ -107,7 +107,6 @@ function cleanupLive(): void {
   }
   if (failed) throw firstError;
 }
-afterEach(cleanupLive);
 
 // A withWorld whose home afterEach already removed belongs to a test that
 // timed out. It ends there: it checks no trace, and it never settles, so
@@ -119,10 +118,19 @@ function abandon(name: string): Promise<never> {
 }
 // The trace check a run makes; a test can hold it open.
 let traceCheck: typeof checkTrace = checkTrace;
-afterEach(() => {
-  onAbandoned = () => {};
-  traceCheck = checkTrace;
-});
+
+// After each test: clean up what it left running, and put the hooks back also
+// when that cleanup throws, since Bun skips later afterEach hooks after a
+// throw, and a stub left in place would let a later run pass on its result.
+function cleanUpAfterTest(): void {
+  try {
+    cleanupLive();
+  } finally {
+    onAbandoned = () => {};
+    traceCheck = checkTrace;
+  }
+}
+afterEach(cleanUpAfterTest);
 
 async function withWorld(
   name: string,
@@ -267,17 +275,29 @@ test("a withWorld body that throws with no timeout rejects with its own error an
   expect({ homeExists: existsSync(home), live: live.has(home), traced: runs.has("body-throws") }).toEqual({ homeExists: false, live: false, traced: false });
 });
 
-test("the cleanup removes every home and stops every world, also when a world's stop throws", async () => {
-  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-stop-throws-"));
+test("the cleanup removes every home and stops every world, also when stops throw, and throws the first error", async () => {
+  const firstThrowing = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-stop-throws-first-"));
+  const secondThrowing = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-stop-throws-second-"));
   const after = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-after-"));
   const world = startFakeGoogleWorld({ home: after });
-  live.set(throwing, { stop() { throw new Error("stop failed"); } } as unknown as FakeGoogleWorld);
+  live.set(firstThrowing, { stop() { throw new Error("the first stop to fail"); } } as unknown as FakeGoogleWorld);
+  live.set(secondThrowing, { stop() { throw new Error("the second stop to fail"); } } as unknown as FakeGoogleWorld);
   live.set(after, world);
-  expect(() => cleanupLive()).toThrow("stop failed");
-  expect(existsSync(throwing)).toBe(false);
-  expect(existsSync(after)).toBe(false);
+  expect(() => cleanupLive()).toThrow("the first stop to fail");
+  expect([firstThrowing, secondThrowing, after].map((home) => existsSync(home))).toEqual([false, false, false]);
   expect(live.size).toBe(0);
   expect(await fetch(world.baseUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+});
+
+test("the cleanup after each test puts the real trace check and abandon hook back, also when cleanupLive throws", () => {
+  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-reset-"));
+  live.set(throwing, { stop() { throw new Error("the stop failed"); } } as unknown as FakeGoogleWorld);
+  const stub: typeof checkTrace = async () => ({ verdict: "ACCEPTED" }) as Verdict;
+  const hook = (_name: string) => {};
+  traceCheck = stub;
+  onAbandoned = hook;
+  expect(() => cleanUpAfterTest()).toThrow("the stop failed");
+  expect({ realCheck: traceCheck === checkTrace, hookReset: onAbandoned !== hook, homeExists: existsSync(throwing) }).toEqual({ realCheck: true, hookReset: true, homeExists: false });
 });
 
 test(

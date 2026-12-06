@@ -157,7 +157,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9). A
+        // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
+        // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
         // The session's cancel marker writes the turn's durable cancel
@@ -3013,17 +3015,19 @@ fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: sessi
     try v2.setPreferences(current.withRunChoices(choices));
 }
 
-/// Why `--effort` names a level the run's model does not list, or null. It
-/// runs before any request, after the model is known, as fx acp checks its
-/// own `--effort` (`model_capabilities.chosenEffortRejection`). A catalog that
-/// cannot be read cannot name the levels, so the flag stands, and the turn
-/// fits it as it fits a saved effort. Caller owns the returned text.
+/// Why `--effort` names a level the run's model does not list, or null, by
+/// the decision every host makes (`model_capabilities.effortVerdict`). fx ask
+/// refuses such a run here, before its turn starts, so the refusal exits 2
+/// before any request and before the session records the prompt. Caller
+/// owns the text.
 fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
     if (effort.isDefault()) return null;
     // A cancelled resolve ends the run before its first request anyway.
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
-    if (ctx.capability_resolver.state == .failed) return null;
-    return try model_capabilities.chosenEffortRejection(alloc, capabilities, effort, ctx.model);
+    return switch (try model_capabilities.effortVerdict(alloc, capabilities, ctx.capability_resolver.state != .failed, effort, ctx.model)) {
+        .listed, .catalog_unread => null,
+        .unlisted => |reason| reason,
+    };
 }
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
