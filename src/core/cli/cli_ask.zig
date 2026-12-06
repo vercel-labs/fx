@@ -103,6 +103,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -955,6 +956,13 @@ const AskContext = struct {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
+        // A command's end never waits for its `fx mcp call` request, whose
+        // check reads this context: the run's end stops those checks and
+        // waits for the requests before anything goes.
+        if (comptime mcp_call_bridge.supported) {
+            const mcp_call_agent_id = self.mcp_call_agent_id.load(.acquire);
+            if (mcp_call_agent_id != 0) mcp_call_bridge.agentEnded(mcp_call_agent_id);
+        }
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
         if (self.v2_children) |children| {

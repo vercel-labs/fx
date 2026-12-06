@@ -18,6 +18,7 @@ import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import {
   fakeGatewayFinalText,
+  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -6886,6 +6887,135 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(readFileSync(join(root.workspace, "tty-token.txt"), "utf8")).toMatch(/^FX_MCP_CALL_TOKEN=[0-9a-f]+\n$/);
     expect(afterEnd).toContain("late=3");
     expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  const filesUnder = (dir: string): string[] =>
+    existsSync(dir)
+      ? (readdirSync(dir, { recursive: true, withFileTypes: true }) as Array<{ isFile(): boolean; parentPath: string; name: string }>)
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name))
+      : [];
+
+  for (const shellPath of ["/bin/bash", "/bin/zsh"]) {
+    test.skipIf(!existsSync(shellPath))(
+      `a tty command's fx mcp call token never shows, even when the shell's startup files set -v (${shellPath})`,
+      async () => {
+        const root = bridgeRoot(`bridge-tty-set-v-${shellPath.split("/").pop()}`);
+        for (const file of [".bash_profile", ".bashrc", ".zshenv", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
+        const [seen] = await runShellCalls(root, [{
+          action: "run",
+          tty: true,
+          shell: { kind: "executable", path: shellPath, clean_start: false },
+          command: `printf %s "$FX_MCP_CALL_TOKEN" > token.txt; ${callTo("v.txt")}`,
+        }]);
+        const token = readFileSync(join(root.workspace, "token.txt"), "utf8");
+        expect(token).toMatch(/^[0-9a-f]{64}$/);
+        expect(seen).toContain("exit=0");
+        expect(seen).not.toContain("FX_MCP_CALL_TOKEN=");
+        expect(seen).not.toContain(token);
+        expect(filesUnder(join(root.home, ".fx")).filter((path) => readFileSync(path).includes(token))).toEqual([]);
+      },
+      120_000,
+    );
+  }
+
+  // A tty command's `fx mcp call` that waits in its safety review, with no shell call following the command. The
+  // review answers only when the test lets it, or after a long safety limit, so a wait on it shows as a slow stop or
+  // exit instead of a hung test. The shell call's own review holds the whole command, with `held.txt`; the call's
+  // review holds only the tool and its arguments.
+  const heldReview = () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let started: () => void = () => {};
+    const start = new Promise<void>((resolve) => { started = resolve; });
+    let reviewed = false;
+    const review = async (body: string) => {
+      if (body.includes(TOOL_NAME) && !body.includes("held.txt")) {
+        reviewed = true;
+        started();
+        await held;
+      }
+      return fakeGatewayPermissionDecision("clear");
+    };
+    const valve = setTimeout(() => { started(); release(); }, 15_000);
+    return {
+      start,
+      release: () => { clearTimeout(valve); release(); },
+      reviewed: () => reviewed,
+      responses: Array.from({ length: 8 }, () => review),
+    };
+  };
+  const heldCallCommand = (tail: string) =>
+    `echo $$ > term.pid; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt & ${tail}`;
+  const shellAllowed = { permission: { shell: { "*": "allow" }, bash: { "*": "allow" } } };
+
+  test("a stop of a tty command returns at once while its fx mcp call waits for a review", async () => {
+    const root = bridgeRoot("bridge-tty-stop-held", shellAllowed);
+    const review = heldReview();
+    let stopSentAt = 0;
+    let stopReturnedAt = 0;
+    let terminalPid = 0;
+    let aliveAtStopReturn = true;
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("while true; do sleep 0.2; done") }),
+      async (body: string) => {
+        const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
+        await review.start;
+        terminalPid = Number(await waitForFileValue(join(root.workspace, "term.pid"), 10_000));
+        stopSentAt = Date.now();
+        return fakeGatewayToolCall("stop_1", "shell", { action: "stop", session_id: sessionId, force: true });
+      },
+      () => {
+        stopReturnedAt = Date.now();
+        // The call's review still waits: the stop ended the command without it.
+        aliveAtStopReturn = isProcessAlive(terminalPid);
+        review.release();
+        return fakeGatewayFinalText("BRIDGE_TTY_STOP_DONE");
+      },
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierResponses: review.responses });
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Run the command, then stop it."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 80_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    } finally {
+      review.release();
+    }
+    expect(review.reviewed()).toBe(true);
+    expect(stopReturnedAt - stopSentAt).toBeLessThan(5_000);
+    expect(aliveAtStopReturn).toBe(false);
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 120_000);
+
+  test("fx exits at once while a tty command's fx mcp call waits for a review", async () => {
+    const root = bridgeRoot("bridge-tty-exit-held", shellAllowed);
+    const review = heldReview();
+    let finalSentAt = 0;
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_0", "shell", { action: "run", tty: true, yield_time_ms: 0, command: heldCallCommand("trap '' HUP; while true; do sleep 0.2; done") }),
+      async () => {
+        await review.start;
+        finalSentAt = Date.now();
+        return fakeGatewayFinalText("BRIDGE_TTY_EXIT_DONE");
+      },
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }], classifierResponses: review.responses });
+    let exitedAt = 0;
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Run the command."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 80_000,
+      });
+      exitedAt = Date.now();
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    } finally {
+      review.release();
+    }
+    expect(review.reviewed()).toBe(true);
+    expect(exitedAt - finalSentAt).toBeLessThan(5_000);
+    expect(toolCalls(root)).toHaveLength(0);
   }, 120_000);
 
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
