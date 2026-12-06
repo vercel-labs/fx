@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
@@ -1062,10 +1062,7 @@ function spawnAsk(root: Root, prompt: string, gateway: ReturnType<typeof startFa
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
   };
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries({ ...process.env, ...overrides })) {
-    if (value !== undefined) env[key] = value;
-  }
+  const env = fxChildEnv(overrides);
   return nodeSpawn(FX_BIN, ["ask", "--json", "--yolo", "--no-save", prompt], {
     cwd: root.workspace,
     env,
