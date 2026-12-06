@@ -289,8 +289,11 @@ pub fn encodeTerminalSafePathTail(
             break;
         }
     }
-    const start = suffix_start orelse return error.PathBasenameTooLong;
-    if (start > basename_start) return error.PathBasenameTooLong;
+    const boundary = suffix_start orelse return error.PathBasenameTooLong;
+    if (boundary > basename_start) return error.PathBasenameTooLong;
+    // The marks of the last character the cut leaves out would join the
+    // marker, so they stay out too; the basename keeps its own.
+    const start = @min(display_width.zeroWidthMarksEnd(encoded.items, boundary), basename_start);
 
     const output = try alloc.alloc(
         u8,
@@ -319,7 +322,9 @@ pub fn suffixTerminalSafeByWidth(
         width -|= display_width.visibleWidth(token);
         start += token_len;
     }
-    return encoded[start..];
+    // The marks of the last character the cut leaves out would join what the
+    // caller draws before the kept end, so they stay out too.
+    return encoded[display_width.zeroWidthMarksEnd(encoded, start)..];
 }
 
 pub fn prefixTerminalSafeByWidth(
@@ -4567,6 +4572,19 @@ test "suffixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {
             4,
         ),
     );
+}
+
+test "terminal-safe suffix cuts leave out the marks of the character they cut" {
+    // From #4624's deep review: the kept end started with the accent of the
+    // character the cut left out, which joined the "…" before it.
+    try std.testing.expectEqualStrings("x", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}x", 1));
+    // A mark of a kept character stays with it.
+    try std.testing.expectEqualStrings("e\u{0301}x", suffixTerminalSafeByWidth("prefix/e\u{0301}x", 2));
+
+    var encoded = try encodeTerminalSafePathTail(std.testing.allocator, "aa\u{6f22}\u{0301}/b", 7);
+    defer encoded.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…/b", encoded.bytes);
+    try std.testing.expectEqualStrings("b", encoded.bytes[encoded.basename_start..]);
 }
 
 test "prefixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {

@@ -281,8 +281,10 @@ pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []cons
 }
 
 /// The end of the zero-width units that start at `start` in `text`, before
-/// the next sequence.
-fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
+/// the next sequence. A cut that leaves out a character leaves out these
+/// marks of it too, so they do not join what the caller draws next to the
+/// kept text.
+pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len and text[end] != 0x1b) {
         const unit = displayUnitAt(text, end);

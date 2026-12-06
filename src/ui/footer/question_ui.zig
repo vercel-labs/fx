@@ -285,7 +285,7 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
             }
             // Only after a sequence: a mark right after a drawn character
             // belongs to it.
-            const marks_end = if (unit_start > cut) marksEnd(row, unit_start) else unit_start;
+            const marks_end = if (unit_start > cut) display_width.zeroWidthMarksEnd(row, unit_start) else unit_start;
             if (marks_end == unit_start) break;
             unit_start = marks_end;
         }
@@ -312,17 +312,6 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
     if (render_engine.transcript_blocks.linkOpenAfterParts(&.{ drawn, tail })) try writer.writeAll(link_close);
     try writer.writeAll("…");
     try writer.writeAll(ui_render.reset_style);
-}
-
-/// The end of the zero-width marks that start at `start` in `row`.
-fn marksEnd(row: []const u8, start: usize) usize {
-    var end = start;
-    while (end < row.len and row[end] != 0x1b) {
-        const unit = display_width.displayUnitAt(row, end);
-        if (unit.byte_len == 0 or unit.cell_width > 0) break;
-        end += unit.byte_len;
-    }
-    return end;
 }
 
 /// Writes the escape sequences of `text`. A mark among them follows no drawn
