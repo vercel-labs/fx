@@ -400,3 +400,19 @@ test "single line ellipsis projections preserve semantic tails" {
     try appendSingleLineMiddleEllipsized(alloc, &zero, "abcdef", 0);
     try std.testing.expectEqual(@as(usize, 0), zero.items.len);
 }
+
+test "an ellipsized end never starts with the mark of a character the cut left out" {
+    const alloc = std.testing.allocator;
+    const accent = "\u{301}";
+    const Case = struct { text: []const u8, width: usize, placement: EllipsisPlacement, expected: []const u8 };
+    for ([_]Case{
+        .{ .text = "aaa漢" ++ accent, .width = 4, .placement = .middle, .expected = "aa…" },
+        .{ .text = "aaa漢" ++ accent ++ "x", .width = 4, .placement = .middle, .expected = "aa…x" },
+        .{ .text = "aaaa漢" ++ accent ++ "x", .width = 5, .placement = .prefix_biased, .expected = "aaa…x" },
+    }) |case| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendProjectedSingleLine(alloc, &row, case.text, case.width, case.placement);
+        try std.testing.expectEqualStrings(case.expected, row.items);
+    }
+}
