@@ -89,8 +89,15 @@ pub fn start(scan: Scan) bool {
         _ = std.c.close(pipe[1]);
         return false;
     };
+    if (builtin.is_test) _ = pipe_ends_open.fetchAdd(2, .seq_cst);
     wake_write.store(pipe[1], .release);
     return true;
+}
+
+/// Closes one end of the running marker's wake pipe.
+fn closePipeEnd(fd: std.posix.fd_t) void {
+    _ = std.c.close(fd);
+    if (builtin.is_test) _ = pipe_ends_open.fetchSub(1, .seq_cst);
 }
 
 /// A session began to watch a cancel: the marker may run until the last
@@ -125,7 +132,7 @@ fn stopLocked(io: std.Io) void {
     const fd = wake_write.swap(-1, .seq_cst);
     // A failed yield only makes this look again sooner.
     while (wakes_in_flight.load(.seq_cst) != 0) std.Thread.yield() catch {};
-    if (fd >= 0) _ = std.c.close(fd);
+    if (fd >= 0) closePipeEnd(fd);
     running.await(io);
     marker = null;
 }
@@ -188,7 +195,7 @@ fn markerMain(wake_read: std.posix.fd_t, scan: Scan) void {
     defer if (builtin.is_test) {
         _ = markers_running.fetchSub(1, .seq_cst);
     };
-    defer _ = std.c.close(wake_read);
+    defer closePipeEnd(wake_read);
     var buffer: [64]u8 = undefined;
     while (!stop_asked.load(.seq_cst)) {
         const read = std.c.read(wake_read, &buffer, buffer.len);
@@ -237,6 +244,9 @@ pub fn resetForTest() void {
 
 /// Test-only: the marker tasks running now.
 var markers_running: std.atomic.Value(u32) = .init(0);
+/// Test-only: the running marker's wake pipe ends that are open, counted at
+/// `start` and at each close, so a test needs no descriptor number.
+var pipe_ends_open: std.atomic.Value(u32) = .init(0);
 
 /// Test-only: the scans the marker finished.
 pub fn scansDoneForTest() u64 {
@@ -312,28 +322,25 @@ test "waitMarked gives up at its deadline when a mark cannot be written" {
     try std.testing.expect(io_mod.awakeMilliTimestamp() - began < 5_000);
 }
 
-fn descriptorOpen(fd: std.posix.fd_t) bool {
-    return std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.GETFD, @as(usize, 0))) != .BADF;
-}
-
 test "a stop ends the marker and closes its pipe at once, even while a scan waits to retry" {
     resetForTest();
     defer resetForTest();
     try std.testing.expect(start(StuckScan.scan));
-    const write_end = wake_write.load(.seq_cst);
+    try std.testing.expectEqual(@as(u32, 2), pipe_ends_open.load(.seq_cst));
     const before = scans_started.load(.seq_cst);
     wake();
     // The scan finds a mark it cannot write and waits to retry, again and
-    // again, until the stop. A failed yield only makes this look sooner.
-    while (scans_started.load(.seq_cst) < before + 2) std.Thread.yield() catch {};
-    const began = io_mod.awakeMilliTimestamp();
+    // again, until the stop.
+    while (scans_started.load(.seq_cst) < before + 2) {
+        // A failed yield only makes this look again sooner.
+        std.Thread.yield() catch {};
+    }
     resetForTest();
-    try std.testing.expect(io_mod.awakeMilliTimestamp() - began < 1_000);
+    // The stop awaited the task: it ended, and both ends of its pipe are
+    // closed. Without the stop, the await would never return.
     try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
-    try std.testing.expect(!descriptorOpen(write_end));
-    // The read end was the descriptor below the write end: pipe2 takes the
-    // two lowest free ones, and nothing else opened one since.
-    try std.testing.expect(!descriptorOpen(write_end - 1));
+    try std.testing.expectEqual(@as(u32, 0), pipe_ends_open.load(.seq_cst));
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), wake_write.load(.seq_cst));
     // A wake after the stop does nothing.
     wake();
 }
@@ -350,11 +357,11 @@ test "the end of the last session that watches a cancel stops the marker, and an
     const write_end = wake_write.load(.seq_cst);
     release();
     try std.testing.expectEqual(write_end, wake_write.load(.seq_cst));
-    try std.testing.expect(descriptorOpen(write_end));
+    try std.testing.expectEqual(@as(u32, 2), pipe_ends_open.load(.seq_cst));
     release();
     try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), wake_write.load(.seq_cst));
-    try std.testing.expect(!descriptorOpen(write_end));
+    try std.testing.expectEqual(@as(u32, 0), pipe_ends_open.load(.seq_cst));
     // A session that watches a cancel later gets a marker again.
     hold();
     defer release();

@@ -11358,11 +11358,11 @@ test "a cancel that came before its turn registered gets its mark when the turn 
     const scans_before = cancel_marker.scansDoneForTest();
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
     // Only the turn's registration wakes the marker. The end of its scan
-    // with no mark missing is the sign this waits for; a failed yield only
-    // makes it look again sooner.
+    // with no mark missing is the sign this waits for.
     const deadline = io_mod.awakeMilliTimestamp() + 5_000;
     while (cancel_marker.scansDoneForTest() == scans_before or cancel_marker.missingForTest() != 0) {
         if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestUnexpectedResult;
+        // A failed yield only makes this look again sooner.
         std.Thread.yield() catch {};
     }
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
