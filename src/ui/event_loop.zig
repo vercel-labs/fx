@@ -12,7 +12,21 @@ pub const EventLoopCallbacks = struct {
     settle_delivery_epoch: *const fn (*anyopaque) anyerror!void,
     commit_frame: *const fn (*anyopaque) anyerror!void,
     poll_timeout_ms: ?*const fn (*anyopaque, i32) i32 = null,
+    /// The terminal to watch for room while it holds back owed bytes, so the
+    /// loop wakes to drain them (`transcript_io.owedOutputHandle`); null
+    /// while nothing is owed.
+    owed_output_handle: ?*const fn (*anyopaque) ?std.posix.fd_t = null,
 };
+
+/// Waits for input, and for room on the terminal while it is owed bytes.
+fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !shell_runtime.PollResult {
+    if (comptime @hasDecl(@TypeOf(terminal), "pollInputOrWritable")) {
+        if (callbacks.owed_output_handle) |handle| {
+            if (handle(callbacks.ctx)) |output| return terminal.pollInputOrWritable(timeout_ms, output);
+        }
+    }
+    return terminal.pollInput(timeout_ms);
+}
 
 const max_input_reads_per_fact_collection = 32;
 
@@ -92,7 +106,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
             resolve(callbacks.ctx, poll_timeout_ms)
         else
             poll_timeout_ms;
-        var poll_result = try terminal.pollInput(timeout_ms);
+        var poll_result = try pollLoop(terminal, callbacks, timeout_ms);
         var input_reads: usize = 0;
         while (poll_result.readable and input_reads < max_input_reads_per_fact_collection) : (input_reads += 1) {
             const read_len = try terminal.read(&buf);

@@ -37,6 +37,9 @@ pub const StartupState = struct {
     /// Keychain-backed credential to be resolved after the first frame.
     deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
     credential_load_failure: ?credentials.LoadFailure = null,
+    /// What the credential read that set `credential` and its statuses was
+    /// for. Null when startup read no credential.
+    credential_read: ?CredentialRead = null,
     auth_mode: credentials.AuthMode = .local,
     credential_source_preference: ?credentials.Source = null,
     credential_onboarding_skipped: bool = false,
@@ -47,6 +50,21 @@ pub const StartupState = struct {
     provider: model_provider.ProviderId = .gateway,
     selected_model: []u8 = &.{},
     configured_model: []u8 = &.{},
+    /// The model a `--provider` flag's provider resolves to from the settings
+    /// files and its own default alone, without `--config`, `FX_MODEL` or
+    /// `--model`. Owned; null without the flag, or when that provider has no
+    /// default and the settings name no model for it. A session keeps a
+    /// flagged provider with this model (`session_codec.runChoices`).
+    durable_provider_model: ?[]u8 = null,
+    /// The provider and model a new session starts with: the provider the
+    /// settings files name, else AI Gateway, with its model from the
+    /// settings files or its own default. Never a flag, an environment
+    /// value or `--config`, which a session keeps only as the run's choices
+    /// (`session_codec.runChoices`). A provider with neither, such as Codex
+    /// with no saved model, gives AI Gateway and its default, since a
+    /// session keeps a provider only with a model of that provider.
+    seed_provider: model_provider.ProviderId = .gateway,
+    seed_model: []u8 = &.{},
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -129,6 +147,8 @@ pub const StartupState = struct {
         if (self.credential) |*credential| credential.deinit(alloc);
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
+        if (self.durable_provider_model) |model| alloc.free(model);
+        if (self.seed_model.len > 0) alloc.free(self.seed_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
@@ -184,6 +204,32 @@ pub const StartupState = struct {
         const value = self.credential;
         self.credential = null;
         return value;
+    }
+
+    /// Moves out what startup's credential read found when that read is the
+    /// one the caller would make: `provider`'s credential with `preferred`,
+    /// in `mode`. Each Keychain read starts a helper process, so the caller
+    /// takes this result instead of reading the store again. Null when startup
+    /// made another read or none, or when its credential has since reached
+    /// its refresh deadline, so the caller's own read refreshes it.
+    pub fn takeCredentialRead(
+        self: *StartupState,
+        provider: model_provider.ProviderId,
+        preferred: ?credentials.Source,
+        mode: CredentialLoadMode,
+    ) ?credentials.Resolution {
+        const read = self.credential_read orelse return null;
+        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, preferred) or read.mode != mode) return null;
+        if (self.credential) |credential| {
+            if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
+        }
+        self.credential_read = null;
+        return .{
+            .credential = self.takeCredential(),
+            .stored_key_status = self.stored_key_status,
+            .fx_login_status = self.fx_login_status,
+            .failure = self.credential_load_failure,
+        };
     }
 
     pub fn takeSelectedModel(self: *StartupState) []u8 {
@@ -572,6 +618,13 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
+/// The inputs of one `credentials.resolveForProvider` call.
+const CredentialRead = struct {
+    provider: model_provider.ProviderId,
+    preferred: ?credentials.Source,
+    mode: CredentialLoadMode,
+};
+
 /// Whether a launch credential stored in the macOS Keychain is read during
 /// startup or left in `StartupState.deferred_credential` for the caller.
 const KeychainRead = enum { blocking, deferred };
@@ -644,6 +697,18 @@ fn loadStartupStateWithKeychainRead(
     else
         try config_runtime.loadMergedSettingsDetailed(alloc, state.workspace_root);
     defer detailed.deinit(alloc);
+    // Read before this run's --config values join the settings: they apply
+    // to the run alone. A provider that only --config defines has no such
+    // model.
+    state.durable_provider_model = if (provider_override) |override| durable: {
+        const bound = override.bind(detailed.settings.providers orelse .{}) catch break :durable null;
+        const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
+        break :durable try alloc.dupe(u8, selection.model);
+    } else null;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
+        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    state.seed_provider = seed.provider;
+    state.seed_model = try alloc.dupe(u8, seed.model);
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
@@ -729,6 +794,11 @@ fn loadStartupStateWithKeychainRead(
             state.credential_load_failure = resolution.failure;
             state.stored_key_status = resolution.stored_key_status;
             state.fx_login_status = resolution.fx_login_status;
+            state.credential_read = .{
+                .provider = state.provider,
+                .preferred = settings.credential_source,
+                .mode = mode,
+            };
         }
     }
     try resolveSettings(alloc, &state, &detailed);

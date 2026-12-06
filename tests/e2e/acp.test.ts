@@ -1272,7 +1272,8 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
   const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "alpha-token" };
   let client: AcpClient | undefined;
   try {
-    const saved = await runFx(["ask", "--json", "saved target"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: targetProvider } });
+    // A session keeps a --provider flag; FX_PROVIDER applies to one run.
+    const saved = await runFx(["ask", "--json", "--provider", targetProvider, "saved target"], { cwd: fixture.workspace, env });
     if (saved.code !== 0) throw new Error(saved.stdout + saved.stderr);
     const targetId = JSON.parse(saved.stdout).session_id;
     fixture.requests.length = 0;
@@ -5086,7 +5087,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -5218,7 +5219,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -6154,7 +6155,7 @@ describe("acp: model-independent", () => {
       const spawnFx = () => {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
@@ -6240,7 +6241,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -16249,7 +16250,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "session/load reports contention and succeeds after the owner exits",
+    "session/load says at once that another fx holds the session, names its pid, and succeeds after it exits",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-load-contention-");
       const gateway = startFakeGateway([]);
@@ -16275,18 +16276,22 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await client.request("initialize", { protocolVersion: 1 }, 3);
-        // fx waits for the owner's lock before it says the session is busy:
-        // about 3 s here, and past 10 s on a slow PGSO runner.
+        // fx tries the owner's lock once, so the answer does not wait out
+        // the 2 s that other opens wait for it.
+        const contendedStarted = performance.now();
         const contendedLoad = await client.request(
           "session/load",
           { sessionId, mcpServers: [] },
           4,
           20_000,
         ) as any;
+        const contendedMs = performance.now() - contendedStarted;
         expect(contendedLoad.error).toEqual({
           code: -32603,
           message: "Session is busy",
+          data: { _meta: { fx: { holderPid: owner.processId } } },
         });
+        expect(contendedMs).toBeLessThan(200);
 
         const missingLoad = await client.request(
           "session/load",

@@ -24,7 +24,7 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 /// Options for `fx ask`. `cli_ask` parses against this list and its help is
 /// rendered from it, so the two can't disagree.
 /// Options for local commands that only take `--json`.
-pub const json_only_options = [_]command_specs.OptionDoc{json_option};
+const json_only_option_docs = [_]command_specs.OptionDoc{json_option};
 
 /// Puts one doc for each catalog provider, keyed by its slug, in catalog order.
 fn inCatalogOrder(comptime docs: []const command_specs.SubcommandDoc) [provider_catalog.entries.len]command_specs.SubcommandDoc {
@@ -42,13 +42,13 @@ pub const login_usage = "login [" ++ provider_catalog.slug_choices ++ "] [--api-
 pub const logout_usage = "logout [" ++ provider_catalog.slug_choices ++ "] [--disconnect]";
 
 const login_providers = inCatalogOrder(&.{
-    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_option_docs },
     .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
 });
 
-pub const login_options = [_]command_specs.OptionDoc{
+const login_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
 };
 
@@ -56,18 +56,18 @@ const google_login_options = [_]command_specs.OptionDoc{
     .{ .flag = "--api-key", .description = "Paste a Gemini API key" },
 };
 
-pub const google_logout_options = [_]command_specs.OptionDoc{
+const google_logout_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--disconnect", .description = "Also disconnect your Google Account from fx" },
 };
 
 const logout_providers = inCatalogOrder(&.{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
-    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
+    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_option_docs },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
 });
 
-pub const sessions_options = [_]command_specs.OptionDoc{
+const sessions_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--live", .description = "List only the sessions an fx process has open now, with their subagents" },
     .{ .flag = "--all", .description = "List saved sessions across every workspace in this profile" },
     .{ .flag = "--limit <1-100>", .description = "Set the maximum sessions returned per page" },
@@ -75,36 +75,36 @@ pub const sessions_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
-pub const sessions_convert_options = [_]command_specs.OptionDoc{json_option};
+const sessions_convert_option_docs = [_]command_specs.OptionDoc{json_option};
 
 const sessions_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "ls", .description = "List saved sessions (default)", .options = &sessions_options },
-    .{ .usage = "convert", .description = "Convert every session saved in the previous format", .options = &sessions_convert_options },
+    .{ .usage = "ls", .description = "List saved sessions (default)", .options = &sessions_option_docs },
+    .{ .usage = "convert", .description = "Convert every session saved in the previous format", .options = &sessions_convert_option_docs },
 };
 
 const models_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "ls", .description = "List available models (default)", .options = &.{json_option} },
 };
 
-pub const usage_options = [_]command_specs.OptionDoc{
+const usage_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--period <today|7d|month>", .description = "Select the period, in UTC days (default: month)" },
     json_option,
 };
 
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
-pub const doctor_options = [_]command_specs.OptionDoc{
+const doctor_option_docs = [_]command_specs.OptionDoc{
     json_option,
     .{ .flag = "--fix", .description = "Remove old terminal and side folders whose session is gone" },
     .{ .flag = "--deep", .description = "Read every saved file of each session checked, with no time limit; slower" },
 };
 
-pub const upgrade_options = [_]command_specs.OptionDoc{
+const upgrade_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--channel <stable|dev>", .description = "Select and remember the release channel" },
     json_option,
 };
 
-pub const workspace_options = [_]command_specs.OptionDoc{json_option};
+const workspace_option_docs = [_]command_specs.OptionDoc{json_option};
 
 const workspace_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the primary and additional directories (default)" },
@@ -126,7 +126,7 @@ const config_schema_options = [_]command_specs.OptionDoc{
 };
 
 /// Every flag `fx config` parses: its own and `schema --project`.
-pub const config_parse_options = config_options ++ config_schema_options;
+const config_parse_option_docs = config_options ++ config_schema_options;
 
 const config_options = [_]command_specs.OptionDoc{
     .{ .flag = "--global", .description = "Only the profile's own settings" },
@@ -139,36 +139,36 @@ const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
     .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
-    .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_options },
+    .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_option_docs },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
 };
 
-pub const session_options = [_]command_specs.OptionDoc{
+const session_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--id <id>", .description = "Inspect a saved session by exact id" },
     .{ .flag = "--tail <1-1000>", .description = "Show only the last turns, each under its own number" },
     json_option,
 };
 
-pub const session_fork_options = [_]command_specs.OptionDoc{
+const session_fork_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--id <id>", .description = "Fork a saved session by exact id" },
     json_option,
 };
 
-pub const acp_options = agentRunOptions("sessions this server starts", .without_provider_order) ++ [_]command_specs.OptionDoc{
+const acp_option_docs = agentRunOptions("sessions this server starts", "", .without_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--log-file <path>", .description = "Write ACP logs to a file" },
 };
 
 pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>]";
 
-pub const pr_options = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const pr_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted pull request via the GitHub CLI" },
 };
 
-const issue_options = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const issue_options = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted issue via the GitHub CLI" },
 };
 
-pub const replay_options = [_]command_specs.OptionDoc{
+const replay_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--frames", .description = "Render each captured frame" },
     .{ .flag = "--golden <path>", .description = "Write the final rendered grid to a file" },
     .{ .flag = "--frames-dir <path>", .description = "Write rendered frames to a directory" },
@@ -176,7 +176,7 @@ pub const replay_options = [_]command_specs.OptionDoc{
 };
 
 /// `fx hook` options for list, show, enable, and disable: `--json` only.
-pub const hook_options = [_]command_specs.OptionDoc{json_option};
+const hook_option_docs = [_]command_specs.OptionDoc{json_option};
 
 /// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
 const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
@@ -194,34 +194,34 @@ const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .descr
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
 
 /// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
-pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_match_option, hook_input_option, hook_limit_option };
+const hook_parse_option_docs = [_]command_specs.OptionDoc{ json_option, hook_match_option, hook_input_option, hook_limit_option };
 
 /// `fx hook` subcommands. `ls` names the list action and is not listed.
 const hook_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
-    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
-    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_options },
-    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_options },
-    .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_options },
-    .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_options },
+    .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_option_docs },
+    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_option_docs },
+    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_option_docs },
+    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_option_docs },
+    .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_option_docs },
+    .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_option_docs },
     .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
     .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
 };
 
 /// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_options },
-    .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_options },
+    .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_option_docs },
+    .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
     .{
         .usage = "add NAME URL",
         .description = "Add an HTTP server, or a command after --",
         .subcommands = &.{.{ .usage = "slack", .description = "Add Slack's server" }},
-        .options = &mcp_add_options,
+        .options = &mcp_add_option_docs,
     },
-    .{ .usage = "remove NAME", .description = "Remove a server and its login", .options = &mcp_scope_options },
-    .{ .usage = "login NAME", .description = "Sign in to an HTTP server", .options = &mcp_login_options },
+    .{ .usage = "remove NAME", .description = "Remove a server and its login", .options = &mcp_scope_option_docs },
+    .{ .usage = "login NAME", .description = "Sign in to an HTTP server", .options = &mcp_login_option_docs },
     .{ .usage = "logout NAME", .description = "Sign out and delete the login" },
-    .{ .usage = "approve NAME", .description = "Approve a project server from .mcp.json", .options = &mcp_approve_options },
+    .{ .usage = "approve NAME", .description = "Approve a project server from .mcp.json", .options = &mcp_approve_option_docs },
     .{ .usage = "reject NAME", .description = "Reject a project server" },
     .{
         .usage = "call TOOL [JSON | -]",
@@ -239,43 +239,43 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
 
 /// `--global` names ~/.fx/mcp.json, the default, and `--project` the
 /// project's .mcp.json.
-pub const mcp_scope_options = [_]command_specs.OptionDoc{
+const mcp_scope_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--global", .description = "Use mcp.json in the fx profile (~/.fx, or $FX_HOME), the default" },
     .{ .flag = "--profile", .description = "", .replacement = "use --global" },
     .{ .flag = "--project", .description = "Use the project's .mcp.json" },
 };
-pub const mcp_add_options = mcp_scope_options ++ [_]command_specs.OptionDoc{
+const mcp_add_option_docs = mcp_scope_option_docs ++ [_]command_specs.OptionDoc{
     .{ .flag = "--env <KEY=VALUE>", .description = "Set an environment variable for a command server" },
     .{ .flag = "--header <KEY=VALUE>", .description = "Send a header to an HTTP server" },
     .{ .flag = "--no-login", .description = "Don't sign in to an HTTP server that needs a login" },
 };
 /// `list --connect` moved to `show NAME`; it is read to say so.
 const mcp_connect_option: command_specs.OptionDoc = .{ .flag = "--connect", .description = "Moved to show NAME", .hidden = true };
-pub const mcp_list_options = [_]command_specs.OptionDoc{ json_option, mcp_connect_option };
+const mcp_list_option_docs = [_]command_specs.OptionDoc{ json_option, mcp_connect_option };
 /// `/mcp list` in a session prints no JSON.
-pub const mcp_list_shell_options = [_]command_specs.OptionDoc{mcp_connect_option};
-pub const mcp_show_options = [_]command_specs.OptionDoc{json_option};
-pub const mcp_login_options = [_]command_specs.OptionDoc{
+const mcp_list_shell_option_docs = [_]command_specs.OptionDoc{mcp_connect_option};
+const mcp_show_option_docs = [_]command_specs.OptionDoc{json_option};
+const mcp_login_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--no-browser", .description = "Print the sign-in address instead of opening it" },
 };
-pub const mcp_approve_options = [_]command_specs.OptionDoc{
+const mcp_approve_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--all", .description = "Approve every project server" },
 };
 
-pub const mod_add_options = [_]command_specs.OptionDoc{
+const mod_add_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--yes", .description = "Skip the install or update confirmation prompt" },
 };
-pub const mod_list_options = [_]command_specs.OptionDoc{json_option};
-pub const mod_show_options = [_]command_specs.OptionDoc{json_option};
-pub const mod_options = mod_add_options ++ [_]command_specs.OptionDoc{
+const mod_list_option_docs = [_]command_specs.OptionDoc{json_option};
+const mod_show_option_docs = [_]command_specs.OptionDoc{json_option};
+const mod_option_docs = mod_add_option_docs ++ [_]command_specs.OptionDoc{
     .{ .flag = "--json", .description = "Print JSON output for list or show" },
 };
 
 const mod_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List installed mods", .options = &mod_list_options },
-    .{ .usage = "show NAME", .description = "Show details for an installed mod", .options = &mod_show_options },
-    .{ .usage = "add SOURCE", .description = "Install a mod from a folder or git URL[@ref]", .options = &mod_add_options },
-    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod", .options = &mod_add_options },
+    .{ .usage = "list", .description = "List installed mods", .options = &mod_list_option_docs },
+    .{ .usage = "show NAME", .description = "Show details for an installed mod", .options = &mod_show_option_docs },
+    .{ .usage = "add SOURCE", .description = "Install a mod from a folder or git URL[@ref]", .options = &mod_add_option_docs },
+    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod", .options = &mod_add_option_docs },
     .{ .usage = "enable NAME", .description = "Enable an installed mod (alias: on)" },
     .{ .usage = "disable NAME", .description = "Disable an installed mod (alias: off)" },
     .{ .usage = "remove NAME", .description = "Remove an installed mod" },
@@ -293,20 +293,24 @@ const ProviderOrder = enum { with_provider_order, without_provider_order };
 /// shape, such as "this request". `src/core/cli/agent_run_flags.zig` parses
 /// them. `fx acp` leaves out the provider-order flags, because ACP sessions
 /// don't apply gateway provider routing.
-fn agentRunOptions(comptime scope: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
+/// What a run's choice flags add for a command that saves them as its
+/// session's choices (`session_codec.RunChoices`); routing flags stay per run.
+const saved_choice = ", and keep it for the session's later runs";
+
+fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
     const all = [_]command_specs.OptionDoc{
         .{ .flag = "--permission-mode <mode>", .description = "Set the permission mode for " ++ scope ++ ": ask, auto, or full-access", .values = &permission_modes },
         .{ .flag = "--ask", .description = "Ask before each action that needs permission" },
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)", .values = &builtin_providers },
-        .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
-        .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
-        .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
-        .{ .flag = "--no-fast", .description = "Disable Fast mode for " ++ scope },
-        .{ .flag = "--ultrafast", .description = "Request Ultrafast mode for " ++ scope ++ " when the model supports it" },
-        .{ .flag = "--no-ultrafast", .description = "Disable Ultrafast mode for " ++ scope },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ kept, .values = &builtin_providers },
+        .{ .flag = "--model <id>", .description = "Override the model for " ++ scope ++ kept },
+        .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope ++ kept },
+        .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" ++ kept },
+        .{ .flag = "--no-fast", .description = "Disable Fast mode for " ++ scope ++ kept },
+        .{ .flag = "--ultrafast", .description = "Request Ultrafast mode for " ++ scope ++ " when the model supports it" ++ kept },
+        .{ .flag = "--no-ultrafast", .description = "Disable Ultrafast mode for " ++ scope ++ kept },
         .{ .flag = "--provider-order <a,b,...>", .description = "Prefer these gateway providers in order for " ++ scope },
         .{ .flag = "--provider-strict", .description = "Restrict " ++ scope ++ " to only the providers in --provider-order" },
         .{ .flag = "--no-provider-strict", .description = "Clear the provider restriction for " ++ scope },
@@ -318,7 +322,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
 const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
-pub const ask_options = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const ask_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--image PATH", .description = "Attach an image file; repeat for multiple images" },
     .{ .flag = "--system TEXT", .description = "Replace the built-in system prompt for this request" },
     json_option,
@@ -334,7 +338,7 @@ pub const ask_options = agentRunOptions("this request", .with_provider_order) ++
     .{ .flag = "--", .description = "Treat every following argument as prompt text" },
 };
 
-pub const top_level_specs = [_]TopLevelSpec{
+const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .help,
         .token = "help",
@@ -347,7 +351,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .token = "ask",
         .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
         .summary = "Run one noninteractive request",
-        .options = &ask_options,
+        .options = &ask_option_docs,
         .details = &.{
             "The prompt may be passed as arguments or piped on stdin when no prompt args are given.",
             "TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.",
@@ -363,14 +367,14 @@ pub const top_level_specs = [_]TopLevelSpec{
         .token = "acp",
         .usage = acp_usage,
         .summary = "Start an ACP server over stdio",
-        .options = &acp_options,
+        .options = &acp_option_docs,
     },
     .{
         .kind = .pr,
         .token = "pr",
         .usage = "pr " ++ agent_run_usage ++ " [--create] [--] [context]",
         .summary = "Draft or publish a pull request",
-        .options = &pr_options,
+        .options = &pr_option_docs,
         .details = &.{
             "Must run inside a git repository. Without --create, the drafted PR is printed only.",
         },
@@ -388,7 +392,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = login_usage,
         .summary = "Sign in to Vercel or a selected provider",
         .subcommands = &login_providers,
-        .options = &login_options,
+        .options = &login_option_docs,
     },
     .{
         .kind = .logout,
@@ -396,7 +400,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = logout_usage,
         .summary = "Sign out of Vercel or a selected provider session",
         .subcommands = &logout_providers,
-        .options = &google_logout_options,
+        .options = &google_logout_option_docs,
         .details = &.{
             "With google, fx logout google signs out on this device only; pass --disconnect to also disconnect your Google Account from fx.",
             "Disconnecting a Google Account and deleting local fx data are separate.",
@@ -453,7 +457,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "mod <list|show|add|update|enable|disable|remove> ...",
         .summary = "Install and manage fx mods",
         .subcommands = &mod_subcommands,
-        .options = &mod_options,
+        .options = &mod_option_docs,
     },
     .{
         .kind = .models,
@@ -474,7 +478,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .token = "doctor",
         .usage = "doctor [--json] [--fix] [--deep]",
         .summary = "Check that fx can work here, with a fix for each problem",
-        .options = &doctor_options,
+        .options = &doctor_option_docs,
     },
     .{
         .kind = .teams,
@@ -488,7 +492,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "session <last|current|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
-        .options = &session_options,
+        .options = &session_option_docs,
         .details = &.{
             "<id>/<agent> reads a subagent by the name its parent gave it, and <id>/<agent>/<agent> that subagent's own; fx sessions --live lists them.",
             "current reads the session that FX_SESSION_ID names, and below it the subagent that FX_AGENT names. fx sets both for every command its agent runs.",
@@ -501,7 +505,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "sessions [ls] [--all] [--limit <1-100>] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]",
         .summary = "List saved sessions for the current workspace",
         .subcommands = &sessions_subcommands,
-        .options = &sessions_options,
+        .options = &sessions_option_docs,
         .details = &.{
             "--live shows each session's state (working, idle, or unknown) and the model saved with it, with its subagents in a tree below it; fx session <id>/<agent> reads one.",
         },
@@ -534,7 +538,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .token = "usage",
         .usage = "usage [--period <today|7d|month>] [--json]",
         .summary = "Show your provider's usage and spend",
-        .options = &usage_options,
+        .options = &usage_option_docs,
         .details = &.{
             "With AI Gateway, reads its usage reports: with fx login, your spend on the team and your budget; with an API key, that key's spend.",
             "With Codex, reads your ChatGPT plan's limits and activity; with Grok, your plan's allowance and credits.",
@@ -547,7 +551,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .aliases = &.{"update"},
         .usage = "upgrade [--channel <stable|dev>] [--json]",
         .summary = "Upgrade 𝒇x on the selected release channel",
-        .options = &upgrade_options,
+        .options = &upgrade_option_docs,
     },
     .{
         .kind = .replay,
@@ -555,7 +559,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "replay <tape> [--frames] [--json] [--golden <path>] [--frames-dir <path>]",
         .summary = "Replay a recorded terminal session",
         .hidden_from_top_level_help = true,
-        .options = &replay_options,
+        .options = &replay_option_docs,
         .details = &.{
             "Developer tool for reproducing terminal rendering bugs from FX_RECORD and FX_DEBUG_RECORD tapes. It is not listed in `fx help`.",
         },
@@ -566,7 +570,7 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "workspace [list|add PATH|remove PATH|clear] [--json]",
         .summary = "Manage additional workspace directories",
         .subcommands = &workspace_subcommands,
-        .options = &workspace_options,
+        .options = &workspace_option_docs,
         .details = &.{
             "Additional directories are stored for the current primary workspace.",
         },
@@ -606,7 +610,7 @@ pub const top_level_specs = [_]TopLevelSpec{
 pub const top_level_help_default_width = command_specs.top_level_help_default_width;
 pub const top_level_help_fast_buffer_bytes: usize = 32 * 1024;
 
-pub const top_level_help_groups = [_]TopLevelHelpGroup{
+const top_level_help_groups_src = [_]TopLevelHelpGroup{
     .{ .entries = &.{
         .{ .kind = .ask, .usage = "ask <prompt>" },
     } },
@@ -653,7 +657,7 @@ pub const top_level_help_groups = [_]TopLevelHelpGroup{
 
 /// The launch-wide flags: they go before a command, which can't take them
 /// itself, as `git -C dir log` does.
-pub const launch_wide_options = [_]command_specs.OptionDoc{
+const launch_wide_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--context-limit <spec>", .description = "" },
     .{ .flag = "--add-dir <path>", .description = "" },
     .{ .flag = "--no-additional-dirs", .description = "" },
@@ -661,10 +665,10 @@ pub const launch_wide_options = [_]command_specs.OptionDoc{
 };
 
 /// The flags `fx` reads before a command or an interactive launch, in the
-/// form the shared flag parser reads. `top_level_flags` documents them in
+/// form the shared flag parser reads. `top_level_flags_src` documents them in
 /// `fx --help`, and a test checks that the two lists match. The usage line
 /// after a launch-flag mistake is built from this list.
-pub const launch_options = launch_wide_options ++ [_]command_specs.OptionDoc{
+pub const launch_option_docs = launch_wide_option_docs ++ [_]command_specs.OptionDoc{
     .{ .flag = "--provider <name>", .description = "", .values = &builtin_providers },
     .{ .flag = "--provider-order <a,b,...>", .description = "" },
     .{ .flag = "--provider-strict", .description = "" },
@@ -684,18 +688,18 @@ pub const launch_options = launch_wide_options ++ [_]command_specs.OptionDoc{
     .{ .flag = "--instances <n>", .description = "" },
 };
 
-/// `usage: fx [--context-limit <spec>] ... <command>`, from `launch_options`,
+/// `usage: fx [--context-limit <spec>] ... <command>`, from `launch_option_docs`,
 /// with each `--x` and `--no-x` pair written as `[--x|--no-x]`.
 pub const launch_usage: []const u8 = blk: {
     @setEvalBranchQuota(20_000);
     var out: []const u8 = "usage: fx";
     var i: usize = 0;
-    while (i < launch_options.len) : (i += 1) {
-        const doc = launch_options[i];
+    while (i < launch_option_docs.len) : (i += 1) {
+        const doc = launch_option_docs[i];
         if (doc.hidden or doc.replacement != null) continue;
         const name = doc.flag[0 .. std.mem.findScalar(u8, doc.flag, ' ') orelse doc.flag.len];
-        if (i + 1 < launch_options.len and std.mem.eql(u8, launch_options[i + 1].flag, "--no-" ++ name[2..])) {
-            out = out ++ " [" ++ doc.flag ++ "|" ++ launch_options[i + 1].flag ++ "]";
+        if (i + 1 < launch_option_docs.len and std.mem.eql(u8, launch_option_docs[i + 1].flag, "--no-" ++ name[2..])) {
+            out = out ++ " [" ++ doc.flag ++ "|" ++ launch_option_docs[i + 1].flag ++ "]";
             i += 1;
             continue;
         }
@@ -704,7 +708,7 @@ pub const launch_usage: []const u8 = blk: {
     break :blk out ++ " <command>\n";
 };
 
-pub const top_level_flags = [_]TopLevelFlag{
+const top_level_flags_src = [_]TopLevelFlag{
     .{
         .usage = "--context-limit <spec>",
         .description = "Set name=bytes|off; repeatable",
@@ -783,7 +787,7 @@ pub const top_level_flags = [_]TopLevelFlag{
     },
 };
 
-pub const top_level_examples = [_]TopLevelExample{
+const top_level_examples_src = [_]TopLevelExample{
     .{ .command = "fx", .description = "Start a fresh interactive session" },
     .{ .command = "fx \"Fix the failing login test\"", .description = "Start a session with a first prompt" },
     .{ .command = "fx ask \"Explain the changes in this repository\"", .description = "Run one request and exit" },
@@ -791,66 +795,99 @@ pub const top_level_examples = [_]TopLevelExample{
     .{ .command = "fx status --json", .description = "Inspect the current configuration as JSON" },
 };
 
-pub const top_level_notes = [_][]const u8{
+const top_level_notes_src = [_][]const u8{
     "Run `fx <command> --help` for command-specific usage and options.",
     "Run `/help` inside an interactive session for slash commands.",
 };
 
-pub const top_level_resources = [_]TopLevelResource{
+const top_level_resources_src = [_]TopLevelResource{
     .{ .label = "Learn more about fx:", .value = "https://fx.sh/docs", .link = true },
     .{ .label = "Report a problem:", .value = "run `/feedback` inside fx" },
 };
 
-pub const top_level_registry = TopLevelRegistry{
-    .specs = top_level_specs[0..],
+const top_level_packed = command_specs.packCatalog(.{
+    .specs = top_level_specs_src[0..],
     .description = "Fast, native coding agent for the terminal.",
     .interactive_hint = "fx starts an interactive session by default. Use `fx ask` to run one noninteractive request.",
-    .help_groups = top_level_help_groups[0..],
-    .flags = top_level_flags[0..],
-    .examples = top_level_examples[0..],
-    .notes = top_level_notes[0..],
-    .resources = top_level_resources[0..],
-};
+    .help_groups = top_level_help_groups_src[0..],
+    .flags = top_level_flags_src[0..],
+    .examples = top_level_examples_src[0..],
+    .notes = top_level_notes_src[0..],
+    .resources = top_level_resources_src[0..],
+}, .{
+    .json_only = &json_only_option_docs,
+    .login = &login_option_docs,
+    .google_logout = &google_logout_option_docs,
+    .sessions = &sessions_option_docs,
+    .sessions_convert = &sessions_convert_option_docs,
+    .usage = &usage_option_docs,
+    .doctor = &doctor_option_docs,
+    .upgrade = &upgrade_option_docs,
+    .workspace = &workspace_option_docs,
+    .config_parse = &config_parse_option_docs,
+    .session = &session_option_docs,
+    .session_fork = &session_fork_option_docs,
+    .acp = &acp_option_docs,
+    .pr = &pr_option_docs,
+    .replay = &replay_option_docs,
+    .hook = &hook_option_docs,
+    .hook_parse = &hook_parse_option_docs,
+    .mcp_scope = &mcp_scope_option_docs,
+    .mcp_add = &mcp_add_option_docs,
+    .mcp_list = &mcp_list_option_docs,
+    .mcp_list_shell = &mcp_list_shell_option_docs,
+    .mcp_show = &mcp_show_option_docs,
+    .mcp_login = &mcp_login_option_docs,
+    .mcp_approve = &mcp_approve_option_docs,
+    .mod_add = &mod_add_option_docs,
+    .mod_list = &mod_list_option_docs,
+    .mod_show = &mod_show_option_docs,
+    .mod = &mod_option_docs,
+    .ask = &ask_option_docs,
+    .launch_wide = &launch_wide_option_docs,
+    .launch = &launch_option_docs,
+});
+
+pub const top_level_registry = top_level_packed.registry;
+
+pub const json_only_options = top_level_registry.optionRange(top_level_packed.extra.json_only);
+pub const login_options = top_level_registry.optionRange(top_level_packed.extra.login);
+pub const google_logout_options = top_level_registry.optionRange(top_level_packed.extra.google_logout);
+pub const sessions_options = top_level_registry.optionRange(top_level_packed.extra.sessions);
+pub const sessions_convert_options = top_level_registry.optionRange(top_level_packed.extra.sessions_convert);
+pub const usage_options = top_level_registry.optionRange(top_level_packed.extra.usage);
+pub const doctor_options = top_level_registry.optionRange(top_level_packed.extra.doctor);
+pub const upgrade_options = top_level_registry.optionRange(top_level_packed.extra.upgrade);
+pub const workspace_options = top_level_registry.optionRange(top_level_packed.extra.workspace);
+pub const config_parse_options = top_level_registry.optionRange(top_level_packed.extra.config_parse);
+pub const session_options = top_level_registry.optionRange(top_level_packed.extra.session);
+pub const session_fork_options = top_level_registry.optionRange(top_level_packed.extra.session_fork);
+pub const acp_options = top_level_registry.optionRange(top_level_packed.extra.acp);
+pub const pr_options = top_level_registry.optionRange(top_level_packed.extra.pr);
+pub const replay_options = top_level_registry.optionRange(top_level_packed.extra.replay);
+pub const hook_options = top_level_registry.optionRange(top_level_packed.extra.hook);
+pub const hook_parse_options = top_level_registry.optionRange(top_level_packed.extra.hook_parse);
+pub const mcp_scope_options = top_level_registry.optionRange(top_level_packed.extra.mcp_scope);
+pub const mcp_add_options = top_level_registry.optionRange(top_level_packed.extra.mcp_add);
+pub const mcp_list_options = top_level_registry.optionRange(top_level_packed.extra.mcp_list);
+pub const mcp_list_shell_options = top_level_registry.optionRange(top_level_packed.extra.mcp_list_shell);
+pub const mcp_show_options = top_level_registry.optionRange(top_level_packed.extra.mcp_show);
+pub const mcp_login_options = top_level_registry.optionRange(top_level_packed.extra.mcp_login);
+pub const mcp_approve_options = top_level_registry.optionRange(top_level_packed.extra.mcp_approve);
+pub const mod_add_options = top_level_registry.optionRange(top_level_packed.extra.mod_add);
+pub const mod_list_options = top_level_registry.optionRange(top_level_packed.extra.mod_list);
+pub const mod_show_options = top_level_registry.optionRange(top_level_packed.extra.mod_show);
+pub const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
+pub const ask_options = top_level_registry.optionRange(top_level_packed.extra.ask);
+pub const launch_wide_options = top_level_registry.optionRange(top_level_packed.extra.launch_wide);
+pub const launch_options = top_level_registry.optionRange(top_level_packed.extra.launch);
 
 /// The commands this process offers. While `experimental.mods` is off, `fx mod`
 /// leaves the registry, so dispatch, typo suggestions, help, and completion all
 /// treat it as an unknown word.
 pub fn topLevelRegistry() TopLevelRegistry {
-    return if (experiments.on(.mods)) top_level_registry else top_level_registry_without_mods;
+    return if (experiments.on(.mods)) top_level_registry else top_level_registry.withoutMods();
 }
-
-const top_level_registry_without_mods = blk: {
-    var registry = top_level_registry;
-    registry.specs = &top_level_specs_without_mods;
-    registry.help_groups = &top_level_help_groups_without_mods;
-    break :blk registry;
-};
-
-const top_level_specs_without_mods = blk: {
-    var specs: [top_level_specs.len - 1]TopLevelSpec = undefined;
-    var index: usize = 0;
-    for (top_level_specs) |spec| {
-        if (spec.kind == .mod) continue;
-        specs[index] = spec;
-        index += 1;
-    }
-    const kept = specs;
-    break :blk kept;
-};
-
-const top_level_help_groups_without_mods = blk: {
-    var groups: [top_level_help_groups.len]TopLevelHelpGroup = undefined;
-    for (top_level_help_groups, &groups) |group, *kept_group| {
-        var entries: []const command_specs.TopLevelHelpEntry = &.{};
-        for (group.entries) |entry| {
-            if (entry.kind) |kind| if (kind == .mod) continue;
-            entries = entries ++ [_]command_specs.TopLevelHelpEntry{entry};
-        }
-        kept_group.* = .{ .entries = entries };
-    }
-    const kept = groups;
-    break :blk kept;
-};
 
 pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {
     return command_specs.matchesTopLevel(top_level_registry, token, kind);
@@ -876,7 +913,7 @@ pub fn topLevelUsage(kind: TopLevelKind) []const u8 {
     return command_specs.topLevelUsage(top_level_registry, kind);
 }
 
-pub const slash_specs = [_]SlashSpec{
+const slash_specs_src = [_]SlashSpec{
     .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general, .show_in_welcome = true },
     .{ .kind = .clear_screen, .command = "/clear", .help_entry = "/clear", .completion_description = "start a fresh conversation while keeping managed processes", .presentation_category = .general, .show_in_welcome = true },
     .{ .kind = .new_session, .command = "/new", .help_entry = "/new", .completion_description = "start a fresh session", .presentation_category = .session, .show_in_welcome = true },
@@ -925,28 +962,14 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };
 
-pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
+pub const slash_registry = SlashRegistry.fromSpecs(&slash_specs_src);
 
 /// The slash commands this process offers. While `experimental.mods` is off,
 /// `/mods` leaves the registry, so the menu, `/help`, and routing treat it as
 /// an unknown command.
 pub fn slashRegistry() SlashRegistry {
-    return if (experiments.on(.mods)) slash_registry else slash_registry_without_mods;
+    return if (experiments.on(.mods)) slash_registry else slash_registry.withoutMods();
 }
-
-const slash_registry_without_mods = SlashRegistry{ .commands = &slash_specs_without_mods };
-
-const slash_specs_without_mods = blk: {
-    var specs: [slash_specs.len - 1]SlashSpec = undefined;
-    var index: usize = 0;
-    for (slash_specs) |spec| {
-        if (spec.kind == .mods) continue;
-        specs[index] = spec;
-        index += 1;
-    }
-    const kept = specs;
-    break :blk kept;
-};
 
 /// Whether a personal shortcut may bind this fx command line: the same command-kind
 /// rule the key press applies. A refused command is refused when the profile loads,
@@ -1003,11 +1026,12 @@ pub const argCompletionAnchor = command_specs.argCompletionAnchor;
 
 test "fx config help names settings by their current keys" {
     const settings_keys = @import("../core/config/settings_keys.zig");
-    const spec = for (top_level_specs) |spec| {
+    const spec = for (top_level_registry.specs) |spec| {
         if (spec.kind == .config) break spec;
     } else unreachable;
     var checked: usize = 0;
-    for (spec.details) |line| {
+    var lines: command_specs.PackedLineIter = .{ .bytes = spec.details.slice(top_level_registry.blob) };
+    while (lines.next()) |line| {
         var words = std.mem.tokenizeAny(u8, line, " ,;:()");
         while (words.next()) |raw| {
             const word = std.mem.trimEnd(u8, raw, ".");
@@ -1071,9 +1095,9 @@ test "built-in slash commands register exact active order" {
         "/quit",
     };
 
-    try std.testing.expectEqual(expected_commands.len, slash_specs.len);
-    for (expected_commands, slash_specs) |expected, spec| {
-        try std.testing.expectEqualStrings(expected, spec.command);
+    try std.testing.expectEqual(expected_commands.len, slash_registry.commands.len);
+    for (expected_commands, slash_registry.commands) |expected, spec| {
+        try std.testing.expectEqualStrings(expected, slash_registry.commandText(spec));
     }
 }
 
@@ -1115,7 +1139,8 @@ test "with experimental.mods off, /mods is an unknown slash command and leaves /
     try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods list"));
     try std.testing.expectEqual(all - 1, command_specs.helpCatalogCount(dark, ""));
     try std.testing.expectEqual(@as(usize, 0), command_specs.helpCatalogCount(dark, "mods"));
-    for (dark.commands) |spec| try std.testing.expect(spec.kind != .mods);
+    for (dark.commands) |spec| if (!dark.skips(spec)) try std.testing.expect(spec.kind != .mods);
+    try std.testing.expect(dark.lookup("/mods") == null);
     try std.testing.expect(command_router.parse(dark, "/mcp list") == .mcp);
 }
 
@@ -1150,11 +1175,11 @@ test "built-in statusline help and completion include workspace" {
 
 test "every launch flag appears in fx --help" {
     const cli_flags = @import("../core/cli/cli_flags.zig");
-    outer: for (launch_options) |doc| {
-        const name = cli_flags.flagName(doc);
+    outer: for (0..launch_options.len()) |i| {
+        const name = cli_flags.flagName(launch_options.flag(i));
         if (std.mem.eql(u8, name, "--yolo")) continue;
-        for (top_level_flags) |flag| {
-            var parts = std.mem.splitSequence(u8, flag.usage, ", ");
+        for (top_level_registry.flags) |flag| {
+            var parts = std.mem.splitSequence(u8, flag.usage.slice(top_level_registry.blob), ", ");
             while (parts.next()) |part| {
                 const end = std.mem.findScalar(u8, part, ' ') orelse part.len;
                 if (std.mem.eql(u8, part[0..end], name)) continue :outer;
@@ -1165,15 +1190,15 @@ test "every launch flag appears in fx --help" {
     }
     // And the other way: help shows no launch flag the parser doesn't read,
     // apart from the resume words, help, and version, which fx reads first.
-    for (top_level_flags) |flag| {
-        var parts = std.mem.splitSequence(u8, flag.usage, ", ");
+    for (top_level_registry.flags) |flag| {
+        var parts = std.mem.splitSequence(u8, flag.usage.slice(top_level_registry.blob), ", ");
         part: while (parts.next()) |part| {
             const name = part[0 .. std.mem.findScalar(u8, part, ' ') orelse part.len];
             for ([_][]const u8{ "-c", "--continue", "-r", "--resume", "-h", "--help", "-v", "--version" }) |early| {
                 if (std.mem.eql(u8, name, early)) continue :part;
             }
-            for (launch_options) |doc| {
-                if (std.mem.eql(u8, cli_flags.flagName(doc), name)) continue :part;
+            for (0..launch_options.len()) |i| {
+                if (std.mem.eql(u8, cli_flags.flagName(launch_options.flag(i)), name)) continue :part;
             }
             std.debug.print("{s} is in top_level_flags but the launch parser doesn't read it\n", .{name});
             return error.TestExpectedEqual;
@@ -1185,4 +1210,148 @@ test "the launch usage line pairs each --no- spelling with its flag" {
     try std.testing.expect(std.mem.startsWith(u8, launch_usage, "usage: fx [--context-limit <spec>] [--add-dir <path>] [--no-additional-dirs] "));
     try std.testing.expect(std.mem.find(u8, launch_usage, " [--fast|--no-fast] ") != null);
     try std.testing.expect(std.mem.endsWith(u8, launch_usage, " <command>\n"));
+}
+
+fn expectPackedWordsEqual(expected: []const []const u8, packed_bytes: []const u8) !void {
+    var iter: command_specs.PackedWordIter = .{ .bytes = packed_bytes };
+    for (expected) |word| {
+        const actual = iter.next() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(word, actual);
+    }
+    try std.testing.expect(iter.next() == null);
+}
+
+fn expectPackedLinesEqual(expected: []const []const u8, packed_bytes: []const u8) !void {
+    var iter: command_specs.PackedLineIter = .{ .bytes = packed_bytes };
+    for (expected) |line| {
+        const actual = iter.next() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(line, actual);
+    }
+    try std.testing.expect(iter.next() == null);
+}
+
+fn expectPackedOptionsEqual(expected: []const command_specs.OptionDoc, actual: command_specs.PackedOptionList) !void {
+    try std.testing.expectEqual(expected.len, actual.len());
+    for (expected, 0..) |doc, i| {
+        try std.testing.expectEqualStrings(doc.flag, actual.flag(i));
+        try std.testing.expectEqualStrings(doc.description, actual.description(i));
+        if (doc.replacement) |rep| {
+            try std.testing.expectEqualStrings(rep, actual.replacement(i) orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(actual.replacement(i) == null);
+        }
+        try expectPackedWordsEqual(doc.values, actual.valuesBytes(i));
+        try std.testing.expectEqual(doc.hidden, actual.hidden(i));
+    }
+}
+
+fn expectPackedSubcommandsEqual(
+    registry: TopLevelRegistry,
+    expected: []const command_specs.SubcommandDoc,
+    actual: []const command_specs.PackedSubcommand,
+) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |doc, packed_sub| {
+        try std.testing.expectEqualStrings(doc.usage, packed_sub.usage.slice(registry.blob));
+        try std.testing.expectEqualStrings(doc.description, packed_sub.description.slice(registry.blob));
+        try std.testing.expectEqual(doc.settable_key, packed_sub.settable_key);
+        try expectPackedOptionsEqual(doc.options, registry.subcommandOptions(packed_sub));
+        try expectPackedSubcommandsEqual(registry, doc.subcommands, registry.subcommandChildren(packed_sub));
+    }
+}
+
+test "packed command registries match source tables entry by entry" {
+    try std.testing.expectEqual(top_level_specs_src.len, top_level_registry.specs.len);
+    for (top_level_specs_src, top_level_registry.specs) |src, packed_spec| {
+        try std.testing.expectEqual(src.kind, packed_spec.kind);
+        try std.testing.expectEqualStrings(src.token, packed_spec.token.slice(top_level_registry.blob));
+        try expectPackedWordsEqual(src.aliases, packed_spec.aliases.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src.usage, packed_spec.usage.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src.summary, packed_spec.summary.slice(top_level_registry.blob));
+        if (src.help_title) |title| {
+            try std.testing.expectEqualStrings(title, packed_spec.help_title.optional(top_level_registry.blob) orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(packed_spec.help_title.optional(top_level_registry.blob) == null);
+        }
+        try std.testing.expectEqual(src.hidden_from_top_level_help, packed_spec.hidden_from_top_level_help);
+        try expectPackedOptionsEqual(src.options, top_level_registry.specOptions(packed_spec));
+        try expectPackedSubcommandsEqual(top_level_registry, src.subcommands, top_level_registry.specSubcommands(packed_spec));
+        try expectPackedLinesEqual(src.details, packed_spec.details.slice(top_level_registry.blob));
+        try std.testing.expectEqual(src.kind, topLevelKindFromToken(src.token).?);
+        for (src.aliases) |alias| {
+            try std.testing.expectEqual(src.kind, topLevelKindFromToken(alias).?);
+        }
+    }
+
+    try std.testing.expectEqual(top_level_help_groups_src.len, top_level_registry.help_groups.len);
+    for (top_level_help_groups_src, top_level_registry.help_groups) |src_group, packed_group| {
+        const entries = top_level_registry.helpGroupEntries(packed_group);
+        try std.testing.expectEqual(src_group.entries.len, entries.len);
+        for (src_group.entries, entries) |src_entry, packed_entry| {
+            try std.testing.expectEqual(src_entry.kind, packed_entry.kind);
+            try std.testing.expectEqualStrings(src_entry.usage, packed_entry.usage.slice(top_level_registry.blob));
+            if (src_entry.summary) |s| {
+                try std.testing.expectEqualStrings(s, packed_entry.summary.optional(top_level_registry.blob) orelse return error.TestExpectedEqual);
+            } else {
+                try std.testing.expect(packed_entry.summary.optional(top_level_registry.blob) == null);
+            }
+        }
+    }
+
+    try std.testing.expectEqual(top_level_flags_src.len, top_level_registry.flags.len);
+    for (top_level_flags_src, top_level_registry.flags) |src_flag, packed_flag| {
+        try std.testing.expectEqualStrings(src_flag.usage, packed_flag.usage.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src_flag.description, packed_flag.description.slice(top_level_registry.blob));
+    }
+
+    try std.testing.expectEqual(top_level_examples_src.len, top_level_registry.examples.len);
+    for (top_level_examples_src, top_level_registry.examples) |src_ex, packed_ex| {
+        try std.testing.expectEqualStrings(src_ex.command, packed_ex.command.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src_ex.description, packed_ex.description.slice(top_level_registry.blob));
+    }
+
+    try expectPackedLinesEqual(&top_level_notes_src, top_level_registry.notes.slice(top_level_registry.blob));
+
+    try std.testing.expectEqual(top_level_resources_src.len, top_level_registry.resources.len);
+    for (top_level_resources_src, top_level_registry.resources) |src_res, packed_res| {
+        try std.testing.expectEqualStrings(src_res.label, packed_res.label.slice(top_level_registry.blob));
+        try std.testing.expectEqualStrings(src_res.value, packed_res.value.slice(top_level_registry.blob));
+        try std.testing.expectEqual(src_res.link, packed_res.link);
+    }
+
+    try expectPackedOptionsEqual(&ask_option_docs, ask_options);
+    try expectPackedOptionsEqual(&launch_option_docs, launch_options);
+    try expectPackedOptionsEqual(&launch_wide_option_docs, launch_wide_options);
+    try expectPackedOptionsEqual(&config_parse_option_docs, config_parse_options);
+    try expectPackedOptionsEqual(&hook_parse_option_docs, hook_parse_options);
+    try expectPackedOptionsEqual(&mcp_add_option_docs, mcp_add_options);
+    try expectPackedOptionsEqual(&mod_option_docs, mod_options);
+
+    try std.testing.expectEqual(slash_specs_src.len, slash_registry.commands.len);
+    for (slash_specs_src, slash_registry.commands) |src, packed_spec| {
+        try std.testing.expectEqual(src.kind, packed_spec.kind);
+        try std.testing.expectEqualStrings(src.command, slash_registry.commandText(packed_spec));
+        try expectPackedWordsEqual(src.aliases, slash_registry.aliasesBytes(packed_spec));
+        if (src.help_entry) |h| {
+            try std.testing.expectEqualStrings(h, slash_registry.helpEntry(packed_spec) orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(slash_registry.helpEntry(packed_spec) == null);
+        }
+        if (src.completion_description) |d| {
+            try std.testing.expectEqualStrings(d, slash_registry.completionDescription(packed_spec) orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(slash_registry.completionDescription(packed_spec) == null);
+        }
+        try std.testing.expectEqual(src.presentation_category, packed_spec.presentation_category);
+        try std.testing.expectEqual(src.show_aliases_in_completion, packed_spec.show_aliases_in_completion);
+        try std.testing.expectEqual(src.show_in_welcome, packed_spec.show_in_welcome);
+        try std.testing.expectEqual(src.has_args, packed_spec.has_args);
+        try std.testing.expectEqual(src.requires_args, packed_spec.requires_args);
+        try std.testing.expectEqual(src.accepts_payload, packed_spec.accepts_payload);
+        try std.testing.expectEqual(src.requires_prompt_credential, packed_spec.requires_prompt_credential);
+        try std.testing.expectEqual(src.kind, (slash_registry.lookup(src.command) orelse return error.TestExpectedEqual).kind);
+        for (src.aliases) |alias| {
+            try std.testing.expectEqual(src.kind, (slash_registry.lookup(alias) orelse return error.TestExpectedEqual).kind);
+        }
+    }
 }

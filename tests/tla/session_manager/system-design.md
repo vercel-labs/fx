@@ -500,7 +500,8 @@ reused as ideas; no v1 code is shared.
 - **Between processes (native):** one exclusive `flock` on `{id}/lock`, held
   from open to close. A contender retries for up to 2 s on the monotonic
   clock, however long each sleep between tries lasts, then gets Busy; a
-  resume may set its own wait, and fx's session picker sets none (D38). The
+  resume may set its own wait, and fx's session picker and ACP's
+  `session/load` and `session/resume` set none (D38, D109). The
   wait for `index.lock` is measured the same way (`lock_wait.zig`). The
   kernel releases the lock on process death (`WriterLock.tla`).
 - **Between writers (wasm):** single-writer is optimistic. Every commit
@@ -717,7 +718,11 @@ Settled in the 2026-09-27 scope lock:
   resume (two listing paths) or don't convert.
 - **D9 Decision:** wasm persists through a JS-host L0 over the unchanged
   `sessionStore`. **Why:** embedders change nothing. **Alternative:** a new
-  append-style SDK API, or dropping wasm persistence.
+  append-style SDK API, or dropping wasm persistence. **Superseded** by D63
+  and the session sink (`src/core/session/session_sink.zig`): an app's store
+  keeps the snapshot format, and each store, the native log, the libfx
+  journal, and the snapshot store, keeps its own format behind one sink,
+  with no v2 manager over the JS store.
 - **D10 Decision:** each completed piece of a turn is appended as it happens,
   with no sync until the commit. **Why:** a crash keeps every finished piece,
   with no separate recovery snapshot. **Alternative:** one batch at commit, as
@@ -2575,6 +2580,23 @@ not drop the cached prompt):
   close writes the turn's end itself, which gives the end two writers; or
   the cancel ends the turn at once, which loses the pieces that arrive after
   it.
+
+- **D109 Decision:** ACP's `session/load` and `session/resume` try the
+  writer lock once (`lock_wait_ms` 0, as D38's picker does), and their
+  Busy answer names the holder's PID as `data._meta.fx.holderPid`, read
+  with one more try of the lock (`lockStatus`). A PID that cannot be read
+  is left out; the answer is still Busy. Every other resume keeps the 2 s.
+  **Why:** the desktop app waited 2 s to learn that a chat was open in
+  another fx. An fx that is exiting still holds the lock for a few ms, so
+  one try can say Busy just before the lock frees; the app watches the PID
+  with a kernel exit event and loads again the moment it exits, so it
+  never needs fx to wait. **Alternative:** keep the 2 s, which the app
+  shows as a frozen chat; or a shorter wait, which still delays every busy
+  answer and still races an exit. No TLA+ change: `WriterLock.tla` models
+  Busy as `Open` being disabled while the lock is held, with no clock, and
+  `LiveSessions.tla` already checks an open with no wait
+  (`live-witness-open-fails-on-scan.cfg`, `Wait = 0`) and the lock try
+  that `lockStatus` makes (`ScanHoldsOneTry`).
 
 ## Design Risks And Failure Behavior
 

@@ -68,6 +68,8 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
+const permission_prompter = @import("../permissions/permission_prompter.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
@@ -1263,9 +1265,10 @@ pub fn Runtime(comptime App: type) type {
         /// `ctx` with its own copy, in `arena`, of every value the app or a
         /// subagent's run can change or free while the request runs: the model,
         /// the sign-in, the rules and approvals, and a subagent's view and
-        /// rules. Its prompts go to the agent's worker, which the person
-        /// answers on screen at once, turn or not; no turn's cancel or observer
-        /// applies.
+        /// rules. Its prompts go to the agent's own worker, which the person
+        /// answers on screen at once, turn or not (`mcpCallPrompter`); no
+        /// turn's cancel, observer, or prompter applies, since the turn can
+        /// end while the request runs.
         fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
             var ctx = base;
             ctx.model = try arena.dupe(u8, ctx.model);
@@ -1275,15 +1278,14 @@ pub fn Runtime(comptime App: type) type {
             ctx.provider_order = order;
             ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
             ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
-            ctx.session_grants = try types.dupePermissionGrantSlice(arena, mergeLiveGrants(app, agent, arena, ctx.session_grants));
+            // The instance's approvals now, as every direct call of the agent
+            // reads them: a subagent's through its live authority, which reads
+            // the instance's list at each call, so an approval given for one
+            // request reaches its command's next one (`retainMcpCallGrant`).
+            ctx.session_grants = try types.dupePermissionGrantSlice(arena, try app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, ctx.session_grants));
             ctx.cancel_flag = null;
             ctx.observer = null;
-            // The person answers on screen at once, turn or not, when the
-            // agent's own worker asks; a run its parent started asks the
-            // parent, as its direct calls do.
-            if (ctx.permission_prompter) |prompter| if (prompter.context == @as(*anyopaque, @ptrCast(&agent.worker))) {
-                ctx.permission_prompter = tool_admission.anyTimeWorkerPrompter(&agent.worker);
-            };
+            ctx.permission_prompter = mcpCallPrompter(agent);
             if (childRun(agent)) |run| {
                 if (run.admission.mcp_view) |*view| {
                     const copy = try arena.create(@TypeOf(view.*));
@@ -1296,22 +1298,62 @@ pub fn Runtime(comptime App: type) type {
                 const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len);
                 for (ctx.advertised_dynamic_tool_names, names) |name, *copy| copy.* = try arena.dupe(u8, name);
                 ctx.advertised_dynamic_tool_names = names;
-                if (run.credential) |credential| {
-                    ctx.api_key = try arena.dupe(u8, credential.token);
-                    ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
-                    ctx.credential_source = credential.source;
-                    ctx.account_id = if (credential.accountId()) |id| try arena.dupe(u8, id) else null;
-                }
+            }
+            // A subagent with a credential of its own provider uses it; any
+            // other uses main's, as its turns do (`main.zig` queued prompt).
+            if (if (childRun(agent)) |run| run.credential else null) |credential| {
+                ctx.api_key = try arena.dupe(u8, credential.token);
+                ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
+                ctx.credential_source = credential.source;
+                ctx.account_id = if (credential.accountId()) |id| try arena.dupe(u8, id) else null;
             } else if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) {
                 if (app.auth.queuedPromptCredential()) |credential| {
                     ctx.api_key = if (credential.api_key) |key| try arena.dupe(u8, key) else "";
                     ctx.gateway_team = if (credential.gateway_team) |team| try arena.dupe(u8, team) else null;
                     ctx.credential_source = credential.source;
+                    ctx.account_id = if (app.auth.accountId()) |id| try arena.dupe(u8, id) else null;
                 }
             }
             const built = try arena.create(tool_runtime.BridgeContext);
             built.* = .{ .ctx = ctx };
             return built;
+        }
+
+        /// The prompter of a command's `fx mcp call` of `agent` in the
+        /// terminal app: the person is asked on the agent's own screen at
+        /// once, whether or not a turn runs, and a subagent's prompt shows
+        /// on its instance's screen too, even in a run its parent started.
+        /// "Allow for this session" is kept as the agent's direct call keeps
+        /// it. The agent outlives the request: its end waits for the request
+        /// (`mcp_call_bridge.agentEnded`, `managed_executions.shutdown`).
+        fn mcpCallPrompter(agent: *AppAgent) permission_prompter.Prompter {
+            return .{
+                .context = @ptrCast(agent),
+                .request_fn = requestMcpCallPermission,
+                .retain_grant_fn = retainMcpCallGrant,
+                .person_answers = true,
+            };
+        }
+
+        fn requestMcpCallPermission(
+            raw: *anyopaque,
+            alloc: Allocator,
+            request: permission_request.PermissionRequest,
+            _: ToolCall,
+            review: ?*const diff.FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            return agent.worker.requestPermissionAnyTime(alloc, request, review);
+        }
+
+        /// On the request's bridge thread: records the approval on the
+        /// agent's instance at once, as a direct call's always approval is
+        /// (`app_worker_runtime` propagateGrant), so the command's next
+        /// request and every agent of the instance read it.
+        fn retainMcpCallGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            try app_worker_runtime.Runtime(App).propagateGrant(app_agents_runtime.appOf(App, agent), agent, tool_name, target_path, shell_epoch);
         }
 
         pub fn appendStaticContextMessage(
@@ -4430,6 +4472,70 @@ test "subagent tool context uses immutable admission authority" {
         "run_command",
         ctx.permission_grants[0].tool_name,
     );
+}
+
+test "a command's fx mcp call of a subagent in a run main started asks on the subagent's own worker, never the run's turn, and reviews with main's sign-in when the run has none" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    // The run's turn is borrowed until the run finishes, which can come
+    // before the command's call ends; only its address is read here.
+    var turn: subagent_execution.TurnContext = undefined;
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .work_id = try alloc.dupe(u8, "work-1"),
+        .turn = &turn,
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    const ctx = testToolContext(&app);
+    // The run's own tool calls ask through its turn.
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&turn)), ctx.permission_prompter.?.context);
+    try std.testing.expectEqualStrings("", ctx.api_key);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    const prompter = built.ctx.permission_prompter.?;
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), prompter.context);
+    try std.testing.expect(prompter.person_answers);
+    try std.testing.expect(prompter.retain_grant_fn != null);
+    // The run shares main's provider, so it has no credential of its own.
+    try std.testing.expectEqualStrings("api-key", built.ctx.api_key);
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, built.ctx.credential_source);
+    try std.testing.expect(built.ctx.cancel_flag == null);
+}
+
+test "a command's fx mcp call of main reviews with main's sign-in and its account" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var credential = credentials.Credential{
+        .token = try alloc.dupe(u8, "main-key"),
+        .source = .ai_gateway_api_key,
+        .account_id = try alloc.dupe(u8, "acct_main"),
+    };
+    defer credential.deinit(alloc);
+    _ = app.auth.adoptCredential(alloc, &credential);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), testToolContext(&app));
+    try std.testing.expectEqualStrings("main-key", built.ctx.api_key);
+    try std.testing.expectEqualStrings("acct_main", built.ctx.account_id orelse "");
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
 }
 
 test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {

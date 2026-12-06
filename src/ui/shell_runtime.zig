@@ -4,6 +4,8 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const process_group = @import("../core/shared/process_group.zig");
+const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
 const poll_once = @import("../core/shared/poll_once.zig");
@@ -92,6 +94,8 @@ fn pollResultFromRevents(revents: i16) PollResult {
 
 pub const PollResult = struct {
     readable: bool = false,
+    /// The terminal has room again (`pollInputOrWritable`).
+    writable: bool = false,
     hung_up: bool = false,
     has_error: bool = false,
 
@@ -418,6 +422,29 @@ pub const TerminalState = struct {
         return pollResultFromRevents(fds[0].revents);
     }
 
+    /// Waits as `pollInput` does, and also wakes when `output`, a terminal
+    /// that held back owed bytes, has room again. The loop asks only while
+    /// bytes are owed, so it never spins on a terminal that is always
+    /// writable, and a terminal that stays full leaves it asleep.
+    pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        const wake_fd = self.resize_wake_pipe[0];
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            // poll skips a negative descriptor.
+            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+        };
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        if (wake_fd >= 0 and (fds[1].revents & std.posix.POLL.IN) != 0) {
+            drainNonblockingPipe(wake_fd);
+        }
+        // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
+        var result = pollResultFromRevents(fds[0].revents);
+        result.writable = fds[2].revents != 0;
+        return result;
+    }
+
     fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
         var fds = [_]std.posix.pollfd{.{
             .fd = self.stdin_fd,
@@ -462,7 +489,7 @@ fn waitForTmuxScreenClear(alloc: Allocator, pane: []const u8) void {
 }
 
 fn tmuxScreenIsClear(alloc: Allocator, pane: []const u8) !bool {
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "tmux", "capture-pane", "-p", "-t", pane },
     });
     defer alloc.free(result.stdout);
@@ -484,7 +511,7 @@ fn runTmuxHistoryClear(alloc: Allocator, pane: []const u8) !void {
     if (comptime builtin.is_test) {
         if (tmux_history_clear_test_runner) |runner| return runner(alloc, &argv);
     }
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &argv,
     });
     defer alloc.free(result.stdout);
@@ -1244,4 +1271,21 @@ test {
     _ = @import("../core/terminal/engine.zig");
     _ = @import("resize_tests.zig");
     _ = @import("../core/cli/cli_replay.zig");
+}
+
+test "the tmux pane checks hold at the process door once a close saved" {
+    const Capture = struct {
+        fn run() void {
+            // Only whether the start held counts; tmux may be missing.
+            _ = tmuxScreenIsClear(std.testing.allocator, "%0") catch return;
+        }
+    };
+    const Clear = struct {
+        fn run() void {
+            // Only whether the start held counts; tmux may be missing.
+            runTmuxHistoryClear(std.testing.allocator, "%0") catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Capture.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Clear.run, .{}));
 }

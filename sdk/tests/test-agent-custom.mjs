@@ -294,7 +294,6 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   assert.equal(body.temperature, 0.2);
 }
 
-// 9. Options are checked before anything starts.
 // 9. A server that answers with another model than the one the turn asked
 // for: libfx shows fx's served-model notice, a session notice, after the
 // reply. Only context notices stay out of libfx's text.
@@ -309,6 +308,7 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   assert.equal(text, 'hello there\n\nrequested model "local-model", but the server answered with "llama3"');
 }
 
+// 10. Options are checked before anything starts.
 const base = { ...backendOptions, model: "local-model" };
 for (const name of ["gateway", "google", "codex", "grok", "Google"]) {
   await assert.rejects(createFxEngine({ ...base, provider: { ...provider, name } }), /provider\.name must be .* and not gateway, google, codex or grok$/);

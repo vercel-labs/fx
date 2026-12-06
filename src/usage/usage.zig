@@ -465,6 +465,34 @@ pub const Dashboard = struct {
         self.joinWorker();
     }
 
+    /// `waitForFetch` that stops waiting once `stop` is set: it then cancels
+    /// the fetch in flight, which ends at its next look at the cancel, and
+    /// joins it. For `fx usage`, which stops when its terminal hangs up. A
+    /// fetch that runs inline, with no worker, runs to its end.
+    pub fn waitForFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) void {
+        self.runQueuedFetch();
+        while (self.fetchInFlight()) {
+            if (stop.load(.seq_cst)) {
+                self.cancel.store(true, .release);
+                break;
+            }
+            // The worker and the caller's watch only set flags, so the wait
+            // polls them. A cancelled sleep ends the polling; the join below
+            // still waits.
+            self.io().sleep(.fromMilliseconds(stop_poll_ms), .awake) catch break;
+        }
+        self.joinWorker();
+    }
+
+    /// How often `waitForFetchUnless` looks at its stop flag.
+    const stop_poll_ms = 10;
+
+    fn fetchInFlight(self: *Dashboard) bool {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        return self.fetch_state.in_flight;
+    }
+
     /// Runs a fetch `inline_fetches` queued, without the lock: while a request
     /// waits, the host's fetch may pulse the event loop, which calls back into
     /// the dashboard to redraw.
@@ -1118,6 +1146,9 @@ const FakeGateway = struct {
     count: usize = 0,
     /// While set, every request waits, so a test can keep a fetch in flight.
     held: std.atomic.Value(bool) = .init(false),
+    /// When set, every request waits until the dashboard cancels it, as a
+    /// provider that never answers does.
+    held_until_cancel: bool = false,
     /// While set, requests whose path contains `slow_match` signal `slow_entered`
     /// and wait until `slow_release` is set.
     slow_match: ?[]const u8 = null,
@@ -1182,8 +1213,12 @@ const FakeGateway = struct {
         return testing.io;
     }
 
-    fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+    fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, cancel: *std.atomic.Value(bool)) FetchError!Response {
         const self: *FakeGateway = @ptrCast(@alignCast(ctx.?));
+        if (self.held_until_cancel) {
+            while (!cancel.load(.acquire)) std.atomic.spinLoopHint();
+            return error.Cancelled;
+        }
         if (self.reenter) |dashboard| {
             var redraw = try dashboard.snapshot(alloc);
             redraw.deinit();
@@ -1285,6 +1320,55 @@ test "opening shows the cache at once and fills it from AI Gateway in the backgr
     other.waitForFetch();
     // It already has today's finished days: only today and the budget.
     try testing.expectEqual(@as(usize, 2), other_gateway.count);
+}
+
+test "a wait for the fetch that its caller stops cancels the fetch and stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // A provider that never answers: only the cancel ends the wait below.
+    var gateway: FakeGateway = .{ .held_until_cancel = true };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    var stop = std.atomic.Value(bool).init(true);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(usize, 0), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status != .fetching);
+
+    // Nothing was cached: a second process opening later has no numbers.
+    var other_gateway: FakeGateway = .{ .held_until_cancel = true };
+    var other = Dashboard.init(testing.allocator, other_gateway.host(home));
+    defer other.deinit();
+    other.open(member);
+    var instant = try other.snapshot(testing.allocator);
+    defer instant.deinit();
+    try testing.expectEqual(@as(f64, 0), instant.of(.today).totals.total_cost);
+}
+
+test "a wait for the fetch whose stop stays unset waits for the whole fetch" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{};
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    var stop = std.atomic.Value(bool).init(false);
+    dashboard.waitForFetchUnless(&stop);
+    // Today, the finished week and month, and the budget, as `waitForFetch`.
+    try testing.expectEqual(@as(usize, 4), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .ready);
 }
 
 test "without a worker thread, tick runs the fetch open started, outside the lock" {
