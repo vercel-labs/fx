@@ -796,23 +796,14 @@ const SnapshotFileReader = struct {
     }
 };
 
-/// Pixel size of an attachment, or null when it cannot be read. Unreadable
-/// snapshots are reported where the request loads them.
-fn attachmentDimensions(
-    cache_alloc: std.mem.Allocator,
-    cache: *AttachmentDimensionCache,
-    attachment: types.ImageAttachment,
-) std.mem.Allocator.Error!?image_data.Dimensions {
-    if (attachment.inline_data) |bytes| return image_data.imageDimensions(bytes);
-    const source = imageFile(attachment) orelse return null;
-    const digest = attachment.snapshot_sha256 orelse return probeSnapshotDimensions(source);
-    if (cache.get(digest)) |cached| return cached;
-    const dimensions = probeSnapshotDimensions(source);
-    const key = try cache_alloc.dupe(u8, digest);
-    errdefer cache_alloc.free(key);
-    try cache.put(cache_alloc, key, dimensions);
-    return dimensions;
+/// Base64 bytes the attachment adds to a request, or null when its size
+/// cannot be read.
+pub fn attachmentEncodedBytes(attachment: types.ImageAttachment) ?usize {
+    const size = attachmentRawBytes(attachment) orelse return null;
+    return image_data.encodedImageBytes(size);
 }
+
+pub const AttachmentProjection = attachment_rules.AttachmentProjection;
 
 fn probeSnapshotDimensions(source: ImageFile) ?image_data.Dimensions {
     var file = source.open() catch return null;
@@ -821,9 +812,18 @@ fn probeSnapshotDimensions(source: ImageFile) ?image_data.Dimensions {
     return reader.dimensions();
 }
 
-fn attachmentRawBytes(attachment: types.ImageAttachment) ?usize {
-    if (attachment.inline_data) |bytes| return bytes.len;
-    const source = imageFile(attachment) orelse return null;
+/// fx's file I/O for the withholding rule in `attachment_rules`
+/// (`SnapshotHost.measure_file`): a file's pixel size from its header, or
+/// its size in bytes. A file that is not there answers with null.
+pub fn measureFile(attachment: types.ImageAttachment, fact: attachment_rules.FileFact) attachment_rules.FileMeasure {
+    const source = imageFile(attachment) orelse return .{};
+    return switch (fact) {
+        .dimensions => .{ .dimensions = probeSnapshotDimensions(source) },
+        .bytes => .{ .bytes = fileRawBytes(source) },
+    };
+}
+
+fn fileRawBytes(source: ImageFile) ?usize {
     var file = source.open() catch return null;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return null;
@@ -831,67 +831,19 @@ fn attachmentRawBytes(attachment: types.ImageAttachment) ?usize {
     return std.math.cast(usize, stat.size);
 }
 
-fn attachmentFitsEncodedLimit(attachment: types.ImageAttachment) bool {
-    const size = attachmentRawBytes(attachment) orelse return false;
-    return image_data.fitsEncodedImageLimit(size);
-}
-
-/// Base64 bytes the attachment adds to a request, or null when its size
-/// cannot be read.
-pub fn attachmentEncodedBytes(attachment: types.ImageAttachment) ?usize {
-    const size = attachmentRawBytes(attachment) orelse return null;
-    return image_data.encodedImageBytes(size);
-}
-
-fn writeWithheldAttachmentNotice(
-    writer: *std.Io.Writer,
+fn attachmentDimensions(
+    cache_alloc: std.mem.Allocator,
+    cache: *AttachmentDimensionCache,
     attachment: types.ImageAttachment,
-    dimensions: ?image_data.Dimensions,
-    max_dimension: u32,
-) std.Io.Writer.Error!void {
-    if (dimensions) |size| {
-        try writer.print("[Image #{d} not sent: {s} is {d}x{d} pixels. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, attachment.media_type, size.width, size.height, max_dimension });
-    } else if (attachment.source_ref != null and attachment.inline_data == null and imageFile(attachment) == null) {
-        try writer.print("[Image #{d} not sent: only a host source reference was supplied. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, max_dimension });
-    } else {
-        try writer.print("[Image #{d} not sent: its dimensions could not be verified. ", .{attachment.id});
-    }
-    if (attachment.source_ref) |source_ref| {
-        try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
-        return;
-    }
-    if (savedImagePath(attachment)) |path| {
-        try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
-        // Saved files are named .bin or by their hash, which hides the type
-        // from tools that choose a decoder by file name.
-        if (mediaTypeExtension(attachment.media_type)) |extension| {
-            try writer.print(" ending in {s}", .{extension});
-        }
-        try writer.writeAll(", then read_file the copy. If no image tool is available, ask the user before installing one.]\n");
-        return;
-    }
-    try writer.writeAll("No local image file is available; ask the user for a smaller copy.]\n");
+) std.mem.Allocator.Error!?image_data.Dimensions {
+    return attachment_rules.attachmentDimensions(cache_alloc, cache, attachment, measureFile);
 }
 
-fn mediaTypeExtension(media_type: []const u8) ?[]const u8 {
-    const extensions = [_]struct { []const u8, []const u8 }{
-        .{ "image/png", ".png" },
-        .{ "image/jpeg", ".jpg" },
-        .{ "image/gif", ".gif" },
-        .{ "image/webp", ".webp" },
-    };
-    for (extensions) |entry| {
-        if (std.mem.eql(u8, media_type, entry[0])) return entry[1];
-    }
-    return null;
+fn attachmentRawBytes(attachment: types.ImageAttachment) ?usize {
+    return attachment_rules.attachmentRawBytes(attachment, measureFile);
 }
 
-pub const AttachmentProjection = attachment_rules.AttachmentProjection;
-
-/// Leaves unsafe attachments out of the request and gives the model the
-/// path of each one's saved copy (`savedImagePath`) when it has one.
-/// History is not modified. `cache` and its keys use `cache_alloc` and
-/// should outlive the requests of one turn.
+/// `attachment_rules.withholdOversizedAttachments` with fx's file I/O.
 pub fn withholdOversizedAttachments(
     arena: std.mem.Allocator,
     cache_alloc: std.mem.Allocator,
@@ -899,32 +851,7 @@ pub fn withholdOversizedAttachments(
     messages: []const types.ChatMessage,
     max_dimension: u32,
 ) !AttachmentProjection {
-    var result: ?[]types.ChatMessage = null;
-    for (messages, 0..) |message, index| {
-        if (message.images.len == 0) continue;
-        var kept: ?std.ArrayList(types.ImageAttachment) = null;
-        var notice: std.Io.Writer.Allocating = .init(arena);
-        for (message.images, 0..) |image, image_index| {
-            const dimensions = try attachmentDimensions(cache_alloc, cache, image);
-            if (dimensions != null and !dimensions.?.exceeds(max_dimension) and attachmentFitsEncodedLimit(image)) {
-                if (kept) |*list| list.appendAssumeCapacity(image);
-                continue;
-            }
-            if (kept == null) {
-                kept = try .initCapacity(arena, message.images.len);
-                kept.?.appendSliceAssumeCapacity(message.images[0..image_index]);
-            }
-            debug_trace.logf("images", "event=attachment_withheld image_id={d} max_dimension={d} dimensions_known={s}", .{ image.id, max_dimension, if (dimensions != null) "true" else "false" });
-            writeWithheldAttachmentNotice(&notice.writer, image, dimensions, max_dimension) catch return error.OutOfMemory;
-        }
-        const kept_images = kept orelse continue;
-
-        const projected = result orelse try arena.dupe(types.ChatMessage, messages);
-        result = projected;
-        projected[index].images = kept_images.items;
-        projected[index].content = try std.mem.concat(arena, u8, &.{ notice.written(), message.content orelse "" });
-    }
-    return .{ .messages = result orelse messages };
+    return attachment_rules.withholdOversizedAttachments(arena, cache_alloc, cache, messages, max_dimension, measureFile);
 }
 
 test "a catalog takes the saved file of each prompt image, by id, and keeps the rest" {

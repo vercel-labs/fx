@@ -7,6 +7,7 @@
 const std = @import("std");
 const display_width = @import("shared").display_width;
 const types = @import("shared").types;
+const debug_trace = @import("shared").debug_trace;
 const image_data = @import("image_data.zig");
 const image_route = @import("../model/model.zig").image_route;
 
@@ -78,6 +79,144 @@ pub const AttachmentDimensionCache = std.StringHashMapUnmanaged(?image_data.Dime
 pub const AttachmentProjection = struct {
     messages: []const types.ChatMessage,
 };
+
+/// What the withholding rule asks of an image's file: its pixel size from
+/// its header, or its size in bytes.
+pub const FileFact = enum { dimensions, bytes };
+
+/// The answer to one `FileFact`; null when the file is not there or cannot
+/// be read.
+pub const FileMeasure = struct {
+    dimensions: ?image_data.Dimensions = null,
+    bytes: ?usize = null,
+};
+
+/// The host's file I/O for the withholding rule (`SnapshotHost.measure_file`).
+/// Null answers as a file that is not there.
+pub const MeasureFile = ?*const fn (attachment: types.ImageAttachment, fact: FileFact) FileMeasure;
+
+fn hasImageFile(attachment: types.ImageAttachment) bool {
+    return attachment.blob_path != null or attachment.snapshot_path != null;
+}
+
+fn measureImageFile(measure: MeasureFile, attachment: types.ImageAttachment, fact: FileFact) FileMeasure {
+    const run = measure orelse return .{};
+    return run(attachment, fact);
+}
+
+/// Pixel size of an attachment, or null when it cannot be read. Unreadable
+/// snapshots are reported where the request loads them.
+pub fn attachmentDimensions(
+    cache_alloc: std.mem.Allocator,
+    cache: *AttachmentDimensionCache,
+    attachment: types.ImageAttachment,
+    measure: MeasureFile,
+) std.mem.Allocator.Error!?image_data.Dimensions {
+    if (attachment.inline_data) |bytes| return image_data.imageDimensions(bytes);
+    if (!hasImageFile(attachment)) return null;
+    const digest = attachment.snapshot_sha256 orelse return measureImageFile(measure, attachment, .dimensions).dimensions;
+    if (cache.get(digest)) |cached| return cached;
+    const dimensions = measureImageFile(measure, attachment, .dimensions).dimensions;
+    const key = try cache_alloc.dupe(u8, digest);
+    errdefer cache_alloc.free(key);
+    try cache.put(cache_alloc, key, dimensions);
+    return dimensions;
+}
+
+/// Bytes of an attachment's image, or null when its size cannot be read.
+pub fn attachmentRawBytes(attachment: types.ImageAttachment, measure: MeasureFile) ?usize {
+    if (attachment.inline_data) |bytes| return bytes.len;
+    if (!hasImageFile(attachment)) return null;
+    return measureImageFile(measure, attachment, .bytes).bytes;
+}
+
+fn attachmentFitsEncodedLimit(attachment: types.ImageAttachment, measure: MeasureFile) bool {
+    const size = attachmentRawBytes(attachment, measure) orelse return false;
+    return image_data.fitsEncodedImageLimit(size);
+}
+
+fn writeWithheldAttachmentNotice(
+    writer: *std.Io.Writer,
+    attachment: types.ImageAttachment,
+    dimensions: ?image_data.Dimensions,
+    max_dimension: u32,
+) std.Io.Writer.Error!void {
+    if (dimensions) |size| {
+        try writer.print("[Image #{d} not sent: {s} is {d}x{d} pixels. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, attachment.media_type, size.width, size.height, max_dimension });
+    } else if (attachment.source_ref != null and attachment.inline_data == null and !hasImageFile(attachment)) {
+        try writer.print("[Image #{d} not sent: only a host source reference was supplied. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, max_dimension });
+    } else {
+        try writer.print("[Image #{d} not sent: its dimensions could not be verified. ", .{attachment.id});
+    }
+    if (attachment.source_ref) |source_ref| {
+        try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
+        return;
+    }
+    if (savedImagePath(attachment)) |path| {
+        try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
+        // Saved files are named .bin or by their hash, which hides the type
+        // from tools that choose a decoder by file name.
+        if (mediaTypeExtension(attachment.media_type)) |extension| {
+            try writer.print(" ending in {s}", .{extension});
+        }
+        try writer.writeAll(", then read_file the copy. If no image tool is available, ask the user before installing one.]\n");
+        return;
+    }
+    try writer.writeAll("No local image file is available; ask the user for a smaller copy.]\n");
+}
+
+fn mediaTypeExtension(media_type: []const u8) ?[]const u8 {
+    const extensions = [_]struct { []const u8, []const u8 }{
+        .{ "image/png", ".png" },
+        .{ "image/jpeg", ".jpg" },
+        .{ "image/gif", ".gif" },
+        .{ "image/webp", ".webp" },
+    };
+    for (extensions) |entry| {
+        if (std.mem.eql(u8, media_type, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+/// Leaves unsafe attachments out of the request and gives the model the
+/// path of each one's saved copy (`savedImagePath`) when it has one.
+/// History is not modified. `cache` and its keys use `cache_alloc` and
+/// should outlive the requests of one turn. `measure` reads the files.
+pub fn withholdOversizedAttachments(
+    arena: std.mem.Allocator,
+    cache_alloc: std.mem.Allocator,
+    cache: *AttachmentDimensionCache,
+    messages: []const types.ChatMessage,
+    max_dimension: u32,
+    measure: MeasureFile,
+) !AttachmentProjection {
+    var result: ?[]types.ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        if (message.images.len == 0) continue;
+        var kept: ?std.ArrayList(types.ImageAttachment) = null;
+        var notice: std.Io.Writer.Allocating = .init(arena);
+        for (message.images, 0..) |image, image_index| {
+            const dimensions = try attachmentDimensions(cache_alloc, cache, image, measure);
+            if (dimensions != null and !dimensions.?.exceeds(max_dimension) and attachmentFitsEncodedLimit(image, measure)) {
+                if (kept) |*list| list.appendAssumeCapacity(image);
+                continue;
+            }
+            if (kept == null) {
+                kept = try .initCapacity(arena, message.images.len);
+                kept.?.appendSliceAssumeCapacity(message.images[0..image_index]);
+            }
+            debug_trace.logf("images", "event=attachment_withheld image_id={d} max_dimension={d} dimensions_known={s}", .{ image.id, max_dimension, if (dimensions != null) "true" else "false" });
+            writeWithheldAttachmentNotice(&notice.writer, image, dimensions, max_dimension) catch return error.OutOfMemory;
+        }
+        const kept_images = kept orelse continue;
+
+        const projected = result orelse try arena.dupe(types.ChatMessage, messages);
+        result = projected;
+        projected[index].images = kept_images.items;
+        projected[index].content = try std.mem.concat(arena, u8, &.{ notice.written(), message.content orelse "" });
+    }
+    return .{ .messages = result orelse messages };
+}
 
 /// Leaves the images the session dropped out of a request, each with a note
 /// in its place, so no later projection or provider sees an image without
