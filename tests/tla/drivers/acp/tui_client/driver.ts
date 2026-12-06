@@ -31,8 +31,8 @@
 // work, since its hand-off keeps no call id (app_agents_runtime.zig
 // `ReportPost`).
 //
-// Messages that fx acp's session code sends around a turn (state, commands,
-// title, context use) are no turn hook point's: the driver lists them and
+// Messages that fx acp's session code sends around a turn (state, clients,
+// commands, title, context use) are no turn hook point's: the driver lists them and
 // leaves them out of the comparison.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
