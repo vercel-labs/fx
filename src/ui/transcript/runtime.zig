@@ -13207,6 +13207,10 @@ pub const TranscriptRuntime = struct {
     /// returned.
     pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
         const resume_at = screenPaintResumeOffset(self.screen_paint_cut.items, bytes);
+        // A paint that does not start with the kept bytes is of a changed
+        // screen: the kept start of the old one is dropped here, however
+        // this paint ends.
+        if (resume_at == 0) self.forgetScreenPaintCut(.screen_changed);
         const resumed: ?[]u8 = if (resume_at == 0) null else try std.mem.concat(alloc, u8, &.{ screen_paint_resume_prefix, bytes[resume_at..] });
         defer if (resumed) |wire| alloc.free(wire);
         const wire = resumed orelse bytes;
@@ -13227,9 +13231,8 @@ pub const TranscriptRuntime = struct {
         const prefix_len = if (resume_at > 0) screen_paint_resume_prefix.len else 0;
         const reached = @min(bytes.len, resume_at + (partial.accepted_bytes -| prefix_len));
         const held = lastScreenPaintRowStart(bytes, resume_at, reached);
-        if (held == 0) {
-            self.forgetScreenPaintCut(.screen_changed);
-        } else if (held > resume_at) {
+        // Only rows of this same paint replace what is kept.
+        if (held > resume_at) {
             self.screen_paint_cut.clearRetainingCapacity();
             try self.screen_paint_cut.appendSlice(alloc, bytes[0..held]);
         }
@@ -13241,7 +13244,7 @@ pub const TranscriptRuntime = struct {
     pub const ScreenPaintCutEnd = enum {
         /// The paint reached the terminal whole: nothing is dropped.
         painted,
-        /// A paint of a changed screen was cut before its first whole row.
+        /// A paint of a changed screen replaced it (`writeScreenFrame`).
         screen_changed,
         /// The alternate screen opened, closed, or changed hands.
         alternate_screen_owner_change,
@@ -17849,4 +17852,56 @@ test "a terminal reset that drops a kept screen paint traces what it dropped and
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
     try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=terminal_reset") != null);
+}
+
+test "a paint of a changed screen traces the kept start it drops, however the paint ends" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    var file = try tmp.dir.createFile(std.testing.io, "screen-paint.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+    const first = try testScreenPaint(alloc, "first ");
+    defer alloc.free(first);
+    const second = try testScreenPaint(alloc, "second ");
+    defer alloc.free(second);
+    const third = try testScreenPaint(alloc, "third ");
+    defer alloc.free(third);
+
+    // A cut keeps the first screen's start; the changed screen goes out whole.
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, first));
+    const kept_first = shell.screen_paint_cut.items.len;
+    try std.testing.expect(kept_first > 0);
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.complete, try shell.writeScreenFrame(alloc, &metrics, second));
+
+    // A cut keeps the second screen's start; the changed screen is cut after
+    // some whole rows of its own, which it keeps instead.
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, second));
+    const kept_second = shell.screen_paint_cut.items.len;
+    try std.testing.expect(kept_second > 0);
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, third));
+    try std.testing.expect(std.mem.startsWith(u8, third, shell.screen_paint_cut.items));
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "screen paint cut dropped"));
+    var want: [96]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=screen_changed", .{kept_first})) != null);
+    try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=screen_changed", .{kept_second})) != null);
 }
