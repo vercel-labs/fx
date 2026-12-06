@@ -777,6 +777,11 @@ fn applyResizeWithLayoutResolved(
     }
     if (shell.render_requests.pending_settled_width_reflow or size_changed) {
         try shell.requestTerminalResetAfterResize(metrics, history_row_delta);
+        // The queued observation waits for this reset's commit. Left
+        // pending, the reflow would settle again on every loop pass and
+        // request a new reset each time, so a frame that a busy terminal
+        // cuts, such as a large approval screen, would restart forever.
+        shell.render_requests.handSettledReflowToReset();
     }
     try requestRedraw(shell, metrics, mode);
 }
@@ -1072,7 +1077,8 @@ test "pre-paint cursor delta survives live apply until reset commit" {
         shell.pending_resize_observation.?.phase,
     );
     try std.testing.expectEqual(@as(?i32, 3), shell.resize_history_row_delta);
-    try std.testing.expect(shell.render_requests.pending_settled_width_reflow);
+    // The queued reset carries the settled reflow now.
+    try std.testing.expect(!shell.render_requests.pending_settled_width_reflow);
 
     try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
     acknowledgeFrameCommit(&shell, .reset);
@@ -1080,6 +1086,61 @@ test "pre-paint cursor delta survives live apply until reset commit" {
     try std.testing.expectEqual(@as(?ResizeObservation, null), shell.pending_resize_observation);
     try std.testing.expectEqual(@as(?i32, null), shell.resize_history_row_delta);
     try std.testing.expect(!shell.render_requests.resizeLifecyclePending());
+}
+
+test "one settled resize requests one reset, however many loop passes come before its commit" {
+    const alloc = std.testing.allocator;
+    const next_layout: Layout = .{
+        .rows = 40,
+        .cols = 100,
+        .content_bottom = 36,
+        .divider_top_row = 37,
+        .input_row = 38,
+        .divider_bottom_row = 39,
+        .hint_row = 40,
+    };
+    var shell = TranscriptRuntime{
+        .layout = launchTestLayout(),
+        .owned_top_row = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    shell.shadow_vt.?.cursor_row = 12;
+    var requested = false;
+    var layout_cols_at_request: u16 = 0;
+    const terminal = ProbeOrderingTerminal{
+        .layout = next_layout,
+        .shell = &shell,
+        .requested = &requested,
+        .layout_cols_at_request = &layout_cols_at_request,
+    };
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var resize_interlock = ResizeApprovalInterlock{};
+    resize_interlock.noteResizeSignal();
+
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, true);
+    const expected_row = shell.pending_resize_observation.?.expected_row.?;
+    probe.cancel();
+    completeResizeCursorProbe(&shell, .{ .row = @intCast(expected_row - 3), .col = 1 });
+    try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, true);
+    try std.testing.expect(shell.terminal_reset_pending);
+    const resizes = metrics.debounced_resizes;
+
+    // A frame the busy terminal cut keeps its start, as a large approval
+    // screen does, and commits nothing, so the reset waits. The loop passes
+    // that follow request no new reset, which would drop it again.
+    const kept = "\x1b[?25l\x1b[1;1Hrow one";
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    for (0..3) |_| {
+        try collectResizeFacts(terminal, &shell, &metrics, &probe, &resize_interlock, 4, 0, true);
+    }
+    try std.testing.expectEqualStrings(kept, shell.screen_paint_cut.items);
+    try std.testing.expectEqual(resizes, metrics.debounced_resizes);
+    try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .reset);
+    try std.testing.expect(lifecycleIdle(&shell));
 }
 
 test "new signal rebases a queued reset without committing an intermediate light frame" {
@@ -1171,7 +1232,8 @@ test "new signal rebases a queued reset without committing an intermediate light
     try std.testing.expectEqual(@as(usize, 1), metrics.debounced_resizes);
     try std.testing.expect(shell.terminal_reset_pending);
     try std.testing.expect(!shell.render_requests.blocksFrameCommit());
-    try std.testing.expect(shell.render_requests.pending_settled_width_reflow);
+    // The queued reset carries the settled reflow now.
+    try std.testing.expect(!shell.render_requests.pending_settled_width_reflow);
 }
 
 test "matching resize cursor probe retains pre-paint delta after live apply" {
