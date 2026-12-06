@@ -10,24 +10,15 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import check_unused_imports
+from scripts.tests.git_env import plain_git
 
 
 def unused(source: str) -> list[str]:
     return [item.name for item in check_unused_imports.unused_in("src/a.zig", source)]
-
-
-@contextmanager
-def plain_git(**variables: str):
-    """The environment with no git variable a developer's shell may set, such
-    as GIT_DIR, git's messages in English, and `variables` on top."""
-    with mock.patch.dict(os.environ, {"LC_ALL": "C", **variables}):
-        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES"):
-            os.environ.pop(name, None)
-        yield
 
 
 class CheckUnusedImportsTests(unittest.TestCase):
@@ -380,6 +371,16 @@ class MainTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
             return code, stderr.getvalue()
+
+    def test_a_git_index_file_from_the_shell_is_never_written(self) -> None:
+        # The gate of #4560: git sets GIT_INDEX_FILE in a hook, and run_main's
+        # `git add` wrote the developer's index through it.
+        with tempfile.TemporaryDirectory() as outside:
+            index = pathlib.Path(outside) / "index"
+            with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(index)}):
+                code, _err = self.run_main({"src/a.zig": b"const x = 1;\n"})
+            self.assertEqual(code, 0)
+            self.assertFalse(index.exists())
 
     def test_a_clean_tree_passes_quietly(self) -> None:
         self.assertEqual(self.run_main({"src/a.zig": b'const io = @import("io.zig");\nconst r = io.read;\n'}), (0, ""))
