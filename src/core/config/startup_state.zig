@@ -308,21 +308,6 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Moves the owned review-model override out; caller owns the bytes.
-    pub fn takeReviewModel(self: *StartupState) []u8 {
-        const value = self.review_model;
-        self.review_model = &.{};
-        return value;
-    }
-
-    /// Moves the owned gateway provider order out; caller owns the slice and
-    /// each slug.
-    pub fn takeProviderOrder(self: *StartupState) [][]const u8 {
-        const value = self.provider_order;
-        self.provider_order = &.{};
-        return value;
-    }
-
     /// Moves the held custom-theme source (and any mod pin) out.
     pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
