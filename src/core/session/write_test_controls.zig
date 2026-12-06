@@ -8,7 +8,8 @@
 //! (`tests/e2e/gateway-stream-lifecycle.test.ts`, "a compaction commit while
 //! a subagent finishes lists each record once";
 //! `tests/tla/drivers/session/write.test.ts`). The cancel mark has two more
-//! (`noteCancelMarkSynced`, `cancelMarkDeferred`). Only tests set the
+//! (`noteCancelMarkSynced`, `cancelMarkDeferred`), and a failed tool-call
+//! write one (`toolCallsWriteFails`). Only tests set the
 //! controls, so the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -74,6 +75,16 @@ pub fn noteCancelMarkSynced() void {
 pub fn cancelMarkDeferred() bool {
     if (comptime build_options.libfx or builtin.is_test) return false;
     const value = io_mod.getenv("FX_TEST_CANCEL_MARK_DEFERRED") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+/// With `FX_TEST_SESSION_TOOL_CALLS_FAIL=1`, every write of a turn's
+/// running tool calls fails as a full disk fails it, so a test can show that
+/// no tool runs without its saved intent (`tests/e2e/cli.test.ts` and
+/// `tests/e2e/acp.test.ts`, "a refused tool-call write runs no tool").
+pub fn toolCallsWriteFails() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const value = io_mod.getenv("FX_TEST_SESSION_TOOL_CALLS_FAIL") orelse return false;
     return std.mem.eql(u8, value, "1");
 }
 

@@ -13,7 +13,12 @@ pub const ProcessRequest = struct {
     argv: []const []const u8,
     stdin: []const u8,
     cwd: []const u8,
-    /// Applied last, over a copy of the host's own environment that already has AI_AGENT set; on a name clash these values win.
+    /// The chat that the event's agent runs in, and a subagent's names below
+    /// it. The host gives them to the process with the other variables that
+    /// fx gives every program it starts.
+    session_id: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
+    /// Applied last, over a copy of the host's own environment that already has fx's variables set; on a name clash these values win.
     env: []const EnvVar,
     timeout_ms: u32,
     stdout_limit: usize,

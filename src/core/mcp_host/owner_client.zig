@@ -17,6 +17,7 @@ const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const net_connect = @import("../shared/net_connect.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -43,34 +44,6 @@ pub const Error = Allocator.Error || std.Io.net.UnixAddress.InitError || error{
     /// The connection closed; the next need or call connects again.
     Closed,
 };
-
-/// Every client whose connection a reader serves, so a close ends them all
-/// (`endEveryConnection`). Its mutex is taken before a client's own, never
-/// after it.
-const connected = struct {
-    var mutex: std.Io.Mutex = .init;
-    var list: std.DoublyLinkedList = .{};
-};
-
-/// For a close, after its save: ends every connection this process has to
-/// the MCP owner, as fx's end would, so the owner drops this process's calls
-/// and stops each server only it held; a server another session holds runs
-/// on. It shuts each socket down and frees nothing: each client's reader
-/// then sees the end, and its own `close` still runs.
-pub fn endEveryConnection(io: std.Io) void {
-    connected.mutex.lockUncancelable(io);
-    defer connected.mutex.unlock(io);
-    var ended: usize = 0;
-    var node = connected.list.first;
-    while (node) |current| : (node = current.next) {
-        const c: *Client = @fieldParentPtr("connected_node", current);
-        c.mutex.lockUncancelable(io);
-        defer c.mutex.unlock(io);
-        const stream = c.stream orelse continue;
-        if (std.c.shutdown(stream.socket.handle, std.c.SHUT.RDWR) == 0) ended += 1;
-    }
-    debug_trace.logf("mcp-owner", "event=close_owner_connections_ended count={d}", .{ended});
-}
 
 /// How the client wakes the runtime's owner thread.
 pub const Wake = struct {
@@ -103,10 +76,12 @@ pub const Client = struct {
     /// for it (`RULES.md` R3.9), so each start is kept here and reaped in
     /// `reapSpawned`.
     spawned: std.ArrayList(std.c.pid_t) = .empty,
-    /// In `connected` while a reader serves the connection: from the
-    /// reader's start, which fixes this client's address, until `close`.
-    connected_node: std.DoublyLinkedList.Node = .{},
-    connected_listed: bool = false,
+    /// The connection's entry in the process door's list, from the reader's
+    /// start until `close`. A close's pass shuts the connection down, as
+    /// fx's end would, so the owner drops this process's calls and stops
+    /// each server only it held; a server another session holds runs on
+    /// (`process_group.stopEvery`).
+    connection_slot: ?process_group.Slot = null,
 
     pub fn init(io: std.Io, gpa: Allocator, fx_home: []const u8, spawn_owner: bool, wake: Wake) Error!Client {
         const socket_path = try std.Io.Dir.path.join(gpa, &.{ fx_home, owner.run_dir_name, owner.socket_name });
@@ -339,8 +314,23 @@ pub const Client = struct {
     /// answers ends as `SharingUnavailable` instead of hanging the session.
     fn connect(c: *Client, deadline: i64) !void {
         const address = std.Io.net.UnixAddress.init(c.socket_path) catch return error.SharingUnavailable;
-        const stream = address.connect(c.io) catch return error.SharingUnavailable;
-        errdefer stream.close(c.io);
+        // The door holds a connect from a close's save, as it holds a child's
+        // start, and refuses it once fx's end began; a connection it lists
+        // after the save is shut down at once
+        // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+        process_group.beginConnection() catch return error.SharingUnavailable;
+        const stream = address.connect(c.io) catch {
+            process_group.abandonConnection();
+            return error.SharingUnavailable;
+        };
+        const slot = process_group.listConnection(stream.socket.handle) orelse {
+            stream.close(c.io);
+            return error.SharingUnavailable;
+        };
+        errdefer {
+            process_group.releaseConnection(slot);
+            stream.close(c.io);
+        }
         var client = c;
         c.write_mutex.lockUncancelable(c.io);
         const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
@@ -375,7 +365,9 @@ pub const Client = struct {
             c.closed = true;
             return error.SharingUnavailable;
         };
-        c.listConnected();
+        c.mutex.lockUncancelable(c.io);
+        c.connection_slot = slot;
+        c.mutex.unlock(c.io);
         debug_trace.logf("mcp-owner", "owner connected socket={s}", .{c.socket_path});
     }
 
@@ -446,32 +438,14 @@ pub const Client = struct {
         c.wake.wake(c.wake.context);
     }
 
-    fn listConnected(c: *Client) void {
-        connected.mutex.lockUncancelable(c.io);
-        defer connected.mutex.unlock(c.io);
-        if (c.connected_listed) return;
-        c.connected_node = .{};
-        connected.list.append(&c.connected_node);
-        c.connected_listed = true;
-    }
-
-    /// First in `close`, so `endEveryConnection` never shuts down a socket
-    /// that this close is about to free.
-    fn unlistConnected(c: *Client) void {
-        connected.mutex.lockUncancelable(c.io);
-        defer connected.mutex.unlock(c.io);
-        if (!c.connected_listed) return;
-        connected.list.remove(&c.connected_node);
-        c.connected_listed = false;
-    }
-
     /// Closes the connection; the next need or call connects again.
     pub fn close(c: *Client) void {
-        c.unlistConnected();
         c.mutex.lockUncancelable(c.io);
         const stream = c.stream;
         c.stream = null;
         c.closed = true;
+        const slot = c.connection_slot;
+        c.connection_slot = null;
         c.mutex.unlock(c.io);
         if (c.reader) |*reader| {
             // Cancel ends a read blocked on this socket and waits for the
@@ -479,6 +453,9 @@ pub const Client = struct {
             reader.cancel(c.io) catch {};
             c.reader = null;
         }
+        // Unlisted before the descriptor closes, so no close's pass shuts
+        // down a descriptor that another file took since.
+        if (slot) |listed| process_group.releaseConnection(listed);
         if (stream) |open| open.close(c.io);
     }
 };
@@ -815,7 +792,7 @@ test "closing a client whose reader waits for a frame returns at once" {
     joined = true;
 }
 
-test "a close ends every connection to the owner, and each client still closes" {
+test "a close's pass ends every connection to the owner, and each client still closes" {
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "end");
     defer {
@@ -838,7 +815,7 @@ test "a close ends every connection to the owner, and each client still closes" 
     var client = try Client.init(testing.io, alloc, home, false, wake);
     try client.ensureReady(5_000);
     try testing.expect(!client.isClosed());
-    endEveryConnection(testing.io);
+    _ = process_group.stopEvery(0, .{});
     // The reader sees the end of its connection and marks the client closed.
     // It gives no other sign, so this looks again every 5 ms, as the cap test
     // above does.
@@ -849,8 +826,58 @@ test "a close ends every connection to the owner, and each client still closes" 
         testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
     }
     client.deinit();
-    // A closed client is off the list, so a second close touches nothing.
-    endEveryConnection(testing.io);
+    // A closed client is off the list, so a second pass touches nothing.
+    _ = process_group.stopEvery(0, .{});
+
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+}
+
+test "a connect after a close's save holds, and opens no connection to the owner" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "held");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    defer alloc.free(path);
+    try waitForSocket(path);
+
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    close_latch.close();
+    var woken: u8 = 0;
+    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var client = try Client.init(testing.io, alloc, home, false, wake);
+    defer client.deinit();
+    const Connect = struct {
+        fn run(c: *Client, done: *std.atomic.Value(bool)) void {
+            // The test asks only whether it connected while the close held.
+            c.ensureReady(5_000) catch {};
+            done.store(true, .seq_cst);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const connecting = try std.Thread.spawn(.{}, Connect.run, .{ &client, &done });
+    // A failed yield only makes this wait look again sooner.
+    while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
+    client.mutex.lockUncancelable(testing.io);
+    const connected_while_closing = client.stream != null or client.connection_slot != null;
+    client.mutex.unlock(testing.io);
+    const returned_while_closing = done.load(.seq_cst);
+    close_latch.resetForTest();
+    connecting.join();
+    try testing.expect(!connected_while_closing);
+    try testing.expect(!returned_while_closing);
 
     stop.store(true, .release);
     thread.join();

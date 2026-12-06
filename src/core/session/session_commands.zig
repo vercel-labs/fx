@@ -174,6 +174,9 @@ fn postCommitResolutionError(
             .invalid_additional_directories => return error.InvalidSettingsFormat,
             .invalid_skill_symlink_authorities,
             .invalid_ultrafast_mode_override,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
             .ignored_project_user_only_setting,
@@ -1152,6 +1155,11 @@ pub fn Commands(comptime App: type) type {
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
             agent.effort = effort;
+            // The person's latest choice wins over a launch --effort, also
+            // in the sessions this launch opens later.
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                agent.session_persistence.process_effort_override = null;
+            }
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {

@@ -185,9 +185,10 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing inherited by subagent turns. Never
-    /// applied to tool-internal provider requests (vision, web search), which
-    /// keep gateway-default routing.
+    /// Borrowed gateway provider routing. Subagent turns inherit it; the
+    /// safety review and the tools' own gateway requests (vision, web search)
+    /// send what `GatewayRouting.apply` gives a side request, which is the
+    /// list only when `provider_strict` is set.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -311,7 +312,7 @@ pub const Context = struct {
     /// and this fx's own path (`self_exe.programPath`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
-        identity.parent_session_id = session_layout.outerChat();
+        identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
         return identity;
     }
@@ -404,8 +405,14 @@ pub const Context = struct {
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
+    }
+
+    /// The session's AI Gateway routing, for the requests this context makes.
+    pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
+        return .on(self.provider, self.provider_order, self.provider_strict);
     }
 };
 
@@ -1419,7 +1426,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed, .busy => .failed,
+        .tool_error, .failed, .busy, .too_large => .failed,
     });
     return outcome;
 }
@@ -1565,6 +1572,7 @@ fn callBridgeToolWithin(
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
+        .too_large => .{ .status = .too_large, .bytes = result.model_output },
     };
 }
 
@@ -2506,6 +2514,7 @@ fn executeVisionRequest(
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
+        .gateway_routing = state.runtime.gatewayRouting(),
         // A Token Pass session of a team with Token Pass reads images with a
         // Token Pass model. A custom connection reads images with its own
         // vision_model.

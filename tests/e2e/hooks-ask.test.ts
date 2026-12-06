@@ -1256,6 +1256,60 @@ describe("fx ask with hooks in a subagent", () => {
   );
 
   test(
+    "a subagent's hook names the chat in FX_SESSION_ID and the subagent in FX_AGENT, and main's names only the chat",
+    async () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      const report = join(root.workspace, "hook-ids");
+      // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
+      writeProjectHooks(root, {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "shell",
+              hooks: [
+                {
+                  type: "command",
+                  command: `printf 'S=%s A=%s P=%s\\n' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" >> '${report}'`,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      const { result } = await runAsk(
+        root,
+        "Run a command, then delegate the marker report.",
+        startDynamicFakeGateway(async (body) => {
+          if (isChildRequest(body)) {
+            if (body.includes("child-ids-shell")) {
+              await waitForRootTurnCommitted(root.home);
+              return fakeGatewayFinalText("CHILD_IDS_DONE");
+            }
+            return fakeShellRun("child-ids-shell", "true");
+          }
+          if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_IDS_DONE");
+          if (body.includes("delegate-ids")) return fakeGatewayFinalText("PARENT_IDS_SENT");
+          if (body.includes("main-ids-shell")) return delegateTo("delegate-ids");
+          return fakeShellRun("main-ids-shell", "true");
+        }),
+        ["--yolo"],
+        true,
+        true,
+        // The outer fx's values: its chat stays as FX_PARENT_SESSION_ID, and its names reach no hook.
+        { FX_SESSION_ID: "outer-chat-02", FX_AGENT: "outer-agent" },
+      );
+
+      expect(result.code).toBe(0);
+      const chat = askJson(result.stdout).session_id;
+      expect(chat.length).toBeGreaterThan(0);
+      const lines = readFileSync(report, "utf8").trim().split("\n").sort();
+      expect(lines).toEqual([`S=${chat} A=marker P=outer-chat-02`, `S=${chat} A=unset P=outer-chat-02`].sort());
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a SubagentStop hook makes the child go on once",
     async () => {
       const root = createRoot({ experimental: { hooks: true } });

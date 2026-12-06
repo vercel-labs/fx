@@ -71,6 +71,7 @@ test {
     _ = @import("core/agent/runtime/resend_strategy.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
     _ = @import("core/agent/runtime/tests/finalization_flow.zig");
@@ -127,7 +128,6 @@ test {
     _ = @import("core/app/input_paste_runtime.zig");
     _ = @import("core/app/input_selection_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
-    _ = @import("core/app/launch_effort_runtime.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
@@ -528,6 +528,7 @@ test {
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
     _ = @import("core/shared/packed_words.zig");
+    _ = @import("core/shared/pgso_inflate.zig");
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");
@@ -845,6 +846,7 @@ test {
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/theme_protocol.zig");
+    _ = @import("ui/tmux_command.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

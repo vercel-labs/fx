@@ -16,6 +16,7 @@ import {
 } from "./fx-login-fakes";
 import {
   fakeGatewayFinalText,
+  fakeShellRun,
   startDynamicFakeGateway,
   startUpgradeServer,
   TmuxSession,
@@ -122,6 +123,127 @@ test("fx ask generates a model title for a fresh session", async () => {
     });
     expect(list.code).toBe(0);
     expect(list.stdout).toContain(GENERATED_TITLE);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+/// Each request's AI Gateway routing.
+function gatewayRouting(body: string): { order?: string[]; only?: string[] } {
+  const options = JSON.parse(body).providerOptions?.gateway ?? {};
+  return { order: options.order, only: options.only };
+}
+
+// provider_strict keeps every AI Gateway request with the listed providers,
+// the session title and the safety review too; the order alone stays a
+// preference for the agent's own requests.
+for (const strict of [false, true]) {
+  test(`fx ask sends provider_order ${strict ? "with provider_strict as only on its title and its safety review too" : "on its own requests only"}`, async () => {
+    const order = ["azure", "anthropic"];
+    const root = createFixtureRoot(`routing-${strict}`, JSON.stringify({ provider_order: order, provider_strict: strict }));
+    const marker = join(root.workspace, "reviewed.txt");
+    let titleSent!: () => void;
+    const titled = new Promise<void>((resolve) => (titleSent = resolve));
+    let calls = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      calls += 1;
+      if (calls > 1) return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      // The title goes out before the first reply, so fx ask cannot end before it.
+      await titled;
+      return fakeShellRun("strict_review_1", `printf reviewed > ${JSON.stringify(marker)}`);
+    }, {
+      models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+      titleResponses: [() => {
+        titleSent();
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      }],
+    });
+    try {
+      const result = await runFx(["ask", "write the review marker file"], {
+        cwd: root.workspace,
+        env: { ...baseEnv(root, gateway), FX_PERMISSION_MODE: "auto", FX_MAX_AGENT_STEPS: "4" },
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("MAIN_ANSWER_OK");
+      expect(readFileSync(marker, "utf8")).toBe("reviewed");
+
+      const agent = strict ? { order: undefined, only: order } : { order, only: undefined };
+      const side = strict ? { order: undefined, only: order } : { order: undefined, only: undefined };
+      expect(gateway.requests.map((request) => gatewayRouting(request.body))).toEqual([agent, agent]);
+      expect(gateway.titleRequests.map((request) => gatewayRouting(request.body))).toEqual([side]);
+      expect(gateway.classifierRequests.map((request) => gatewayRouting(request.body))).toEqual([side]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
+// A routing value fx cannot use stops the run before any request, as the
+// same value in a settings file or a flag does: under provider_strict a
+// dropped list would send data past the providers the person allowed.
+for (const [name, value, rule] of [
+  ["FX_PROVIDER_ORDER", "a,b,c,d,e,f,g,h,i", "FX_PROVIDER_ORDER accepts comma-separated provider slugs"],
+  ["FX_PROVIDER_STRICT", "maybe", "FX_PROVIDER_STRICT accepts 1, true, on, yes, 0, false, off, or no"],
+  ["FX_REVIEW_MODEL", "bad\x07model", "FX_REVIEW_MODEL accepts a model id: UTF-8 text of at most 1024 bytes with no control characters"],
+] as const) {
+  test(`fx ask refuses a ${name} value it cannot use before any request`, async () => {
+    const root = createFixtureRoot(`refused-${name}`, JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+      models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    try {
+      const result = await runFx(["ask", "write the review marker file"], {
+        cwd: root.workspace,
+        env: { ...baseEnv(root, gateway), [name]: value },
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(rule);
+      expect(result.stdout).not.toContain("MAIN_ANSWER_OK");
+      expect(gateway.requests).toEqual([]);
+      expect(gateway.titleRequests).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
+// AI Gateway refuses a request that none of the listed providers can serve.
+// A review it refuses gives no decision, and fx ask holds the action.
+test("fx ask holds an action whose safety review AI Gateway refuses under provider_strict", async () => {
+  const root = createFixtureRoot("routing-refused", JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+  const marker = join(root.workspace, "refused.txt");
+  const message = "No provider in the allowed list serves this model.";
+  let calls = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    calls += 1;
+    if (calls === 1) return fakeShellRun("strict_refused_1", `printf refused > ${JSON.stringify(marker)}`);
+    return fakeGatewayFinalText("HELD_ANSWER_OK");
+  }, {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: [new Response(
+      JSON.stringify({ error: { message, type: "no_providers_available", param: { name: "RestrictedProvidersError", message } } }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    )],
+  });
+  try {
+    const result = await runFx(["ask", "write the refused marker file"], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_PERMISSION_MODE: "auto", FX_MAX_AGENT_STEPS: "4" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("HELD_ANSWER_OK");
+    expect(existsSync(marker)).toBe(false);
+    expect(gateway.classifierRequests.map((request) => gatewayRouting(request.body))).toEqual([{ order: undefined, only: ["azure"] }]);
+    // The agent reads that the review gave no decision and the action is
+    // held, not a pass.
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests[1]!.body).toContain("Safety reviewer unavailable; action held");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });

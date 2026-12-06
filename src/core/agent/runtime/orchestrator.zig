@@ -8385,17 +8385,59 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
+/// Turn-level resources owned by `processQueuedPromptInner`. Grouping the real
+/// cleanup steps in one out-of-line helper avoids repeating defer and errdefer
+/// chains at every early exit, and the function-scoped `arena_state` reclaims
+/// all arena-backed lists and prompt sections in bulk.
+const PromptInnerExitScope = struct {
+    deps: *const AgentRuntimeDeps,
+    cancel_flag: *std.atomic.Value(bool),
+    arena_state: *std.heap.ArenaAllocator,
+    finish_trace: ?*PromptFinishTrace = null,
+    trace_error_armed: bool = false,
+    overlay_arena: ?*std.heap.ArenaAllocator = null,
+    settle_workspace_capture: bool = false,
+    on_error: bool = false,
+
+    noinline fn release(self: *const PromptInnerExitScope) void {
+        if (self.settle_workspace_capture) {
+            if (self.deps.start_workspace_capture) |start| start(self.deps.ctx, false, .settle);
+        }
+        if (self.overlay_arena) |oa| mem_utils.deinit_arena(oa.*);
+        if (self.on_error and self.trace_error_armed) {
+            if (self.finish_trace) |trace| {
+                if (self.cancel_flag.load(.seq_cst)) {
+                    runtime_telemetry.traceCancelObserved(trace.ctx, false);
+                    trace.finish("cancelled");
+                } else {
+                    trace.finish("http_error");
+                }
+            }
+        }
+        mem_utils.deinit_arena(self.arena_state.*);
+    }
+};
+
 fn processQueuedPromptInner(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     lifecycle: LifecycleContext,
-    config: Config,
+    config_in: Config,
     borrowed_job: QueuedPrompt,
     finalization: *TurnFinalizationGuard,
     agent: *runtime_agent.Agent,
 ) !void {
+    // The turn's own copy: a launch effort that the model does not list
+    // changes its effort when it starts.
+    var config = config_in;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    var inner_scope: PromptInnerExitScope = .{
+        .deps = deps,
+        .cancel_flag = config.cancel_flag,
+        .arena_state = &arena_state,
+    };
+    defer inner_scope.release();
+    errdefer inner_scope.on_error = true;
     const arena = arena_state.allocator();
     var job = borrowed_job;
     job.account_id = if (borrowed_job.account_id) |account_id|
@@ -8417,23 +8459,13 @@ fn processQueuedPromptInner(
     );
     const turn_id = job.turn_id;
     var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id } };
-    errdefer {
-        if (config.cancel_flag.load(.seq_cst)) {
-            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            finish_trace.finish("cancelled");
-        } else {
-            finish_trace.finish("http_error");
-        }
-    }
+    inner_scope.finish_trace = &finish_trace;
+    inner_scope.trace_error_armed = true;
 
+    // Owned by function-scoped `arena_state`, released in bulk by `inner_scope.release()`.
     var stable_prefix: std.ArrayList(ChatMessage) = .empty;
-    defer stable_prefix.deinit(arena);
-
     var history_messages: std.ArrayList(ChatMessage) = .empty;
-    defer history_messages.deinit(arena);
-
     var within_turn_suffix: std.ArrayList(ChatMessage) = .empty;
-    defer within_turn_suffix.deinit(arena);
 
     // The turn's user hooks. SessionStart and SubagentStart run once per session, before the turn's first
     // request. A person's prompt goes through UserPromptSubmit before the skills and the model read it.
@@ -8484,13 +8516,11 @@ fn processQueuedPromptInner(
     // The overlay arena is reset for every model step so refreshed env,
     // background snapshots do not accumulate for the whole turn.
     var overlay_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer mem_utils.deinit_arena(overlay_arena_state);
+    inner_scope.overlay_arena = &overlay_arena_state;
 
+    // Owned by function-scoped `arena_state`, released in bulk by `inner_scope.release()`.
     var local_grants: std.ArrayList(PermissionGrant) = .empty;
-    defer local_grants.deinit(arena);
-
     var completed_tool_names: std.ArrayList([]u8) = .empty;
-    defer completed_tool_names.deinit(arena);
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
     // The crash-loop guard is a resumed turn's first decision: at it the turn
@@ -8524,6 +8554,43 @@ fn processQueuedPromptInner(
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
 
+    // The one point where a turn starts: a launch effort meets the model's
+    // levels here, before the turn's first request, whatever started the
+    // turn. Text typed into a running turn joins it and never comes here.
+    if (config.effort_if_unlisted) |if_unlisted| launch_effort: {
+        const read_fn = deps.read_capabilities_for_launch_effort orelse break :launch_effort;
+        const read = read: while (true) {
+            break :read read_fn(deps.ctx, job.model) catch |err| {
+                if (err != error.Cancelled) return err;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :read;
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                return;
+            };
+        };
+        const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, config.effort, job.model);
+        // The session's effort can be unlisted too, such as one equal to the
+        // launch effort, so the notice names the level its requests fit to.
+        const turn_effort = if (verdict == .unlisted)
+            model_capabilities.effectiveEffort(read.capabilities, if_unlisted)
+        else
+            config.effort;
+        debug_trace.logf("effort", "launch effort checked effort={s} verdict={t} turn_effort={s}", .{
+            config.effort.label(),
+            std.meta.activeTag(verdict),
+            turn_effort.label(),
+        });
+        if (verdict == .unlisted) {
+            config.effort = if_unlisted;
+            if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
+                .topic = "effort",
+                .tone = .warning,
+                .body = try model_capabilities.unlistedEffortNotice(arena, verdict.unlisted, turn_effort),
+            });
+        }
+        config.effort_if_unlisted = null;
+        if (deps.settle_launch_effort) |settle| settle(deps.ctx, config.effort);
+    }
+
     const vision_fallback_available = config.provider_capabilities.vision_fallback and
         deps.tool_registry.lookup("vision") != null;
     var request_capabilities = deps.available_model_capabilities(deps.ctx, job.model);
@@ -8551,10 +8618,9 @@ fn processQueuedPromptInner(
             return;
         }
     }
+    // Skill sections allocate only from function-scoped `arena_state`.
     var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
-    defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
-    defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
     if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
@@ -8686,7 +8752,7 @@ fn processQueuedPromptInner(
     // paused before any tool and before any end capture included, the
     // capture is saved before the turn returns, never after its session
     // closes.
-    defer if (deps.start_workspace_capture) |start| start(deps.ctx, false, .settle);
+    inner_scope.settle_workspace_capture = true;
 
     const current_user_message: ChatMessage = .{
         .role = .user,
@@ -10117,6 +10183,47 @@ const StepExitScope = struct {
         if (self.stream_ctx) |ctx| ctx.deinit();
         const continues = if (self.step_continues) |flag| flag.* else false;
         if (self.deps.observer) |observer| if (!continues) observer.endStep();
+    }
+};
+
+/// Resources owned by one parallel tool-batch execution inside `processQueuedPromptLoop`.
+const ParallelBatchScope = struct {
+    arena: Allocator,
+    executable_calls: std.ArrayList(ToolCall) = .empty,
+    executable_calls_live: bool = false,
+    executable_classification_complete: std.ArrayList(bool) = .empty,
+    executable_classification_complete_live: bool = false,
+    parallel_run: ?runtime_parallel_execution.ParallelRunResult = null,
+
+    noinline fn release(self: *ParallelBatchScope) void {
+        if (self.parallel_run) |*run| run.deinit(self.arena);
+        if (self.executable_classification_complete_live) {
+            mem_utils.deinitList(self.arena, &self.executable_classification_complete);
+        }
+        if (self.executable_calls_live) {
+            mem_utils.deinitList(self.arena, &self.executable_calls);
+        }
+    }
+};
+
+/// Resources owned by one serial tool-call iteration inside `processQueuedPromptLoop`.
+const ToolCallScope = struct {
+    arena: Allocator,
+    prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null,
+    file_call_arena: ?std.heap.ArenaAllocator = null,
+    one_time_execution_grants: std.ArrayList(PermissionGrant) = .empty,
+    one_time_execution_grants_live: bool = false,
+    result_commit: @FieldType(ToolExecutionResult, "result_commit") = null,
+    command_replay_capture: @FieldType(ToolExecutionResult, "command_replay_capture") = null,
+
+    noinline fn release(self: *ToolCallScope) void {
+        if (self.command_replay_capture) |capture| capture.discard(self.arena);
+        if (self.result_commit) |commit| commit.cancel();
+        if (self.one_time_execution_grants_live) {
+            mem_utils.deinitList(self.arena, &self.one_time_execution_grants);
+        }
+        if (self.file_call_arena) |a| mem_utils.deinit_arena(a);
+        if (self.prepared_file_mutation) |*prepared| prepared.deinit(self.arena);
     }
 };
 
@@ -13989,10 +14096,12 @@ fn processQueuedPromptLoop(
                     }
                 }
 
-                var executable_calls: std.ArrayList(ToolCall) = .empty;
-                defer mem_utils.deinitList(arena, &executable_calls);
-                var executable_classification_complete: std.ArrayList(bool) = .empty;
-                defer mem_utils.deinitList(arena, &executable_classification_complete);
+                var parallel_scope: ParallelBatchScope = .{ .arena = arena };
+                defer parallel_scope.release();
+                parallel_scope.executable_calls_live = true;
+                const executable_calls = &parallel_scope.executable_calls;
+                parallel_scope.executable_classification_complete_live = true;
+                const executable_classification_complete = &parallel_scope.executable_classification_complete;
                 for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) continue;
                     if (config.cancel_flag.load(.seq_cst)) {
@@ -14158,7 +14267,7 @@ fn processQueuedPromptLoop(
                     );
                 }
 
-                var parallel_run: ?runtime_parallel_execution.ParallelRunResult = null;
+                const parallel_run = &parallel_scope.parallel_run;
                 if (executable_calls.items.len > 0) {
                     if (config.cancel_flag.load(.seq_cst)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
@@ -14254,7 +14363,7 @@ fn processQueuedPromptLoop(
                     else
                         null;
                     if (comptime host_target.is_wasm) {
-                        parallel_run = try runtime_parallel_execution.runSequentialCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runSequentialCalls(arena, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -14263,7 +14372,7 @@ fn processQueuedPromptLoop(
                             .attempt_observer = attempt_observer,
                         });
                     } else {
-                        parallel_run = try runtime_parallel_execution.runParallelCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runParallelCalls(arena, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -14273,7 +14382,6 @@ fn processQueuedPromptLoop(
                         });
                     }
                 }
-                defer if (parallel_run) |*run| run.deinit(arena);
 
                 const admitted_parallel_calls = parallel_calls;
                 const admitted_precomputed_results = precomputed_results;
@@ -14325,7 +14433,7 @@ fn processQueuedPromptLoop(
                     admitted_parallel_calls,
                     admitted_precomputed_results,
                     admitted_prepared,
-                    if (parallel_run) |run| run.attempts else &.{},
+                    if (parallel_run.*) |run| run.attempts else &.{},
                     admitted_status_started,
                     parallel_status_terminalized,
                     turn_id,
@@ -14339,7 +14447,7 @@ fn processQueuedPromptLoop(
                     "kind={s} count={d}",
                     .{
                         @tagName(parallel_group.kind),
-                        if (parallel_run) |run| run.attempts.len else 0,
+                        if (parallel_run.*) |run| run.attempts.len else 0,
                     },
                 );
                 if (config.cancel_flag.load(.seq_cst)) {
@@ -14835,8 +14943,9 @@ fn processQueuedPromptLoop(
                 // missing registry entry keeps the contract's own failure path.
                 (deps.tool_registry.lookup(tool_call.name) == null or
                     deps.tool_registry.lookup(tool_call.name).?.executor_kind != .host);
-            var prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null;
-            defer if (prepared_file_mutation) |*prepared| prepared.deinit(arena);
+            var tool_scope: ToolCallScope = .{ .arena = arena };
+            defer tool_scope.release();
+            const prepared_file_mutation = &tool_scope.prepared_file_mutation;
 
             const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
@@ -14866,7 +14975,7 @@ fn processQueuedPromptLoop(
                     null;
                 const freshness = fileMutationAdmissionFreshness(admission, maybe_prep);
                 switch (admission) {
-                    .prepared => |prepared| prepared_file_mutation = prepared,
+                    .prepared => |prepared| prepared_file_mutation.* = prepared,
                     .target_resolution_failure, .tool_failure, .not_file_mutation => {},
                 }
                 break :fresh freshness;
@@ -14932,11 +15041,11 @@ fn processQueuedPromptLoop(
                 );
                 continue;
             }
-            const external_file_action_identity = if (prepared_file_mutation) |prepared|
+            const external_file_action_identity = if (prepared_file_mutation.*) |prepared|
                 prepared.externalActionIdentity()
             else
                 null;
-            const live_authority_target = if (prepared_file_mutation) |prepared|
+            const live_authority_target = if (prepared_file_mutation.*) |prepared|
                 try arena.dupe(u8, prepared.targetPath())
             else
                 null;
@@ -15030,13 +15139,11 @@ fn processQueuedPromptLoop(
                 status_started = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, tool_call, tool_display_target, advertised_dynamic_tool_names);
             }
 
-            var file_call_arena_state: std.heap.ArenaAllocator = undefined;
             if (is_file_mutation) {
-                file_call_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                tool_scope.file_call_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             }
-            defer if (is_file_mutation) mem_utils.deinit_arena(file_call_arena_state);
-            const call_allocator = if (is_file_mutation)
-                file_call_arena_state.allocator()
+            const call_allocator = if (tool_scope.file_call_arena) |*a|
+                a.allocator()
             else
                 arena;
             var execution_call = if (is_file_mutation)
@@ -15096,7 +15203,7 @@ fn processQueuedPromptLoop(
             else if (effective_preserved_denial) |outcome|
                 outcome
             else
-                (if (prepared_file_mutation) |*prepared|
+                (if (prepared_file_mutation.*) |*prepared|
                     runtime_tool_admission.requestPreparedFileMutationPermissionTraced(
                         deps,
                         arena,
@@ -15526,8 +15633,8 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            var one_time_execution_grants: std.ArrayList(PermissionGrant) = .empty;
-            defer mem_utils.deinitList(arena, &one_time_execution_grants);
+            tool_scope.one_time_execution_grants_live = true;
+            const one_time_execution_grants = &tool_scope.one_time_execution_grants;
             var execution_grants: []const PermissionGrant = if (live_authority) |resolved|
                 resolved.authority.grants
             else
@@ -15539,7 +15646,7 @@ fn processQueuedPromptLoop(
                 );
                 try runtime_tool_admission.appendOnceFileMutationExecutionGrants(
                     arena,
-                    &one_time_execution_grants,
+                    one_time_execution_grants,
                     execution_authority.file_mutation,
                     permission_outcome.human_approval.shell_epoch,
                 );
@@ -15652,21 +15759,15 @@ fn processQueuedPromptLoop(
                 execution_error = err;
                 break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
             };
-            var result_commit_pending = execution.result_commit != null;
-            defer if (result_commit_pending) {
-                execution.result_commit.?.cancel();
-            };
+            tool_scope.result_commit = execution.result_commit;
 
             if (execution.cancelled and config.cancel_flag.load(.seq_cst)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (execution.result_commit) |commit| {
                     try commit.commit();
-                    result_commit_pending = false;
+                    tool_scope.result_commit = null;
                 }
-                var replay_handed_off = execution.command_replay_capture == null;
-                defer if (!replay_handed_off) {
-                    execution.command_replay_capture.?.discard(arena);
-                };
+                tool_scope.command_replay_capture = execution.command_replay_capture;
                 const cancelled_command = if (execution_is_command and
                     (config.session_child_capability != null or
                         config.ephemeral_command_replay != null))
@@ -15754,10 +15855,10 @@ fn processQueuedPromptLoop(
                         &stop_state.terminal_materializing,
                     );
                 persist_error catch |err| {
-                    replay_handed_off = interrupted_persisted;
+                    if (interrupted_persisted) tool_scope.command_replay_capture = null;
                     return err;
                 };
-                replay_handed_off = true;
+                tool_scope.command_replay_capture = null;
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -15849,10 +15950,7 @@ fn processQueuedPromptLoop(
             if (execution.diff_entry) |payload| {
                 try deps.push_diff_block(deps.ctx, payload);
             }
-            var replay_handed_off = execution.command_replay_capture == null;
-            defer if (!replay_handed_off) {
-                execution.command_replay_capture.?.discard(arena);
-            };
+            tool_scope.command_replay_capture = execution.command_replay_capture;
             var prepared = try runtime_execution_memory.prepareToolExecutionOutput(
                 arena,
                 config,
@@ -15882,7 +15980,7 @@ fn processQueuedPromptLoop(
                         capture.discard(arena);
                         execution.command_replay_capture = null;
                     }
-                    replay_handed_off = true;
+                    tool_scope.command_replay_capture = null;
                 },
                 else => return err,
             };
@@ -15905,7 +16003,7 @@ fn processQueuedPromptLoop(
                 execution.diff_entry,
                 advertised_dynamic_tool_names,
             );
-            if (status_started) replay_handed_off = true;
+            if (status_started) tool_scope.command_replay_capture = null;
             if (execution_is_command) {
                 try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
             }
@@ -15934,9 +16032,9 @@ fn processQueuedPromptLoop(
                 );
                 if (execution.result_commit) |commit| {
                     try commit.commit();
-                    result_commit_pending = false;
+                    tool_scope.result_commit = null;
                 }
-                replay_handed_off = true;
+                tool_scope.command_replay_capture = null;
                 if (permission_outcome.feedback) |feedback| {
                     try appendPermissionFeedbackAfterToolResult(
                         deps,
@@ -16020,9 +16118,9 @@ fn processQueuedPromptLoop(
             );
             if (execution.result_commit) |commit| {
                 try commit.commit();
-                result_commit_pending = false;
+                tool_scope.result_commit = null;
             }
-            replay_handed_off = true;
+            tool_scope.command_replay_capture = null;
             // The notice joins the turn when the step's results are in, as
             // steering the saved turn restores there, and the step's notes
             // join before it at the next step (`insertBoundaryNotes`), so the
@@ -17043,4 +17141,158 @@ test "a live-authority call whose arguments give no permission target is refused
         },
     );
     try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+}
+
+test "PromptInnerExitScope settles workspace capture, gates error trace on error, and frees arenas without leaks" {
+    const alloc = std.testing.allocator;
+    const CaptureStep = AgentRuntimeDeps.WorkspaceCaptureStep;
+    const State = struct {
+        settle_calls: usize = 0,
+        last_fresh: bool = true,
+        last_step: ?CaptureStep = null,
+
+        fn onCapture(ctx: *anyopaque, fresh: bool, step: CaptureStep) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.settle_calls += 1;
+            self.last_fresh = fresh;
+            self.last_step = step;
+        }
+    };
+
+    // Normal exit: settles capture, frees arenas, and leaves finish_trace unfinished.
+    {
+        var state: State = .{};
+        var deps: AgentRuntimeDeps = undefined;
+        deps.ctx = @ptrCast(&state);
+        deps.start_workspace_capture = State.onCapture;
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        var overlay_state = std.heap.ArenaAllocator.init(alloc);
+        _ = try arena_state.allocator().dupe(u8, "turn-payload");
+        _ = try overlay_state.allocator().dupe(u8, "overlay-payload");
+        var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 7, .subagent_id = 0 } };
+
+        var scope: PromptInnerExitScope = .{
+            .deps = &deps,
+            .cancel_flag = &cancel_flag,
+            .arena_state = &arena_state,
+            .finish_trace = &finish_trace,
+            .trace_error_armed = true,
+            .overlay_arena = &overlay_state,
+            .settle_workspace_capture = true,
+        };
+        scope.release();
+
+        try std.testing.expectEqual(@as(usize, 1), state.settle_calls);
+        try std.testing.expect(!state.last_fresh);
+        try std.testing.expectEqual(CaptureStep.settle, state.last_step.?);
+        try std.testing.expect(!finish_trace.emitted);
+    }
+
+    // Error exit with cancel armed finishes the trace; unsettle-armed skips capture callback.
+    {
+        var state: State = .{};
+        var deps: AgentRuntimeDeps = undefined;
+        deps.ctx = @ptrCast(&state);
+        deps.start_workspace_capture = State.onCapture;
+        var cancel_flag = std.atomic.Value(bool).init(true);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        _ = try arena_state.allocator().dupe(u8, "error-payload");
+        var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 8, .subagent_id = 0 } };
+
+        var scope: PromptInnerExitScope = .{
+            .deps = &deps,
+            .cancel_flag = &cancel_flag,
+            .arena_state = &arena_state,
+            .finish_trace = &finish_trace,
+            .trace_error_armed = true,
+            .settle_workspace_capture = false,
+            .on_error = true,
+        };
+        scope.release();
+
+        try std.testing.expectEqual(@as(usize, 0), state.settle_calls);
+        try std.testing.expect(finish_trace.emitted);
+    }
+}
+
+test "ParallelBatchScope and ToolCallScope release resources in reverse order and survive OOM sweeps" {
+    const CommitLog = struct {
+        cancel_calls: usize = 0,
+        last_identity: u64 = 0,
+
+        fn cancelCommit(ctx: *anyopaque, identity: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.cancel_calls += 1;
+            self.last_identity = identity;
+        }
+
+        fn commitNoop(_: *anyopaque, _: u64) anyerror!void {}
+    };
+
+    // Uncommitted result_commit cancels once and releases arena + grant list without leaks.
+    {
+        var log: CommitLog = .{};
+        var scope: ToolCallScope = .{ .arena = std.testing.allocator };
+        scope.file_call_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        _ = try scope.file_call_arena.?.allocator().dupe(u8, "mutation");
+        scope.one_time_execution_grants_live = true;
+        try scope.one_time_execution_grants.append(std.testing.allocator, .{
+            .tool_name = @constCast("write_file"),
+            .target_path = @constCast("/tmp/a"),
+            .shell_epoch = 0,
+        });
+        scope.result_commit = .{
+            .context = @ptrCast(&log),
+            .identity = 42,
+            .commit_fn = CommitLog.commitNoop,
+            .cancel_fn = CommitLog.cancelCommit,
+        };
+        scope.release();
+        try std.testing.expectEqual(@as(usize, 1), log.cancel_calls);
+        try std.testing.expectEqual(@as(u64, 42), log.last_identity);
+    }
+
+    // Committed result_commit (cleared to null) is never cancelled on release.
+    {
+        var log: CommitLog = .{};
+        var scope: ToolCallScope = .{ .arena = std.testing.allocator };
+        scope.result_commit = .{
+            .context = @ptrCast(&log),
+            .identity = 99,
+            .commit_fn = CommitLog.commitNoop,
+            .cancel_fn = CommitLog.cancelCommit,
+        };
+        scope.result_commit = null;
+        scope.release();
+        try std.testing.expectEqual(@as(usize, 0), log.cancel_calls);
+    }
+
+    // OOM sweep over ParallelBatchScope and ToolCallScope allocations backed by no_resize.
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            var pscope: ParallelBatchScope = .{ .arena = alloc };
+            defer pscope.release();
+            pscope.executable_calls_live = true;
+            try pscope.executable_calls.append(alloc, .{
+                .id = "c1",
+                .name = "read_file",
+                .arguments_json = "{}",
+            });
+            pscope.executable_classification_complete_live = true;
+            try pscope.executable_classification_complete.append(alloc, true);
+
+            var tscope: ToolCallScope = .{ .arena = alloc };
+            defer tscope.release();
+            tscope.file_call_arena = std.heap.ArenaAllocator.init(alloc);
+            _ = try tscope.file_call_arena.?.allocator().dupe(u8, "staged-write");
+            tscope.one_time_execution_grants_live = true;
+            try tscope.one_time_execution_grants.append(alloc, .{
+                .tool_name = @constCast("edit_file"),
+                .target_path = @constCast("/tmp/b"),
+                .shell_epoch = 0,
+            });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

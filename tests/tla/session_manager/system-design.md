@@ -242,7 +242,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
-| `created_ms`, `updated_ms` | `ts` of line 1 and of the newest activity line, a turn's start or end or an item; 0 before the first turn (D20, D104) |
+| `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one; 0 before the first message (D20, D110) |
 
 A snapshot carries this state without the identity fields and the two
 times: the session reads both from the log it opens and updates them on
@@ -804,7 +804,8 @@ Settled in the 2026-09-27 pre-wiring API check:
   removed), and a converted
   session keeps its original times in the list rather than the conversion
   time. **Alternative:** the adapter looks the session up in `list`.
-  `updated_ms` now counts only activity lines (D104).
+  `updated_ms` now counts only activity lines (D104), and since D110 only
+  messages.
 - **D21 Decision:** a host may end a turn with `reason: failed` as well as
   `cancel`. **Why:** fx ends turns both ways
   (`src/core/shared/types.zig` lines 2243 to 2246), and recording a failure
@@ -2319,8 +2320,8 @@ cached prompt prefix):
   --resume` and ACP `session/load` rebuild; or derive what a change note told
   from its text, which the note does not hold in full.
 
-- **D104 Decision:** a session's `updated_ms` is the `ts` of its newest
-  activity line: `turn_started`, an `item`, `turn_committed`, or a
+- **D104 Decision** (its key replaced by D110; its `-c` credit stands): a
+  session's `updated_ms` is the `ts` of its newest activity line: `turn_started`, an `item`, `turn_committed`, or a
   `turn_interrupted` whose reason is not `crash`. `closed`, snapshots,
   settings, child repairs, and the crash repair and `set workspace` a
   resume writes are not activity, so opening a session and leaving it
@@ -2505,8 +2506,9 @@ not drop the cached prompt):
     wrote it.
   - **Write:** a turn's start still writes the entry at once, which is what
     credits the host for `-c` (D104); a turn's end now writes it too, so
-    the common case costs no re-read. Nothing else writes between them, so
-    a long turn still writes two entries, not one per line.
+    the common case costs no re-read. Nothing else writes between them but
+    a turn's first message when it comes after the start (D110), so a long
+    turn still writes two or three entries, not one per line.
   - **Read:** `list` and `resolve` stat each live root's log, one stat per
     entry, and re-read the log of the entries whose stamp differs. The
     re-read is the same backward scan a resume does, and the entry is
@@ -2597,6 +2599,54 @@ not drop the cached prompt):
   `LiveSessions.tla` already checks an open with no wait
   (`live-witness-open-fails-on-scan.cfg`, `Wait = 0`) and the lock try
   that `lockStatus` makes (`ScanHoldsOneTry`).
+- **D110 Decision:** a session's `updated_ms` is the `ts` of its newest
+  message: an `item` whose `type` the host names as a message. fx names
+  `user`, `assistant` and `steering`
+  (`session_adapter.message_item_types`); a subagent's report reaches its
+  parent as one of those. Turn lines, tool calls and results, recovery
+  notes, `closed`, settings, the crash repair, and the `turn_started` a
+  resume writes to send a cut-off turn again are not messages, so none of
+  them moves a session's age or its place in `fx -r`, `/resume`,
+  `fx sessions` and ACP `session/list`. A session with no message uses its
+  `created_ms`. This replaces D104's key; D104's credit for `-c` is
+  unchanged, so a host still gets its `opened` entry for any activity line
+  it writes, and that entry holds the session's message time.
+  - **Names:** the host passes the names in `InitOptions.message_types`.
+    The manager compares an item's `type` with them and keeps no list of
+    its own (D17); with none named, every session lists at its created
+    time.
+  - **Write:** a batch moves `updated_ms` only when it holds a message. A
+    first turn with no message lists at its created time, in the open
+    session as on a read. A turn's start writes the index (D104); when the
+    turn's first message comes in a later batch, as a prompt too large to
+    inline is written, that batch writes it once more, so the `opened`
+    entry holds the message's time even if fx dies before the turn ends.
+  - **Read:** a resume, `peek`, and a rebuild find the newest message in
+    the backward scan that finds the newest snapshot, parsing only `item`
+    lines; when no message follows the snapshot, the scan goes on past it.
+    A damaged item behind the snapshot, which open never reads, is not a
+    message and the scan goes on; a damaged frame there ends the search,
+    and the session lists at the newest turn line the scan saw. Damage
+    after the snapshot is damage, as before.
+  - **Formats:** the log and the snapshot keep their fields. A `put` gains
+    `updated_key: "message"`. An entry without it, as an older fx wrote,
+    holds the time of its newest activity line, so its stamp proves nothing
+    about its time: the next list re-reads its log once, as D107 does for
+    an entry with no stamp. An older fx ignores the field.
+  - **Model:** no model holds the key. `Catalog.tla` folds the entries a
+    session writes and is indifferent to which time they carry.
+
+  **Why:** the newest activity line counted bookkeeping as work. A session
+  that retried a model call moved itself up with every recovery note, 61 of
+  1,461 roots in one real index listed at a tool or recovery line, and a
+  resume that sent a cut-off turn again moved the session to the top with
+  no new word from anyone. The list is where a person finds the
+  conversation they want, and a conversation's time is when it last said
+  something. **Alternative:** the manager keeps fx's names, which ties it
+  to fx's message model (D17); a field on each line that says whether it is
+  a message, which changes the log format for a fact the type already
+  holds; or a time written by fx outside the manager, which a crash or an
+  older fx leaves wrong.
 
 ## Design Risks And Failure Behavior
 

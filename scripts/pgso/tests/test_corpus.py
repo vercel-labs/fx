@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +16,7 @@ from scripts.pgso.corpus import (
     run_behavior_corpus,
     run_corpus,
 )
+from scripts.pgso import corpus as corpus_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import CommandResult
 
@@ -812,6 +814,37 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertLess(len(f"{tmux_tmp}/tmux-501/default".encode()), 104)
         self.assertFalse(tmux_tmp.exists())
 
+    def test_cleanup_stops_each_tmux_server_under_the_folder_by_its_socket(self) -> None:
+        log = self.root / "tmux-calls"
+        fake_bin = self.root / "fake-bin-sockets"
+        fake_bin.mkdir()
+        tmux = fake_bin / "tmux"
+        tmux.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        tmux.chmod(0o755)
+        tmux_dir = corpus_module._new_tmux_dir()
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        sockets = []
+        for name in ("default", f"fx-e2e-{os.getpid()}"):
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(servers / name))
+            listener.close()
+            sockets.append(servers / name)
+        (servers / "notes").write_text("not a socket")
+        environment = {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PGSO_TMUX_LOG": str(log),
+            "TMUX_TMPDIR": str(tmux_dir),
+        }
+
+        corpus_module._cleanup_tmux(environment, tmux_dir)
+
+        self.assertEqual(
+            [f"-S {path} kill-server" for path in sorted(sockets)] + ["kill-server"],
+            log.read_text().splitlines(),
+        )
+        self.assertFalse(tmux_dir.exists())
+
     def test_tmux_e2e_retries_once_with_fresh_state_and_profiles(self) -> None:
         scenario = dataclasses_replace_test_file(
             self.make_scenario("tui-retry", requires_tmux=True),
@@ -1173,6 +1206,22 @@ class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
                 job = text.split("\n  behavior:\n", 1)[1].split("\n  startup:\n", 1)[0]
                 minutes = int(job.split("timeout-minutes: ", 1)[1].split("\n", 1)[0])
                 self.assertGreaterEqual(minutes, needed_minutes)
+
+
+class PgsoTmuxCleanupTests(unittest.TestCase):
+    def test_a_tmux_that_cannot_start_still_has_its_folder_removed(self) -> None:
+        # The deep review of #4536: a tmux that failed with an OSError other
+        # than FileNotFoundError, such as EACCES, escaped before the folder
+        # was removed, and /tmp/fxp-tmux-* was left behind.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(lambda: tmux_dir.exists() and tmux_dir.rmdir())
+        with mock.patch.object(corpus.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(PgsoError) as raised:
+                corpus._cleanup_tmux({}, tmux_dir)
+        self.assertEqual("cannot run tmux: Permission denied", str(raised.exception))
+        self.assertFalse(tmux_dir.exists())
 
 
 if __name__ == "__main__":

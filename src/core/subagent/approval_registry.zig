@@ -134,13 +134,30 @@ pub const Registry = struct {
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
     bindings: std.ArrayList(Binding) = .empty,
+    /// Counts each change of the pending requests, under `mutex`.
     pending_revision: u64 = 0,
+    /// Signaled under `mutex` with each move of `pending_revision`.
+    pending_changed: std.Io.Condition = .init,
     closed: bool = false,
 
     pub fn pendingRevision(self: *Registry) u64 {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.pending_revision;
+    }
+
+    /// Waits until the pending requests change after `seen`, a
+    /// `pendingRevision` read before the caller looked at them, or until
+    /// `deadline` passes.
+    pub fn waitForPendingChange(self: *Registry, seen: u64, deadline: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        while (self.pending_revision == seen) try self.pending_changed.waitTimeout(io_mod.getIo(), &self.mutex, deadline);
+    }
+
+    fn notePendingChangeLocked(self: *Registry) void {
+        self.pending_revision +|= 1;
+        self.pending_changed.broadcast(io_mod.getIo());
     }
 
     pub fn firstPendingRequest(
@@ -305,7 +322,7 @@ pub const Registry = struct {
             .worker = worker,
             .worker_request_id = request.id,
         });
-        self.pending_revision +|= 1;
+        self.notePendingChangeLocked();
     }
 
     pub fn resolve(
@@ -353,7 +370,7 @@ pub const Registry = struct {
         const binding = &self.bindings.items[index];
         if (!binding.worker.pin()) {
             var removed = self.bindings.orderedRemove(index);
-            self.pending_revision +|= 1;
+            self.notePendingChangeLocked();
             self.mutex.unlock(io_mod.getIo());
             defer removed.deinit(self.alloc);
             if (feedback_owned.*) {
@@ -363,7 +380,7 @@ pub const Registry = struct {
             return .rejected;
         }
         var removed = self.bindings.orderedRemove(index);
-        self.pending_revision +|= 1;
+        self.notePendingChangeLocked();
         self.mutex.unlock(io_mod.getIo());
         defer removed.deinit(self.alloc);
         defer removed.worker.release();
@@ -411,7 +428,7 @@ pub const Registry = struct {
             return;
         };
         var removed = self.bindings.orderedRemove(index);
-        self.pending_revision +|= 1;
+        self.notePendingChangeLocked();
         self.mutex.unlock(io_mod.getIo());
         removed.deinit(self.alloc);
     }
@@ -560,7 +577,7 @@ pub const Registry = struct {
             removed += 1;
         }
         if (removed > 0) {
-            self.pending_revision +|= 1;
+            self.notePendingChangeLocked();
             debug_trace.logf("subagent", "approval requests withdrawn child={s} count={d} reason=answered_on_screen", .{ child_id, removed });
         }
         self.mutex.unlock(io_mod.getIo());
@@ -591,7 +608,7 @@ pub const Registry = struct {
                 removed.deinit(self.alloc);
                 changed += 1;
             }
-            if (changed > 0) self.pending_revision +|= 1;
+            if (changed > 0) self.notePendingChangeLocked();
         }
         if (changed > 0) {
             // R3.8: the requests this call dropped, never their content.

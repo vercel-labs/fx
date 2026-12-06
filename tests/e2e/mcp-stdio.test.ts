@@ -6758,7 +6758,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   // (`src/core/tooling/mcp_call_capability.zig`), so fx cuts the result to its text.
   const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
 
-  test("a structured result over the bridge's cap saves as the text copy the server sent", async () => {
+  test("a structured result whose text copy brings the answer near fx's line limit saves its structured data whole, as a small one does", async () => {
     const root = bridgeRoot("bridge-structured-copy", {}, { mode: "structured_copy_line" });
     const profilePath = join(root.home, ".fx", "mcp.json");
     const profile = JSON.parse(readFileSync(profilePath, "utf8"));
@@ -6768,13 +6768,55 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const seen = await runBridgeCommand(root, callTo("copy.json"));
     expect(seen).toContain("exit=0");
     const saved = readFileSync(join(root.workspace, "copy.json"), "utf8");
-    // The command gets the server's own text, with its spacing, as before the model's view
-    // dropped text copies, and not the structured copy written out again.
-    expect(saved.slice(0, 12)).toBe(`{ "blob": "q`);
-    const blobBytes = saved.length - `{ "blob": "" }\n`.length;
+    // The structured data fits whole, so the command gets it in the same form
+    // whatever the answer's size, never the copy because the copy made it big.
+    expect(saved.slice(0, 10)).toBe(`{"blob":"q`);
+    const blobBytes = saved.length - `{"blob":""}\n`.length;
     expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes / 2 - 100);
-    expect(saved === `{ "blob": "${"q".repeat(blobBytes)}" }\n`).toBe(true);
+    expect(saved === `{"blob":"${"q".repeat(blobBytes)}"}\n`).toBe(true);
     expect(seen).toContain(`fx mcp call: wrote ${saved.length} bytes of JSON: {blob: string}`);
+  }, 120_000);
+
+  // Sets `name` in the fixture server's environment, in `root`'s profile.
+  const setFixtureEnv = (root: FixtureRoot, name: string, value: string) => {
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.mcp.fixture.environment[name] = value;
+    writeFileSync(profilePath, JSON.stringify(profile));
+  };
+
+  test("structured data with no text copy, right under fx's line limit, comes whole with exit 0", async () => {
+    const root = bridgeRoot("bridge-structured-only", {}, { mode: "structured_only_line" });
+    setFixtureEnv(root, "FX_MCP_LINE_BYTES", String(structuredCopyLineBytes));
+    const seen = await runBridgeCommand(root, callTo("data.json"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "data.json"), "utf8");
+    const blobBytes = saved.length - `{"blob":""}\n`.length;
+    expect(blobBytes).toBeGreaterThan(structuredCopyLineBytes - 200);
+    expect(saved === `{"blob":"${"s".repeat(blobBytes)}"}\n`).toBe(true);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("one text item past 8 MiB comes whole with exit 0", async () => {
+    const root = bridgeRoot("bridge-big-item");
+    const padBytes = 9 * 1024 * 1024;
+    setFixtureEnv(root, "FX_MCP_RESULT_PAD_BYTES", String(padBytes));
+    const seen = await runBridgeCommand(root, callTo("item.txt"));
+    expect(seen).toContain("exit=0");
+    const saved = readFileSync(join(root.workspace, "item.txt"), "utf8");
+    expect(saved.length).toBe(padBytes + "BRIDGE_TAIL:hello\n".length);
+    expect(saved === `${"p".repeat(padBytes)}BRIDGE_TAIL:hello\n`).toBe(true);
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a reply past fx's line limit exits 7, says the tool ran and fx restarted its server, and saves nothing", async () => {
+    const root = bridgeRoot("bridge-too-large");
+    setFixtureEnv(root, "FX_MCP_RESULT_PAD_BYTES", String(17 * 1024 * 1024));
+    const seen = await runBridgeCommand(root, callTo("big.txt"));
+    expect(seen).toContain("exit=7");
+    expect(seen).toContain(`fx mcp call: ${TOOL_NAME} ran and returned more than 16 MiB, over the 16 MiB fx takes from one call; nothing was saved. Ask the tool for less, such as one page. fx restarted the MCP server.`);
+    expect(seen).toContain("out=0");
+    expect(toolCalls(root)).toHaveLength(1);
   }, 120_000);
 
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {

@@ -7,6 +7,7 @@ const context_limits = @import("../../config/context_limits.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
+const model_capabilities = @import("../../config/model_capabilities.zig");
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
@@ -43,6 +44,7 @@ pub const Config = struct {
     output_limit: context_limits.Resolved,
     /// The model that reads the images.
     model: []const u8 = image_provider.default_model,
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     /// The provider JSON parse tree lives here and is freed before each batch returns.
     scratch_allocator: Allocator = std.heap.c_allocator,
 };
@@ -307,6 +309,7 @@ fn runBatchAttempt(
             .agent_trace = config.agent_trace,
             .model = config.model,
             .retry_count = config.retry_count,
+            .gateway_routing = config.gateway_routing,
             .cancel_flag = cancel_flag,
             .trace_ctx = config.trace_ctx,
             .capture_limit_bytes = @min(
@@ -566,6 +569,41 @@ test "provider JSON parse tree stays out of the turn arena" {
     );
     try std.testing.expect(attempt == .invalid_response);
     try std.testing.expect(turn.requested_bytes < reply.len + 4096);
+}
+
+test "an image's description request sends the session's provider list only under provider_strict" {
+    const Fake = struct {
+        order: []const []const u8 = &.{},
+        strict: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const options = request.data().provider_options;
+            self.order = options.provider_order;
+            self.strict = options.provider_strict;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "{}" } } };
+        }
+    };
+    const order = [_][]const u8{ "azure", "anthropic" };
+    for ([_]bool{ false, true }) |strict| {
+        var fake: Fake = .{};
+        var cancel: std.atomic.Value(bool) = .init(false);
+        var usage: types.ToolUsage = .{};
+        _ = try runBatchAttempt(std.testing.allocator, "describe the image", "{}", &.{}, &.{1}, &cancel, &usage, .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = std.testing.allocator,
+            .gateway_routing = .{ .order = &order, .strict = strict },
+        });
+        try std.testing.expectEqual(if (strict) order.len else 0, fake.order.len);
+        try std.testing.expectEqual(strict, fake.strict);
+    }
 }
 
 test "executor retry transitions preserve every terminal category" {

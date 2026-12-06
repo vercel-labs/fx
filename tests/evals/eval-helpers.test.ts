@@ -20,6 +20,7 @@ import {
   fxChildEnv,
   fxEnvChanges,
   fxPaneEnvArgs,
+  PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
   runTeardownSync,
@@ -66,7 +67,9 @@ describe("eval helpers", () => {
     const note = `it's "quoted" $HOME; echo gone`;
     const args = fxPaneEnvArgs({ NOTE: note, FX_SOUND: undefined });
     expect(args).toContain(`'NOTE=it'\\''s "quoted" $HOME; echo gone'`);
-    expect(args.filter((arg) => arg === "-u")).toHaveLength(DEFAULT_UNSET_ENV_KEYS.length + 1);
+    // A pane keeps the TMUX and TMUX_PANE that its own server sets.
+    expect(args.filter((arg) => arg === "-u")).toHaveLength(DEFAULT_UNSET_ENV_KEYS.length - PANE_OWN_ENV_KEYS.length + 1);
+    for (const key of PANE_OWN_ENV_KEYS) expect(args).not.toContain(`'${key}'`);
     expect(fxPaneEnvArgs()).toContain("'FX_SOUND=0'");
 
     // The words, read by a shell, give the pane exactly those changes.

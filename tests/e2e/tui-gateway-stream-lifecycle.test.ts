@@ -51,6 +51,7 @@ import {
   type FakeGatewayModel,
   type FakeGatewayOptions,
   type FakeGatewayResponse,
+  tmux,
   tmuxAvailable,
   turnSettled,
   shellQuote,
@@ -4434,10 +4435,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendText(prompt);
       await session.waitForPane((pane) => /word\d+/.test(pane), TIMEOUT);
 
-      const tmux = (format: string) =>
-        execFileSync("tmux", ["-L", socketName, "display-message", "-p", format], { encoding: "utf8" }).trim();
-      const serverPid = Number(tmux("#{pid}"));
-      const socketPath = tmux("#{socket_path}");
+      const serverFormat = (format: string) =>
+        tmux(["display-message", "-p", format], { encoding: "utf8", server: socketName }).trim();
+      const serverPid = Number(serverFormat("#{pid}"));
+      const socketPath = serverFormat("#{socket_path}");
       try {
         // tmux stops reading the pane. Once the pty is full, a frame write
         // blocks, and fx's trace of committed frames stops growing while

@@ -236,7 +236,6 @@ function cleanupLive(): void {
   }
   if (failed) throw firstError;
 }
-afterEach(cleanupLive);
 
 // A drive whose home afterEach already removed belongs to a case that timed
 // out. It ends there: it checks no trace, and it never settles, so nothing
@@ -246,9 +245,21 @@ function abandon(name: string): Promise<never> {
   onAbandoned(name);
   return new Promise<never>(() => {});
 }
-afterEach(() => {
-  onAbandoned = () => {};
-});
+// The trace check a run makes; a test can hold it open.
+let traceCheck: typeof checkTrace = checkTrace;
+
+// After each test: clean up what it left running, and put the hooks back also
+// when that cleanup throws, since Bun skips later afterEach hooks after a
+// throw, and a stub left in place would let a later run pass on its result.
+function cleanUpAfterTest(): void {
+  try {
+    cleanupLive();
+  } finally {
+    onAbandoned = () => {};
+    traceCheck = checkTrace;
+  }
+}
+afterEach(cleanUpAfterTest);
 
 async function drive(scenario: Scenario): Promise<Verdict> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-auth-${scenario.name}-`));
@@ -289,7 +300,15 @@ async function drive(scenario: Scenario): Promise<Verdict> {
     live.set(home, null);
     if (caseFailure) throw caseFailure.error;
     const events = [...world.events];
-    const verdict = await checkTrace(events, labels, join(artifacts, scenario.name));
+    // A timeout can also come while the trace check runs.
+    let verdict: Verdict;
+    try {
+      verdict = await traceCheck(events, labels, join(artifacts, scenario.name));
+    } catch (error) {
+      if (!live.has(home)) return abandon(scenario.name);
+      throw error;
+    }
+    if (!live.has(home)) return abandon(scenario.name);
     runs.set(scenario.name, { events, procs: labels, verdict });
     return verdict;
   } finally {
@@ -339,6 +358,42 @@ for (const ending of ["returns", "throws"] as const) {
   });
 }
 
+// A timeout that comes while the trace check runs: the cleanup runs while a
+// held trace check waits, and drive must end without a result, whether the
+// check then returns or throws.
+for (const ending of ["returns", "throws"] as const) {
+  test(`the cleanup during a timed-out drive's trace check ends the run when the check ${ending}`, async () => {
+    const name = `abandoned-check-${ending}`;
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const abandoned = Promise.withResolvers<string>();
+    onAbandoned = abandoned.resolve;
+    traceCheck = async () => {
+      checking.resolve();
+      await release.promise;
+      if (ending === "throws") throw new Error("the check failed after the cleanup");
+      return { verdict: "ACCEPTED" } as Verdict;
+    };
+    let settled = "";
+    drive({ name, procs: 1, drive: async () => {} }).then(() => (settled = "resolved"), () => (settled = "rejected"));
+    try {
+      await checking.promise;
+      cleanupLive();
+    } finally {
+      release.resolve();
+    }
+    expect(await abandoned.promise).toBe(name);
+    await new Promise<void>((done) => setImmediate(done));
+    expect({ settled, traced: runs.has(name) }).toEqual({ settled: "", traced: false });
+  });
+}
+
+// The trace-check tests above hold the check with a stub. The stub must not
+// reach a later test, which would then pass on its result.
+test("a trace check stub from an earlier test is gone in the next one", () => {
+  expect(traceCheck).toBe(checkTrace);
+});
+
 test("a drive case that throws with no timeout rejects with its own error and removes its home", async () => {
   let home = "";
   const run = drive({
@@ -353,17 +408,29 @@ test("a drive case that throws with no timeout rejects with its own error and re
   expect({ homeExists: existsSync(home), live: live.has(home), traced: runs.has("case-throws") }).toEqual({ homeExists: false, live: false, traced: false });
 });
 
-test("the cleanup removes every home and stops every world, also when a world's stop throws", async () => {
-  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-auth-stop-throws-"));
+test("the cleanup removes every home and stops every world, also when stops throw, and throws the first error", async () => {
+  const firstThrowing = mkdtempSync(join(tmpdir(), "fx-tla-auth-stop-throws-first-"));
+  const secondThrowing = mkdtempSync(join(tmpdir(), "fx-tla-auth-stop-throws-second-"));
   const after = mkdtempSync(join(tmpdir(), "fx-tla-auth-after-"));
   const world = startSharedLoginWorld({ home: after });
-  live.set(throwing, { stop() { throw new Error("stop failed"); } } as unknown as SharedLoginWorld);
+  live.set(firstThrowing, { stop() { throw new Error("the first stop to fail"); } } as unknown as SharedLoginWorld);
+  live.set(secondThrowing, { stop() { throw new Error("the second stop to fail"); } } as unknown as SharedLoginWorld);
   live.set(after, world);
-  expect(() => cleanupLive()).toThrow("stop failed");
-  expect(existsSync(throwing)).toBe(false);
-  expect(existsSync(after)).toBe(false);
+  expect(() => cleanupLive()).toThrow("the first stop to fail");
+  expect([firstThrowing, secondThrowing, after].map((home) => existsSync(home))).toEqual([false, false, false]);
   expect(live.size).toBe(0);
   expect(await fetch(world.issuerUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+});
+
+test("the cleanup after each test puts the real trace check and abandon hook back, also when cleanupLive throws", () => {
+  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-auth-reset-"));
+  live.set(throwing, { stop() { throw new Error("the stop failed"); } } as unknown as SharedLoginWorld);
+  const stub: typeof checkTrace = async () => ({ verdict: "ACCEPTED" }) as Verdict;
+  const hook = (_name: string) => {};
+  traceCheck = stub;
+  onAbandoned = hook;
+  expect(() => cleanUpAfterTest()).toThrow("the stop failed");
+  expect({ realCheck: traceCheck === checkTrace, hookReset: onAbandoned !== hook, homeExists: existsSync(throwing) }).toEqual({ realCheck: true, hookReset: true, homeExists: false });
 });
 
 for (const scenario of [...named, ...randomRounds()]) {

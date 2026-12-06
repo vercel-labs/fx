@@ -9,10 +9,17 @@
 // parent kills that child with SIGKILL once the mark is in the log. A second
 // child is the next start: it loads the session and asks it to continue.
 //
+// On Linux a third child creates an engine with a session, which starts the
+// cancel marker, then closes and destroys it: the host's process keeps no
+// pipe of the engine's (`RULES.md` R3.9). The marker holds no descriptor, and
+// the end of the engine's last session stops its task (`session_adapter.zig`
+// test "the end of the session that watches a cancel stops the cancel marker
+// it started").
+//
 //   node sdk/tests/test-native-core-cancel-mark.mjs [libfx.node]
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,6 +33,7 @@ const STEP_MS = 10_000;
 const [mode, ...rest] = process.argv.slice(2);
 if (mode === "--cancel") await cancelChild(...rest);
 else if (mode === "--continue") await continueChild(...rest);
+else if (mode === "--destroy") await destroyChild(...rest);
 else await parent(resolve(mode || resolve(scriptDir, "../../zig-out/lib/libfx.node")));
 
 function openCore(addonPath, home, workspace) {
@@ -107,6 +115,33 @@ async function continueChild(addonPath, home, workspace, sessionId) {
   }
 }
 
+// This process's pipe descriptors, as "fd:pipe:[inode]": Linux only.
+function pipeDescriptors() {
+  const pipes = [];
+  for (const fd of readdirSync("/proc/self/fd")) {
+    let target = "";
+    try {
+      target = readlinkSync(`/proc/self/fd/${fd}`);
+    } catch {
+      continue;
+    }
+    if (target.startsWith("pipe:")) pipes.push(`${fd}:${target}`);
+  }
+  return pipes;
+}
+
+async function destroyChild(addonPath, home, workspace) {
+  const before = pipeDescriptors();
+  const fx = openCore(addonPath, home, workspace);
+  assert.ok((await fx.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).result);
+  assert.ok((await fx.request("session/new", { cwd: workspace, mcpServers: [] })).result.sessionId);
+  const open = pipeDescriptors().filter((pipe) => !before.includes(pipe));
+  fx.addon.closeCore(fx.core);
+  fx.addon.destroyCore(fx.core);
+  const left = pipeDescriptors().filter((pipe) => !before.includes(pipe));
+  console.log(JSON.stringify({ opened: open.length, left }));
+}
+
 function child(args, label) {
   const proc = spawn(process.execPath, [scriptPath, ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, FX_SOUND: "0" } });
   const lines = [];
@@ -171,6 +206,16 @@ async function parent(addonPath) {
     const ends = read().split("\n").filter((line) => line.includes('"kind":"turn_interrupted"')).map((line) => JSON.parse(line).reason);
     assert.equal(ends.at(-1), "cancel");
     console.log("native core cancel mark passed: a killed host's cancelled turn ends cancelled and the next start sends nothing");
+
+    if (process.platform === "linux") {
+      const destroyed = child(["--destroy", addonPath, home, workspace], "the destroyed engine");
+      const pipes = await destroyed.line((message) => "left" in message);
+      assert.equal((await destroyed.exited).code, 0);
+      assert.deepEqual(pipes.left, [], `the destroyed engine left pipe descriptors open, of ${pipes.opened} it opened`);
+      console.log("native core destroy passed: the destroyed engine keeps no pipe");
+    } else {
+      console.log("native core destroy skipped: it reads /proc/self/fd");
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -154,6 +154,23 @@ pub fn parse_saved(value: std.json.Value) error{InvalidProviderBinding}!Provider
     return provider;
 }
 
+/// True when requests on `provider`'s route carry no credential of fx's
+/// because the host adds one at its fetch edge: every route but Gateway, in a
+/// host that manages provider routes. ACP's agent and its subagents read it.
+pub fn hostManagesRoute(provider: ProviderId, host_manages_provider_routes: bool) bool {
+    return host_manages_provider_routes and provider != .gateway;
+}
+
+test "a host that manages provider routes manages every route but Gateway" {
+    const configured = parse("local").?;
+    for ([_]ProviderId{ .codex, .grok, .google, configured }) |provider| {
+        try std.testing.expect(hostManagesRoute(provider, true));
+        try std.testing.expect(!hostManagesRoute(provider, false));
+    }
+    try std.testing.expect(!hostManagesRoute(.gateway, true));
+    try std.testing.expect(!hostManagesRoute(.gateway, false));
+}
+
 pub fn authorizesCredential(provider: ProviderId, source: ?types.CredentialSource) bool {
     const selected = source orelse return false;
     if (selected == .host_managed) return true;
