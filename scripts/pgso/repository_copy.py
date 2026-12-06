@@ -50,8 +50,11 @@ def _reason(stderr: bytes) -> str:
     """Git's message, made safe to print: it is outside text, such as a path
     or a value from the repository's config, so its control bytes and its
     bytes that are not UTF-8 are written as \\xNN and cannot drive the
-    terminal."""
-    return display(os.fsdecode(stderr).strip())
+    terminal. Its line breaks and tabs stay, so a message of several lines,
+    such as the safe.directory advice, stays readable; a carriage return is
+    escaped, so no line can write over another."""
+    lines = os.fsdecode(stderr).strip().split("\n")
+    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in lines)
 
 
 def _head(repo_root: pathlib.Path) -> str:

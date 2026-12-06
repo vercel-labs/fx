@@ -460,6 +460,13 @@ class RepositoryCopyTests(unittest.TestCase):
                 # The gate of #4618: git's message is outside text, such as a
                 # path from its config, so it is escaped before it is shown.
                 (b"fatal: \x1b]52;c;aGk=\x07 \xff\n", what + ": fatal: \\x1b]52;c;aGk=\\x07 \\xff"),
+                # The gate of #4620: line breaks and tabs stay, so git's
+                # advice of several lines can still be read and copied; a
+                # carriage return is escaped.
+                (
+                    b"fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\rX\n",
+                    what + ": fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\\x0dX",
+                ),
             ):
                 with self.subTest(name, stderr=stderr):
                     done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
