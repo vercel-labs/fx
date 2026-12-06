@@ -38,7 +38,7 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts import zig_facts
+from scripts import zig_facts, zig_text
 from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -76,7 +76,7 @@ def sleep_lines(facts: zig_facts.Facts) -> list[int]:
     for each call."""
     if facts.code is None:
         return []
-    code_lines = facts.code.split("\n")
+    code_lines = zig_text.lines(facts.code)
     lines = []
     for first, last in parts_in_test_code(facts):
         for number in range(first, last + 1):

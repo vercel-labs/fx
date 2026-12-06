@@ -216,6 +216,32 @@ class ChildProcessTests(Scratch):
         with self.assertRaises(TypeError):
             child_process.run(["cat"], timeout_s=10, input="in")
 
+    def test_a_feed_to_a_child_with_no_stdin_pipe_says_so_for_text_and_bytes(self) -> None:
+        # The #4559 gate (N3): a str gave a TypeError about text mode.
+        for data in ("in", b"in"):
+            with self.subTest(data=data), child_process.started(["true"], stdout=subprocess.PIPE) as child:
+                with self.assertRaisesRegex(ValueError, "no stdin pipe"):
+                    child.feed(data)
+                child.read("stdout", lambda chunk: None)
+                self.assertTrue(child.wait(10))
+                child.finish()
+
+    def test_a_refused_feed_leaves_the_stdin_pipe_to_a_later_feed(self) -> None:
+        # The #4586 gate (M1): the refused str took the pipe, so the bytes
+        # that followed were refused too and cat never saw its input end.
+        # Then (run 2): a number or a list took the pipe before memoryview
+        # refused it.
+        seen = []
+        with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            for refused in ("in", 123, ["x"]):
+                with self.subTest(refused=refused), self.assertRaises(TypeError):
+                    child.feed(refused)
+            child.feed(b"in")
+            child.read("stdout", seen.append)
+            self.assertTrue(child.wait(10))
+            child.finish()
+        self.assertEqual(b"in", b"".join(seen))
+
     def test_run_needs_a_time_limit(self) -> None:
         with self.assertRaises(TypeError):
             child_process.run(["true"])

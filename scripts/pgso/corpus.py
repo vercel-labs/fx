@@ -18,6 +18,7 @@ from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked, show, show_result
+from scripts.zig_imports import display
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -725,7 +726,7 @@ def _run_scenarios(
                             show(
                                 sys.stderr,
                                 f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {scenario.name}\n",
+                                f"after isolated state reset: {display(scenario.name)}\n",
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -902,7 +903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         show_result("".join(f"{line}\n" for line in lines))
     except PgsoError as error:
-        show(sys.stderr, f"{error}\n")
+        show(sys.stderr, f"{display(str(error))}\n")
         return 1
     return 0
 
