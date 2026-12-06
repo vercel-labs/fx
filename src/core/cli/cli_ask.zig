@@ -9121,8 +9121,9 @@ fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
 }
 
 fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
-    // The job carries the run's settings, which the loop reads for its
-    // recovery checkpoint, and the turn's config is built from the same value.
+    // The job carries the run's settings, as the terminal's and fx acp's
+    // jobs do, and the turn's config is built from the same value. fx ask
+    // sets no recovery checkpoint, so the loop does not read them here.
     try expectRunTurnSettings(job.agent_settings);
     try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
     try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
