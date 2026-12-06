@@ -146,10 +146,7 @@ pub const Settings = struct {
         if (self.sandbox_team) |value| alloc.free(value);
         if (self.sandbox_project) |value| alloc.free(value);
         if (self.theme) |value| alloc.free(value);
-        if (self.provider_order) |order| {
-            for (order) |slug| alloc.free(@constCast(slug));
-            alloc.free(order);
-        }
+        if (self.provider_order) |order| provider_order.free(alloc, order);
         self.* = .{};
     }
 };
