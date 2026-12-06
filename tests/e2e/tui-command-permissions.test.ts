@@ -3581,6 +3581,55 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI saves each safety review to the review records when FX_DEBUG_REVIEW_RECORD is 1",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "review-record-approved.txt");
+      const command = `printf recorded > ${JSON.stringify(marker)}`;
+      const gateway = startFakeGateway([
+        toolCall(command),
+        finalText("review record complete"),
+      ]);
+      const stderrPath = join(root.root, "review-record-stderr.log");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          FX_PERMISSION_MODE: "auto",
+          FX_DEBUG_REVIEW_RECORD: "1",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the review record fixture.");
+      await activeSession.waitForReplyAndTurnEnd("review record complete", TIMEOUT);
+
+      expect(readFileSync(marker, "utf8")).toBe("recorded");
+      expect(gateway.classifierRequests).toHaveLength(1);
+      const recordsDir = join(root.home, ".fx", "review-records");
+      const files = readdirSync(recordsDir);
+      expect(files).toHaveLength(1);
+      expect(statSync(recordsDir).mode & 0o777).toBe(0o700);
+      const recordPath = join(recordsDir, files[0]!);
+      expect(statSync(recordPath).mode & 0o777).toBe(0o600);
+      const content = readFileSync(recordPath, "utf8");
+      expect(content.endsWith("\n")).toBe(true);
+      const lines = content.slice(0, -1).split("\n");
+      expect(lines).toHaveLength(1);
+      const record = JSON.parse(lines[0]!);
+      expect(record.review).toBe("first");
+      expect(record.result).toBe("answered");
+      expect(record.payload).toContain("printf recorded");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI preserves completed transcript when a later auto-approved command starts",
     async () => {
       const root = createIsolatedRoot();

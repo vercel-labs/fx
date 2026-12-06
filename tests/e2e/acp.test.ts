@@ -15419,6 +15419,64 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP saves each safety review to the review records only when FX_DEBUG_REVIEW_RECORD is exactly 1",
+    async () => {
+      for (const value of ["1", "true"]) {
+        const root = createIsolatedRoot("fx-acp-review-record-");
+        try {
+          const target = join(root.external, "recorded.txt");
+          writeFileSync(target, "before");
+          const gateway = startFakeGateway([
+            fileToolCall("write_review_recorded", target, "FX_ACP_REVIEW_RECORDED"),
+            finalText("ACP review recorded"),
+          ]);
+          try {
+            client = await AcpClient.create({
+              cwd: root.workspace,
+              env: { ...fakeGatewayEnv(root, gateway), FX_DEBUG_REVIEW_RECORD: value },
+            });
+            await startAutoSession(client);
+            const result = await runPrompt(
+              client,
+              `Use only the write_file tool to overwrite ${target}.`,
+              TIMEOUT,
+            );
+            expect(JSON.stringify(result)).toContain("ACP review recorded");
+            expect(readFileSync(target, "utf-8")).toBe("FX_ACP_REVIEW_RECORDED");
+            expect(gateway.classifierRequests).toHaveLength(1);
+            const recordsDir = join(root.home, ".fx", "review-records");
+            if (value !== "1") {
+              expect(existsSync(recordsDir)).toBe(false);
+              continue;
+            }
+            const files = readdirSync(recordsDir);
+            expect(files).toHaveLength(1);
+            expect(statSync(recordsDir).mode & 0o777).toBe(0o700);
+            const recordPath = join(recordsDir, files[0]!);
+            expect(statSync(recordPath).mode & 0o777).toBe(0o600);
+            const content = readFileSync(recordPath, "utf8");
+            expect(content.endsWith("\n")).toBe(true);
+            const lines = content.slice(0, -1).split("\n");
+            expect(lines).toHaveLength(1);
+            const record = JSON.parse(lines[0]!);
+            expect(record.review).toBe("first");
+            expect(record.result).toBe("answered");
+            expect(record.target_call_id).toBe("write_review_recorded");
+            expect(record.payload).toContain(target);
+          } finally {
+            await client?.close();
+            client = undefined;
+            gateway.stop();
+          }
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP automatic ask returns to the agent before requesting permission",
     async () => {
       const acceptedRoot = createIsolatedRoot("fx-acp-auto-file-accepted-");
