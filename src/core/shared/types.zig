@@ -2733,6 +2733,8 @@ test "provider replay projection preserves matching origin and excludes other ro
 
 pub const Usage = struct {
     input_tokens: ?u64 = null,
+    /// Every token the reply produced, reasoning included, so
+    /// `reasoning_tokens` is a part of it.
     output_tokens: ?u64 = null,
     cache_read_tokens: ?u64 = null,
     cache_write_tokens: ?u64 = null,

@@ -856,9 +856,15 @@ const Reducer = struct {
     }
 
     fn final_usage(self: *const Reducer) types.Usage {
+        // Gemini counts thought tokens apart from `total_output_tokens`;
+        // `types.Usage` counts them in the output, as every other route does.
+        const output: ?u64 = if (self.counts.output) |visible|
+            visible +| (self.counts.reasoning orelse 0)
+        else
+            self.counts.reasoning;
         return .{
             .input_tokens = self.counts.input,
-            .output_tokens = self.counts.output,
+            .output_tokens = output,
             .cache_read_tokens = self.counts.cache_read,
             .reasoning_tokens = self.counts.reasoning,
         };
@@ -1557,7 +1563,7 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
         try std.testing.expectEqualStrings("completed", completion.finish_reason_raw.slice());
         try std.testing.expect(completion.provider_state_json == null);
         try std.testing.expectEqual(@as(?u64, 11), completion.usage.input_tokens);
-        try std.testing.expectEqual(@as(?u64, 7), completion.usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, 27), completion.usage.output_tokens);
         try std.testing.expectEqual(@as(?u64, 4), completion.usage.cache_read_tokens);
         try std.testing.expectEqual(@as(?u64, null), completion.usage.cache_write_tokens);
         try std.testing.expectEqual(@as(?u64, 20), completion.usage.reasoning_tokens);
