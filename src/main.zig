@@ -1009,6 +1009,12 @@ const App = struct {
         // at the app's final address.
         AgentsAppRuntime.shareRestartPhase(self, agent);
         self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
+        // The bootstrap set the one tty writer on `init`'s local app. Left
+        // there, every terminal query, mode, and title would change the
+        // queue of a stack frame that is gone.
+        if (self.terminal.tty_writer != null) {
+            self.terminal.tty_writer = .{ .shell = &self.shell, .metrics = &self.metrics };
+        }
         // The WebAssembly terminal runs `/usage` fetches in its event loop,
         // which they pulse through the app while they wait.
         if (comptime host_target.is_wasm) {
@@ -15972,4 +15978,33 @@ test "an approval in one instance does not revive another instance's older bash 
     const main_grants = try Permission.copyGrants(&app, &app.main_agent, alloc);
     defer types.freePermissionGrantSlice(alloc, main_grants);
     try std.testing.expect(permissions.sessionGrantAllowed(main_grants, "run_command", "echo x"));
+}
+
+test "terminal queries after init go to the queue of the app at its final address" {
+    const transcript_io = @import("ui/transcript/io.zig");
+    const terminal_bytes = @import("ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    // `App.init` bootstraps a local app, which sets the one tty writer on
+    // itself, and then returns a copy of it.
+    const local = try alloc.create(App);
+    defer alloc.destroy(local);
+    local.* = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    local.terminal.tty_writer = .{ .shell = &local.shell, .metrics = &local.metrics };
+    var app = local.*;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    app.rebindAfterInit(&app.main_agent);
+
+    // A busy terminal takes none of the query, so it waits in the queue.
+    var tty = transcript_io.TestTty{ .file = sink, .budget = 0 };
+    app.shell.test_tty = &tty;
+    try app.terminal.requestThemeBackground();
+    try std.testing.expectEqual(terminal_bytes.theme_background_query_with_fence.len, app.shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 0), local.shell.terminal_owed.len);
 }
