@@ -49,6 +49,11 @@ CORPUS_PATH = pathlib.PurePosixPath("tests/fuzz/corpus")
 # Zig 0.17 `std.Build.abi.fuzz.MmapInputHeader`, little-endian: pc_digest
 # (u64), instance_id (u32), test_i (u32), len (u32). The input follows it.
 INPUT_HEADER = struct.Struct("<QIII")
+# Zig 0.17 `std.Build.abi.fuzz.SeenPcsHeader`, at the start of each coverage
+# file in the cache's `v` folder: n_runs, unique_runs, and pcs_len, each a
+# usize, little-endian on the 64-bit hosts that fuzz. The test process adds
+# one to n_runs for each run of the fuzz test (`lib/fuzzer.zig` `Fuzzer.run`).
+COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
@@ -166,19 +171,19 @@ def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Ou
     return Outcome(done.stdout, done.returncode)
 
 
-def classify(outcome: Outcome, test: str) -> str:
+def classify(outcome: Outcome, test: str, *, ran: bool = False) -> str:
     """How one `zig build fuzz` run of `test` ended. A run that exits 0 found
     no failure, and its report names each fuzz test it heard from: a report
     that names only other tests, or no report, is missing-test.
 
-    A report with no entry at all is a clean run. Zig 0.17's build runner
+    A report with no entry at all is a clean run only when the test ran,
+    which `ran` says (`fuzz_run` reads it from the coverage files' run
+    counts); else it is missing-test. Zig 0.17's build runner
     (`lib/compiler/Maker/Step/Run.zig`, `FuzzTestRunner.listen`) stops reading
     the test process once its stderr ends, so the message that names the test
     can be left unread when the process exits right after it sends it, as a
-    one-iteration run can. A filter that selects no fuzz test cannot cause it:
-    the build stops with `no fuzz tests found` and a nonzero exit, a build
-    error. `scripts/tests/test_fuzz_nightly.py` checks in every pull request
-    that each registered target names one fuzz test its binary reaches."""
+    one-iteration run can. A test that returns before it fuzzes leaves the
+    same empty report, but runs nothing."""
     if outcome.returncode is None:
         return STATUS_HANG
     lines = outcome.output.splitlines()
@@ -189,9 +194,44 @@ def classify(outcome: Outcome, test: str) -> str:
     entries = [line for line in lines if line.startswith(REPORT_ENTRY)]
     if any(test in line for line in entries):
         return STATUS_OK
-    if not entries and REPORT_HEADER in lines:
+    if ran and not entries and REPORT_HEADER in lines:
         return STATUS_OK
     return STATUS_MISSING_TEST
+
+
+def run_counts(cache: pathlib.Path) -> dict[str, int]:
+    """The run count of each coverage file in `cache`'s `v` folder, by name."""
+    counts: dict[str, int] = {}
+    folder = cache / "v"
+    if not folder.is_dir():
+        return counts
+    for path in folder.iterdir():
+        if not path.is_file():
+            continue
+        with path.open("rb") as file:
+            header = file.read(COVERAGE_HEADER.size)
+        if len(header) == COVERAGE_HEADER.size:
+            counts[path.name] = COVERAGE_HEADER.unpack(header)[0]
+    return counts
+
+
+def fuzz_run(
+    target: Target,
+    root: pathlib.Path,
+    iterations: int,
+    timeout: float,
+    runner: Runner,
+    *,
+    optimize: str | None = "ReleaseSafe",
+) -> tuple[str, Outcome]:
+    """Runs `zig build fuzz` on `target` and classifies how it ended. The
+    test ran when a coverage file's run count grew while it ran: the test
+    process writes that count, and the build runner can lose its report."""
+    cache = root / ".zig-cache"
+    before = run_counts(cache)
+    outcome = runner(fuzz_command(target.name, iterations, optimize=optimize), root, timeout)
+    ran = any(count > before.get(name, 0) for name, count in run_counts(cache).items())
+    return classify(outcome, target.test, ran=ran), outcome
 
 
 def has_nonzero_coverage(output: str) -> bool:
@@ -212,9 +252,7 @@ def check_debug_fuzz(
 ) -> tuple[str, Outcome]:
     if iterations <= 0:
         raise FuzzNightlyError("iterations must be positive")
-    command = fuzz_command(target.name, iterations, optimize=None)
-    outcome = runner(command, root, timeout)
-    status = classify(outcome, target.test)
+    status, outcome = fuzz_run(target, root, iterations, timeout, runner, optimize=None)
     if status == STATUS_OK and not has_nonzero_coverage(outcome.output):
         status = STATUS_ZERO_COVERAGE
     return status, outcome
@@ -318,16 +356,14 @@ def fuzz_target(
     rounds = 0
     # One iteration compiles the binary that every round reuses. A build that
     # runs out of time has not started fuzzing, so it is not a hang.
-    outcome = runner(fuzz_command(target.name, 1), root, build_timeout)
-    status = classify(outcome, target.test)
+    status, outcome = fuzz_run(target, root, 1, build_timeout, runner)
     if status == STATUS_HANG:
         status = STATUS_BUILD_ERROR
     log.append(f"=== build: {status} ===\n{outcome.output}")
     print(f"{target.name}: build: {status}", flush=True)
     while status == STATUS_OK:
-        outcome = runner(fuzz_command(target.name, target.iterations), root, round_timeout)
+        status, outcome = fuzz_run(target, root, target.iterations, round_timeout, runner)
         rounds += 1
-        status = classify(outcome, target.test)
         log.append(f"=== round {rounds}: {status} ===\n{outcome.output}")
         print(f"{target.name}: round {rounds}: {status}", flush=True)
         if clock() >= deadline:

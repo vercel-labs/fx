@@ -12,6 +12,7 @@ from unittest import mock
 
 from scripts import fuzz_nightly
 from scripts.fuzz_nightly import (
+    COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
     FuzzNightlyError,
     INPUT_HEADER,
@@ -28,6 +29,7 @@ from scripts.fuzz_nightly import (
     matrix_names,
     recover_inputs,
     report,
+    run_counts,
 )
 from scripts import unit_test_shards, zig_facts, zig_text
 
@@ -107,6 +109,30 @@ class FakeRunner:
         if self.bad_input is not None and self.bad_input in saved:
             return Outcome("error: replay failed\n", 1)
         return Outcome("", 0)
+
+
+def add_runs(cache: pathlib.Path, runs: int) -> None:
+    """Adds `runs` to the run count of a coverage file in `cache`, as the
+    test process does while it fuzzes."""
+    path = cache / "v" / "153f9ee4d2a0f02a"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = COVERAGE_HEADER.unpack(path.read_bytes()[: COVERAGE_HEADER.size])[0] if path.exists() else 0
+    path.write_bytes(COVERAGE_HEADER.pack(count + runs, 0, 4) + bytes(64))
+
+
+class CountingRunner(FakeRunner):
+    """A FakeRunner whose fuzz runs each add their entry of `runs` to a
+    coverage file's run count."""
+
+    def __init__(self, rounds: list[Outcome], runs: list[int]) -> None:
+        super().__init__(rounds)
+        self.runs = runs
+
+    def __call__(self, command, cwd: pathlib.Path, timeout: float) -> Outcome:
+        outcome = super().__call__(command, cwd, timeout)
+        if any(arg.startswith("--fuzz=") for arg in command):
+            add_runs(cwd / ".zig-cache", self.runs.pop(0))
+        return outcome
 
 
 class RegistryTests(unittest.TestCase):
@@ -190,11 +216,27 @@ class ClassifyTests(unittest.TestCase):
         other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
         self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test))
 
-    def test_a_report_with_no_entry_is_a_clean_run(self) -> None:
-        self.assertEqual("ok", classify(Outcome(EMPTY_REPORT, 0), TARGET.test))
+    def test_a_report_with_no_entry_is_a_clean_run_only_when_the_test_ran(self) -> None:
+        self.assertEqual("ok", classify(Outcome(EMPTY_REPORT, 0), TARGET.test, ran=True))
+        self.assertEqual("missing-test", classify(Outcome(EMPTY_REPORT, 0), TARGET.test))
+        # Without the report's frame the run is not one that lost a message.
+        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test, ran=True))
         # A run that fails is still a failure, report or not.
-        self.assertEqual("failure", classify(Outcome(FAILED_ROUND.replace(CLEAN_ROUND, EMPTY_REPORT), 0), TARGET.test))
-        self.assertEqual("build-error", classify(Outcome(EMPTY_REPORT, 1), TARGET.test))
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND.replace(CLEAN_ROUND, EMPTY_REPORT), 0), TARGET.test, ran=True))
+        self.assertEqual("build-error", classify(Outcome(EMPTY_REPORT, 1), TARGET.test, ran=True))
+        # Runs of another test do not make a report of it clean.
+        other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
+        self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test, ran=True))
+
+
+class RunCountTests(unittest.TestCase):
+    def test_reads_the_run_count_of_each_coverage_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = pathlib.Path(tmp)
+            self.assertEqual({}, run_counts(cache))
+            add_runs(cache, 3)
+            (cache / "v" / "short").write_bytes(b"\x01\x02")
+            self.assertEqual({"153f9ee4d2a0f02a": 3}, run_counts(cache))
 
 
 class RecoverInputsTests(unittest.TestCase):
@@ -278,16 +320,30 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertIn(f"--fuzz={TARGET.iterations}", runner.calls[1])
             self.assertEqual([900, 600], runner.timeouts)
 
-    def test_a_build_whose_report_has_no_entry_goes_on_to_fuzz(self) -> None:
+    def test_a_build_that_ran_but_lost_its_report_goes_on_to_fuzz(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            runner = FakeRunner([Outcome(EMPTY_REPORT, 0), Outcome(CLEAN_ROUND, 0)])
+            runner = CountingRunner([Outcome(EMPTY_REPORT, 0), Outcome(CLEAN_ROUND, 0)], [1, 4113])
 
             result = fuzz_target(TARGET, root, root / "out", budget=0, runner=runner, clock=lambda: 0)
 
             self.assertEqual("ok", result["status"])
             self.assertEqual(1, result["rounds"])
             self.assertEqual(2, len(runner.calls))
+
+    def test_a_build_whose_test_ran_nothing_is_missing_test(self) -> None:
+        # A test that returns before it fuzzes exits 0 with an empty report
+        # and leaves the run counts as they were, here one an earlier run left.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            add_runs(root / ".zig-cache", 5)
+            runner = CountingRunner([Outcome(EMPTY_REPORT, 0)], [0])
+
+            result = fuzz_target(TARGET, root, root / "out", budget=0, runner=runner, clock=lambda: 0)
+
+            self.assertEqual("missing-test", result["status"])
+            self.assertEqual(0, result["rounds"])
+            self.assertEqual(1, len(runner.calls))
 
     def test_a_build_that_runs_out_of_time_is_a_build_error_not_a_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
