@@ -2022,6 +2022,14 @@ fn movedBytesWithin(timeout_ms: i32) bool {
 fn holdUntilForkerMovesMore(root: std.posix.pid_t) void {
     const forker = holding_forker orelse return;
     if (forker.pid != root or forker.stop_landed) return;
+    waitForMoves();
+}
+
+/// Waits, `moves_wait_ms` at most, until the process that writes to
+/// `moved_fd` has moved `moves_to_wait_for` more processes out of its group.
+/// Bytes from before the call are read first: they say nothing about what a
+/// listing that just ended missed.
+fn waitForMoves() void {
     var chunk: [64]u8 = undefined;
     // Bytes from before the listing ended say nothing about what it missed.
     while (movedBytesWithin(0)) {
@@ -2156,10 +2164,20 @@ test "stopping a check that keeps starting processes in groups of their own leav
         try std.testing.expect(probe.done.load(.acquire));
     }
     // Every process any round started is gone, once the system reaps it.
+    const left = try recordedLeftAlive(alloc, tmp.dir);
+    if (left.alive != 0) std.debug.print("{d} of the {d} processes the forkers started were still alive {d} ms after the stops\n", .{ left.alive, left.started, forker_reap_ms });
+    try std.testing.expect(left.alive == 0);
+    try std.testing.expect(left.started > 0);
+}
+
+/// How many processes `dir` records by pid, and how many of them are still
+/// alive `forker_reap_ms` after the call, once the system has had that long
+/// to reap them.
+fn recordedLeftAlive(alloc: Allocator, dir: std.Io.Dir) !struct { started: usize, alive: usize } {
     var started: usize = 0;
     var alive: usize = 0;
     const reap_limit = io_mod.milliTimestamp() + forker_reap_ms;
-    var it = tmp.dir.iterate();
+    var it = dir.iterate();
     while (try it.next(io_mod.getIo())) |entry| {
         const pid = testing_pid.parse(entry.name) catch continue;
         started += 1;
@@ -2171,22 +2189,17 @@ test "stopping a check that keeps starting processes in groups of their own leav
             io_mod.sleep(5 * std.time.ns_per_ms);
         }
     }
-    const gone = alive == 0;
-    if (!gone) std.debug.print("{d} of the {d} processes the forkers started were still alive {d} ms after the stops\n", .{ alive, started, forker_reap_ms });
-    try std.testing.expect(gone);
-    try std.testing.expect(started > 0);
+    return .{ .started = started, .alive = alive };
 }
 
 /// Rounds of the late-stop test, each with a check of its own. A stop path
-/// that does not wait for its stops to land loses a process in most rounds,
-/// so one of them fails it.
+/// that does not wait for its stops to land loses a process in each round in
+/// which it lists the tree while the owner still runs.
 const late_stop_rounds: usize = 10;
-/// The most processes the owner of one round starts once resumed.
-const late_start_cap: usize = 200;
-const late_start_cap_arg = std.fmt.comptimePrint("{d}", .{late_start_cap});
-/// How long after `landLate` resumes the owner its stop lands: far less than
-/// `stop_land_ms`, so a stop path that waits for its stops sees it land.
-const late_stop_ms: u64 = 20;
+/// How many processes the owner of one round starts once resumed, before it
+/// stops itself: the stop that lands late.
+const late_start_count: usize = 50;
+const late_start_count_arg = std.fmt.comptimePrint("{d}", .{late_start_count});
 
 /// What `landLate` and `holdWhileOwnerRuns` look in: the late-stop test's
 /// folder and its round. Doctor's own thread only, like `holding_forker`.
@@ -2209,9 +2222,9 @@ fn lateOwnerPid(dir: std.Io.Dir, round: usize) ?std.posix.pid_t {
 }
 
 /// The `test_after_stop` hook of the late-stop test. It undoes the stop that
-/// `killTree` just sent the owner, which then starts its processes, and
-/// stops it again `late_stop_ms` later from another thread, as a stop that
-/// lands late does. It runs once a round.
+/// `killTree` just sent the owner, which then starts `late_start_count`
+/// processes and stops itself, as a stop that lands late does. It runs once
+/// a round.
 fn landLate(root: std.posix.pid_t) void {
     _ = root;
     if (late_stop_fired) return;
@@ -2219,40 +2232,19 @@ fn landLate(root: std.posix.pid_t) void {
     const owner = lateOwnerPid(dir, late_round) orelse return;
     late_stop_fired = true;
     std.posix.kill(owner, .CONT) catch return;
-    const thread = std.Thread.spawn(.{}, stopLate, .{owner}) catch {
-        // An owner that is gone has nothing left to stop.
-        std.posix.kill(owner, .STOP) catch {};
-        return;
-    };
-    thread.detach();
-}
-
-fn stopLate(owner: std.posix.pid_t) void {
-    // The wait is the late stop this test models.
-    io_mod.sleep(late_stop_ms * std.time.ns_per_ms);
-    // An owner that is gone has nothing left to stop.
-    std.posix.kill(owner, .STOP) catch {};
 }
 
 /// The `test_after_relisting` hook of the late-stop test. It returns at once
 /// when the owner has stopped, as a stop path that waits for its stops leaves
 /// it. A stop path that listed while the owner still ran waits here until the
-/// owner has recorded two more processes, as in `holdUntilForkerMovesMore`:
-/// the owner starts the next one only after recording one, so the second
-/// record proves a process started after the listing.
+/// owner has moved two more processes (`waitForMoves`), so the first of them
+/// is one the listing missed.
 fn holdWhileOwnerRuns(root: std.posix.pid_t) void {
     _ = root;
     const dir = late_owner_dir orelse return;
     const owner = lateOwnerPid(dir, late_round) orelse return;
-    const before = entryCount(dir) catch return;
-    const limit = io_mod.milliTimestamp() + moves_wait_ms;
-    while (io_mod.milliTimestamp() < limit) {
-        if (process_tree.processIsStopped(std.heap.c_allocator, owner) catch true) return;
-        if ((entryCount(dir) catch return) >= before + moves_to_wait_for) return;
-        // Neither a landed stop nor a new record can wake a wait, so the hook
-        // looks every quarter millisecond, about as often as the owner starts one.
-        io_mod.sleep(std.time.ns_per_ms / 4);
-    }
+    if (process_tree.processIsStopped(std.heap.c_allocator, owner) catch true) return;
+    waitForMoves();
 }
 
 test "a process a check started whose stop lands late leaves none of what it starts" {
@@ -2269,18 +2261,22 @@ test "a process a check started whose stop lands late leaves none of what it sta
     test_after_relisting = &holdWhileOwnerRuns;
     defer test_after_relisting = null;
     defer late_owner_dir = null;
+    defer moved_fd = -1;
     // The check starts an owner in a session of its own, as an `fx mcp show`
     // child starts the MCP owner, which calls setsid, and waits. A session of
     // its own keeps the kernel from resuming the stopped owner when the
     // check's death would orphan its group. The owner records its pid, names
-    // a file after itself, and idles until it is resumed after a stop. Then it
-    // starts up to `$ARGV[1]` processes as fast as it can, each recorded
-    // before the owner moves it to a group of its own, like the servers the
-    // owner starts for the other checks, so a process out of the owner's
-    // group is always one the test knows. Each ignores SIGHUP from its birth,
-    // as in the forker test, so only doctor's kill ends what it started.
+    // a file after itself, writes a byte to the round's named pipe, opened as
+    // in the forker test, and idles until it is resumed after a stop. Then it
+    // starts `$ARGV[1]` processes as fast as it can, each recorded before the
+    // owner moves it to a group of its own and writes a byte, like the
+    // servers the owner starts for the other checks, so a process out of the
+    // owner's group is always one the test knows; and it stops itself. Each
+    // ignores SIGHUP from its birth, as in the forker test, so only doctor's
+    // kill ends what it started.
     const script =
         \\use POSIX ();
+        \\use Fcntl;
         \\$SIG{HUP} = "IGNORE";
         \\my $go = 0;
         \\my $owner = fork();
@@ -2288,19 +2284,25 @@ test "a process a check started whose stop lands late leaves none of what it sta
         \\if (!$owner) {
         \\    $SIG{CONT} = sub { $go = 1 };
         \\    POSIX::setsid() or exit 1;
+        \\    sysopen(W, $ARGV[3], O_WRONLY | O_NONBLOCK) or exit 1;
+        \\    my $flags = fcntl(W, F_GETFL, 0);
+        \\    defined $flags and fcntl(W, F_SETFL, $flags & ~O_NONBLOCK) or exit 1;
         \\    open(F, ">", "$ARGV[0]/$$") or exit 1;
         \\    close F;
         \\    open(F, ">", "$ARGV[0]/owner-$ARGV[2]-$$") or exit 1;
         \\    close F;
+        \\    syswrite(W, "r", 1);
         \\    select(undef, undef, undef, 0.005) until $go;
         \\    for (1 .. $ARGV[1]) {
         \\        my $pid = fork();
         \\        exit 1 unless defined $pid;
-        \\        if (!$pid) { sleep 30; exit 0 }
+        \\        if (!$pid) { close W; sleep 30; exit 0 }
         \\        open(F, ">", "$ARGV[0]/$pid") or exit 1;
         \\        close F;
         \\        setpgrp($pid, $pid);
+        \\        syswrite(W, "x", 1);
         \\    }
+        \\    kill 'STOP', $$;
         \\    1 while wait() != -1;
         \\    exit 0;
         \\}
@@ -2308,12 +2310,20 @@ test "a process a check started whose stop lands late leaves none of what it sta
     ;
     for (&checks, 0..) |*check, round| {
         var waiters: std.Io.Group = .init;
+        var moved_path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const moved_path = try std.mem.printSentinel(&moved_path_buf, "{s}/late-moved-{d}", .{ dir, round }, 0);
+        if (fifo_c.mkfifo(moved_path, 0o600) != 0) return error.PipeFailed;
+        defer _ = std.c.unlink(moved_path);
+        const moved_read = std.c.open(moved_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+        if (moved_read < 0) return error.PipeFailed;
+        defer _ = std.c.close(moved_read);
+        moved_fd = moved_read;
         late_owner_dir = tmp.dir;
         late_round = round;
         late_stop_fired = false;
         var round_buf: [16]u8 = undefined;
         const round_arg = try std.fmt.bufPrint(&round_buf, "{d}", .{round});
-        const argv = [_][]const u8{ "/usr/bin/perl", "-e", script, dir, late_start_cap_arg, round_arg };
+        const argv = [_][]const u8{ "/usr/bin/perl", "-e", script, dir, late_start_count_arg, round_arg, moved_path };
         const probe = try ProcessProbe.create(alloc, "late-owner", &argv, null);
         probe.spawn(&waiters, null);
         check.* = probe;
@@ -2324,13 +2334,10 @@ test "a process a check started whose stop lands late leaves none of what it sta
             killUnreaped(probe.pid, &probe.done);
             waiters.cancel(io_mod.getIo());
         };
-        // Once the owner is in its session and idles, so the first listing finds it.
-        const ready = for (0..1_000) |_| {
-            if (lateOwnerPid(tmp.dir, round) != null) break true;
-            // The owner's file says nothing a wait can wake on; on a loaded
-            // machine it takes longer than any fixed wait.
-            io_mod.sleep(5 * std.time.ns_per_ms);
-        } else false;
+        // Once the owner is in its session and idles, so the first listing
+        // finds it: it writes its first byte then.
+        var ready_byte: [1]u8 = undefined;
+        const ready = movedBytesWithin(@intCast(moves_wait_ms)) and (std.posix.read(moved_fd, &ready_byte) catch 0) == 1;
         probe.stopped.store(true, .release);
         stopTrees(&.{probe});
         waiters.cancel(io_mod.getIo());
@@ -2341,25 +2348,11 @@ test "a process a check started whose stop lands late leaves none of what it sta
         try std.testing.expect(probe.done.load(.acquire));
     }
     // Every process any owner started is gone, once the system reaps it.
-    var started: usize = 0;
-    var alive: usize = 0;
-    const reap_limit = io_mod.milliTimestamp() + forker_reap_ms;
-    var it = tmp.dir.iterate();
-    while (try it.next(io_mod.getIo())) |entry| {
-        const pid = testing_pid.parse(entry.name) catch continue;
-        started += 1;
-        while (try process_tree.processIsAlive(alloc, pid)) {
-            if (io_mod.milliTimestamp() >= reap_limit) {
-                alive += 1;
-                break;
-            }
-            io_mod.sleep(5 * std.time.ns_per_ms);
-        }
-    }
-    if (alive != 0) std.debug.print("{d} of the {d} processes the late owners started were still alive {d} ms after the stops\n", .{ alive, started, forker_reap_ms });
-    try std.testing.expect(alive == 0);
+    const left = try recordedLeftAlive(alloc, tmp.dir);
+    if (left.alive != 0) std.debug.print("{d} of the {d} processes the late owners started were still alive {d} ms after the stops\n", .{ left.alive, left.started, forker_reap_ms });
+    try std.testing.expect(left.alive == 0);
     // The owners, and at least one process an owner started once resumed.
-    try std.testing.expect(started > late_stop_rounds);
+    try std.testing.expect(left.started > late_stop_rounds);
 }
 
 test "a check whose waiter has reaped it is not signalled again, and one it has not is ended" {
