@@ -5,6 +5,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
+const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
@@ -40,6 +41,8 @@ const GatewayConfig = struct {
     team: ?[]const u8 = null,
     chat_url: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    /// The session's routing; the review sends what a side request sends.
+    routing: model_capabilities.GatewayRouting = .{},
     stream_ctx: *anyopaque = @ptrCast(&default_stream_ctx),
     stream_fn: StreamFn = streamGatewayReviewer,
 };
@@ -86,6 +89,7 @@ fn reviewGatewayWithStream(
         .team = input.tenant,
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
+        .routing = input.gateway_routing,
         .stream_ctx = stream_ctx,
         .stream_fn = stream_fn,
     }, alloc, request, selected);
@@ -130,7 +134,7 @@ fn reviewGatewayConfig(
 }
 
 fn buildGatewayReview(
-    _: *anyopaque,
+    raw_config: *anyopaque,
     alloc: Allocator,
     model: []const u8,
     tools_json: []const u8,
@@ -141,6 +145,7 @@ fn buildGatewayReview(
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) ![]u8 {
+    const config: *const GatewayConfig = @ptrCast(@alignCast(raw_config));
     // No later request shares a review's prefix: the review data sits inside
     // the policy instructions. A cache write would only add its premium.
     return vercel_protocol.buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
@@ -150,10 +155,10 @@ fn buildGatewayReview(
         messages,
         follow_up,
         target_call_id,
-        .{
+        config.routing.apply(.{
             .skip_cache_writes = vercel_model_policy.takesPromptCacheOptions(model),
             .single_system_message = vercel_model_policy.singleSystemMessage(model),
-        },
+        }, .side),
         2048,
         deadline,
         cancel_flag,
@@ -469,8 +474,8 @@ test "gateway review sends the read turns after the pending results" {
         .{ .role = .assistant, .tool_calls = &read_calls },
         .{ .role = .tool, .content = "read-result-marker", .tool_call_id = "read_1", .tool_name = "read_prior_result" },
     };
-    var unused: u8 = 0;
-    const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, reviewer_model, "[]", &instructions, &messages, &follow_up, "call", deadline, &cancel);
+    var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "" };
+    const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, reviewer_model, "[]", &instructions, &messages, &follow_up, "call", deadline, &cancel);
     defer std.testing.allocator.free(body);
     const pending = std.mem.find(u8, body, "Tool call has not executed").?;
     const read_call = std.mem.find(u8, body, "read_prior_result").?;
@@ -526,8 +531,8 @@ test "gateway review asks GPT-5.6 and later to skip cache writes" {
         .{ .model = "openai/gpt-5", .skip = false },
         .{ .model = "anthropic/claude-haiku-5.5", .skip = false },
     }) |case| {
-        var unused: u8 = 0;
-        const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
+        var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "" };
+        const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
         try std.testing.expectEqual(case.skip, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
         // A review never asks the Gateway to cache.
@@ -553,10 +558,32 @@ test "gateway review sends Qwen its instructions as one system message" {
         .{ .model = "alibaba/qwen3.8-max", .systems = 1 },
         .{ .model = "zai/glm-5.3", .systems = 2 },
     }) |case| {
-        var unused: u8 = 0;
-        const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
+        var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "" };
+        const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
         try std.testing.expectEqual(case.systems, std.mem.count(u8, body, "{\"role\":\"system\""));
+    }
+}
+
+test "a gateway review sends the session's provider list only under provider_strict" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call." }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
+    };
+    const order = [_][]const u8{ "azure", "anthropic" };
+    for ([_]bool{ false, true }) |strict| {
+        var config: GatewayConfig = .{ .api_key = null, .route = .public, .chat_url = "", .routing = .{ .order = &order, .strict = strict } };
+        const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, reviewer_model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(strict, std.mem.find(u8, body, "\"only\":[\"azure\",\"anthropic\"]") != null);
+        // The order alone is a preference for the agent's model.
+        try std.testing.expect(std.mem.find(u8, body, "\"order\":") == null);
     }
 }
 

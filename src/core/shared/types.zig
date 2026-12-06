@@ -2940,14 +2940,17 @@ fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "fuzzed team slugs and ids show only a valid team name" {
-    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "vercel-labs",
-            "",
-            "\x1b]2;title\x07\x1b[2J",
-            "\xe2\x80\xaeslug",
-        }) ++ @import("fuzz_corpus").gateway_team_display.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each slug with no id, a valid id, and an id with escape bytes.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "team_123" }}, &.{.{ .bytes = "\x1b[2Jteam" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "vercel-labs",
+        "",
+        "\x1b]2;title\x07\x1b[2J",
+        "\xe2\x80\xaeslug",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzDisplayGatewayTeam, &seeds);
+    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_team_display.*) });
 }
 
 test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {

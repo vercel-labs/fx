@@ -9,6 +9,7 @@ const build_options = @import("build_options");
 const question_answer = @import("../agent/question_answer.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const tool_admission = @import("../agent/runtime/tool_admission.zig");
 const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
@@ -62,7 +63,6 @@ const recovery_prompt = @import("../shared/recovery_prompt.zig");
 const subagent_authority = @import("../subagent/authority.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
-const title_status = @import("../../ui/terminal/title_status.zig");
 const types = @import("../shared/types.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
@@ -4154,13 +4154,7 @@ pub fn Runtime(comptime App: type) type {
         ) void {
             if (comptime !provider_runtime.supported(App)) return;
             if (cachedSessionTitle(agent)) |title| {
-                const session_prefix = "fx / ";
-                var session_buf: [session_prefix.len + 256]u8 = undefined;
-                const label = std.mem.print(&session_buf, "{s}{s}", .{ session_prefix, title }) catch {
-                    applyTerminalTitleBase(app, provider, title);
-                    return;
-                };
-                applyTerminalTitleBase(app, provider, label);
+                provider.set(title);
                 return;
             }
             const basename = if (comptime @hasField(App, "workspace_root"))
@@ -4172,37 +4166,10 @@ pub fn Runtime(comptime App: type) type {
             var label_buffer: [prefix.len + std.Io.Dir.max_path_bytes]u8 = undefined;
             const label = std.mem.print(&label_buffer, "{s}{s}", .{ prefix, folder }) catch |err| {
                 debug_trace.logf("session", "terminal title workspace omitted err={s}", .{@errorName(err)});
-                applyTerminalTitleBase(app, provider, "fx v" ++ build_options.app_version);
+                provider.set("fx v" ++ build_options.app_version);
                 return;
             };
-            applyTerminalTitleBase(app, provider, label);
-        }
-
-        fn applyTerminalTitleBase(
-            app: *App,
-            provider: host_capability.TerminalTitle,
-            base_label: []const u8,
-        ) void {
-            if (comptime @hasField(App, "title_status")) {
-                if (app.title_status.setBase(base_label)) |formatted| {
-                    provider.set(formatted);
-                }
-                return;
-            }
-            provider.set(base_label);
-        }
-
-        /// Updates the live running-status prefix and spinner on the terminal
-        /// title without losing the cached base label.
-        pub fn updateTerminalTitleStatus(
-            app: *App,
-            status: title_status.Status,
-            now_ms: i64,
-        ) void {
-            if (comptime !@hasField(App, "title_status")) return;
-            if (app.title_status.updateStatus(status, now_ms)) |formatted| {
-                terminalTitle(app).set(formatted);
-            }
+            provider.set(label);
         }
 
         pub fn cachedSessionTitle(agent: *AppAgent) ?[]const u8 {
@@ -4273,6 +4240,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
+            const routing: model_capabilities.GatewayRouting = if (comptime agents.hasAgentField(App, "worker")) routing: {
+                const settings = agent.worker.effectiveAgentTurnSettings();
+                break :routing .on(provider, settings.provider_order, settings.provider_strict);
+            } else .{};
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
                 .model = title_model.?,
@@ -4284,6 +4255,7 @@ pub fn Runtime(comptime App: type) type {
                 .route = credential.route,
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
+                .gateway_routing = routing,
             }) catch |err| {
                 agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err);
                 return;
@@ -14152,7 +14124,7 @@ test "renameActiveSession saves the title with the session" {
     );
 
     // The tab shows the renamed title.
-    try std.testing.expectEqualStrings("fx / deploy pipeline fix", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("deploy pipeline fix", app.terminalTitleLabelText());
 
     var saved = try reopenSaved(&app);
     defer saved.deinit(alloc);
@@ -14569,12 +14541,12 @@ test "terminal title shows the session title once cached and falls back to build
         "wire the release notes generator",
         Runtime(TestApp).cachedSessionTitle((&app).agent()).?,
     );
-    try std.testing.expectEqualStrings("fx / wire the release notes generator", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("wire the release notes generator", app.terminalTitleLabelText());
 
     app.selected_model.clearRetainingCapacity();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-5");
     Runtime(TestApp).syncTerminalTitle(&app, (&app).agent());
-    try std.testing.expectEqualStrings("fx / wire the release notes generator", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("wire the release notes generator", app.terminalTitleLabelText());
 
     Runtime(TestApp).clearCachedSessionTitle(&app, (&app).agent());
     try std.testing.expect(Runtime(TestApp).cachedSessionTitle((&app).agent()) == null);
@@ -14600,7 +14572,7 @@ test "cached session title drops control bytes before they reach the terminal" {
         "safe]2;ownedtail",
         Runtime(TestApp).cachedSessionTitle((&app).agent()).?,
     );
-    try std.testing.expectEqualStrings("fx / safe]2;ownedtail", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("safe]2;ownedtail", app.terminalTitleLabelText());
 }
 
 test "terminal title uses the workspace basename and handles unnamed roots" {
@@ -14637,69 +14609,9 @@ test "terminal title shows the session title once cached and keeps model context
     try app.selected_model.appendSlice(alloc, "provider/" ++ text_utils.repeat("model", 20));
     try Runtime(TestApp).setCachedSessionTitle(&app, (&app).agent(), "session-" ++ text_utils.repeat("title", 20));
 
-    const expected = "fx / session-" ++ text_utils.repeat("title", 20);
+    const expected = "session-" ++ text_utils.repeat("title", 20);
     try std.testing.expectEqualStrings(expected, app.terminalTitleLabelText());
     try std.testing.expect(std.mem.find(u8, app.terminalTitleLabelText(), "model") == null);
-}
-
-test "syncTerminalTitle preserves the active status prefix when title changes mid-turn" {
-    const StatusApp = struct {
-        alloc: Allocator,
-        workspace_root: []const u8 = "/projects/fx",
-        provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.testing.allocator),
-        title_status: title_status.Tracker = .{},
-        main_agent: struct {
-            session_title: std.ArrayList(u8) = .empty,
-        } = .{},
-        label_buf: [160]u8 = undefined,
-        label_len: usize = 0,
-
-        pub fn terminalTitle(self: *@This()) host_capability.TerminalTitle {
-            return .{
-                .context = self,
-                .set_fn = setLabel,
-                .clear_fn = clearLabel,
-            };
-        }
-
-        fn setLabel(raw: ?*anyopaque, label: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const len = @min(label.len, self.label_buf.len);
-            @memcpy(self.label_buf[0..len], label[0..len]);
-            self.label_len = len;
-        }
-
-        fn clearLabel(raw: ?*anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.label_len = 0;
-        }
-
-        fn labelText(self: *const @This()) []const u8 {
-            return self.label_buf[0..self.label_len];
-        }
-    };
-
-    var app: StatusApp = .{ .alloc = std.testing.allocator };
-    defer app.main_agent.session_title.deinit(std.testing.allocator);
-
-    Runtime(StatusApp).syncTerminalTitle(&app, &app.main_agent);
-    try std.testing.expectEqualStrings("fx v" ++ build_options.app_version ++ " | fx", app.labelText());
-
-    Runtime(StatusApp).updateTerminalTitleStatus(&app, .working, 0);
-    try std.testing.expectEqualStrings("⠋ fx v" ++ build_options.app_version ++ " | fx", app.labelText());
-
-    Runtime(StatusApp).updateTerminalTitleStatus(&app, .working, title_status.spinner_interval_ms);
-    try std.testing.expectEqualStrings("⠸ fx v" ++ build_options.app_version ++ " | fx", app.labelText());
-
-    // Mid-turn title update keeps the live spinner frame instead of overwriting it.
-    try Runtime(StatusApp).setCachedSessionTitle(&app, &app.main_agent, "add OSC 9;4 progress");
-    try std.testing.expectEqualStrings("⠸ fx / add OSC 9;4 progress", app.labelText());
-
-    Runtime(StatusApp).updateTerminalTitleStatus(&app, .blocked, title_status.spinner_interval_ms + 100);
-    try std.testing.expectEqualStrings("? fx / add OSC 9;4 progress", app.labelText());
-
-    Runtime(StatusApp).updateTerminalTitleStatus(&app, .idle, title_status.spinner_interval_ms + 200);
-    try std.testing.expectEqualStrings("fx / add OSC 9;4 progress", app.labelText());
 }
 
 test "a failed history delivery is kept for shutdown, and later turns still save" {

@@ -389,6 +389,10 @@ pub const ServerState = struct {
     initialized: bool = false,
     /// The startup notes, owned here, until the first session shows them.
     startup_notes: std.ArrayList(StartupNote) = .empty,
+    /// The notices the subagent host gave while its session opened, such as
+    /// of a subagent it left out, owned here until the open sends them
+    /// after the history it replays (`prompt.sendHeldStoreNotices`).
+    store_notices: std.ArrayList([]u8) = .empty,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
     client_fs_read: bool = false,
@@ -510,9 +514,16 @@ pub const ServerState = struct {
         self.startup_notes.clearAndFree(self.alloc);
     }
 
+    /// Frees the store notices that no open has sent yet.
+    pub fn clearStoreNotices(self: *ServerState) void {
+        for (self.store_notices.items) |text| self.alloc.free(text);
+        self.store_notices.clearAndFree(self.alloc);
+    }
+
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
         self.clearStartupNotes();
+        self.clearStoreNotices();
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
@@ -1142,8 +1153,28 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_v2_children = children;
-    // What a restart left owed reaches the session as its next turns.
+    // What a restart left owed reaches the session as its next turns. The
+    // notice of a subagent the host left out is held until the open sends
+    // it after the history it replays (`prompt.sendHeldStoreNotices`).
+    state.clearStoreNotices();
+    const kept = log.store.notice;
+    if (kept == null) log.store.notice = .{ .context = state, .emit = holdStoreNotice };
+    defer log.store.notice = kept;
     state.subagent_host.?.resumeReports(log);
+}
+
+/// Keeps a store notice in `ServerState.store_notices` until the open sends
+/// it. One that can't be kept is dropped, with a trace.
+fn holdStoreNotice(context: ?*anyopaque, text: []const u8) void {
+    const state: *ServerState = @ptrCast(@alignCast(context.?));
+    const copy = state.alloc.dupe(u8, text) catch {
+        debug_trace.logf("acp", "dropped a store notice: bytes={d} reason=out_of_memory", .{text.len});
+        return;
+    };
+    state.store_notices.append(state.alloc, copy) catch {
+        state.alloc.free(copy);
+        debug_trace.logf("acp", "dropped a store notice: bytes={d} reason=out_of_memory", .{text.len});
+    };
 }
 
 /// The host's report sink: queues the report or message for the prompt,

@@ -33,7 +33,6 @@ const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
-const title_status = @import("../../ui/terminal/title_status.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
@@ -1012,24 +1011,15 @@ pub fn Runtime(comptime App: type) type {
                 });
                 app.writeProgramStatus(report);
             }
-            const settled_error = app.program_status.settled == .@"error";
             if (comptime @hasField(App, "terminal_progress")) {
                 const progress_state: terminal_progress.State = switch (activity) {
                     .working => .working,
                     .blocked => .blocked,
-                    .settled => if (settled_error) .@"error" else .clear,
+                    .settled => if (app.program_status.settled == .@"error") .@"error" else .clear,
                 };
                 if (app.terminal_progress.update(progress_state, now_ms)) |report| {
                     app.writeTerminalProgress(report);
                 }
-            }
-            if (comptime @hasField(App, "title_status")) {
-                const title_state: title_status.Status = switch (activity) {
-                    .working => .working,
-                    .blocked => .blocked,
-                    .settled => if (settled_error) .@"error" else .idle,
-                };
-                app_session_runtime.Runtime(App).updateTerminalTitleStatus(app, title_state, now_ms);
             }
         }
 
@@ -2535,6 +2525,7 @@ const FakeApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: FakeWorker = .{},
         stream: types.StreamState = .{},
+        session_title: std.ArrayList(u8) = .empty,
     } = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: InputRuntime = .{},
@@ -2560,7 +2551,8 @@ const FakeApp = struct {
     terminal_progress: terminal_progress.Reporter = .{},
     terminal_progress_reports: std.ArrayList(u8) = .empty,
     terminal_progress_capture_failed: bool = false,
-    title_status: title_status.Tracker = .{},
+    /// Lets the session runtime set the terminal title in tests, as the app does.
+    selected_model: std.ArrayList(u8) = .empty,
     terminal_title_label: [160]u8 = undefined,
     terminal_title_label_len: usize = 0,
 
@@ -2576,6 +2568,7 @@ const FakeApp = struct {
         self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit();
         self.agent().approval_prompt.deinit(self.alloc);
+        self.agent().session_title.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
@@ -2805,13 +2798,11 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     );
 }
 
-test "core.app_worker_runtime drives OSC 9;4 progress and OSC 0 title status across turn lifecycle" {
+test "core.app_worker_runtime drives OSC 9;4 progress across the turn lifecycle and leaves the title the session title" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
     app.terminal_progress.enabled = true;
-    if (app.title_status.setBase("fix auth bug")) |initial| {
-        app.terminalTitle().set(initial);
-    }
+    try app_session_runtime.Runtime(FakeApp).setCachedSessionTitle(&app, app.agent(), "fix auth bug");
 
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "");
@@ -2821,17 +2812,17 @@ test "core.app_worker_runtime drives OSC 9;4 progress and OSC 0 title status acr
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("fix it") } });
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
-    try std.testing.expectEqualStrings("⠋ fix auth bug", app.terminalTitleText());
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 
     app.agent().worker.pending_permission_request = .{ .label = "shell.run git push" };
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;4;100\x1b\\");
-    try std.testing.expectEqualStrings("? fix auth bug", app.terminalTitleText());
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 
     app.agent().worker.pending_permission_request = null;
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
-    try std.testing.expectEqualStrings("⠋ fix auth bug", app.terminalTitleText());
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 
     try queueTurnFinished(&app, 1, .completed);
     app.agent().worker.processing = false;
@@ -2848,14 +2839,14 @@ test "core.app_worker_runtime drives OSC 9;4 progress and OSC 0 title status acr
     app.agent().worker.processing = false;
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;2;100\x1b\\");
-    try std.testing.expectEqualStrings("✗ fix auth bug", app.terminalTitleText());
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 
     // Starting the next turn clears the error indicator and returns to working.
     app.agent().worker.processing = true;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("retry") } });
     try tickNoop(&app);
     try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
-    try std.testing.expectEqualStrings("⠋ fix auth bug", app.terminalTitleText());
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 }
 
 const NoopBridge = struct {
