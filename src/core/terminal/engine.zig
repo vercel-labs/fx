@@ -310,6 +310,14 @@ pub const Grid = struct {
     cursor_row: u16 = 1,
     cursor_col: u16 = 1,
     autowrap: bool = true,
+    /// What a feed does with a string control (OSC, DCS) longer than
+    /// `max_string_bytes`, or with a cell's marks past the combining limits.
+    /// `.fail` fails the feed, as a hosted terminal's and a replay's must, so
+    /// they never keep a screen the engine did not read whole. `.drop` leaves
+    /// them out and draws on, as a terminal does: fx's own frames
+    /// (`frame_surface.feedAnsiBand`) drop them, so a row of outside text,
+    /// such as a long link, never ends fx.
+    over_limit: enum { fail, drop } = .fail,
     /// Lazy-wrap flag: set when the cursor fills the last column. The
     /// next printable write will consume the flag and wrap before
     /// writing. Any cursor-moving sequence (CR, LF, CUP, backspace,
@@ -357,6 +365,9 @@ pub const Grid = struct {
     osc_buffer: std.ArrayList(u8) = .empty,
     dcs_saw_esc: bool = false,
     dcs_buffer: std.ArrayList(u8) = .empty,
+    /// The string control being read passed `max_string_bytes` under
+    /// `over_limit = .drop`, so its end applies nothing.
+    string_dropped: bool = false,
     utf8_buffer: [4]u8 = @splat(0),
     utf8_len: u8 = 0,
     utf8_expected: u8 = 0,
@@ -762,10 +773,10 @@ pub const Grid = struct {
                         try self.dispatchOscAndFinish();
                     } else {
                         if (self.osc_saw_esc) {
-                            try appendBounded(&self.osc_buffer, self.alloc, 0x1b, max_string_bytes);
+                            try self.appendStringByte(&self.osc_buffer, 0x1b);
                             self.osc_saw_esc = false;
                         }
-                        try appendBounded(&self.osc_buffer, self.alloc, b, max_string_bytes);
+                        try self.appendStringByte(&self.osc_buffer, b);
                     }
                     i += 1;
                 },
@@ -776,10 +787,10 @@ pub const Grid = struct {
                         try self.dispatchDcsAndFinish();
                     } else {
                         if (self.dcs_saw_esc) {
-                            try appendBounded(&self.dcs_buffer, self.alloc, 0x1b, max_string_bytes);
+                            try self.appendStringByte(&self.dcs_buffer, 0x1b);
                             self.dcs_saw_esc = false;
                         }
-                        try appendBounded(&self.dcs_buffer, self.alloc, b, max_string_bytes);
+                        try self.appendStringByte(&self.dcs_buffer, b);
                     }
                     i += 1;
                 },
@@ -892,6 +903,7 @@ pub const Grid = struct {
 
     fn dispatchDcsAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
+        if (self.string_dropped) return;
         const payload = self.dcs_buffer.items;
         if (!std.mem.startsWith(u8, payload, "$q")) return;
         const query = payload[2..];
@@ -932,11 +944,25 @@ pub const Grid = struct {
         self.osc_buffer.clearRetainingCapacity();
         self.dcs_saw_esc = false;
         self.dcs_buffer.clearRetainingCapacity();
+        self.string_dropped = false;
     }
 
     fn dispatchOscAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
+        if (self.string_dropped) return;
         try self.dispatchOsc();
+    }
+
+    /// Adds `byte` to the string control being read. Past
+    /// `max_string_bytes`, the feed fails, or under `over_limit = .drop` the
+    /// rest of the string is left out and its end applies nothing.
+    fn appendStringByte(self: *Grid, list: *std.ArrayList(u8), byte: u8) !void {
+        if (self.string_dropped) return;
+        if (self.over_limit == .drop and list.items.len >= max_string_bytes) {
+            self.string_dropped = true;
+            return;
+        }
+        try appendBounded(list, self.alloc, byte, max_string_bytes);
     }
 
     /// Handles terminated OSC 8 payloads and the default text color of OSC
@@ -1099,7 +1125,7 @@ pub const Grid = struct {
     fn appendCombiningSuffix(self: *Grid, cell_idx: usize, bytes: []const u8) !void {
         const existing = self.combiningSuffix(self.cells[cell_idx].combining_suffix_id) orelse &.{};
         const combined_len = std.math.add(usize, existing.len, bytes.len) catch
-            return error.CombiningPoolCapacityExceeded;
+            return self.combiningOverLimit();
         for (self.combining_suffix_pool.items, 0..) |candidate, idx| {
             if (candidate.len == combined_len and
                 std.mem.startsWith(u8, candidate, existing) and
@@ -1113,7 +1139,7 @@ pub const Grid = struct {
             self.combining_suffix_pool.items.len >= max_pool_entries or
             self.combining_pool_bytes > max_combining_pool_bytes - combined_len)
         {
-            return error.CombiningPoolCapacityExceeded;
+            return self.combiningOverLimit();
         }
 
         const combined = try self.alloc.alloc(u8, combined_len);
@@ -1123,6 +1149,13 @@ pub const Grid = struct {
         try self.combining_suffix_pool.append(self.alloc, combined);
         self.combining_pool_bytes += combined.len;
         self.cells[cell_idx].combining_suffix_id = @intCast(self.combining_suffix_pool.items.len);
+    }
+
+    /// Marks past the combining limits fail the feed, or under
+    /// `over_limit = .drop` stay out, and the cell keeps the marks it has.
+    fn combiningOverLimit(self: *const Grid) error{CombiningPoolCapacityExceeded}!void {
+        if (self.over_limit == .drop) return;
+        return error.CombiningPoolCapacityExceeded;
     }
 
     /// Whether the next byte starts a new sequence or character outside a
@@ -5637,6 +5670,46 @@ test "parser and reply collections enforce fixed bounds" {
     oversized[1] = ']';
     @memset(oversized[2..], 'x');
     try testing.expectError(error.ControlStringTooLarge, osc.feed(oversized));
+}
+
+test "a grid that drops what passes its limits draws on past a long link, string, or mark flood" {
+    const alloc = testing.allocator;
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("a", max_string_bytes);
+    const close = "\x1b]8;;\x1b\\";
+    const flood = "e" ++ text_utils.repeat("\u{0301}", 40);
+    inline for (.{ "\x1b\\", "\x07" }) |end| {
+        const bytes = "a" ++ long_link ++ end ++ "bc" ++ close ++ "\x1bP" ++ text_utils.repeat("x", max_string_bytes + 1) ++ "\x1b\\d" ++ flood ++ "f";
+        var grid = try Grid.init(alloc, 10, 1);
+        defer grid.deinit();
+        grid.over_limit = .drop;
+        try grid.feed(bytes);
+        // The text is drawn whole and unlinked, and the flood keeps the marks
+        // that fit its cell.
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try grid.rowTextTrimmed(1, &text);
+        try testing.expect(std.mem.startsWith(u8, text.items, "abcde\u{0301}"));
+        try testing.expect(std.mem.endsWith(u8, text.items, "f"));
+        for (1..7) |col| try testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+        const marks = grid.combiningSuffix(grid.cellAt(1, 5).?.combining_suffix_id).?;
+        try testing.expect(marks.len > 0 and marks.len <= contracts.max_cell_text_bytes);
+
+        // A grid that fails on them still does.
+        var strict = try Grid.init(alloc, 10, 1);
+        defer strict.deinit();
+        try testing.expectError(error.ControlStringTooLarge, strict.feed(bytes));
+    }
+    var marks_only = try Grid.init(alloc, 10, 1);
+    defer marks_only.deinit();
+    try testing.expectError(error.CombiningPoolCapacityExceeded, marks_only.feed(flood));
+
+    // A link of exactly the limit still links.
+    const fits = "\x1b]8;;" ++ text_utils.repeat("u", max_string_bytes - "8;;".len) ++ "\x1b\\";
+    var linked = try Grid.init(alloc, 10, 1);
+    defer linked.deinit();
+    linked.over_limit = .drop;
+    try linked.feed(fits ++ "g" ++ close);
+    try testing.expect(linked.cellAt(1, 1).?.style.hyperlink_id != 0);
 }
 
 fn checkOwnedEngineAllocationFailures(alloc: Allocator) !void {

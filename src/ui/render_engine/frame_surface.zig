@@ -4,6 +4,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const frame_layout = @import("frame_layout.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const paint_plan = @import("paint_plan.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -291,9 +292,19 @@ pub const FrameSurface = struct {
         };
         errdefer temp.deinit();
         temp.autowrap = plan.autowrap;
+        // A band holds outside text, such as a server's sign-in address or a
+        // link in a model's question, so a link or marks past the engine's
+        // limits draw unlinked or without the extra marks instead of failing
+        // the frame, which would end fx.
+        temp.over_limit = .drop;
 
         var stats: vt_emulator.FeedStats = .{};
-        temp.feedWithStats(bytes, &stats) catch return error.OutOfMemory;
+        temp.feedWithStats(bytes, &stats) catch |err| {
+            // Only a failed allocation is left; the trace names any other
+            // error the band's own bytes hit.
+            if (err != error.OutOfMemory) debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), bytes.len });
+            return error.OutOfMemory;
+        };
         if (plan.overflowed(temp, stats)) return error.AnsiBandOverflow;
 
         return .{ .grid = temp, .stats = stats };
@@ -984,6 +995,22 @@ test "frame surface writeAnsiBandNoWrap clamps printable footer overflow" {
     _ = try surface.writeAnsiBandNoWrap(5, 1, "abcdx", .footer, .same_owner);
     try std.testing.expectEqual(@as(u21, 'a'), surface.cellAt(5, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'x'), surface.cellAt(5, 4).?.codepoint);
+}
+
+test "frame surface draws a row with a link or marks past the engine's limits, unlinked" {
+    // From FXC-3348: a footer row with a 5 KB link, such as a server's
+    // sign-in address, failed its frame, and fx ended with "out of memory".
+    var shadow = try shadowGrid(std.testing.allocator, 8, 6);
+    defer shadow.deinit();
+    var surface = try FrameSurface.initFromShadow(std.testing.allocator, testPlan(.transcript), shadow);
+    defer surface.deinit();
+    const link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("a", 5 * 1024) ++ "\x1b\\";
+    const flood = "e" ++ text_utils.repeat("\u{0301}", 40);
+    _ = try surface.writeAnsiBandNoWrap(5, 1, link ++ "ab\x1b]8;;\x1b\\" ++ flood ++ "f", .footer, .same_owner);
+    try std.testing.expectEqual(@as(u21, 'a'), surface.cellAt(5, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u32, 0), surface.cellAt(5, 1).?.style.hyperlink_id);
+    try std.testing.expectEqual(@as(u21, 'e'), surface.cellAt(5, 3).?.codepoint);
+    try std.testing.expectEqual(@as(u21, 'f'), surface.cellAt(5, 4).?.codepoint);
 }
 
 test "frame surface writeAnsiBandNoWrap still rejects hard-newline footer overflow" {
