@@ -192,7 +192,9 @@ pub const StartupState = struct {
     pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
         if (self.auth_mode == .host_managed) return .host_managed;
         const access = credentials.catalogAccessAt(self.credential, io_mod.milliTimestamp());
-        return if (self.credential_source_preference == null)
+        // A preference the provider reads as none chose nothing: the read
+        // took the automatic precedence.
+        return if (credentials.effectivePreferred(self.provider, self.credential_source_preference) == null)
             access
         else
             access.withExplicitAuthority();
@@ -656,7 +658,8 @@ fn keychainReadDeferrable(
     env_credential_present: bool,
 ) bool {
     if (!is_macos or keychain_disabled or provider != .gateway) return false;
-    const source = preferred orelse return !env_credential_present;
+    // A preference the Gateway reads as none walks the automatic precedence.
+    const source = credentials.effectivePreferred(provider, preferred) orelse return !env_credential_present;
     return switch (source) {
         .fx_login, .stored_key => true,
         .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
@@ -1559,6 +1562,35 @@ test "only a Keychain-backed Gateway credential is deferred past the first frame
     try std.testing.expect(!keychainReadDeferrable(true, false, .codex, .fx_login, false));
     try std.testing.expect(!keychainReadDeferrable(true, true, .gateway, .fx_login, false));
     try std.testing.expect(!keychainReadDeferrable(false, false, .gateway, .fx_login, false));
+}
+
+test "a preference the Gateway reads as none defers the Keychain read as no preference does" {
+    for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription }) |source| {
+        try std.testing.expect(keychainReadDeferrable(true, false, .gateway, source, false));
+        // An environment credential still wins automatic precedence.
+        try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, source, true));
+    }
+}
+
+test "a preference the Gateway reads as none leaves the model catalog's access automatic" {
+    const alloc = std.testing.allocator;
+    var state: StartupState = .{
+        .agent_step_limit = 1,
+        .provider = .gateway,
+        .credential = .{
+            .token = try alloc.dupe(u8, "startup-token"),
+            .source = .fx_login,
+            .team_id = try alloc.dupe(u8, "team_fixture"),
+        },
+        .credential_source_preference = .chatgpt_subscription,
+    };
+    defer state.deinit(alloc);
+    // An automatic sign-in that the catalog refuses falls back to the public
+    // catalog; only a chosen one does not.
+    try std.testing.expect(state.modelCatalogAccess().publicFallbackAfterRejection() != null);
+
+    state.credential_source_preference = .fx_login;
+    try std.testing.expect(state.modelCatalogAccess().publicFallbackAfterRejection() == null);
 }
 
 fn keychainEnabledForTest(_: ?*anyopaque) bool {
