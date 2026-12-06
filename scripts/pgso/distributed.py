@@ -54,6 +54,7 @@ from scripts.pgso.qualify import (
 from scripts.pgso.runner import cancellation_guard, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1405,7 +1406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "error": str(error),
                 },
             )
-        show(sys.stderr, f"Distributed PGSO failed: {error}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {display(str(error))}\n")
         return 1
 
 

@@ -310,12 +310,18 @@ class Child:
         """Writes `data` to the child's stdin while the block waits in the
         Child, then closes it. A child that ends without reading it all loses
         the rest."""
-        if isinstance(data, str) and not isinstance(self._pipes.get("stdin"), io.TextIOBase):
-            raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
-        pipe = self._take_pipe("stdin")
+        # A child with no stdin pipe of its own is told so first, whatever
+        # `data` is, and a refused `data` leaves the pipe to a later feed.
+        pipe = self._pipe_to_give("stdin")
         if isinstance(data, str):
+            if not isinstance(pipe, io.TextIOBase):
+                raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
             data = data.encode(pipe.encoding, self._text_errors)
-        self._input = memoryview(data)
+        # Refuses what is not bytes, such as a number or a list, before the
+        # pipe is taken.
+        view = memoryview(data)
+        self._take_pipe("stdin")
+        self._input = view
         if not self._input:
             self._close_pipe("stdin")
             return
@@ -596,10 +602,15 @@ class Child:
         buffer[: len(data)] = data
         return len(data)
 
-    def _take_pipe(self, name: str) -> io.IOBase:
+    def _pipe_to_give(self, name: str) -> io.IOBase:
+        """The child's `name` pipe, if the block has not taken it yet."""
         pipe = self._pipes.get(name)
         if pipe is None or name in self._taken:
             raise ValueError(f"the child has no {name} pipe of its own to give")
+        return pipe
+
+    def _take_pipe(self, name: str) -> io.IOBase:
+        pipe = self._pipe_to_give(name)
         self._taken.add(name)
         return pipe
 
