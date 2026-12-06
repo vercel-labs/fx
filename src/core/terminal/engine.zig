@@ -2623,6 +2623,18 @@ pub const Grid = struct {
         return copy;
     }
 
+    /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
+    pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
+        if (a.cols != b.cols or row > a.rows or row > b.rows) return false;
+        const a_base = a.rowBase(row);
+        const b_base = b.rowBase(row);
+        var col: usize = 0;
+        while (col < a.cols) : (col += 1) {
+            if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
+        }
+        return true;
+    }
+
     /// Emits the ANSI diff between equal-sized grids. Wide-glyph continuation
     /// cells affect change detection but are not emitted independently.
     pub fn diffTo(prev: Grid, next: Grid, out: *std.Io.Writer) !void {
@@ -2670,11 +2682,29 @@ pub const Grid = struct {
                 try out.writeAll("\x1b]8;;\x1b\\");
                 cur_hyperlink = 0;
             }
-            try out.print("\x1b[{d};{d}H", .{ r, first });
-            // Repainting one wide glyph across another can leave both cells
-            // blank on real terminals unless the old span is erased first.
-            if (hasShiftedWideCellOverlap(prev, next, r, first, last)) {
-                try out.print("\x1b[{d}X", .{last - first + 1});
+            if (rowHasUncertainWidth(prev, r) or rowHasUncertainWidth(next, r)) {
+                // A row with a cell whose width terminals disagree on is
+                // written whole: erased from its first column, then every cell
+                // of it. What the terminal then shows depends only on these
+                // bytes, so once it takes all of them the row is whole, as any
+                // other row is, and a cut never makes fx distrust a row above
+                // the one it fell in (FXC-3248).
+                if (!cur_style.eql(.{})) {
+                    try out.writeAll("\x1b[0m");
+                    cur_style = .{};
+                }
+                try out.print("\x1b[{d};1H\x1b[K", .{r});
+                first = 1;
+                last = lastWrittenColumn(next, r);
+                if (last == 0) continue;
+            } else {
+                try out.print("\x1b[{d};{d}H", .{ r, first });
+                // Repainting one wide glyph across another can leave both
+                // cells blank on real terminals unless the old span is
+                // erased first.
+                if (hasShiftedWideCellOverlap(prev, next, r, first, last)) {
+                    try out.print("\x1b[{d}X", .{last - first + 1});
+                }
             }
 
             var col: u16 = first;
@@ -3507,6 +3537,40 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
 
 /// Whether a cell's combining suffix holds VS15 or VS16, which terminals
 /// size differently.
+/// A cell whose width terminals disagree on: an emoji joined by ZWJ or
+/// chosen by a variation selector, a regional-indicator flag, an East Asian
+/// Ambiguous character, or a wide character that ends at the last column.
+/// Combining marks and East Asian Wide characters draw alike everywhere.
+fn uncertainWidthCell(grid: Grid, cell: Cell, col: u16) bool {
+    if (cell.width == 0) return false;
+    if (display_width.isRegionalIndicator(cell.codepoint) or display_width.isAmbiguousWidth(cell.codepoint)) return true;
+    if (cell.width == 2 and col + 1 >= grid.cols) return true;
+    const suffix = grid.combiningSuffix(cell.combining_suffix_id) orelse return false;
+    return std.mem.find(u8, suffix, "\u{200D}") != null or hasVariationSelector(suffix);
+}
+
+fn rowHasUncertainWidth(grid: Grid, row: u16) bool {
+    const base = grid.rowBase(row);
+    var col: u16 = 1;
+    while (col <= grid.cols) : (col += 1) {
+        if (uncertainWidthCell(grid, grid.cells[base + col - 1], col)) return true;
+    }
+    return false;
+}
+
+/// The last column of `row` that is not a blank cell in the default style:
+/// an erased row matches the grid from there on.
+fn lastWrittenColumn(grid: Grid, row: u16) u16 {
+    const base = grid.rowBase(row);
+    var col = grid.cols;
+    while (col > 0) : (col -= 1) {
+        const cell = grid.cells[base + col - 1];
+        const blank = cell.codepoint == ' ' and cell.width == 1 and cell.combining_suffix_id == 0 and cell.style.eql(.{});
+        if (!blank) return col;
+    }
+    return 0;
+}
+
 fn hasVariationSelector(suffix: []const u8) bool {
     return std.mem.find(u8, suffix, "\u{FE0E}") != null or std.mem.find(u8, suffix, "\u{FE0F}") != null;
 }
@@ -5016,17 +5080,34 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
     var prev = try Grid.init(testing.allocator, 8, 1);
     defer prev.deinit();
     prev.autowrap = false;
-    try prev.feed("\x1b[1;3HA🇺🇸B");
+    try prev.feed("\x1b[1;3HA日B");
 
     var next = try Grid.init(testing.allocator, 8, 1);
     defer next.deinit();
     next.autowrap = false;
-    try next.feed("\x1b[1;3H🇺🇸B ");
+    try next.feed("\x1b[1;3H日B ");
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
     try Grid.diffBand(prev, next, 1, 1, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[4X") != null);
+
+    // A flag's width is one terminals disagree on, so its row is erased and
+    // written whole instead (`uncertainWidthCell`).
+    var flag = try Grid.init(testing.allocator, 8, 1);
+    defer flag.deinit();
+    flag.autowrap = false;
+    try flag.feed("\x1b[1;3HA🇺🇸B");
+    var flag_next = try Grid.init(testing.allocator, 8, 1);
+    defer flag_next.deinit();
+    flag_next.autowrap = false;
+    try flag_next.feed("\x1b[1;3H🇺🇸B ");
+    var flag_diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer flag_diff.deinit();
+    try Grid.diffBand(flag, flag_next, 1, 1, &flag_diff.writer);
+    try testing.expect(std.mem.startsWith(u8, flag_diff.written(), "\x1b[1;1H\x1b[K"));
+    try testing.expect(std.mem.find(u8, flag_diff.written(), "🇺🇸B") != null);
+    try testing.expect(std.mem.find(u8, flag_diff.written(), "X") == null);
 
     var ascii = try Grid.init(testing.allocator, 8, 1);
     defer ascii.deinit();

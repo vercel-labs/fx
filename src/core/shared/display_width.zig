@@ -35,6 +35,11 @@ const wide_ranges = packRanges(&unicode_data.wide_ranges);
 const emoji_presentation_ranges = packRanges(&unicode_data.emoji_presentation_ranges);
 const emoji_modifier_ranges = packRanges(&unicode_data.emoji_modifier_ranges);
 const variation_bases = packRanges(&unicode_data.variation_bases);
+// The packed ranges reach U+3FFFF; the Ambiguous ranges above it (the
+// variation selectors supplement and the private use planes) are the last
+// three, checked as they are.
+const ambiguous_high_ranges = 3;
+const ambiguous_ranges = packRanges(unicode_data.ambiguous_ranges[0 .. unicode_data.ambiguous_ranges.len - ambiguous_high_ranges]);
 
 const RgiNode = packed struct(u32) {
     edge_start: u13,
@@ -534,6 +539,15 @@ pub fn isRegionalIndicator(codepoint: u21) bool {
     return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
 }
 
+/// East Asian Ambiguous width: one cell or two, by the terminal's own
+/// setting, so fx cannot know how wide the terminal draws it.
+pub fn isAmbiguousWidth(codepoint: u21) bool {
+    for (unicode_data.ambiguous_ranges[unicode_data.ambiguous_ranges.len - ambiguous_high_ranges ..]) |range| {
+        if (codepoint >= range.first and codepoint <= range.last) return true;
+    }
+    return isInRanges(codepoint, &ambiguous_ranges);
+}
+
 fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
     var low: usize = 0;
     var high = ranges.len;
@@ -691,6 +705,7 @@ test "packed display ranges preserve every scalar classification" {
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.emoji_presentation_ranges), isInRanges(codepoint, &emoji_presentation_ranges));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.emoji_modifier_ranges), isInRanges(codepoint, &emoji_modifier_ranges));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.variation_bases), isInRanges(codepoint, &variation_bases));
+        try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.ambiguous_ranges), isAmbiguousWidth(codepoint));
     }
 }
 
