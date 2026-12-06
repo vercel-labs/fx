@@ -540,7 +540,8 @@ test "parseEnvBool reads every word env_bool_words lists, in any case, and nothi
     var count: usize = 0;
     while (words.next()) |listed| : (count += 1) {
         const word = if (std.mem.startsWith(u8, listed, "or ")) listed["or ".len..] else listed;
-        try std.testing.expect(parseEnvBool(word) != null);
+        // The list names the four true words first, then the four false ones.
+        try std.testing.expectEqual(@as(?bool, count < 4), parseEnvBool(word));
     }
     try std.testing.expectEqual(@as(usize, 8), count);
     try std.testing.expectEqual(true, parseEnvBool("TRUE"));
