@@ -584,6 +584,11 @@ class UnreadableResultTests(unittest.TestCase):
             "timeout as text": json.dumps(
                 {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": "600"}
             ).encode(),
+            "timeout NaN": b'{"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": NaN}',
+            "timeout Infinity": b'{"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": Infinity}',
+            "reproducer as a number": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
+            ).encode(),
         }
         for case, data in cases.items():
             with self.subTest(case), tempfile.TemporaryDirectory() as tmp:

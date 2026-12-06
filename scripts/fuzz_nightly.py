@@ -30,6 +30,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import pathlib
 import re
 import struct
@@ -411,11 +412,17 @@ def read_result(out_dir: pathlib.Path, target: str) -> dict:
 def _is_result(value: object) -> bool:
     """Whether `value` holds each field `issue_body` reads, with the type
     `fuzz_target` writes."""
+    if not isinstance(value, dict):
+        return False
+    timeout = value.get("round_timeout_seconds", 0)
+    reproducer = value.get("reproducer")
     return (
-        isinstance(value, dict)
-        and all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
+        all(isinstance(value.get(field), str) for field in ("target", "test", "status"))
         and isinstance(value.get("rounds"), int)
-        and isinstance(value.get("round_timeout_seconds", 0), (int, float))
+        # JSON can hold NaN and Infinity, which int() refuses.
+        and isinstance(timeout, (int, float))
+        and math.isfinite(timeout)
+        and (reproducer is None or isinstance(reproducer, str))
     )
 
 
