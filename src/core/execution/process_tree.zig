@@ -434,6 +434,75 @@ pub const Tracker = struct {
         self.stopProcessesWith(null, SystemSignalEffects);
     }
 
+    /// Whether `stopUntilNoneNew` ended on a listing that found nothing new,
+    /// or after its last round with processes that still started more.
+    pub const StopRounds = enum { settled, kept_growing };
+
+    /// How `stopUntilNoneNew` runs, and what its trace lines name.
+    pub const StopRoundsOptions = struct {
+        /// The scope of its trace lines.
+        trace_scope: []const u8,
+        /// Names the tree in its trace lines, such as "check 4242".
+        subject: []const u8,
+        max_rounds: usize = 8,
+        /// The longest one round waits for its stops to land.
+        land_ms: i64 = 100,
+        /// Test builds only: runs with the root's pid right after each
+        /// round's stops are sent, and right after each listing after them.
+        after_stop: ?*const fn (root: std.posix.pid_t) void = null,
+        after_relisting: ?*const fn (root: std.posix.pid_t) void = null,
+        /// Test builds only: answers for `processIsStopped`.
+        stop_probe: ?*const fn (pid: std.posix.pid_t) anyerror!bool = null,
+    };
+
+    /// Stops every tracked process, waits until each stop has landed, and
+    /// lists the tree of `root` again, until a listing finds no process it
+    /// did not have. kill(2) only queues a SIGSTOP, so a process can start
+    /// another after a listing that came before its stop landed, such as a
+    /// server in a group of its own; once every listed process has stopped,
+    /// a listing that finds nothing new has found everything. Each round
+    /// waits at most `land_ms`, and after `max_rounds` the caller kills what
+    /// the tracker has.
+    pub fn stopUntilNoneNew(self: *Tracker, root: std.posix.pid_t, options: StopRoundsOptions) StopRounds {
+        for (0..options.max_rounds) |_| {
+            self.stopAll();
+            if (options.after_stop) |hook| hook(root);
+            const running = self.waitForStops(options.land_ms, options.stop_probe);
+            if (running > 0) debug_trace.logfDynamic(options.trace_scope, "{s}: {d} of the processes it started had not stopped after {d} ms; listing them again anyway", .{ options.subject, running, options.land_ms });
+            const known = self.processes.items.len;
+            self.refresh(root) catch |err| debug_trace.logfDynamic(options.trace_scope, "{s}: could not list the processes it started again err={s}", .{ options.subject, @errorName(err) });
+            if (options.after_relisting) |hook| hook(root);
+            if (self.processes.items.len == known) return .settled;
+        }
+        debug_trace.logfDynamic(options.trace_scope, "{s}: what it started still started more after {d} stops; killing what the listings found", .{ options.subject, options.max_rounds });
+        return .kept_growing;
+    }
+
+    /// Waits, `land_ms` at most, until every tracked process has stopped,
+    /// exited, or is gone, and returns how many still ran when it stopped
+    /// waiting: 0 once every stop has landed. One whose state cannot be read
+    /// counts as running. `stop_probe`, in tests, answers for
+    /// `processIsStopped`.
+    pub fn waitForStops(
+        self: *const Tracker,
+        land_ms: i64,
+        stop_probe: ?*const fn (pid: std.posix.pid_t) anyerror!bool,
+    ) usize {
+        const limit = io_mod.milliTimestamp() + land_ms;
+        while (true) {
+            var running: usize = 0;
+            for (self.processes.items) |process| {
+                if (process.exited) continue;
+                const stopped = if (stop_probe) |probe| probe(process.pid) else processIsStopped(self.alloc, process.pid);
+                if (!(stopped catch false)) running += 1;
+            }
+            if (running == 0 or io_mod.milliTimestamp() >= limit) return running;
+            // Nothing says when a stop lands, so it looks again each
+            // millisecond.
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+    }
+
     pub fn signalOutsideProcessGroup(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -462,6 +531,11 @@ pub const Tracker = struct {
         );
     }
 
+    /// A SIGKILL stops every tracked process first and kills the same list.
+    /// The stops only need to be queued: no listed process can run user code
+    /// once its kill lands, so a queued stop is enough for what this pass
+    /// does. A process a listed one starts before its stop lands is not on
+    /// the list; finding it is the caller's job (`stopUntilNoneNew`).
     fn signalProcessesWith(
         self: *Tracker,
         signal: std.posix.SIG,
@@ -619,6 +693,9 @@ pub const Tracker = struct {
         return self.anyAttachedAliveWith(command_session, SystemSignalEffects);
     }
 
+    /// Stops, kills, and resumes the attached processes on a fixed list, as
+    /// `signalProcessesWith` does, with the same limit: a process started
+    /// before its parent's stop landed is the caller's to find.
     fn signalAttachedWith(
         self: *Tracker,
         signal: std.posix.SIG,
