@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -1829,6 +1830,117 @@ attributes #0 = { minsize nounwind }
         self.assertEqual(1, summary["merged_groups"])
         self.assertEqual(2, summary["merged_fns"])
         self.assertEqual(0, summary["skipped_text_mismatch"])
+
+    def test_exclude_functions_skips_named_functions_via_api_and_cli(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        ir = """
+define internal i32 @bench_hot_cold(i32 %x) #0 {
+  %a = add i32 %x, 10
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define internal i32 @cold_a(i32 %x) #0 {
+  %a = add i32 %x, 20
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define internal i32 @cold_b(i32 %x) #0 {
+  %a = add i32 %x, 30
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define i32 @main() #0 {
+  %r0 = call i32 @bench_hot_cold(i32 1)
+  %r1 = call i32 @cold_a(i32 2)
+  %r2 = call i32 @cold_b(i32 3)
+  %s1 = add i32 %r0, %r1
+  %s2 = add i32 %s1, %r2
+  %m = urem i32 %s2, 251
+  ret i32 %m
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            in_bc = _assemble(ir, td / "in.bc")
+            base_rc = subprocess.run([str(LLVM_BIN / "lli"), str(in_bc)], check=False).returncode
+            exclude_file = td / "exclude.txt"
+            exclude_file.write_text("\nbench_hot_cold\n\n", encoding="utf-8")
+
+            # CLI path: --exclude-functions
+            out_cli = td / "out-cli.bc"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(ir_merge_similar.__file__).resolve()),
+                    "--libllvm",
+                    str(LIBLLVM),
+                    "--exclude-functions",
+                    str(exclude_file),
+                    "--min-insts",
+                    "4",
+                    str(in_bc),
+                    str(out_cli),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            summary = json.loads(proc.stdout)
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(out_cli), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_rc = subprocess.run([str(LLVM_BIN / "lli"), str(out_cli)], check=False).returncode
+            self.assertEqual(base_rc, out_rc)
+            self.assertEqual(1, summary["skipped_excluded"])
+            self.assertEqual(1, summary["merged_groups"])
+            self.assertEqual(2, summary["merged_fns"])
+
+            out_ir = _disassemble(out_cli)
+            # @bench_hot_cold must retain its original body and NOT call @_pgso.merged.*
+            m = re.search(r"define internal i32 @bench_hot_cold\b.*?^\}", out_ir, re.M | re.S)
+            self.assertIsNotNone(m)
+            assert m is not None
+            self.assertNotIn("_pgso.merged.", m.group(0))
+            self.assertIn("add i32 %x, 10", m.group(0))
 
 
 if __name__ == "__main__":

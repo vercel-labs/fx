@@ -19,6 +19,7 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
     link_candidate,
@@ -456,10 +457,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             expected_sha256=bitcode_sha256,
         )
         startup_exemption = None
+        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+        if any(profile is None for profile in benchmark_profiles):
+            raise PgsoError("benchmark training profile is incomplete")
         if startup_scenarios:
-            benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-            if any(profile is None for profile in benchmark_profiles):
-                raise PgsoError("benchmark training profile is incomplete")
             startup_exemption = exempt_cold_startup_functions(
                 toolchain,
                 paths,
@@ -467,12 +468,19 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        no_merge_functions = collect_no_merge_functions(
+            toolchain,
+            paths,
+            benchmark_profiles=benchmark_profiles,
+            startup_scenarios=startup_scenarios,
+        )
         apply_profile(
             toolchain,
             paths,
             bitcode_sha256,
             opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
         )
         link_candidate(toolchain, paths)
         linked_benchmarks = relink_profile_linked_benchmarks(

@@ -297,6 +297,11 @@ class PipelinePaths:
         """The exempted cold startup functions, marked `optsize` before profile use."""
         return self.logs / "startup-exempt.txt"
 
+    @property
+    def no_merge_functions(self) -> pathlib.Path:
+        """Benchmark and startup functions excluded from `merge-similar-cold`."""
+        return self.logs / "no-merge-functions.txt"
+
 
 @dataclasses.dataclass(frozen=True)
 class CandidateEvidence:
@@ -460,13 +465,21 @@ def merge_similar_cold_argv(
     toolchain: Toolchain,
     source: pathlib.Path,
     output: pathlib.Path,
+    *,
+    exclude_functions: pathlib.Path | None = None,
 ) -> tuple[str, ...]:
     script = getattr(toolchain, "ir_merge_similar", IR_MERGE_SIMILAR_SCRIPT)
+    exclude_args = (
+        ("--exclude-functions", str(exclude_functions))
+        if exclude_functions is not None
+        else ()
+    )
     return (
         sys.executable,
         str(script),
         "--libllvm",
         str(toolchain.libllvm),
+        *exclude_args,
         str(source),
         str(output),
     )
@@ -733,7 +746,12 @@ def _check_size_pass_not_skipped(
     emit_progress(f"warning: {selector}: {pass_name} skipped: {skipped}{suffix}")
 
 
-def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
+def rewrite_sparse_constants(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    no_merge_functions: pathlib.Path | None = None,
+) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
     mostly empty writable globals to zero-fill, read error names through one
@@ -840,8 +858,19 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         merged_similar = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".merged-similar"
         )
+        exclude_path: pathlib.Path | None = None
+        if no_merge_functions is not None:
+            if not no_merge_functions.is_file():
+                raise PgsoError(f"no-merge function list is missing: {no_merge_functions}")
+            if no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape").strip():
+                exclude_path = no_merge_functions
         run_checked(
-            merge_similar_cold_argv(toolchain, cleanup_input, merged_similar),
+            merge_similar_cold_argv(
+                toolchain,
+                cleanup_input,
+                merged_similar,
+                exclude_functions=exclude_path,
+            ),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -1310,6 +1339,57 @@ def exempt_cold_startup_functions(
     }
 
 
+def collect_no_merge_functions(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    benchmark_profiles: Sequence[pathlib.Path] = (),
+    startup_scenarios: Sequence[str] = (),
+) -> pathlib.Path | None:
+    """Write every function executed by a benchmark or startup profile to
+    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched."""
+    profiles: list[tuple[str, pathlib.Path]] = []
+    for index, profile in enumerate(benchmark_profiles):
+        _require_nonempty_file(profile, "benchmark training profile")
+        profiles.append((f"benchmark-{index}", profile))
+    for name in startup_scenarios:
+        profile = paths.startup_profiles / f"{name}.profdata"
+        _require_nonempty_file(profile, "startup profile")
+        profiles.append((f"startup-{name}", profile))
+    if not profiles:
+        return None
+    excluded: set[str] = set()
+    for tag, profile in profiles:
+        listing = paths.logs / f"no-merge-{tag}.txt"
+        run_checked(
+            (
+                str(toolchain.llvm_profdata),
+                "show",
+                "--all-functions",
+                "--counts",
+                str(profile),
+                "-o",
+                str(listing),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / f"no-merge-{tag}.json",
+            require_empty_stderr=True,
+        )
+        excluded |= executed_functions(listing.read_text(encoding="utf-8", errors="surrogateescape"))
+    if not excluded:
+        if paths.selector == "fx":
+            raise PgsoError("benchmark and startup profiles executed no functions")
+        return None
+    paths.no_merge_functions.write_text(
+        "".join(f"{name}\n" for name in sorted(excluded)),
+        encoding="utf-8",
+        errors="surrogateescape",
+    )
+    return paths.no_merge_functions
+
+
 def _defined_external_symbols(
     toolchain: Toolchain,
     bitcode: pathlib.Path,
@@ -1356,6 +1436,7 @@ def apply_profile(
     profile_path: pathlib.Path | None = None,
     opt_size_functions: pathlib.Path | None = None,
     no_outline_functions: pathlib.Path | None = None,
+    no_merge_functions: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
@@ -1469,7 +1550,7 @@ def apply_profile(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    rewrite_sparse_constants(toolchain, paths)
+    rewrite_sparse_constants(toolchain, paths, no_merge_functions=no_merge_functions)
     outlined_symbols = _defined_external_symbols(
         toolchain,
         paths.profile_use_bitcode,

@@ -1909,6 +1909,136 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
 
+    def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench_profile = self.paths.profiles / "bench.profdata"
+        bench_profile.write_bytes(b"bench")
+        self.paths.startup_profiles.mkdir(parents=True, exist_ok=True)
+        startup_profile = self.paths.startup_profiles / "direct-help.profdata"
+        startup_profile.write_bytes(b"startup")
+
+        llvm_profdata = self.write_executable(
+            "fake-profdata",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+src = sys.argv[sys.argv.index('--counts') + 1]
+if src.endswith('bench.profdata'):
+    out.write_text(
+        'Counters:\\n'
+        '  approval-review-bench;bench.executed:\\n'
+        '    Hash: 0x1\\n'
+        '    Counters: 1\\n'
+        '    Block counts: [42]\\n'
+        '  approval-review-bench;bench.unexecuted:\\n'
+        '    Hash: 0x2\\n'
+        '    Counters: 1\\n'
+        '    Block counts: [0]\\n',
+        encoding='utf-8',
+    )
+else:
+    out.write_text(
+        'Counters:\\n'
+        '  fx;startup.executed:\\n'
+        '    Hash: 0x3\\n'
+        '    Counters: 1\\n'
+        '    Block counts: [3]\\n',
+        encoding='utf-8',
+    )""",
+        )
+        actions = self.root / "no-merge-actions.log"
+        opt = self.write_executable(
+            "fake-opt",
+            f"""import pathlib, sys
+with open({str(actions)!r}, 'a') as stream:
+    stream.write('opt ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'BC\\xc0\\xde')""",
+        )
+        ir_size = self.write_executable(
+            "fake-ir-size",
+            f"""import pathlib, sys
+with open({str(actions)!r}, 'a') as stream:
+    stream.write('ir_size ' + ' '.join(sys.argv[1:]) + '\\n')
+args = sys.argv[1:]
+if 'dropped-outputs' in args:
+    print('{{"pass": "dropped-outputs", "instances": [], "callers": []}}')
+elif 'check-outlined' in args:
+    print('{{"pass": "check-outlined", "outlined_functions": 0}}')
+else:
+    pathlib.Path(args[-1]).write_bytes(b'BC\\xc0\\xde')
+    print('{{"pass": "ok"}}')""",
+        )
+        ir_merge_similar = self.write_executable(
+            "fake-ir-merge-similar",
+            f"""import pathlib, sys
+with open({str(actions)!r}, 'a') as stream:
+    stream.write('merge-similar-cold ' + ' '.join(sys.argv[1:]) + '\\n')
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xde')
+print('{{"pass": "merge-similar-cold"}}')""",
+        )
+        llvm_nm = self.write_executable("fake-nm", "print('main T 0 1')")
+        toolchain = self.make_toolchain(
+            opt=opt,
+            llvm_nm=llvm_nm,
+            llvm_profdata=llvm_profdata,
+            ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
+        )
+        self.paths.bitcode.write_bytes(b"BC\xc0\xde")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        no_merge_path = collect_no_merge_functions(
+            toolchain,
+            self.paths,
+            benchmark_profiles=(bench_profile,),
+            startup_scenarios=("direct-help",),
+        )
+        self.assertEqual(self.paths.no_merge_functions, no_merge_path)
+        self.assertEqual(
+            "bench.executed\nstartup.executed\n",
+            self.paths.no_merge_functions.read_text(encoding="utf-8"),
+        )
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+            no_merge_functions=no_merge_path,
+        )
+        merge_lines = [
+            line
+            for line in actions.read_text(encoding="utf-8").splitlines()
+            if line.startswith("merge-similar-cold ")
+        ]
+        self.assertEqual(1, len(merge_lines))
+        self.assertIn(f"--exclude-functions {no_merge_path}", merge_lines[0])
+
+    def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench_profile = self.paths.profiles / "empty-bench.profdata"
+        bench_profile.write_bytes(b"bench")
+        llvm_profdata = self.write_executable(
+            "fake-empty-profdata",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+out.write_text(
+    'Counters:\\n'
+    '  approval-review-bench;bench.unexecuted:\\n'
+    '    Hash: 0x1\\n'
+    '    Counters: 1\\n'
+    '    Block counts: [0]\\n',
+    encoding='utf-8',
+)""",
+        )
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+        with self.assertRaisesRegex(PgsoError, "executed no functions"):
+            collect_no_merge_functions(
+                toolchain,
+                self.paths,
+                benchmark_profiles=(bench_profile,),
+            )
+
     def test_profile_use_rejects_optimizer_warnings(self) -> None:
         opt = self.write_executable(
             "warning-opt",

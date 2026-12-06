@@ -926,6 +926,7 @@ def merge_similar_cold(
     *,
     max_k: int = 8,
     min_insts: int = 4,
+    exclude_functions: frozenset[str] | set[str] | tuple[str, ...] = (),
     _include_switch_cases_in_hash: bool = True,
 ) -> dict[str, int | str]:
     """Merge cold, non-address-taken functions with identical structure and <= max_k operand diffs."""
@@ -1194,12 +1195,19 @@ def merge_similar_cold(
             return gprs <= max_ra_gprs
 
         # Collect cold (minsize), local (internal/private, non-comdat), strictly non-address-taken functions.
+        excluded = frozenset(exclude_functions)
         candidates: list[tuple[str, Any, bool]] = []
         skipped_addr_taken = 0
         skipped_linkage_or_comdat = 0
+        skipped_excluded = 0
         fn = api.GetFirstFunction(mod)
         while fn:
             if not api.IsDeclaration(fn) and api.GetEnumAttributeAtIndex(fn, ATTR_FN_INDEX, minsize_kind):
+                fn_name = value_name(fn)
+                if fn_name in excluded:
+                    skipped_excluded += 1
+                    fn = api.GetNextFunction(fn)
+                    continue
                 linkage = api.GetLinkage(fn)
                 has_comdat = bool(api.GetComdat(fn))
                 if linkage not in (LINK_INTERNAL, LINK_PRIVATE) or has_comdat:
@@ -1229,7 +1237,7 @@ def merge_similar_cold(
                     if addr_taken:
                         skipped_addr_taken += 1
                     else:
-                        candidates.append((value_name(fn), fn, called_by_hot))
+                        candidates.append((fn_name, fn, called_by_hot))
             fn = api.GetNextFunction(fn)
 
         candidates.sort(key=lambda item: item[0])
@@ -1891,6 +1899,7 @@ def merge_similar_cold(
             "k0_rauw_fns": k0_rauw_fns,
             "skipped_addr_taken": skipped_addr_taken,
             "skipped_linkage_or_comdat": skipped_linkage_or_comdat,
+            "skipped_excluded": skipped_excluded,
             "skipped_unprofitable": skipped_unprofitable,
             "skipped_k_cap": skipped_k_cap,
             "skipped_returnaddress": skipped_returnaddress,
@@ -1902,11 +1911,19 @@ def merge_similar_cold(
         api.ContextDispose(ctx)
 
 
+def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
+    if path is None:
+        return frozenset()
+    lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    return frozenset(line for line in lines if line.strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Merge structurally identical cold functions in LLVM bitcode.")
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
     parser.add_argument("--max-k", type=int, default=8)
     parser.add_argument("--min-insts", type=int, default=4)
+    parser.add_argument("--exclude-functions", type=pathlib.Path, default=None)
     parser.add_argument("input_bc", type=pathlib.Path)
     parser.add_argument("output_bc", type=pathlib.Path)
     args = parser.parse_args(argv)
@@ -1916,6 +1933,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output_bc,
         max_k=args.max_k,
         min_insts=args.min_insts,
+        exclude_functions=_read_exclude_functions(args.exclude_functions),
     )
     print(json.dumps(summary, sort_keys=True))
     return 0
