@@ -492,8 +492,10 @@ fn extractRedactedRefusalDetail(
     credential_secret: ?[]const u8,
 ) Allocator.Error!?[]u8 {
     const bounded = body[0..@min(body.len, max_refusal_parse_bytes)];
-    const extracted = try extractErrorMessage(alloc, bounded);
-    defer if (extracted) |text| alloc.free(text);
+    // Before the mask, the parse and the message it copies out can quote the key.
+    var wiping: secret.Wiping = .init(alloc);
+    const extracted = try extractErrorMessage(wiping.allocator(), bounded);
+    defer if (extracted) |text| secret.zeroAndFree(alloc, text);
     const candidate = extracted orelse std.mem.trim(u8, bounded, " \t\r\n");
     if (candidate.len == 0) return null;
     const prefix = text_utils.utf8PrefixByBytes(candidate, max_refusal_detail_bytes);
@@ -652,11 +654,11 @@ pub fn streamPrepared(
             null;
         var transfer: [error_transfer_buffer_bytes]u8 = undefined;
         const reader = response.reader(&transfer);
-        const body: ?[]u8 = reader.allocRemaining(alloc, .limited(max_error_body_bytes)) catch |err| switch (err) {
+        const body: ?[]u8 = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => null,
             else => return watch.failure(err),
         };
-        defer if (body) |bytes| alloc.free(bytes);
+        defer if (body) |bytes| secret.zeroAndFree(alloc, bytes);
         const plan = try classifyHttpFailure(
             alloc,
             route,
@@ -1578,6 +1580,27 @@ test "Google Gemini error body reader bounds oversized payloads" {
 
         try std.testing.expectEqual(stream_provider.FailureKind.server_error, result.failed.kind);
         try std.testing.expectEqualStrings("Gemini service error (HTTP 500); please retry.", result.failed.detail.?);
+    }
+}
+
+test "Google Gemini wipes an error body that quotes the key, its parse, and its copies, over the limit too" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // A short body fits the refusal parse, which copies its message out.
+    for ([_]usize{ 64, 16 * 1024, max_error_body_bytes }) |pad| {
+        const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
+        defer std.testing.allocator.free(body);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const run = try TestServerRun.start(scan.allocator(), .{ .http_error = .{
+            .status_line = "401 Unauthorized",
+            .body = body,
+        } });
+        defer run.deinit();
+
+        var result = try run.stream("SECRET_MARK", .gemini_api_key);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "SECRET_MARK") == null);
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
     }
 }
 

@@ -375,11 +375,12 @@ fn sendReview(
         }
     }
 
-    // The client's connection holds the Authorization head, so its blocks go back wiped.
+    // The client's connection holds the Authorization head, and a refusal's
+    // body can quote the key, so the blocks of both go back wiped.
     var wiping: secret.Wiping = .init(alloc);
     var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer out.deinit();
 
     debug_trace.logf("permission", "event=auto_review_typesafe_transport_start payload_bytes={d} via_gateway={}", .{ payload.len, config.via_gateway });
@@ -598,6 +599,19 @@ test "the permission reviewer's request wipes its Authorization copy and its cli
     try scan.expectWiped();
 }
 
+test "the permission reviewer wipes a refusal body that quotes its key" {
+    var server = try FakeJevServer.init(.echoing_unauthorized);
+    defer server.deinit();
+    try server.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    var config = Config{ .api_key = "SECRET_MARK", .endpoint = server.url };
+    const refused = try sendReview(@ptrCast(&config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 401), refused.failed.http_status);
+    try scan.expectWiped();
+}
+
 test "the fake jev server stops when no client connects" {
     var server = try FakeJevServer.init(.ok);
     defer server.deinit();
@@ -609,10 +623,13 @@ test "the fake jev server stops when no client connects" {
 }
 
 const FakeJevServer = struct {
-    const Mode = enum { ok, internal_error };
+    const Mode = enum { ok, internal_error, echoing_unauthorized };
     const ok_body =
         \\{"model":"jev-1.13.0","answers":{"decision":{"type":"choice","choice":"clear","probabilities":{"clear":0.99,"caution":0.01},"confidence":0.98}},"usage":{"input_tokens":100,"output_tokens":10}}
     ;
+    /// A refusal that quotes the key the test sends, padded by `echoing_body_pad` bytes.
+    const echoing_body_head = "{\"error\":{\"message\":\"refused SECRET_MARK ";
+    const echoing_body_pad = 8 * 1024;
 
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
@@ -698,16 +715,21 @@ const FakeJevServer = struct {
         const body: []const u8 = switch (self.mode) {
             .ok => ok_body,
             .internal_error => "internal error",
+            .echoing_unauthorized => echoing_body_head,
         };
         const status: []const u8 = switch (self.mode) {
             .ok => "200 OK",
             .internal_error => "500 Internal Server Error",
+            .echoing_unauthorized => "401 Unauthorized",
         };
-        var response: [2048]u8 = undefined;
-        const written = try std.mem.print(&response, "HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, body.len, body });
+        // The echoing body is long, so the client's buffer grows while it reads it.
+        const pad: usize = if (self.mode == .echoing_unauthorized) echoing_body_pad else 0;
+        const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
-        try writer.interface.writeAll(written);
+        try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, body.len + pad + body_end.len, body });
+        try writer.interface.splatByteAll('x', pad);
+        try writer.interface.writeAll(body_end);
         try writer.interface.flush();
     }
 };

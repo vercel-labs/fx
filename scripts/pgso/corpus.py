@@ -491,6 +491,10 @@ def _cleanup_tmux(
         except FileNotFoundError as error:
             cleanup_failure = ("tmux is required by the corpus scenario", error)
             break
+        except OSError as error:
+            # Any other tmux that cannot start: the folder is still removed below.
+            cleanup_failure = (f"cannot run tmux: {error.strerror or error}", error)
+            break
         except subprocess.TimeoutExpired as error:
             cleanup_failure = cleanup_failure or ("tmux cleanup timed out", error)
 

@@ -2900,6 +2900,7 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(state),
         .user_hooks = state.hooksRuntime(),
         .hooks_trust_required = true,
+        .host_manages_provider_routes = server.hostManagesProviderRoutes(state.cfg),
     }, turn, message, admission, cancel);
 }
 

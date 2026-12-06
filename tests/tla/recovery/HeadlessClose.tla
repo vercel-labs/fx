@@ -90,7 +90,8 @@ Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "close_skips_stop", "stopped_tool_saves", "chain_skips_hold",
          "check_then_lock", "failed_end_skips_check",
          "no_cancel_mark", "close_ignores_cancel", "ack_before_durable",
-         "mark_not_synced", "late_cancel_marks", "close_kills_launcher",
+         "mark_not_synced", "late_cancel_marks", "late_cancel_acked",
+         "close_kills_launcher",
          "cancel_stops_process_entry", "reserve_then_check",
          "wait_skips_reserved"}
 
@@ -682,6 +683,20 @@ AckCancel ==
     /\ cn' = [cn EXCEPT !.acked = TRUE]
     /\ UNCHANGED OldVars
 
+\* A `session/cancel` request that comes once the closer's handler took a
+\* signal gets an error answer, ACP's -32800 for a method that a shutdown
+\* aborted: fx is closing and took no cancel, so it
+\* never says the turn is cancelled (`handleUserCancel`). late_cancel_acked
+\* plants `fx acp` before this rule, which answered it with success.
+LateCancelAck ==
+    /\ Bug = "late_cancel_acked"
+    /\ Host = "acp"
+    /\ ended = "no"
+    /\ taken \notin {"no", "eof"}
+    /\ ~cn.acked
+    /\ cn' = [cn EXCEPT !.acked = TRUE]
+    /\ UNCHANGED OldVars
+
 \* The turn's thread ends the turn as cancelled (`turn_interrupted` with
 \* reason `cancel`, which the log syncs), after its mark. fx answers the
 \* prompt `cancelled` then. The latch does not stop it: it is neither a
@@ -847,6 +862,7 @@ Next ==
     \/ MarkWrite
     \/ MarkSync
     \/ AckCancel
+    \/ LateCancelAck
     \/ CancelCommit
     \/ CloseSave
     \/ CloseMark
