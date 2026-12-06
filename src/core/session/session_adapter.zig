@@ -9991,6 +9991,19 @@ test "preferences round trip through v1's decoder" {
     try testing.expect(!decoded_off.ultrafast_mode);
 }
 
+test "a session with no model saves its provider and the no-model id in the line a released fx reads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // The exact `prefs` line: a model id that fx v0.0.18 accepts, so it
+    // opens the session in fx ask, `fx session <id>` and the terminal.
+    const raw = try encodePreferences(arena.allocator(), .{ .provider = .codex, .model = @constCast(session_codec.no_model), .effort = .auto, .fast_mode = false }, null);
+    try testing.expectEqualStrings("{\"provider\":\"codex\",\"model\":\"(no model selected)\",\"effort\":\"auto\",\"fast_mode\":false}", raw);
+    var decoded = try decodePreferences(testing.allocator, raw);
+    defer decoded.deinit(testing.allocator);
+    try testing.expectEqual(model_provider.ProviderId.codex, decoded.provider);
+    try testing.expect(session_codec.isNoModel(decoded.model));
+}
+
 /// A HOME in a temp folder with an adapter store over it.
 const TestHome = struct {
     tmp: testing.TmpDir,

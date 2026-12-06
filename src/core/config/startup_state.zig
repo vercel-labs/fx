@@ -66,6 +66,12 @@ pub const StartupState = struct {
     /// model (`session_codec.no_model`), never AI Gateway's default.
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
+    /// The settings' model for each provider, with this run's `--config`
+    /// values, and fx's own AI Gateway model: what a run that picks its
+    /// model for a provider after startup reads, as the resume of a session
+    /// that saved no model does (`settingsModelFor`). Owned.
+    settings_models: @import("model_preferences.zig").Preferences = .{},
+    default_model: []const u8 = "",
     /// The effort, Fast and Ultrafast a new session starts with: the
     /// settings files' alone, never this run's `--config` values, flags or
     /// environment values, which a session keeps only as the run's choices.
@@ -160,6 +166,7 @@ pub const StartupState = struct {
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
         if (self.durable_provider_model) |model| alloc.free(model);
         if (self.seed_model.len > 0) alloc.free(self.seed_model);
+        self.settings_models.deinit(alloc);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
@@ -188,6 +195,14 @@ pub const StartupState = struct {
         const value = self.workspace_access;
         self.workspace_access = .{};
         return value;
+    }
+
+    /// The model this run takes for `provider` when no flag or environment
+    /// value names one, as a new run does (`config_runtime.settingsModelFor`):
+    /// the settings' model for it, else fx's own default, else the
+    /// not-selected error. Borrows the state's lists.
+    pub fn settingsModelFor(self: *const StartupState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
+        return config_runtime.settingsModelFor(self.default_model, &self.settings_models, provider, null);
     }
 
     pub fn apiKey(self: *const StartupState) ?[]const u8 {
@@ -725,7 +740,7 @@ fn loadStartupStateWithKeychainRead(
     // on another provider (R4.7).
     const seed_provider = detailed.profile_provider orelse .gateway;
     const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
-        model_provider.ProviderSelection{ .provider = seed_provider, .model = "" };
+        model_provider.ProviderSelection{ .provider = seed_provider, .model = model_provider.no_model };
     state.seed_provider = seed.provider;
     state.seed_model = try alloc.dupe(u8, seed.model);
     const seed_speeds: SeedSpeeds = .{
@@ -828,6 +843,9 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     try resolveSettings(alloc, &state, &detailed);
+    state.settings_models = detailed.settings.models;
+    detailed.settings.models = .{};
+    state.default_model = default_model;
     state.seed_effort = seed_speeds.effort;
     state.seed_fast_mode = resolveStartupFastMode(state.model_source, seed_speeds.fast_mode, seed_speeds.fast_mode_source, seed_speeds.fast_mode_model_bound, seed_speeds.fast_mode_model_bound_source).enabled;
     state.seed_ultrafast_mode = seed_speeds.ultrafast_mode;

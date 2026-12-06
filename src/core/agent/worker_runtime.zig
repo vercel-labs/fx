@@ -166,6 +166,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
     .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
     .{ .field = "seed_model", .reason = "the model a new session starts with" },
+    .{ .field = "settings_models", .reason = "the settings' model for each provider, which a resume that saved no model chooses from" },
+    .{ .field = "default_model", .reason = "fx's own AI Gateway model, for the same choice" },
     .{ .field = "seed_effort", .reason = "the effort a new session saves, before the run's own values" },
     .{ .field = "seed_fast_mode", .reason = "the Fast a new session saves, before the run's own values" },
     .{ .field = "seed_ultrafast_mode", .reason = "the Ultrafast a new session saves, before the run's own values" },
