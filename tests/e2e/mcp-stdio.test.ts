@@ -6837,6 +6837,63 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(1);
   }, 120_000);
 
+  // ---- a `tty: true` command's `fx mcp call` ----
+  // A terminal's command reaches the bridge as a captured one does, until the terminal ends. A terminal needs a
+  // saved session, so these runs save one.
+  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>) => {
+    const seen: string[] = [];
+    const steps: Array<unknown> = [fakeGatewayToolCall("call_0", "shell", calls[0])];
+    for (let index = 1; index <= calls.length; index += 1) {
+      steps.push((body: string) => {
+        seen.push(toolResultText(body, `call_${index - 1}`));
+        return index < calls.length
+          ? fakeGatewayToolCall(`call_${index}`, "shell", calls[index])
+          : fakeGatewayFinalText("BRIDGE_TTY_DONE");
+      });
+    }
+    gateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      timeoutMs: 80_000,
+    });
+    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+    return seen;
+  };
+
+  test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
+    const root = bridgeRoot("bridge-tty");
+    const [seen] = await runShellCalls(root, [{ action: "run", tty: true, command: callTo("tty.txt") }]);
+    expect(seen).toContain("exit=0");
+    expect(readFileSync(join(root.workspace, "tty.txt"), "utf8")).toContain("BRIDGE_TAIL:hello");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
+  test("a terminal's token works while the terminal runs and not after it ends, even for a process it left running", async () => {
+    const root = bridgeRoot("bridge-tty-ended");
+    // Left running by the terminal, it calls once the next shell call says so, after the terminal ended.
+    writeFileSync(join(root.workspace, "late.sh"), [
+      "while [ ! -e go ]; do sleep 0.05; done",
+      `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"late"}' > late.txt 2> late-err.txt`,
+      "echo \"late=$?\" > late-exit.txt",
+    ].join("\n") + "\n");
+    const [inTerminal, afterEnd] = await runShellCalls(root, [
+      { action: "run", tty: true, command: `${callTo("tty.txt")}; nohup sh late.sh > /dev/null 2>&1 &` },
+      {
+        action: "run",
+        timeout_ms: 30_000,
+        command: "touch go; while [ ! -e late-exit.txt ]; do sleep 0.05; done; cat late-exit.txt late-err.txt",
+      },
+    ]);
+    expect(inTerminal).toContain("exit=0");
+    expect(afterEnd).toContain("late=3");
+    expect(afterEnd).toContain("The command that ran this call has ended");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 120_000);
+
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");
     const seen = shellOutput(await runBridgeCommand(root, [

@@ -657,6 +657,14 @@ const UnsupportedRegistry = struct {
         return false;
     }
 
+    pub fn attachEndNotice(_: *UnsupportedRegistry, _: []const u8, _: contracts.EndNotice) bool {
+        return false;
+    }
+
+    pub fn endNoticeId(_: *UnsupportedRegistry, _: []const u8) ?u64 {
+        return null;
+    }
+
     pub fn deinit(self: *UnsupportedRegistry) void {
         self.* = undefined;
     }
@@ -827,6 +835,23 @@ const SupportedRegistry = struct {
             if (session.isLive()) return true;
         }
         return false;
+    }
+
+    /// Gives terminal `session_id` the notice to send once when it ends, at
+    /// once when it has ended. False when no such terminal is here, so the
+    /// caller ends what it holds itself.
+    pub fn attachEndNotice(self: *SupportedRegistry, session_id: []const u8, notice: contracts.EndNotice) bool {
+        const reference = self.find(session_id) orelse return false;
+        defer self.releaseReference(reference.index, reference.session);
+        reference.session.attachEndNotice(notice);
+        return true;
+    }
+
+    /// The id of the notice attached to terminal `session_id` while it runs.
+    pub fn endNoticeId(self: *SupportedRegistry, session_id: []const u8) ?u64 {
+        const reference = self.find(session_id) orelse return null;
+        defer self.releaseReference(reference.index, reference.session);
+        return reference.session.endNoticeId();
     }
 
     pub fn deinit(self: *SupportedRegistry) void {
@@ -1607,6 +1632,9 @@ const Session = struct {
     backend_started: bool = false,
     live_counted: bool = false,
     input_quiesced: bool = false,
+    /// What the shell tool attached after the start (`attachEndNotice`),
+    /// sent once when this terminal ends or goes. Guarded by `mutex`.
+    end_notice: ?contracts.EndNotice = null,
     close_committed: bool = false,
     /// Set when the owning fx process ends this terminal on exit. Its record
     /// is then marked lost instead of exited, which a resume reports as
@@ -1806,6 +1834,7 @@ const Session = struct {
             &nonce,
             command_path,
             request.identity,
+            request.environment,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(
@@ -1962,6 +1991,7 @@ const Session = struct {
         if (self.launcher) |*child| {
             if (child.id != null) child.kill(io_mod.getIo());
         }
+        self.sendEndNoticeAsGone();
         self.releaseLauncherSlot();
         self.markNotLive();
         self.deinitUnlaunched();
@@ -2025,6 +2055,51 @@ const Session = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         return self.lifecycle == .starting or self.lifecycle == .running;
+    }
+
+    /// Keeps `notice` until this terminal ends, or sends it at once when it
+    /// has ended already. The shell tool attaches one per start, after the
+    /// start returns.
+    fn attachEndNotice(self: *Session, notice: contracts.EndNotice) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        std.debug.assert(self.end_notice == null);
+        self.end_notice = notice;
+        self.mutex.unlock(zio);
+        self.sendEndNoticeIfEnded();
+    }
+
+    /// The id of the notice attached to this terminal while it runs.
+    fn endNoticeId(self: *Session) ?u64 {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.lifecycle != .starting and self.lifecycle != .running) return null;
+        const notice = self.end_notice orelse return null;
+        return notice.id;
+    }
+
+    /// Sends the attached notice, once, when the terminal no longer runs.
+    /// Each path that ends a terminal calls it after it lets go of `mutex`.
+    fn sendEndNoticeIfEnded(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const ended = self.lifecycle != .starting and self.lifecycle != .running;
+        const notice = if (ended) self.end_notice else null;
+        if (ended) self.end_notice = null;
+        self.mutex.unlock(zio);
+        if (notice) |value| value.notify(value.id);
+    }
+
+    /// Sends the attached notice, once, as the terminal goes, whatever its
+    /// state: nothing can end it later.
+    fn sendEndNoticeAsGone(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const notice = self.end_notice;
+        self.end_notice = null;
+        self.mutex.unlock(zio);
+        if (notice) |value| value.notify(value.id);
     }
 
     /// First step of ending a terminal with its owner: marks it and hangs up
@@ -2748,6 +2823,7 @@ const Session = struct {
                         self.shell_ready_seen = true;
                     }
                     self.mutex.unlock(zio);
+                    self.sendEndNoticeIfEnded();
                 }
             },
             .command_started => {
@@ -2897,6 +2973,7 @@ const Session = struct {
     }
 
     fn setTerm(self: *Session, term: std.process.Child.Term) void {
+        defer self.sendEndNoticeIfEnded();
         const zio = io_mod.getIo();
         self.timeout_done.set(zio);
         self.write_mutex.lockUncancelable(zio);
@@ -2984,6 +3061,7 @@ const Session = struct {
         self: *Session,
         code: contracts.StructuredErrorCode,
     ) void {
+        defer self.sendEndNoticeIfEnded();
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         if (self.lifecycle == .starting or self.lifecycle == .running) {
@@ -3006,6 +3084,7 @@ const Session = struct {
     }
 
     fn markLost(self: *Session) void {
+        defer self.sendEndNoticeIfEnded();
         debug_trace.logf(
             "terminal_host",
             "terminal marked lost id={s}",
@@ -3864,6 +3943,7 @@ fn closeAction(
     session.mutex.lockUncancelable(zio);
     session.lifecycle = .closed;
     session.mutex.unlock(zio);
+    session.sendEndNoticeIfEnded();
     session.finalizeBackend();
     session.reapLauncher();
     try session.durable.finish_close(io_mod.milliTimestamp());
