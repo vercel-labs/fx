@@ -1,8 +1,8 @@
 ------------------------- MODULE CompactionProgress -------------------------
 (***************************************************************************)
 (* The number on the compaction row, such as the 23 in                     *)
-(* `Compacting 23% (53s)` (src/core/output/compaction_progress.zig, read   *)
-(* through Operation.percent in src/core/output/compaction_activity.zig).  *)
+(* `Compacting 23% (53s)` (src/core/activity/compaction_progress.zig, read *)
+(* through Operation.percent in src/core/activity/compaction_activity.zig). *)
 (*                                                                         *)
 (* The model writes its notes only after it has read the conversation and  *)
 (* reasoned about it, which can take minutes, and the notes' own count     *)

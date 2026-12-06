@@ -50,7 +50,7 @@ const std = @import("std");
 const types = @import("shared").types;
 const testing_allocator = @import("shared").testing_allocator;
 const session_codec = @import("../../session/session.zig").session_codec;
-const image_data = @import("../../../core/images/image_data.zig");
+const image_data = @import("../../../core/image_data/images.zig").image_data;
 const checkpoint_codec = @import("checkpoint.zig");
 const compactor = @import("../../compactor/compactor.zig");
 

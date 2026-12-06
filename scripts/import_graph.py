@@ -64,6 +64,8 @@ DOORS = {
     "src/libfx/compactor": "src/libfx/compactor/compactor.zig",
     "src/libfx/continuation": "src/libfx/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
+    "src/core/image_data": "src/core/image_data/images.zig",
+    "src/core/activity": "src/core/activity/activity.zig",
     "src/libfx/model": "src/libfx/model/model.zig",
     "src/libfx/subagent": "src/libfx/subagent/subagent.zig",
     "src/libfx/modes": "src/libfx/modes/modes.zig",

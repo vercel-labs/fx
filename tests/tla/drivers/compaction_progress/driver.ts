@@ -1,4 +1,4 @@
-// Walks the number on fx's compaction row (src/core/output/compaction_progress.zig,
+// Walks the number on fx's compaction row (src/core/activity/compaction_progress.zig,
 // through the compaction_activity.State that owns it) along its model,
 // tests/tla/compaction_progress/CompactionProgress.tla.
 //
@@ -301,7 +301,7 @@ function report(name: string, walks: Walk[], outcome: ReturnType<typeof check>):
 
 const out = outDir("compaction-progress-driver");
 const started = performance.now();
-const module = join(REPO_ROOT, "src", "core", "output", "compaction_activity.zig");
+const module = join(REPO_ROOT, "src", "core", "activity", "compaction_activity.zig");
 const lab = buildLab(module, out, "compaction_progress_lab");
 const graph = await loadGraph(out);
 const edgeSet = edgeWalks(graph);
@@ -315,7 +315,7 @@ console.log(`steps per action: ${coverage}`);
 
 if (options.selfCheck) {
   // Planted defects in the code, each a line of one source file changed.
-  const folder = join(REPO_ROOT, "src", "core", "output");
+  const folder = join(REPO_ROOT, "src", "core", "activity");
   const files = ["compaction_activity.zig", "compaction_progress.zig"];
   const mutants = [
     {

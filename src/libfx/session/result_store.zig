@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
-const image_data = @import("../../core/images/image_data.zig");
+const image_data = @import("../../core/image_data/images.zig").image_data;
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;

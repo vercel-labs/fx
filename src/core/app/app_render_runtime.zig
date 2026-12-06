@@ -30,7 +30,7 @@ const types = @import("shared").types;
 const file_index = @import("../workspace/file_index.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
-const activity_runtime = @import("../output/activity_runtime.zig");
+const activity_runtime = @import("../activity/activity.zig").activity_runtime;
 const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
@@ -4562,9 +4562,9 @@ const CoordinatorTestWorker = struct {
     cancel_requested: bool = false,
     cancel_continues_turn: bool = false,
     steering_messages: []const []const u8 = &.{},
-    compaction: @import("../output/compaction_activity.zig").State = .{},
+    compaction: @import("../activity/activity.zig").compaction_activity.State = .{},
 
-    pub fn compactionActivitySnapshot(self: *const @This()) @import("../output/compaction_activity.zig").Snapshot {
+    pub fn compactionActivitySnapshot(self: *const @This()) @import("../activity/activity.zig").compaction_activity.Snapshot {
         return self.compaction.snapshot;
     }
 
@@ -7127,8 +7127,8 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
 }
 
 test "core.app_render_runtime compaction row shows its count and its own clock in the VT, then the turn row goes on" {
-    const activity_status = @import("../output/activity_status.zig");
-    const turn_clock = @import("../output/turn_clock.zig");
+    const activity_status = @import("../activity/activity.zig").activity_status;
+    const turn_clock = @import("../activity/activity.zig").turn_clock;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

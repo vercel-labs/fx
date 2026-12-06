@@ -1,4 +1,4 @@
-//! Drives the thinking row's clocks (`src/core/output/turn_clock.zig` and the
+//! Drives the thinking row's clocks (`src/core/activity/turn_clock.zig` and the
 //! `compaction_activity.State` it reads) for the TLA+ driver in this folder.
 //! It reads one JSON operation per line from the file named by its first
 //! argument and writes one JSON result per operation to the file named by its

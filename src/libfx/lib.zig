@@ -55,6 +55,9 @@ pub const profiles = @import("profiles/profiles.zig");
 /// The model tables: providers and models, their limits and capabilities,
 /// how images reach them, and custom model connections.
 pub const model = @import("model/model.zig");
+/// What a running turn shows while it works: activity, clocks and the
+/// compaction row.
+pub const activity = @import("../core/activity/activity.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
@@ -101,10 +104,10 @@ pub const context_limits = model.context_limits;
 pub const model_tool_schema = @import("tools/tools.zig").model_tool_schema;
 pub const agent_runtime = @import("agent/agent.zig").agent_runtime;
 pub const display_width = @import("shared").display_width;
-pub const compaction_activity = @import("../core/output/compaction_activity.zig");
+pub const compaction_activity = activity.compaction_activity;
 pub const command_output_content = @import("tools/tools.zig").command_output_content;
 pub const file_mutation_contract = @import("tools/tools.zig").file_mutation_contract;
-pub const activity_status = @import("../core/output/activity_status.zig");
+pub const activity_status = activity.activity_status;
 pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 pub const agent_frame = @import("shared").agent_frame;
 pub const recovery_prompt = @import("shared").recovery_prompt;

@@ -1,4 +1,4 @@
-//! Drives the compaction row's number (`src/core/output/compaction_progress.zig`,
+//! Drives the compaction row's number (`src/core/activity/compaction_progress.zig`,
 //! through the `compaction_activity.State` that owns it) for the TLA+ driver
 //! in this folder. It reads one JSON operation per line from the file named
 //! by its first argument and writes one JSON result per operation to the

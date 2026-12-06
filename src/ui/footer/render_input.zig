@@ -3,7 +3,7 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
-const activity_status = @import("../../core/output/activity_status.zig");
+const activity_status = @import("../../core/activity/activity.zig").activity_status;
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const app_mcp_runtime = @import("../../core/app/app_mcp_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
@@ -22,7 +22,7 @@ const types = @import("shared").types;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const workspace_menu = @import("../../core/workspace/workspace_menu.zig");
-const activity_runtime = @import("../../core/output/activity_runtime.zig");
+const activity_runtime = @import("../../core/activity/activity.zig").activity_runtime;
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 const effort_menu = @import("../../core/input/effort_menu.zig");
 const info_panel = @import("../../core/input/info_panel.zig");
@@ -451,7 +451,7 @@ const max_static_status_activity_rows: u16 = 3;
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
-    compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
+    compaction: @import("../../core/activity/activity.zig").compaction_activity.Snapshot = .{},
     pending_prompt_activity: bool = false,
     completed_assistant_presentation_tail: bool = false,
     // Pacer emitting visible text, including the post-finish tail drain.
@@ -1126,7 +1126,7 @@ test "frame compaction overrides idle and tool activity but not blocking feedbac
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
     defer shell.deinit(std.testing.allocator);
-    var state: @import("../../core/output/compaction_activity.zig").State = .{};
+    var state: @import("../../core/activity/activity.zig").compaction_activity.State = .{};
     const id = state.begin(.manual, null, 1_000);
     state.running(id, .summary);
     var ctx: RenderContext = .{

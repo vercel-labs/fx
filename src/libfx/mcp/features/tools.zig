@@ -24,8 +24,8 @@ pub const Limits = struct {
     max_content_field_bytes: usize = 1024 * 1024,
     /// A text item, or a resource's text, may be as large as the whole
     /// result: fx stores or cuts a big result itself.
-    max_content_text_bytes: usize = @import("../../../core/images/image_data.zig").max_result_frame_bytes,
-    max_image_bytes: usize = @import("../../../core/images/image_data.zig").max_encoded_image_bytes,
+    max_content_text_bytes: usize = @import("../../../core/image_data/images.zig").image_data.max_result_frame_bytes,
+    max_image_bytes: usize = @import("../../../core/image_data/images.zig").image_data.max_encoded_image_bytes,
     max_schema_bytes: usize = 256 * 1024,
     max_argument_bytes: usize = 1024 * 1024,
 };

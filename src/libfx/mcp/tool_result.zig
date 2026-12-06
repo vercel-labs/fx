@@ -10,7 +10,7 @@ const server_json_depth = @import("server_json_depth.zig");
 const tools_feature = @import("features/tools.zig");
 
 const tool_content = @import("../tools/tools.zig").tool_content;
-const image_data = @import("../../core/images/image_data.zig");
+const image_data = @import("../../core/image_data/images.zig").image_data;
 const types = @import("shared").types;
 const Allocator = std.mem.Allocator;
 

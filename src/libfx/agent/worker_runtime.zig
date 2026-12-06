@@ -27,7 +27,7 @@ const agent_frame = @import("shared").agent_frame;
 const model_provider = @import("../model/model.zig").model_provider;
 const host_target = @import("shared").target;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
-const compaction_activity = @import("../../core/output/compaction_activity.zig");
+const compaction_activity = @import("../../core/activity/activity.zig").compaction_activity;
 const text_utils = @import("shared").text_utils;
 
 pub const AgentTurnSettings = struct {

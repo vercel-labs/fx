@@ -6,7 +6,7 @@
 const std = @import("std");
 const types = @import("shared").types;
 const worker_runtime = @import("../agent/agent.zig").worker_runtime;
-const compaction_activity = @import("../../core/output/compaction_activity.zig");
+const compaction_activity = @import("../../core/activity/activity.zig").compaction_activity;
 
 pub const PendingPhase = enum {
     awaiting_frame,

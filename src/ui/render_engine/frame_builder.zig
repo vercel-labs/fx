@@ -10,7 +10,7 @@ const terminal_diff = @import("terminal_diff.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 const ui_observer = @import("ui_observer.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const activity_runtime = @import("../../core/output/activity_runtime.zig");
+const activity_runtime = @import("../../core/activity/activity.zig").activity_runtime;
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;

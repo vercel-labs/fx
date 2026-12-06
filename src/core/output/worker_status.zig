@@ -1,5 +1,5 @@
 const std = @import("std");
-const activity_runtime = @import("activity_runtime.zig");
+const activity_runtime = @import("../activity/activity.zig").activity_runtime;
 const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 
