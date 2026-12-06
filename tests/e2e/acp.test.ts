@@ -1613,6 +1613,58 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
   }
 }, 90000);
 
+test("ACP rebound folder: the first prompt sees its skills, and the launch folder's finished scan is never adopted", async () => {
+  const root = createIsolatedRoot("fx-acp-skill-rebind-");
+  const projectB = join(root.root, "projectB");
+  const tracePath = join(root.root, "skills-trace.log");
+  // A skill with no name is reported by discovery, and the report names its
+  // path in the trace only when its folder's catalog is adopted.
+  const writeSkill = (folder: string, name: string, valid: boolean) => {
+    const dir = join(folder, ".fx", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "SKILL.md"),
+      valid ? `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n` : "---\ndescription: No name.\n---\n",
+    );
+  };
+  writeSkill(root.workspace, "launch-marker-skill", true);
+  writeSkill(root.workspace, "bad-launch-skill", false);
+  writeSkill(projectB, "project-b-marker-skill", true);
+  writeSkill(projectB, "bad-project-b-skill", false);
+  const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+  const gateway = startDynamicFakeGateway(() => finalText("ACP_REBIND_OK"));
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
+    });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    // The launch folder's scan ends, and no request takes its result.
+    await waitForCondition("the launch folder's scan ended", () => readTrace().includes("refresh scan ended"), 10_000);
+    const created = await client.request("session/new", { cwd: projectB, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const answered = await runPrompt(client, "Which skills do you have?", TIMEOUT);
+    expect(answered.promptResult.result.stopReason).toBe("end_turn");
+
+    // The turn's model request, not a side request such as the title's.
+    const body = gateway.requests
+      .map((request) => request.body)
+      .find((candidate) => candidate.includes("Which skills do you have?") && candidate.includes("\"tools\""));
+    if (!body) throw new Error("no model request carried the prompt");
+    expect(body).toContain("project-b-marker-skill");
+    expect(body).not.toContain("launch-marker-skill");
+    const trace = readTrace();
+    expect(trace).toContain("bad-project-b-skill");
+    expect(trace).not.toContain("bad-launch-skill");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
+
 test("ACP shell output after a yielded call keeps the run card completed", async () => {
   // The command blocks on this FIFO until the test writes to it, so its output
   // arrives after `run` has yielded and completed its card.
