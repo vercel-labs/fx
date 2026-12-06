@@ -88,6 +88,8 @@ const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
 const workspace_binding = @import("workspace_binding.zig");
+const configured_providers = @import("configured_providers.zig");
+const provider_set = @import("../core/gateway/provider_set.zig");
 const process_host = @import("process_host/process_host.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 
@@ -542,6 +544,10 @@ pub const ActiveSessionState = struct {
     context_used: std.atomic.Value(usize) = .init(0),
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
+    /// The configured providers that `provider` is bound to, held for the session:
+    /// its opener's at first, and the connection's that last changed `provider`
+    /// after that. Read under `settings_mutex`, and changed with `provider`.
+    providers: ?*configured_providers.List = null,
     mode: []const u8,
     /// `workspace.root`.
     workspace_root: []const u8,
@@ -604,6 +610,12 @@ pub const ActiveSessionState = struct {
     /// an open turn's tool images can take a session past one window and one
     /// prompt, and what a running session held must reopen.
     staging_needed: StagedTotals = .{},
+
+    /// `host`'s providers with this session's configured ones. The caller holds
+    /// `settings_mutex`, or a lock that a change of `provider` takes.
+    pub fn providerSet(self: *const ActiveSessionState, host: *const Host) provider_set.Set {
+        return configured_providers.setWith(host.cfg.provider_set, self.providers);
+    }
 
     /// The session's hooks runtime, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ActiveSessionState) ?*runtime_lifecycle.UserHooksRuntime {
@@ -727,7 +739,9 @@ pub const Membership = struct {
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
 pub const ServerState = struct {
-    configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
+    /// The configured providers of this connection's settings at `initialize`.
+    /// Each session bound to one and each of its turns hold the list too.
+    providers: ?*configured_providers.List = null,
     alloc: Allocator,
     /// The process's shared parts: its store, leader, session table, catalog,
     /// and runtimes. Every connection of the process points at the same host.
@@ -847,7 +861,17 @@ pub const ServerState = struct {
         self.permission_rules.deinit(self.alloc);
         self.host_tools.deinit();
         if (self.client_info) |*info| info.deinit();
-        self.configured_providers.deinit(self.alloc);
+        configured_providers.dropOrNull(self.providers);
+    }
+
+    /// This connection's configured providers, borrowed while it lives.
+    pub fn configuredProviders(self: *const ServerState) @import("../core/config/configured_provider.zig").Registry {
+        return configured_providers.registryOf(self.providers);
+    }
+
+    /// The host's providers with this connection's configured ones.
+    pub fn providerSet(self: *const ServerState) provider_set.Set {
+        return configured_providers.setWith(self.host.cfg.provider_set, self.providers);
     }
 };
 
@@ -1188,17 +1212,17 @@ test "ACP provider routes are host-managed only when configured and never leak i
 }
 
 pub fn streamProviderFor(
-    host: *const Host,
+    providers: provider_set.Set,
     provider: model_provider.ProviderId,
 ) @import("../core/agent/stream_provider.zig").Provider {
-    return host.cfg.provider_set.select(provider).agent_stream_or_unavailable();
+    return providers.select(provider).agent_stream_or_unavailable();
 }
 
 pub fn catalogProviderFor(
-    host: *const Host,
+    providers: provider_set.Set,
     provider: model_provider.ProviderId,
 ) ?@import("../core/gateway/model_catalog.zig").Provider {
-    return host.cfg.provider_set.select(provider).model_catalog;
+    return providers.select(provider).model_catalog;
 }
 
 pub fn refreshModelCredential(
@@ -2226,6 +2250,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     opener.list_held = true;
     _ = listMemberLocked(session, opener);
     addMembershipLocked(state, session, opener);
+    session.providers = configured_providers.holdOrNull(state.providers);
     // Without `follow_supported` no other connection can follow the session.
     if (comptime follow_supported) {
         {
@@ -3130,6 +3155,7 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
     active.report_calls.deinit(std.heap.c_allocator);
     active.web_search_runtime.deinit();
     freeSessionCredential(state.alloc, active);
+    configured_providers.dropOrNull(active.providers);
     // The copy goes before the store is freed; a turn's copy is never kept past its session.
     active.running_copy.release(state.alloc, .session_released);
     // Each follower is owned by its own connection; only the list is freed here.
@@ -3292,6 +3318,15 @@ pub fn liveSessionModeId(host: *Host, session: *ActiveSessionState) []const u8 {
     host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     defer host.subagent_authority_mutex.unlock(io_mod.getIo());
     return session.mode;
+}
+
+/// The mode `session` works in now and the permission mode it enforces, read in one hold of the lock
+/// `session/set_mode` writes them under, so both come from the same mode. The caller holds no lock after
+/// the line in the session's order (see `ActiveSessionState.session_write_mutex`).
+fn liveSessionMode(host: *Host, session: *ActiveSessionState) StartingMode {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return .{ .id = session.mode, .permission_mode = session.permission_mode };
 }
 
 /// The authority resolver's parent mode for `parent_id`: the root session's live mode. A child with no mode of
@@ -5131,6 +5166,8 @@ fn deliveredDecision(outcome: DeliveryOutcome) ?PromptDecision {
 /// (`startClaimedTurn`).
 fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message, session: *ActiveSessionState) !*ActivePrompt {
     const own_member = ownMember(state, session);
+    // The mode the turn starts with (`ActivePrompt.mode`).
+    const mode = liveSessionMode(state.host, session);
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -5139,8 +5176,8 @@ fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Me
         .alloc = alloc,
         .msg = try cloneMessage(alloc, msg),
         .from = own_member.connection_id,
-        .mode = session.mode,
-        .permission_mode = session.permission_mode,
+        .mode = mode.id,
+        .permission_mode = mode.permission_mode,
         .usage_shown = own_member.extensions.contains(.usage),
         .delivery_shown = own_member.extensions.contains(.prompt_delivery),
         .keep_turn = keepsTurns(own_member),
@@ -6307,8 +6344,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     session.turn.cancel_flag.store(false, .seq_cst);
                     clearYieldRequest(session);
                     session.steering.open(host.alloc);
-                    mode = session.mode;
-                    permission_mode = session.permission_mode;
+                    const live = liveSessionMode(host, session);
+                    mode = live.id;
+                    permission_mode = live.permission_mode;
                     break :next waiting;
                 } else |err| {
                     debug_trace.logf("acp", "failed to start the next waiting turn err={s}", .{@errorName(err)});
@@ -7661,10 +7699,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         state.provider = startup.provider;
         state.process_provider_override = config_runtime.providerEnvOverride() != null;
     }
-    state.configured_providers.deinit(alloc);
-    state.configured_providers = startup.configured_providers;
+    const providers = try configured_providers.List.create(alloc, startup.configured_providers);
     startup.configured_providers = .{};
-    state.host.cfg.provider_set.definitions = state.configured_providers.definitions;
+    configured_providers.dropOrNull(state.providers);
+    state.providers = providers;
     state.gateway_source_preference = startup.credential_source_preference;
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
@@ -7768,19 +7806,28 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     if (!state.host.cfg.minimalKernel()) {
-        const startup_catalog = catalogProviderFor(state.host, state.provider) orelse
+        const startup_catalog = catalogProviderFor(state.providerSet(), state.provider) orelse
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = "Selected provider is unavailable in this host",
             });
         // Nothing in the reply needs the catalog, so its first load runs
-        // while the client goes on (`awaitFirstCatalogLoad`).
-        state.host.capability_resolver.startLoad(state.host.alloc, startup_catalog, serverCatalogInput(state, null));
+        // while the client goes on (`awaitFirstCatalogLoad`). Other
+        // connections' sessions load and read the catalog meanwhile.
+        {
+            lockCatalog(state.host);
+            defer unlockCatalog(state.host);
+            state.host.capability_resolver.startLoad(state.host.alloc, startup_catalog, serverCatalogInput(state, null));
+        }
         // The checks below read the start model, which the catalog's Token
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
         if (startupChecksReadCatalog(state)) {
-            _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            {
+                lockCatalog(state.host);
+                defer unlockCatalog(state.host);
+                _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            }
             if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
         }
     }
@@ -7897,6 +7944,8 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
 /// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
 /// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
 /// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// The caller holds the catalog lock: other connections' sessions load and
+/// read the catalog meanwhile.
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
@@ -7907,7 +7956,7 @@ fn resolveSelectedModelCapabilities(
         provider,
         serverCatalogInput(state, &cancel_flag),
         state.selected_model,
-        state.host.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
+        state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
 }
@@ -7946,12 +7995,34 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
-    const provider = catalogProviderFor(state.host, state.provider) orelse return;
+    const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
+    lockCatalog(state.host);
+    defer unlockCatalog(state.host);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
     if (state.host.capability_resolver.holdsCatalogFor(provider, input.access)) return;
     try state.host.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+}
+
+/// The selected model's capabilities for a start override's check, or null
+/// when the catalog cannot say: there is no catalog for its first load, or the
+/// lookup failed, and the turn-time check is the backstop. The caller holds
+/// the catalog lock, and reads the borrowed effort list under it.
+fn overrideCapabilitiesLocked(state: *ServerState) model_capabilities.ResolveError!?model_capabilities.Capabilities {
+    var capabilities: model_capabilities.Capabilities = undefined;
+    if (state.host.capability_resolver.state == .idle) {
+        // `initialize` does not wait for the catalog's first load, and a
+        // libfx core starts none; explicit effort and fast overrides are the
+        // creation-time consumers that need it.
+        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return null;
+        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
+    } else {
+        const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
+        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
+    }
+    if (state.host.capability_resolver.state == .failed) return null;
+    return capabilities;
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -7963,23 +8034,14 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
-    const bundle = state.host.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.host, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    // A failed catalog lookup cannot name the supported set; the turn-time
-    // capability check remains the backstop.
-    if (state.host.capability_resolver.state == .failed) return true;
-
-    const rejection = effortOverrideRejection(alloc, capabilities, effort, state.selected_model) catch {
+    const checked: Allocator.Error!?[]u8 = checked: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        // A failed catalog lookup cannot name the supported set.
+        const capabilities = (try overrideCapabilitiesLocked(state)) orelse return true;
+        break :checked effortOverrideRejection(alloc, capabilities, effort, state.selected_model);
+    };
+    const rejection = checked catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -8070,21 +8132,14 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     state.fast_mode = fast;
     if (!fast) return true;
 
-    const bundle = state.host.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // Shares the effort override's one-shot catalog resolve: creation is
-        // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state.host, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    // A failed catalog lookup cannot confirm a fast path; the turn-time
-    // capability gate remains the backstop.
-    if (state.host.capability_resolver.state == .failed) return true;
-
+    // Shares the effort override's one-shot catalog resolve: creation is
+    // the only point that can reject before any turn runs.
+    const capabilities = capabilities: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        // A failed catalog lookup cannot confirm a fast path.
+        break :capabilities (try overrideCapabilitiesLocked(state)) orelse return true;
+    };
     const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -8145,13 +8200,20 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
-    const catalog_provider = catalogProviderFor(state.host, state.provider) orelse
+    const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
-    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    if (state.host.capability_resolver.state == .failed) {
+    var verified = true;
+    const rejection = rejection: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
+        verified = state.host.capability_resolver.state != .failed;
+        if (!verified) break :rejection null;
+        break :rejection try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
+    };
+    if (!verified) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode requires a verified Gateway model catalog");
     }
-    const rejection = try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
     if (rejection) |message| {
         defer alloc.free(message);
         return writeUltrafastOverrideFailure(state, alloc, msg, message);
@@ -8311,6 +8373,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     var active: ActiveSessionState = undefined;
     active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.provider = .gateway;
+    active.providers = null;
     active.subagent_host = null;
 
     try refreshModelCatalogForOptions(&state, &active);
@@ -8758,7 +8821,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Invalid provider",
             });
-        const target = parsed_provider.bind(state.configured_providers) catch
+        const target = parsed_provider.bind(state.configuredProviders()) catch
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
         if (!target.eql(session.provider)) {
@@ -8808,7 +8871,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Credential cannot authorize the selected provider",
                 });
             };
-            const catalog_provider = catalogProviderFor(state.host, target) orelse
+            const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = "Selected provider is unavailable in this host",
@@ -8870,6 +8933,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 alloc,
                 session,
                 target,
+                state.providers,
                 selected_model,
             ) catch {
                 return state.writer.writeError(alloc, msg.id, .{
@@ -8955,6 +9019,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
+    // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
+    const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
     try refreshModelCatalogForOptionsLocked(state, target_session);
@@ -8966,7 +9032,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         try session_info.writeProviderConfigOption(
             &out.writer,
             target_session.provider,
-            state.configured_providers.definitions,
+            state.configuredProviders().definitions,
         );
         try out.writer.writeAll(",");
     }
@@ -8976,7 +9042,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         state.host.capability_resolver.catalogEntries(),
     );
     try out.writer.writeAll(",");
-    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
+    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, mode_id, own_member.extensions.contains(.permission_mode));
     if (sessions.effortConfigState(state, target_session)) |config| {
         try out.writer.writeAll(",");
         try session_info.writeEffortConfigOption(&out.writer, config.efforts, config.current);
@@ -9009,7 +9075,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState, active: *const ActiveS
 pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const ActiveSessionState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
-    const provider = catalogProviderFor(state.host, active.provider) orelse return;
+    const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
     // A refresh replaces the catalog's entries. A working subagent reads its
     // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
     // nothing it reads. The refresh is skipped while the session's subagents
@@ -9054,6 +9120,7 @@ fn commitActiveSessionProvider(
     alloc: Allocator,
     session: *ActiveSessionState,
     provider: model_provider.ProviderId,
+    providers: ?*configured_providers.List,
     model: []const u8,
 ) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -9065,6 +9132,10 @@ fn commitActiveSessionProvider(
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
+    // A running turn holds the list it started with.
+    const previous = session.providers;
+    session.providers = configured_providers.holdOrNull(providers);
+    configured_providers.dropOrNull(previous);
 }
 
 /// A v2 session stores its preferences as one value, so every change
@@ -9280,7 +9351,7 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
-    const bundle = state.host.cfg.provider_set.select(session.provider);
+    const bundle = session.providerSet(state.host).select(session.provider);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
     return state.host.capability_resolver.available(session.model, bundle.fallbackModelCapabilities(session.model));
@@ -11088,6 +11159,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
     active.provider = .gateway;
+    active.providers = null;
     active.effort = .auto;
     active.fast_mode = false;
     active.ultrafast_mode = false;
@@ -11095,7 +11167,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     try std.testing.expect(active.ultrafast_mode);
     active.ultrafast_mode = false;
     try commitActiveSessionModel(alloc, &active, "new-model");
-    try commitActiveSessionProvider(alloc, &active, .codex, "child-model");
+    try commitActiveSessionProvider(alloc, &active, .codex, null, "child-model");
     try commitActiveSessionEffort(alloc, &active, .literal("high"));
     {
         var preferences = try v2.currentPreferences(alloc);
@@ -13867,6 +13939,57 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
     // the fix, the claim cleared the early flag and the cancel set only the other one.
     try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(pair.session.turn.cancel_flag.load(.seq_cst));
+}
+
+/// Changes a session's mode as `selectSessionMode` does, under `subagent_authority_mutex`,
+/// back and forth until told to stop.
+const ModeChanger = struct {
+    host: *Host,
+    session: *ActiveSessionState,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+            _ = applySessionMode(self.host.cfg.mode_registry, self.session, if (ask) "ask" else "apply");
+        }
+    }
+};
+
+test "a claim reads the session's mode under the lock that session/set_mode writes it under" {
+    const alloc = std.testing.allocator;
+    var pair: CancelPair = undefined;
+    try pair.open(alloc);
+    defer pair.close();
+    const modes = [_]mode_registry.ModeSpec{
+        .{ .id = "ask", .name = "Ask", .permission_mode = .ask },
+        .{ .id = "apply", .name = "Apply", .permission_mode = .auto },
+    };
+    pair.host.cfg.mode_registry = .{ .default_mode_id = "ask", .modes = modes[0..] };
+    // Each claim then finds one of the two modes, also before the first change.
+    _ = applySessionMode(pair.host.cfg.mode_registry, pair.session, "ask");
+
+    var changer = ModeChanger{ .host = &pair.host, .session = pair.session };
+    const thread = try std.Thread.spawn(.{}, ModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    const msg = sessionPromptTestMessage(1);
+    for (0..200) |_| {
+        pair.session.waiting_prompts.lock();
+        const claimed = claimTurnLocked(&pair.state, alloc, &msg, pair.session) catch |err| {
+            pair.session.waiting_prompts.unlock();
+            return err;
+        };
+        pair.session.waiting_prompts.unlock();
+        defer giveBackClaim(pair.session, claimed);
+        // The turn starts in one mode: its id and its permission mode come from the same change.
+        const expected: types.PermissionMode = if (std.mem.eql(u8, claimed.mode, "ask")) .ask else .auto;
+        try std.testing.expectEqual(expected, claimed.permission_mode);
+    }
 }
 
 test "the owner's prompt reaches the follower's client as its turn starts, and the owner's client gets no copy" {

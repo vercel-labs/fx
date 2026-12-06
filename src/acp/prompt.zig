@@ -45,6 +45,7 @@ const turn_updates = @import("../protocol/libfx/turn_updates.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const server = @import("server.zig");
+const configured_providers = @import("configured_providers.zig");
 const secret_test = @import("../core/auth/secret.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
@@ -301,7 +302,7 @@ fn ultrafastPromptAllowed(
     server.lockCatalog(host);
     defer server.unlockCatalog(host);
     const catalog_ready = host.capability_resolver.catalogEntries() != null;
-    const bundle = host.cfg.provider_set.select(session.provider);
+    const bundle = session.providerSet(host).select(session.provider);
     const capabilities = host.capability_resolver.available(
         session.model,
         bundle.fallbackModelCapabilities(session.model),
@@ -376,6 +377,8 @@ test "a notice title is trimmed text or none on fuzzed text" {
 const TurnSettings = struct {
     model: []u8,
     provider: model_provider.ProviderId,
+    /// The configured providers that `provider` is bound to, held for the turn.
+    providers: ?*configured_providers.List,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]u8,
@@ -402,6 +405,7 @@ const TurnSettings = struct {
         return .{
             .model = model,
             .provider = session.provider,
+            .providers = configured_providers.holdOrNull(session.providers),
             .api_key = api_key,
             .credential_source = session.credential_source,
             .account_id = account_id,
@@ -413,7 +417,13 @@ const TurnSettings = struct {
         };
     }
 
+    /// `host`'s providers with the turn's configured ones.
+    fn providerSet(self: *const TurnSettings, host: *const server.Host) provider_set.Set {
+        return configured_providers.setWith(host.cfg.provider_set, self.providers);
+    }
+
     fn deinit(self: *TurnSettings, alloc: Allocator) void {
+        configured_providers.dropOrNull(self.providers);
         alloc.free(self.client_system_prompt);
         alloc.free(self.model);
         if (self.api_key.len > 0) secret.zeroAndFree(alloc, self.api_key);
@@ -497,6 +507,13 @@ const AcpContext = struct {
     /// the MCP host it captured.
     fn isSubagentTurn(self: *const AcpContext) bool {
         return self.captured_mcp_host != null;
+    }
+
+    /// The permission mode the turn captured at its start, or else the session's
+    /// mode now, read under the lock `session/set_mode` writes it under. It takes
+    /// `subagent_authority_mutex`, so the caller holds no lock from it on.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.liveSessionPermissionMode(self.host, self.session);
     }
 
     /// The MCP host this turn's tools and approvals use.
@@ -611,7 +628,7 @@ const AcpContext = struct {
         defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
         const session = self.session;
         const grants_copy = try types.dupePermissionGrantSlice(alloc, session.session_grants);
-        const provider_capabilities = self.host.cfg.provider_set.select(self.turn.provider).capabilities;
+        const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         // A subagent's turn leaves the session's runtime alone. The runtime
         // copies what it is configured with, so this turn's copy can be freed
         // afterwards (`src/host/tools/web_search_runtime.zig` "web search
@@ -642,7 +659,7 @@ const AcpContext = struct {
         const fifth_main_record = server.holdMain(self.session);
         defer fifth_main_record.drop();
         const session = self.session;
-        const provider_capabilities = self.host.cfg.provider_set.select(self.turn.provider).capabilities;
+        const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         var tc: tool_runtime.Context = .{
             .observer = self.observer,
             .workspace_root = session.workspace_root,
@@ -657,7 +674,7 @@ const AcpContext = struct {
             .max_tool_result_bytes = session.max_tool_result_bytes,
             .auto_compact_percent = self.session.auto_compact_percent,
             .api_key = self.turn.api_key,
-            .agent_stream_provider = server.streamProviderFor(self.host, self.turn.provider),
+            .agent_stream_provider = server.streamProviderFor(self.turn.providerSet(self.host), self.turn.provider),
             .credential_source = self.turn.credential_source,
             .account_id = self.turn.account_id,
             .provider = self.turn.provider,
@@ -679,7 +696,7 @@ const AcpContext = struct {
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
             .host_tool_provider = hostToolProvider(session),
-            .permission_reviewer_provider = self.host.cfg.provider_set.select(self.turn.provider).permission_reviewer,
+            .permission_reviewer_provider = self.turn.providerSet(self.host).select(self.turn.provider).permission_reviewer,
             .auto_classifier = self.auto_classifier,
             .subagent_host = session.subagent_host,
             .subagent_caller_id = session.session_id,
@@ -1811,7 +1828,7 @@ pub fn handlePromptWithInputId(
     prompt_input.retainImageSnapshots();
     completeAcpTitleTask(session);
     try sessions.sendTurnSessionInfoUpdate(session, alloc, true);
-    try sessions.sendTurnSessionUsageUpdate(session, turn_settings.model, turn_settings.provider, alloc);
+    try sessions.sendTurnSessionUsageUpdate(session, turn_settings.model, turn_settings.provider, turn_settings.providerSet(host), alloc);
 
     // A steer's interrupt the turn finished before reaching is not a cancel.
     server.releaseSteeringInterrupt(session);
@@ -1842,7 +1859,7 @@ fn maybeStartAcpTitleTask(
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = if (session.v2) |v2| v2.id() else return;
-    const bundle = host.cfg.provider_set.select(turn.provider);
+    const bundle = turn.providerSet(host).select(turn.provider);
     const provider_title_model = bundle.title_model orelse return;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model.
@@ -1976,8 +1993,8 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
-        .provider_set = state.host.cfg.provider_set,
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.permissionMode()),
+        .provider_set = turn_settings.providerSet(state.host),
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
@@ -2078,7 +2095,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.host.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.session.context_limits,
         .unrestricted,
         &session.turn.cancel_flag,
@@ -2122,7 +2139,7 @@ fn buildAgentConfig(
         .advertised_tool_names = sections.advertised_tool_names,
         .advertised_functions = sections.advertised_functions,
         .initial_dynamic_tools = sections.initial_dynamic_tools orelse main_record.host_tools.dynamic_tools,
-        .provider_capabilities = host.cfg.provider_set.select(turn.provider).capabilities,
+        .provider_capabilities = turn.providerSet(host).select(turn.provider).capabilities,
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
         .max_tool_result_bytes = session.max_tool_result_bytes,
@@ -2904,7 +2921,7 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
 fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
     return .{
         .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .agent_stream_provider = server.streamProviderFor(ctx.turn.providerSet(ctx.host), ctx.turn.provider),
         .tool_registry = ctx.toolRegistry(),
         .context_registry = ctx.host.cfg.context_registry,
         .context_enabled = ctx.session.context_enabled,
@@ -3188,7 +3205,7 @@ fn resolveModelCapabilities(
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
-    const bundle = ctx.host.cfg.provider_set.select(ctx.turn.provider);
+    const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     server.lockCatalog(ctx.host);
     defer server.unlockCatalog(ctx.host);
     return ctx.host.capability_resolver.resolveWithin(
@@ -3220,7 +3237,7 @@ fn resolveModelOverride(
 ) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx.?));
     const session = ctx.session;
-    const bundle = ctx.host.cfg.provider_set.select(ctx.turn.provider);
+    const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
     server.lockCatalog(ctx.host);
@@ -3260,7 +3277,7 @@ fn availableModelCapabilities(
     defer server.unlockCatalog(ctx.host);
     return ctx.host.capability_resolver.available(
         model,
-        ctx.host.cfg.provider_set.select(ctx.turn.provider).fallbackModelCapabilities(model),
+        ctx.turn.providerSet(ctx.host).select(ctx.turn.provider).fallbackModelCapabilities(model),
     );
 }
 
@@ -5723,6 +5740,68 @@ test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails
     try std.testing.expectEqualStrings("call_unknown", try pendingToolCallId(&ctx, alloc, call));
 }
 
+/// Changes a session's permission mode as `session/set_mode` does, under
+/// `subagent_authority_mutex`, back and forth until told to stop.
+const PermissionModeChanger = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    changes: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PermissionModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            {
+                self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+                self.session.permission_mode = if (ask) .ask else .auto;
+            }
+            _ = self.changes.fetchAdd(1, .seq_cst);
+        }
+    }
+};
+
+test "a turn with no captured permission mode reads the session's mode under the lock that session/set_mode writes it under" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    // With no mode captured at the turn's start, permissionMode() reads the
+    // session's mode now, while session/set_mode can change it on another thread.
+    try std.testing.expectEqual(@as(?PermissionMode, null), ctx.captured_permission_mode);
+
+    var changer = PermissionModeChanger{ .host = state.host, .session = session };
+    const thread = try std.Thread.spawn(.{}, PermissionModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    while (changer.changes.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    // The reads overlap the changes until both modes were seen. Without the lock,
+    // TSan reports the race between them (c3a2abe796).
+    var saw_ask = false;
+    var saw_auto = false;
+    const deadline = io_mod.milliTimestamp() + 5_000;
+    while (!(saw_ask and saw_auto) and io_mod.milliTimestamp() < deadline) {
+        switch (ctx.permissionMode()) {
+            .ask => saw_ask = true,
+            .auto => saw_auto = true,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(saw_ask and saw_auto);
+}
+
 test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announced" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -7193,6 +7272,423 @@ fn testServerConfig() server.Config {
     };
 }
 
+/// A process host whose profile names one custom provider, `local`, for
+/// connections that `initialize` from it, with a Gateway catalog that answers
+/// at once and is due again at each refresh. Its custom provider factory keeps
+/// the id of the definition it is handed last.
+const ProviderProfileFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    workspace: []u8,
+    host: server.Host,
+    seen_id: [64]u8 = undefined,
+    seen_len: usize = 0,
+
+    const settings =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}}}
+    ;
+
+    fn init(self: *ProviderProfileFixture, alloc: Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = settings });
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
+        errdefer alloc.free(self.home);
+        self.workspace = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "workspace");
+        errdefer alloc.free(self.workspace);
+        self.seen_len = 0;
+        self.host = server.testHost(alloc);
+        self.host.cfg = testServerConfig();
+        self.host.cfg.minimal_kernel = false;
+        self.host.cfg.auth_mode = .host_managed;
+        self.host.cfg.home_override = self.home;
+        self.host.cfg.workspace_root_override = self.workspace;
+        var gateway = test_builtin_gateway.provider_bundle;
+        gateway.model_catalog = .{ .fetch_fn = answerCatalog, .reports_connection = true, .refresh_interval_ms = 0 };
+        var set = provider_set.gateway_only(gateway);
+        set.configured_fn = noteDefinition;
+        set.configured_context = self;
+        self.host.cfg.provider_set = set;
+    }
+
+    fn deinit(self: *ProviderProfileFixture, alloc: Allocator) void {
+        self.host.deinit();
+        alloc.free(self.workspace);
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// Initializes `state` as a new connection of the host.
+    fn connect(self: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !void {
+        state.* = .{ .alloc = alloc, .host = &self.host, .writer = frame_writer.Writer.initCallback(null, discardFrameForTest) };
+        var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "initialize", .params_raw = "{\"protocolVersion\":1}" };
+        try server.dispatch(state, alloc, &msg);
+        try std.testing.expect(state.initialized);
+    }
+
+    /// Opens a session of `state` on its custom provider `local`.
+    fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
+        const provider = try model_provider.parse("local").?.bind(state.configuredProviders());
+        const session_id = try alloc.dupe(u8, "session_local");
+        errdefer alloc.free(session_id);
+        const model = try alloc.dupe(u8, "test-model");
+        errdefer alloc.free(model);
+        return server.openSession(state, .{
+            .session_id = session_id,
+            .model = model,
+            .provider = provider,
+            .mode = "normal",
+            .workspace_root = &.{},
+            .api_key = &.{},
+            .agent_step_limit = 4,
+            .max_tool_result_bytes = 1024 * 1024,
+            .fast_mode = false,
+            .ultrafast_mode = true,
+            .effort = .auto,
+            .first_call_tool_choice = .auto,
+            .permission_mode = .ask,
+            .permission_rules = .{},
+            .session_rt = .{ .max_history_turns = 8 },
+        }, null);
+    }
+
+    /// Selects `session`'s provider as a prompt's ultrafast check does, under the
+    /// session's settings lock, and returns the id of the definition it used.
+    fn selectSessionProvider(self: *ProviderProfileFixture, session: *server.ActiveSessionState) []const u8 {
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
+        self.seen_len = 0;
+        _ = ultrafastPromptAllowed(&self.host, session);
+        return self.seen_id[0..self.seen_len];
+    }
+
+    fn noteDefinition(raw: ?*anyopaque, definition: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        const self: *ProviderProfileFixture = @ptrCast(@alignCast(raw.?));
+        const len = @min(definition.id.len, self.seen_id.len);
+        @memcpy(self.seen_id[0..len], definition.id[0..len]);
+        self.seen_len = len;
+        return .{};
+    }
+
+    fn answerCatalog(_: ?*anyopaque, alloc: Allocator, input: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        if (input.connected) |connected| connected.store(true, .release);
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "test-model");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
+test "a session keeps the custom providers it opened with after another client's connection ends" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+    try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
+
+    // A second client initializes on the same host and leaves.
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    second.deinit();
+
+    try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
+}
+
+/// Initializes the connections in `states` one after another on its own
+/// thread, while the test's thread reads; the test ends them afterwards.
+const ConnectLoop = struct {
+    fixture: *ProviderProfileFixture,
+    states: []server.ServerState,
+    done: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConnectLoop) void {
+        for (self.states) |*state| {
+            self.fixture.connect(std.testing.allocator, state) catch {
+                self.failed.store(true, .seq_cst);
+                return;
+            };
+            _ = self.done.fetchAdd(1, .seq_cst);
+        }
+    }
+
+    fn deinit(self: *ConnectLoop) void {
+        for (self.states[0..self.done.load(.seq_cst)]) |*state| state.deinit();
+    }
+};
+
+test "another client's initialize leaves a session's custom providers alone while its prompt reads them" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    var states: [8]server.ServerState = undefined;
+    var loop = ConnectLoop{ .fixture = &fixture, .states = &states };
+    const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
+    while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
+        try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
+    }
+    thread.join();
+    defer loop.deinit();
+    try std.testing.expect(!loop.failed.load(.seq_cst));
+}
+
+test "another client's initialize starts the catalog's first load under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+    // A Gateway session, so its refresh reads no custom provider.
+    session.provider = .gateway;
+
+    var states: [8]server.ServerState = undefined;
+    var loop = ConnectLoop{ .fixture = &fixture, .states = &states };
+    const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
+    while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
+        // Each refresh is due, so each one adopts a new catalog under the catalog lock.
+        try server.refreshModelCatalogForOptions(&first, session);
+    }
+    thread.join();
+    defer loop.deinit();
+    try std.testing.expect(!loop.failed.load(.seq_cst));
+}
+
+/// Reads its session's model capabilities through a turn's own settings, as a
+/// turn's model calls do, one new turn after another until `stop` is set.
+const TurnReader = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    stop: std.atomic.Value(bool) = .init(false),
+    turns: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *TurnReader) void {
+        const alloc = std.testing.allocator;
+        while (!self.stop.load(.seq_cst)) {
+            var turn_settings = blk: {
+                self.session.settings_mutex.lockUncancelable(io_mod.getIo());
+                defer self.session.settings_mutex.unlock(io_mod.getIo());
+                break :blk TurnSettings.capture(alloc, self.session) catch {
+                    self.failed.store(true, .seq_cst);
+                    return;
+                };
+            };
+            defer turn_settings.deinit(alloc);
+            var ctx = AcpContext{
+                .alloc = alloc,
+                .host = self.host,
+                .session = self.session,
+                .turn = &turn_settings,
+                .session_id = self.session.session_id,
+                .updates = turnUpdates(alloc, self.session, self.session.session_id),
+            };
+            defer ctx.deinitPublishedToolCalls();
+            _ = availableModelCapabilities(&ctx, turn_settings.model);
+            _ = self.turns.fetchAdd(1, .seq_cst);
+        }
+    }
+
+    /// Reads the definition it is handed, as a custom provider's factory does,
+    /// for a provider whose catalog answers at once.
+    fn readDefinition(_: ?*anyopaque, definition: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        var sum: u8 = 0;
+        for (definition.id) |byte| sum +%= byte;
+        std.mem.doNotOptimizeAway(sum);
+        return .{ .model_catalog = .{ .fetch_fn = ProviderProfileFixture.answerCatalog } };
+    }
+};
+
+test "a turn keeps the custom providers it started with while session/set_config_option changes the provider" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // New sessions start on `local`, which has a saved model.
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"provider":"local","models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.cfg.provider_set.configured_fn = TurnReader.readDefinition;
+    var state: server.ServerState = undefined;
+    try fixture.connect(alloc, &state);
+    defer state.deinit();
+    const new_params = try alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
+    defer alloc.free(new_params);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/new", .params_raw = new_params };
+    try server.dispatch(&state, alloc, &new_msg);
+    const session = server.firstSession(&state).?;
+    try std.testing.expect(session.provider == .configured);
+
+    var reader = TurnReader{ .host = &fixture.host, .session = session };
+    const thread = try std.Thread.spawn(.{}, TurnReader.run, .{&reader});
+    defer thread.join();
+    defer reader.stop.store(true, .seq_cst);
+    while (reader.turns.load(.seq_cst) == 0 and !reader.failed.load(.seq_cst)) std.Thread.yield() catch {};
+    var switches: usize = 0;
+    while (switches < 16 and !reader.failed.load(.seq_cst)) : (switches += 1) {
+        const to_gateway = switches % 2 == 0;
+        const params = try alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ session.session_id, if (to_gateway) "gateway" else "local" });
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/set_config_option", .params_raw = params };
+        try server.dispatch(&state, alloc, &msg);
+        // Only this thread changes the provider.
+        try std.testing.expectEqual(to_gateway, session.provider == .gateway);
+    }
+    try std.testing.expect(!reader.failed.load(.seq_cst));
+}
+
+/// Sends `initialize` on each connection in `states`, and then `then` on one
+/// that initialized, one connection after another on its own thread. It
+/// ignores the answers: a start override that the catalog rejects fails
+/// `initialize` after reading the catalog.
+const InitializeLoop = struct {
+    fixture: *ProviderProfileFixture,
+    states: []server.ServerState,
+    then: ?[]const u8 = null,
+    then_params: []const u8 = "",
+    done: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *InitializeLoop) void {
+        const alloc = std.testing.allocator;
+        for (self.states) |*state| {
+            state.* = .{ .alloc = alloc, .host = &self.fixture.host, .writer = frame_writer.Writer.initCallback(null, discardFrameForTest) };
+            var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "initialize", .params_raw = "{\"protocolVersion\":1}" };
+            server.dispatch(state, alloc, &msg) catch {};
+            if (self.then) |method| if (state.initialized) {
+                var next = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = method, .params_raw = self.then_params };
+                server.dispatch(state, alloc, &next) catch {};
+            };
+            _ = self.done.fetchAdd(1, .seq_cst);
+        }
+    }
+
+    fn deinit(self: *InitializeLoop) void {
+        for (self.states[0..self.done.load(.seq_cst)]) |*state| state.deinit();
+    }
+
+    /// Runs the loop while `first`'s Gateway session refreshes the catalog,
+    /// which is due at each refresh, so each refresh adopts a new catalog
+    /// under the catalog lock and frees the one before.
+    fn runBesideRefreshes(self: *InitializeLoop, first: *server.ServerState, session: *server.ActiveSessionState) !void {
+        session.provider = .gateway;
+        const thread = try std.Thread.spawn(.{}, InitializeLoop.run, .{self});
+        defer thread.join();
+        while (self.done.load(.seq_cst) < self.states.len) {
+            try server.refreshModelCatalogForOptions(first, session);
+        }
+    }
+};
+
+test "another client's fast start override checks its start model under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    // Read at `initialize` by the start model check and by the fast override.
+    fixture.host.cfg.fast_override = true;
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
+/// A catalog whose model lists two reasoning efforts, which the effort
+/// override's check reads from the catalog itself.
+fn answerCatalogWithEfforts(_: ?*anyopaque, alloc: Allocator, input: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+    if (input.connected) |connected| connected.store(true, .release);
+    var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+    errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+    var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+    errdefer efforts.deinit(alloc);
+    try efforts.appendSlice(alloc, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
+    const id = try alloc.dupe(u8, "test-model");
+    errdefer alloc.free(id);
+    const model_type = try alloc.dupe(u8, "language");
+    errdefer alloc.free(model_type);
+    try entries.append(alloc, .{ .id = id, .model_type = model_type, .has_reasoning = true, .reasoning_efforts = efforts });
+    return .{ .catalog = entries };
+}
+
+test "another client's effort start override reads the catalog's effort list under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.cfg.provider_set.gateway.model_catalog.?.fetch_fn = answerCatalogWithEfforts;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    fixture.host.cfg.effort_override = "high";
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
+test "another client's ultrafast start override reads the catalog under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    fixture.host.cfg.ultrafast_override = true;
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
+test "another client's session/new waits for the catalog's first load under the catalog lock" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    const new_params = try alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
+    defer alloc.free(new_params);
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states, .then = "session/new", .then_params = new_params };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
@@ -8089,7 +8585,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     var deps: agent_runtime.AgentRuntimeDeps = .{
         .ctx = @ptrCast(ctx),
         .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .agent_stream_provider = server.streamProviderFor(ctx.turn.providerSet(ctx.host), ctx.turn.provider),
         .report_usage = reportUsage,
         .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
         .render_assistant_text = false,
