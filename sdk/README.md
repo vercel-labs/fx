@@ -534,7 +534,9 @@ The engine sends one `append()` at a time, and everything that happens while one
 
 When a turn has crashed the engine three times, `resume()` does not continue it: fx sends no model request and runs no tool again, the stream sends fx's notice as text, the stream and `result` reject with an error whose `code` is `"crash_loop"`, and a later `resume()` returns `null`. In a durable session, the turn ends with a `turn_end` whose `stopReason` is `"error"` and whose `error.code` is `"crash_loop"`. Each resume counts the crash it resumes from. A yield, a durable hand-off, and a deadline cut-off are not crashes, but a process that dies during the turn, such as on an unhandled SIGTERM, is.
 
-A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. `createMemoryPersistence()` is a reference store for tests.
+A turn's `cancel()` is stored in the journal ahead of the turn's end, and its `result` says `cancelled` only once it is. If the process stops before the turn's end is stored, `resume()`, or `prompt()` with that turn's `turnId`, ends the turn as `cancelled`: it sends no model request, runs no tool call again, and asks `onAmbiguous` about none. In a durable session, a worker that finds a cancel of the open turn in the session's log ends the turn the same way.
+
+A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. So does a journal that holds a cancel, when an older libfx loads it. `createMemoryPersistence()` is a reference store for tests.
 
 ## Runtimes
 

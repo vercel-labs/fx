@@ -381,6 +381,10 @@ const rerunCallIds = Symbol("libfx.rerun");
 export const resumeOutputShown = Symbol.for("libfx.resumeOutputShown");
 // A resume after the host cut the turn off at its own deadline: a close, not a crash.
 export const resumeAfterCutoff = Symbol.for("libfx.resumeAfterCutoff");
+// A resume of a turn its host cancelled, as a durable session whose stored
+// cancel the last process never heard: the core ends the turn as cancelled
+// and sends nothing. Never a caller-visible option; `fx-harness.js` sets it.
+export const resumeCancelled = Symbol.for("libfx.resumeCancelled");
 
 function journalAppendError(cause) {
   const error = new Error("libfx journal append failed", { cause });
@@ -1709,12 +1713,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     return named;
   }
-  const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false) => {
+  const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false, cancelledResume = false) => {
     // A journaled turn given a time to stop at yields before its first model
     // request after it, keeping the turn open.
     const stopAt = journal && yieldAt !== undefined ? { yieldAt } : {};
     if (resuming) {
-      return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...(hostStopped ? { hostStopped: true } : {}), ...stopAt } } });
+      return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...(hostStopped ? { hostStopped: true } : {}), ...(cancelledResume ? { cancelled: true } : {}), ...stopAt } } });
     }
     const images = blocks.filter((block) => block.type === "image" && block.bytes !== undefined);
     const ids = images.length ? attachBytes(images.map((block) => block.bytes)) : [];
@@ -2460,7 +2464,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return sendPrompt(prepared, false, followUp, turn.id, [], yieldAt);
       });
     } else {
-      try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true); } catch (error) { response = Promise.reject(error); }
+      try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true, promptOptions[resumeCancelled] === true); } catch (error) { response = Promise.reject(error); }
     }
     // Appends after a turn's first progress are lazy, so the turn runs ahead
     // of them, but its result waits until every record it wrote is stored:
@@ -2494,7 +2498,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           terminalError = reportJournalFailure();
           throw terminalError;
         }
-        if (cancelled && error.message === "Cancelled") return { stopReason: "cancelled" };
+        if (cancelled && error.message === "Cancelled") {
+          // A cancel the core answered with an error says so only once the
+          // turn's records are stored too, as an answered cancel does
+          // (`tests/tla/sdk/CancelMark.tla` `SaidAfterMark`).
+          if (journal) await journalSettled().catch(() => {});
+          if (journalFailure) {
+            terminalError = reportJournalFailure();
+            throw terminalError;
+          }
+          return { stopReason: "cancelled" };
+        }
         terminalError = error;
         throw terminalError;
       })

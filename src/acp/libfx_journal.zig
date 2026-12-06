@@ -105,6 +105,11 @@ pub const Journal = struct {
     /// The abrupt deaths the open turn's events count, as the fold reads them,
     /// so a snapshot of the turn keeps them. Zero without an open turn.
     open_crashes: u8 = 0,
+    /// The host cancelled the open turn, and the journal holds the mark
+    /// (`turn_cancelling`) until the turn ends: no snapshot is taken in that
+    /// time, since a snapshot has no place for the mark (`yieldedQuiet`), and
+    /// a resume of the turn ends it as cancelled.
+    cancel_marked: bool = false,
     /// The host keeps an image store: events and snapshots name the images
     /// in `stored_images` instead of holding their bytes.
     image_store: bool = false,
@@ -361,6 +366,7 @@ pub const Journal = struct {
             .turn_committed, .turn_progress_cleared => {
                 self.progress_open = false;
                 self.open_crashes = 0;
+                self.cancel_marked = false;
                 self.last_turn_id = self.open_turn_id;
                 self.open_turn_id = .{};
                 // A turn's steers end with it.
@@ -372,6 +378,7 @@ pub const Journal = struct {
                 .follow_up => self.follow_ups_waiting += 1,
                 .steer => self.steers_waiting += 1,
             },
+            .turn_cancelling => self.cancel_marked = true,
             .tool_intent, .history_replaced, .input_withdrawn, .turn_yielded, .tool_result, .turn_resumed => {},
         }
     }
@@ -480,7 +487,7 @@ pub const Journal = struct {
     /// snapshot can stand for it with the open turn in it.
     pub fn yieldedQuiet(self: *const Journal) bool {
         return self.progress_open and self.pending_resume != null and self.pending_resume_yielded and
-            self.pending_resume_answered == null and self.pending_inputs.len == 0 and
+            !self.cancel_marked and self.pending_resume_answered == null and self.pending_inputs.len == 0 and
             self.steers_waiting == 0 and self.follow_ups_waiting == 0;
     }
 
@@ -505,6 +512,18 @@ pub const Journal = struct {
         const unstored = try self.appendBarrier(alloc, session_id, .{ .turn_resumed = crashes });
         self.open_crashes = crashes;
         return unstored;
+    }
+
+    /// Records that the host cancelled the open turn, before the turn's end,
+    /// so a load that finds the turn still open ends it as cancelled and
+    /// never continues it (D108). The host stores it at once (`barrier`).
+    /// fx does not wait for it: a cancel refuses every request to the host,
+    /// and the host stores events in `seq` order, so the turn's end, which
+    /// its result waits for, is stored after it. A turn with no progress on
+    /// record needs no mark: a load finds nothing to continue.
+    pub fn noteCancelling(self: *Journal, alloc: Allocator, session_id: []const u8) !void {
+        if (!self.progress_open or self.cancel_marked) return;
+        try self.write(alloc, session_id, .turn_cancelling, true);
     }
 
     /// A cancel came before the host stored the `turn_resumed` count. The
@@ -541,6 +560,9 @@ pub const Opened = struct {
     last_turn_id: TurnId = .{},
     /// The open turn yielded; the resume continues it without the notice.
     yielded: bool = false,
+    /// The host cancelled the open turn (`turn_cancelling`): `resume` ends it
+    /// as cancelled, with no model request.
+    cancelled: bool = false,
     /// What the snapshot recorded about the agent that saved it, owned by the
     /// `alloc` passed to `open` (`Meta.free`); empty without one.
     checkpoint_meta: checkpoint_codec.Meta = .{},
@@ -800,6 +822,7 @@ pub fn open(
         .cursor = folded.cursor,
         .progress_open = folded.open_turn != null,
         .open_crashes = folded.open_crashes,
+        .cancel_marked = folded.open_cancelled,
         .pending_follow_ups = try dupePendingInputs(session_alloc, folded.pending_follow_ups),
         .follow_ups_waiting = folded.pending_follow_ups.len,
         .open_turn_id = TurnId.of(folded.open_turn_id),
@@ -817,7 +840,7 @@ pub fn open(
         return .{ state, .{ .turns = folded.history.len, .resumable = false, .last_turn_id = state.last_turn_id, .checkpoint_meta = saved_meta } };
     };
 
-    debug_trace.logf("session", "event=libfx_journal_open_turn turn={d} running_calls={d} finished_calls={d} resolved=pending_resume", .{ folded.cursor.turn, folded.running_calls.len, folded.finished.len });
+    debug_trace.logf("session", "event=libfx_journal_open_turn turn={d} running_calls={d} finished_calls={d} cancelled={s} resolved=pending_resume", .{ folded.cursor.turn, folded.running_calls.len, folded.finished.len, if (folded.open_cancelled) "true" else "false" });
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     var answered = checkpoint;
@@ -836,6 +859,7 @@ pub fn open(
         .open_turn_id = state.open_turn_id,
         .last_turn_id = state.last_turn_id,
         .yielded = folded.yielded,
+        .cancelled = folded.open_cancelled,
         .checkpoint_meta = saved_meta,
     } };
 }
@@ -1336,6 +1360,101 @@ test "a journal noteResumed appends a barrier turn_resumed event with its count"
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"events\":[{\"v\":5,\"seq\":1,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{\"crashes\":2}}]") != null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"barrier\":true") != null);
     try std.testing.expectEqual(@as(u64, 2), session.cursor.next_seq);
+}
+
+test "a journal noteCancelling appends one barrier turn_cancelling event, only while a progress stands" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var session: Journal = .{ .writer = &writer };
+    defer session.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    // A turn with nothing on record leaves a load nothing to continue.
+    try session.noteCancelling(alloc, "session");
+    try std.testing.expectEqual(@as(usize, 0), capture.frames.items.len);
+    try std.testing.expect(!session.cancel_marked);
+
+    try std.testing.expectEqual(@as(?Unstored, null), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
+    const before = capture.frames.items.len;
+    try session.noteCancelling(alloc, "session");
+    const mark = capture.frames.items[before..];
+    try std.testing.expect(std.mem.find(u8, mark, "\"events\":[{\"v\":6,\"seq\":2,\"turn\":1,\"type\":\"turn_cancelling\"}]") != null);
+    try std.testing.expect(std.mem.find(u8, mark, "\"barrier\":true") != null);
+    try std.testing.expect(session.cancel_marked);
+
+    // A second cancel of the same turn adds nothing.
+    const after_mark = capture.frames.items.len;
+    try session.noteCancelling(alloc, "session");
+    try std.testing.expectEqual(after_mark, capture.frames.items.len);
+
+    // The turn's end, sent after the mark, clears it for the next turn.
+    try session.clearProgress(alloc, "session");
+    try std.testing.expect(!session.cancel_marked);
+    try std.testing.expect(std.mem.find(u8, capture.frames.items[after_mark..], "\"seq\":3,\"turn\":1,\"type\":\"turn_progress_cleared\"") != null);
+}
+
+test "a journal refuses a snapshot of a turn that yielded after its cancel (CancelMark.tla snapshot_drops_mark)" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var session: Journal = .{ .writer = &writer };
+    defer session.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    try std.testing.expectEqual(@as(?Unstored, null), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
+    try session.append(alloc, "session", .turn_yielded);
+    try session.keepYielded(alloc, progress);
+    // A turn that yielded with nothing waiting is one a snapshot can hold.
+    try std.testing.expect(session.yieldedQuiet());
+
+    // A snapshot has no place for the mark, and a load from one would start
+    // after it: while the mark stands there is none.
+    try session.noteCancelling(alloc, "session");
+    try std.testing.expect(session.cancel_marked);
+    try std.testing.expect(!session.yieldedQuiet());
+    try std.testing.expect(!session.quiet());
+}
+
+test "a journal open reports a turn its host cancelled as cancelled and still open" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    for ([_]bool{ false, true }) |marked| {
+        var events: std.Io.Writer.Allocating = .init(alloc);
+        defer events.deinit();
+        try events.writer.writeByte('[');
+        var cursor: journal.Cursor = .{};
+        cursor = try cursor.write(&events.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+        if (marked) {
+            try events.writer.writeByte(',');
+            _ = try cursor.write(&events.writer, .turn_cancelling);
+        }
+        try events.writer.writeByte(']');
+
+        var runtime = session_runtime.SessionRuntime.init(10);
+        defer runtime.deinit(alloc);
+        var staged: session_codec.StagedImages = .{};
+        defer staged.deinit(alloc);
+        var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+        defer images.deinit();
+        var state, const opened = try open(alloc, alloc, &writer, &runtime, events.written(), null, false, &images, false, .{});
+        defer state.deinit(alloc);
+        // The turn is still the open one, so `resume` ends it and the host
+        // hears that it ended.
+        try std.testing.expect(opened.resumable);
+        try std.testing.expectEqual(marked, opened.cancelled);
+        try std.testing.expectEqual(marked, state.cancel_marked);
+        try std.testing.expect(state.pending_resume != null);
+    }
 }
 
 test "a turn's first progress waits for the host unless the host stored the prompt first" {

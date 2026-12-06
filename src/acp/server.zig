@@ -2733,6 +2733,8 @@ fn handleKernelJournalOpen(
     });
     // The open turn stopped at the host's time, not in a crash.
     if (opened.yielded) try response.writer.writeAll(",\"yielded\":true");
+    // The host cancelled the open turn: its resume ends it as cancelled.
+    if (opened.cancelled) try response.writer.writeAll(",\"cancelled\":true");
     if (!opened.checkpoint_meta.isEmpty()) {
         try response.writer.writeAll(",\"checkpointMeta\":");
         try opened.checkpoint_meta.writeJson(&response.writer);
@@ -2748,8 +2750,9 @@ fn handleKernelJournalOpen(
         try writeJsonStr(id, &response.writer);
     }
     // The calls the open turn left running, which the host may have the
-    // resume run again instead of leaving them to the model.
-    const running = active.journal.?.ambiguousCalls();
+    // resume run again instead of leaving them to the model. A cancelled
+    // turn's resume runs none.
+    const running: []const types.ToolCall = if (opened.cancelled) &.{} else active.journal.?.ambiguousCalls();
     if (running.len > 0) {
         try response.writer.writeAll(",\"runningCalls\":[");
         for (running, 0..) |call, index| {
@@ -4814,10 +4817,30 @@ fn handleUserCancel(state: *ServerState) bool {
         if (state.active_prompt != null) {
             session.cancel_intent.store(true, .seq_cst);
             session.sink.turnCancelling();
+            markJournalCancel(state, session);
         }
     }
     handleCancel(state, true);
     return true;
+}
+
+/// A libfx session with a host journal records the cancel there before the
+/// turn stops, so a load that finds the turn still open ends it as cancelled
+/// (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). It goes
+/// before the cancel flag is set, so the turn's end comes after it. The
+/// write is one notification on the host's pipe, never a disk write. The
+/// web core reads no ACP message while a prompt runs, so there the turn
+/// writes it when it sees its host close steering for the cancel
+/// (`prompt.zig` `cancelOnHostSteeringClosed`).
+pub fn markJournalCancel(state: *ServerState, session: *ActiveSessionState) void {
+    if (session.journal == null) return;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const journal = if (session.journal) |*value| value else return;
+    journal.noteCancelling(state.alloc, session.session_id) catch |err| {
+        // The turn still stops; its end, when it comes, is on record.
+        debug_trace.logf("session", "event=libfx_journal_cancel_mark_dropped session={s} err={s}", .{ session.session_id, @errorName(err) });
+    };
 }
 
 fn handleCancel(state: *ServerState, notify_client: bool) void {
