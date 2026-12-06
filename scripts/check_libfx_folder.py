@@ -18,7 +18,8 @@ the branch of `if (builtin.is_test) @import(...)` that runs in test builds.
 The folders in CLOSED are closed: the engine reaches the workspace (plan row
 L18c) and agent profiles (plan row L18e) through their sockets, and the MCP
 engine in src/mcp/ uses the MCP core, never the other way (plan row L18f), and
-the hooks engine in src/hooks/ is the named module `hooks` (plan row L18g), so
+the hooks engine in src/hooks/ is the named module `hooks` (plan row L18g), and
+the host's output code in src/core/output/ is the host's alone (plan row L18g), so
 no code under src/libfx/, product or test, imports them, whatever the
 baseline says.
 A file under src/libfx/ embeds (@embedFile) only files under src/libfx/,
@@ -62,6 +63,7 @@ CLOSED: dict[str, str] = {
     "src/host/profiles/": "agent profiles through the profiles socket",
     "src/mcp/": "the MCP engine only from the host; the MCP core's trace writer comes from its owner",
     "src/hooks/": "the hooks engine by its module name, `hooks`",
+    "src/core/output/": "nothing: output contracts and transcript text are host code, and the activity files moved to src/libfx/activity/",
 }
 # The imports of a closed folder that stay until their slice removes them.
 # The slice that removes the last entry leaves this list empty.
