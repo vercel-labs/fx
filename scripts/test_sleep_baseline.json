@@ -64,7 +64,6 @@
   "src/core/shell_command/safe_git.zig": 2,
   "src/core/skills/skill_runtime.zig": 3,
   "src/core/subagent/execution.zig": 2,
-  "src/core/subagent/managed_owner.zig": 4,
   "src/core/subagent/tool_host.zig": 8,
   "src/core/terminal/client.zig": 3,
   "src/core/terminal/shell_snapshot.zig": 1,
