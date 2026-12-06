@@ -3256,10 +3256,10 @@ fn resolveModelCapabilities(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
-    server.lockCatalog(ctx.host);
-    defer server.unlockCatalog(ctx.host);
-    return ctx.host.capability_resolver.resolveWithin(
+    // The load's wait holds no lock: the catalog lock covers only the catalog's reads and changes.
+    return ctx.host.capability_resolver.resolveWithinLocked(
         ctx.host.alloc,
+        &ctx.host.catalog_mutex,
         bundle.model_catalog orelse return bundle.fallbackModelCapabilities(model),
         .{
             .access = credentials.catalogAccessForCredentialAndAccount(
@@ -3290,10 +3290,9 @@ fn resolveModelOverride(
     const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
-    server.lockCatalog(ctx.host);
-    defer server.unlockCatalog(ctx.host);
-    _ = ctx.host.capability_resolver.resolveWithin(
+    _ = ctx.host.capability_resolver.resolveWithinLocked(
         ctx.host.alloc,
+        &ctx.host.catalog_mutex,
         catalog_provider,
         .{
             .access = credentials.catalogAccessForCredentialAndAccount(
@@ -3309,6 +3308,8 @@ fn resolveModelOverride(
         bundle.fallbackModelCapabilities(raw_model),
         gateway_provider.catalog_connect_wait_ms,
     ) catch return .no_catalog;
+    server.lockCatalog(ctx.host);
+    defer server.unlockCatalog(ctx.host);
     const entries = ctx.host.capability_resolver.catalogEntries() orelse return .no_catalog;
     var ids = try gateway_model_catalog.projectModelIds(alloc, entries);
     defer {
@@ -5604,6 +5605,68 @@ test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails
     try std.testing.expectEqualStrings("call_unknown", try pendingToolCallId(&ctx, alloc, call));
 }
 
+/// Changes a session's permission mode as `session/set_mode` does, under
+/// `subagent_authority_mutex`, back and forth until told to stop.
+const PermissionModeChanger = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    changes: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PermissionModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            {
+                self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+                self.session.permission_mode = if (ask) .ask else .auto;
+            }
+            _ = self.changes.fetchAdd(1, .seq_cst);
+        }
+    }
+};
+
+test "a turn with no captured permission mode reads the session's mode under the lock that session/set_mode writes it under" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    // With no mode captured at the turn's start, permissionMode() reads the
+    // session's mode now, while session/set_mode can change it on another thread.
+    try std.testing.expectEqual(@as(?PermissionMode, null), ctx.captured_permission_mode);
+
+    var changer = PermissionModeChanger{ .host = state.host, .session = session };
+    const thread = try std.Thread.spawn(.{}, PermissionModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    while (changer.changes.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    // The reads overlap the changes until both modes were seen. Without the lock,
+    // TSan reports the race between them (c3a2abe796).
+    var saw_ask = false;
+    var saw_auto = false;
+    const deadline = io_mod.milliTimestamp() + 5_000;
+    while (!(saw_ask and saw_auto) and io_mod.milliTimestamp() < deadline) {
+        switch (ctx.permissionMode()) {
+            .ask => saw_ask = true,
+            .auto => saw_auto = true,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(saw_ask and saw_auto);
+}
+
 test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announced" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -7267,7 +7330,7 @@ test "another client's initialize starts the catalog's first load under the cata
     const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
     while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
         // Each refresh is due, so each one adopts a new catalog under the catalog lock.
-        try server.refreshModelCatalogForOptions(&first, session);
+        try server.loadCatalogForSession(&first, session);
     }
     thread.join();
     defer loop.deinit();
@@ -7359,6 +7422,694 @@ test "a turn keeps the custom providers it started with while session/set_config
     try std.testing.expect(!reader.failed.load(.seq_cst));
 }
 
+/// Blocks until `flag` is set or `limit_ms` passes, and says which.
+fn awaitFlagForCatalogTest(flag: *const std.atomic.Value(bool), limit_ms: i64) bool {
+    const started_ms = gateway_model_catalog.clockMs();
+    while (!flag.load(.seq_cst)) {
+        if (gateway_model_catalog.clockMs() - started_ms >= limit_ms) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Joins `thread` once `done` is set. A thread still running at `limit_ms` ends
+/// the test process with a message, so no test waits without a deadline.
+fn joinCatalogThreadWithin(thread: std.Thread, done: *const std.atomic.Value(bool), limit_ms: i64) void {
+    if (!awaitFlagForCatalogTest(done, limit_ms)) {
+        std.debug.panic("a catalog test thread still ran after {d} ms", .{limit_ms});
+    }
+    thread.join();
+}
+
+/// A Gateway catalog for the catalog-wait tests. Once `armed`, its load connects
+/// at once and holds its answer until `release` is set. Every load is due,
+/// because the refresh interval is 0.
+const GatedCatalogForTest = struct {
+    armed: std.atomic.Value(bool) = .init(false),
+    connected: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, input: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        const self: *GatedCatalogForTest = @ptrCast(@alignCast(raw.?));
+        if (self.armed.load(.seq_cst)) {
+            if (input.connected) |connected| connected.store(true, .release);
+            self.connected.store(true, .seq_cst);
+            while (!self.release.load(.seq_cst)) {
+                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+        }
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "openai/gpt-5.5");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
+/// Sends `session/new` on one connection, on its own thread.
+const NewSessionForCatalogTest = struct {
+    state: *server.ServerState,
+    cwd: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *NewSessionForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{self.cwd}) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/new", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// Sends `session/set_config_option` for `provider` on one session, on its own thread.
+const SwitchProviderForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SwitchProviderForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"local\"}}", .{self.session_id}) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// Keeps the frames one connection writes, for a test to print on failure.
+const FrameCaptureForCatalogTest = struct {
+    alloc: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *FrameCaptureForCatalogTest = @ptrCast(@alignCast(raw.?));
+        try self.buf.appendSlice(self.alloc, frame);
+    }
+};
+
+/// The configured provider the catalog-wait tests switch to: its catalog answers
+/// with a model name no gated load returns.
+const ConfiguredCatalogForTest = struct {
+    fn bundle(_: ?*anyopaque, _: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        return .{ .model_catalog = .{ .fetch_fn = fresh, .reports_connection = true, .refresh_interval_ms = 0 } };
+    }
+
+    fn fresh(_: ?*anyopaque, alloc: Allocator, _: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "openai/fresh");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
+/// The configured provider whose catalog fetch is gated, so a switch to it waits on the fetch.
+const GatedConfiguredForTest = struct {
+    fn bundle(raw: ?*anyopaque, _: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        return .{ .model_catalog = .{ .context = raw, .fetch_fn = GatedCatalogForTest.fetch, .reports_connection = true, .refresh_interval_ms = 0 } };
+    }
+};
+
+/// Sends `session/set_config_option` for `provider` on a session, on its own thread,
+/// with the value the session already has: it takes the session's settings and answers.
+const SameProviderForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    value: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SameProviderForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ self.session_id, self.value }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "an unrelated request on another connection does not wait for a catalog load in flight" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    // The second connection's session is opened before the gate closes.
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The first connection's load for the Gateway key is gated.
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    // An unrelated request on the second connection, for another session, must answer at once.
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_load = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_load) return error.UnrelatedRequestWaitedForLoad;
+    if (first_new.failed.load(.seq_cst) or unrelated.failed.load(.seq_cst)) return error.SessionNewFailed;
+}
+
+/// Runs `ProviderProfileFixture.connect`, which sends `initialize`, on its own thread.
+const ConnectForCatalogTest = struct {
+    fixture: *ProviderProfileFixture,
+    state: *server.ServerState,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConnectForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        self.fixture.connect(std.testing.allocator, self.state) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// A session/set_config_option for any config id, as the catalog-wait tests drive it.
+const ConfigForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    config_id: []const u8,
+    value: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConfigForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"{s}\",\"value\":\"{s}\"}}", .{ self.session_id, self.config_id, self.value }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// A turn's model capability lookup, as the turn makes it, on its own thread.
+const TurnCapabilitiesForCatalogTest = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *TurnCapabilitiesForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var turn_settings = TurnSettings.capture(alloc, self.session) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer turn_settings.deinit(alloc);
+        var ctx = AcpContext{
+            .alloc = alloc,
+            .host = self.host,
+            .session = self.session,
+            .turn = &turn_settings,
+            .session_id = "session_1",
+            .updates = turnUpdates(alloc, self.session, "session_1"),
+        };
+        defer ctx.deinitPublishedToolCalls();
+        _ = resolveModelCapabilities(&ctx, alloc, "openai/gpt-5.5") catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "a catalog load whose thread cannot start is fetched by its own request, and an unrelated request answers during that fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The first connection's load is the first load, and its thread cannot start.
+    gateway_provider.test_load_spawn_fails = true;
+    defer gateway_provider.test_load_spawn_fails = false;
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_fetch = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_fetch) return error.UnrelatedRequestWaitedForFetch;
+    if (first_new.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const entries = fixture.host.capability_resolver.catalogEntries() orelse return error.ListNotLoaded;
+    if (entries.len != 1 or !std.mem.eql(u8, entries[0].id, "openai/gpt-5.5")) return error.ListNotLoaded;
+}
+
+test "a config change joins a cold catalog load in flight and lists its models" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold: its list is dropped, so the first connection's load is the first load.
+    fixture.host.capability_resolver.state = .idle;
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+    var config = ConfigForCatalogTest{ .state = &second, .session_id = second_session.session_id, .config_id = "fast", .value = "false" };
+    const config_thread = try std.Thread.spawn(.{}, ConfigForCatalogTest.run, .{&config});
+    const answered_during_load = awaitFlagForCatalogTest(&config.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(config_thread, &config.done, 5_000);
+    if (answered_during_load) return error.ConfigChangeDidNotJoinColdLoad;
+    if (config.failed.load(.seq_cst)) return error.ConfigChangeFailed;
+    if (std.mem.find(u8, reply.buf.items, "openai/gpt-5.5") == null) return error.ConfigReplyMissingModels;
+}
+
+test "an unrelated request answers while initialize waits for the first catalog load" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold, and the start override makes initialize read it, so initialize waits for the first load.
+    fixture.host.capability_resolver.state = .idle;
+    fixture.host.cfg.effort_override = "high";
+    gated.armed.store(true, .seq_cst);
+    var first: server.ServerState = undefined;
+    var connect = ConnectForCatalogTest{ .fixture = &fixture, .state = &first };
+    const connect_thread = try std.Thread.spawn(.{}, ConnectForCatalogTest.run, .{&connect});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(connect_thread, &connect.done, 5_000);
+        return error.InitializeNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_wait = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    const initialize_still_waiting = !connect.done.load(.seq_cst);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(connect_thread, &connect.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!initialize_still_waiting) return error.InitializeDidNotWait;
+    if (!answered_during_wait) return error.UnrelatedRequestWaitedForInitialize;
+    first.deinit();
+}
+
+test "an unrelated request answers while a turn waits for its model capabilities from a cold catalog" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const first_session = server.firstSession(&first) orelse return error.SessionNewFailed;
+    var second_opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const second_opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&second_opened});
+    joinCatalogThreadWithin(second_opened_thread, &second_opened.done, 5_000);
+    if (second_opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold: the turn's lookup makes the first load, and it waits for it.
+    fixture.host.capability_resolver.state = .idle;
+    gated.armed.store(true, .seq_cst);
+    var turn = TurnCapabilitiesForCatalogTest{ .host = &fixture.host, .session = first_session };
+    const turn_thread = try std.Thread.spawn(.{}, TurnCapabilitiesForCatalogTest.run, .{&turn});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(turn_thread, &turn.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_wait = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(turn_thread, &turn.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_wait) return error.UnrelatedRequestWaitedForTurn;
+    if (turn.failed.load(.seq_cst)) return error.TurnCapabilitiesFailed;
+}
+
+test "a provider switch during a catalog load neither waits for the load nor is overwritten by it" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // The configured provider needs a saved model; a default provider stays the Gateway.
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = ConfiguredCatalogForTest.bundle;
+    fixture.host.cfg.provider_set = catalog_set;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    // The session that switches its provider is opened before the gate closes.
+    var second_new = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const second_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&second_new});
+    joinCatalogThreadWithin(second_thread, &second_new.done, 5_000);
+    if (second_new.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const switching = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &second, .session_id = switching.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    // The switch must finish while the first load still waits.
+    const switched_during_load = awaitFlagForCatalogTest(&switch_answer.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    if (!switched_during_load) return error.ProviderSwitchWaitedForLoad;
+    if (switch_answer.failed.load(.seq_cst)) return error.ProviderSwitchFailed;
+    if (switching.provider != .configured) {
+        std.debug.print("switch reply: {s}\n", .{reply.buf.items});
+        return error.ProviderSwitchDidNotApply;
+    }
+    // The first load's gateway answer must not replace the switched provider's catalog.
+    const installed = fixture.host.capability_resolver.catalogEntries() orelse return error.StaleLoadOverwroteSwitchedCatalog;
+    if (!std.mem.eql(u8, installed[0].id, "openai/fresh")) return error.StaleLoadOverwroteSwitchedCatalog;
+    // The switch's own answer lists the new provider's models, not the gated load's.
+    if (std.mem.find(u8, reply.buf.items, "openai/fresh") == null) {
+        std.debug.print("switch reply: {s}\n", .{reply.buf.items});
+        return error.SwitchAnswerMissingNewModels;
+    }
+}
+
+test "a provider switch that fetches its catalog does not hold its session's settings through the fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = GatedConfiguredForTest.bundle;
+    catalog_set.configured_context = &gated;
+    fixture.host.cfg.provider_set = catalog_set;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var created = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const created_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&created});
+    joinCatalogThreadWithin(created_thread, &created.done, 5_000);
+    if (created.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const session = server.firstSession(&first) orelse return error.SessionNewFailed;
+
+    // The switch's catalog fetch is the next one, and it waits on the gate.
+    gated.armed.store(true, .seq_cst);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &first, .session_id = session.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+        return error.SwitchFetchNeverConnected;
+    }
+
+    // Another request on the same session reads its settings while the fetch waits.
+    var same = SameProviderForCatalogTest{ .state = &first, .session_id = session.session_id, .value = "gateway" };
+    const same_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&same});
+    const answered_during_fetch = awaitFlagForCatalogTest(&same.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    joinCatalogThreadWithin(same_thread, &same.done, 5_000);
+    if (!answered_during_fetch) return error.SameSessionRequestWaitedForFetch;
+    if (switch_answer.failed.load(.seq_cst) or same.failed.load(.seq_cst)) return error.SwitchOrSameRequestFailed;
+}
+
+/// Opens a Gateway session on `state` that another connection can load.
+fn openSharedGatewaySessionForCatalogTest(state: *server.ServerState, alloc: Allocator) !*server.ActiveSessionState {
+    const session_id = try alloc.dupe(u8, "session_shared");
+    errdefer alloc.free(session_id);
+    const model = try alloc.dupe(u8, "openai/gpt-5.5");
+    errdefer alloc.free(model);
+    return server.openSession(state, .{
+        .session_id = session_id,
+        .model = model,
+        .mode = "normal",
+        .workspace_root = &.{},
+        .api_key = &.{},
+        .agent_step_limit = 4,
+        .max_tool_result_bytes = 1024 * 1024,
+        .fast_mode = false,
+        .ultrafast_mode = true,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 8 },
+    }, null);
+}
+
+/// Sends `session/load` for a session another connection has open, on its own thread.
+const FollowForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    cwd: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *FollowForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ self.session_id, self.cwd }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 5 }, .method = "session/load", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "a follower connection's session/load does not wait for a provider switch's catalog fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = GatedConfiguredForTest.bundle;
+    catalog_set.configured_context = &gated;
+    fixture.host.cfg.provider_set = catalog_set;
+    var owner: server.ServerState = undefined;
+    try fixture.connect(alloc, &owner);
+    defer owner.deinit();
+    owner.connection_id = 1;
+    var follower: server.ServerState = undefined;
+    try fixture.connect(alloc, &follower);
+    defer follower.deinit();
+    follower.connection_id = 2;
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    follower.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+
+    // The owner opens the session the way a shared session is opened, so a follower can load it.
+    const session = try openSharedGatewaySessionForCatalogTest(&owner, alloc);
+
+    // The owner's switch fetches the configured catalog, and the fetch waits on the gate.
+    gated.armed.store(true, .seq_cst);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &owner, .session_id = session.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+        return error.SwitchFetchNeverConnected;
+    }
+
+    // The follower connection loads the same session while the fetch waits.
+    var follow = FollowForCatalogTest{ .state = &follower, .session_id = session.session_id, .cwd = fixture.workspace };
+    const follow_thread = try std.Thread.spawn(.{}, FollowForCatalogTest.run, .{&follow});
+    const answered_during_fetch = awaitFlagForCatalogTest(&follow.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    joinCatalogThreadWithin(follow_thread, &follow.done, 5_000);
+    if (!answered_during_fetch) return error.FollowerLoadWaitedForFetch;
+    if (follow.failed.load(.seq_cst) or std.mem.find(u8, reply.buf.items, "\"error\"") != null) {
+        std.debug.print("follow reply: {s}\n", .{reply.buf.items});
+        return error.FollowerLoadRefused;
+    }
+}
+
 /// Sends `initialize` on each connection in `states`, and then `then` on one
 /// that initialized, one connection after another on its own thread. It
 /// ignores the answers: a start override that the catalog rejects fails
@@ -7396,7 +8147,7 @@ const InitializeLoop = struct {
         const thread = try std.Thread.spawn(.{}, InitializeLoop.run, .{self});
         defer thread.join();
         while (self.done.load(.seq_cst) < self.states.len) {
-            try server.refreshModelCatalogForOptions(first, session);
+            try server.loadCatalogForSession(first, session);
         }
     }
 };

@@ -1566,6 +1566,9 @@ pub fn Bindings(comptime App: type) type {
                 .mcp_tool = messageMcpTool,
                 .history = messageHistory,
                 .draw = .{ .ctx = agent, .text = messagePushReplyText, .semantic = semanticPresentationSink(agent) },
+                .served = if (comptime @hasField(App, "session_leader")) appOf(agent).session_leader.servedSession() else null,
+                .session_id = messageSessionId,
+                .command_running = messageCommandRunning,
                 .cards = .{
                     .ctx = agent,
                     .lifecycle = messageCardLifecycle,
@@ -1664,6 +1667,31 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(context));
             tui_messages.testSource(.{ .progress = .{ .id = id, .text = "" } }, "messages");
             try app_worker_runtime.Runtime(App).pushWebSearchProgress(appOf(agent), agent, id.call_id, progress);
+        }
+
+        /// Whether the main agent's managed executions still run `call_id`'s command, for its
+        /// commands' output, which goes to the agent (`onCommandOutputChunk`).
+        fn messageCommandRunning(context: *anyopaque, call_id: []const u8) bool {
+            if (comptime !agents.hasAgentField(App, "managed_executions")) return false;
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            return agent.managed_executions.commandRunningForOutputContext(@ptrCast(agent), call_id);
+        }
+
+        /// The id of the main agent's saved session, lent for the call.
+        fn messageSessionId(context: *anyopaque) ?[]const u8 {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            const v2 = agent.session_persistence.v2 orelse return null;
+            return v2.id();
+        }
+
+        /// The main agent's prompt from the person, which starts its turn, for the joiners of its
+        /// served session (`tui_messages.announcePrompt`). Another agent's mail is not announced,
+        /// as fx acp announces only a client's prompt.
+        pub fn announcePrompt(agent: *AppAgent, author: types.MessageAuthor, text: []const u8, images: []const types.ImageAttachment) void {
+            if (author != .user) return;
+            const reads = messageReads(agent) orelse return;
+            tui_messages.announcePrompt(reads, text, images);
         }
 
         /// Whether `agent`'s reply is drawn from its turn's messages, not by

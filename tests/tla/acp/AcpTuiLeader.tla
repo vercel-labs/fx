@@ -34,6 +34,10 @@
 (*   DropIsNoted: a connection that joins a TUI-led session gets the saved    *)
 (*   turns, the running copy, a notice if the copy dropped an update, and     *)
 (*   the answer, then each live update once and in order (AcpJoin).          *)
+(* - OwnKind: the TUI's sink keeps and sends each update in both versions,    *)
+(*   so the reader gets the one its own initialize takes (G1).               *)
+(* - HeldWhileRunning: a running command's held bytes wait for its next      *)
+(*   chunk, so no client gets a character cut (G6).                          *)
 (*                                                                         *)
 (* The reader is one connection on the leader socket. It joins only a TUI  *)
 (* holder that still lists the session. A TUI releases the lock only when   *)
@@ -45,7 +49,15 @@
 (* Planted bugs (Planted, the knob in the config): tui-lock-before-listen    *)
 (* (ListenFirst), tui-exit-holding (NormalExitClears), takeover-skipped      *)
 (* (DeadFolderTakenOver), takeover-own-folder (LiveFolderKept), and          *)
-(* joiner-dup and copy-outside-lock (LoadSeesAll). Witness-* configs use the *)
+(* joiner-dup and copy-outside-lock (LoadSeesAll), release-before-commit      *)
+(* (CopyHoldsUntilCommit), release-outside-hold (CommitAndReleaseTogether).   *)
+(* The TUI's turn sink (src/core/app/tui_messages.zig): delivery-skips-copy   *)
+(* (DropIsNoted) sends an update to the owner and the joiners but not into    *)
+(* the copy; copy-one-kind (OwnKind) keeps and sends only the version the      *)
+(* TUI's own shadow client takes; prompt-not-in-copy (LoadSeesAll) leaves the  *)
+(* turn's prompt out of the copy; command-not-held (HeldWhileRunning) sends a  *)
+(* running command's held bytes cut, as if the command had ended (CmdCut).     *)
+(* Witness-* configs use the                                                    *)
 (* witness invariants, which must be violated, so the model is not vacuous.  *)
 (*                                                                         *)
 (* Tui = {} is fx acp alone (AcpTuiLeader-acp-only.cfg). Records = FALSE is  *)
@@ -83,17 +95,28 @@ VARIABLES
     foundOk,    \* ghost: a found answer came from the lock's holder
     staleOk,    \* ghost: a stale socket belonged to a dead process
     turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
-    mark, skip, closedLen, early, changed    \* AcpJoin's variables, unchanged in meaning
+    mark, skip, closedLen, early, changed,   \* AcpJoin's variables, unchanged in meaning
+    fifo, pend, replay, holdWrote,           \* AcpJoin's outbox variables, unused while Outbox is FALSE
+    ver,                                     \* AcpJoin's per-joiner versions; the reader lists no extension (OwnKind)
+    broken      \* ghost: a running command's held bytes went out cut
 
 \* The joiner rules are AcpJoin's, for the one reader connection. Its turns,
-\* joiner, and running copy are the TUI holder's.
+\* joiner, and running copy are the TUI holder's. The reader's initialize lists no
+\* extension. The planted copy-one-kind gives every member the version of the TUI's
+\* own shadow client, which lists every extension that changes only what a client is
+\* shown: AcpJoin's Pick then gives the reader that version, as if it listed them.
 J == INSTANCE AcpJoin WITH Joiners <- {Reader}, MaxTurns <- MaxTurns,
-                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TuiJoin, JoinPlanted <- "none"
+                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TuiJoin, JoinPlanted <- "none",
+                          Outbox <- FALSE, Cap <- 0,
+                          Listing <- IF Planted = "copy-one-kind" THEN {Reader} ELSE {}
 
+outboxVars == <<fifo, pend, replay, holdWrote, ver>>
 leaderVars == <<started, alive, listening, failed, locked, holder, record, leads, killed, folder>>
 readerVars == <<fstep, ftarget, fconn, foundOk, staleOk>>
-turnVars == <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
-              mark, skip, closedLen, early, changed>>
+joinVars == <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
+              mark, skip, closedLen, early, changed, outboxVars>>
+tuiVars == <<broken>>
+turnVars == <<joinVars, tuiVars>>
 vars == <<leaderVars, readerVars, turnVars>>
 
 \* The TUI's session is free for release: its turn has ended, and no joiner
@@ -121,6 +144,7 @@ Init ==
     /\ foundOk = FALSE
     /\ staleOk = FALSE
     /\ J!Init
+    /\ broken = FALSE
 
 \* A process starts.
 Start(p) ==
@@ -234,7 +258,7 @@ DropTurn ==
     /\ dropped' = FALSE
     /\ joiner' = [j \in {Reader} |-> "closed"]
     /\ closedLen' = [j \in {Reader} |-> Len(got[j])]
-    /\ UNCHANGED <<turn, log, owner, got, mark, skip, early, changed>>
+    /\ UNCHANGED <<turn, log, owner, got, mark, skip, early, changed, outboxVars, tuiVars>>
 
 \* The process is killed: it ends at once, its record and folder stay on disk,
 \* and it releases the lock. A TUI holder's turn stops, and its joiner is closed.
@@ -298,23 +322,23 @@ Again ==
 JoinListLoad ==
     /\ fstep = "found" /\ foundOk /\ leads[fconn] /\ fconn \in Tui
     /\ J!LoadList(Reader)
-    /\ UNCHANGED <<leaderVars, readerVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 JoinListResume ==
     /\ fstep = "found" /\ foundOk /\ leads[fconn] /\ fconn \in Tui
     /\ J!ResumeList(Reader)
-    /\ UNCHANGED <<leaderVars, readerVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 \* The listed joiner's answer, with AcpJoin's second step. The turn's updates wait
 \* for it (AcpJoin's Joining).
 JoinAnswer ==
     /\ (J!AnswerLoad(Reader) \/ J!AnswerResume(Reader))
-    /\ UNCHANGED <<leaderVars, readerVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 \* The joined connection closes the session, with AcpJoin's Close.
 JoinClose ==
     /\ J!Close(Reader)
-    /\ UNCHANGED <<leaderVars, readerVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 \* The planted joiner-dup replays the running copy twice in a load.
 MutJoinLoad ==
@@ -325,20 +349,32 @@ MutJoinLoad ==
     /\ got' = [got EXCEPT ![Reader] = log \o copy \o copy \o (IF dropped THEN <<J!Note>> ELSE <<>>) \o <<J!Ans>>]
     /\ mark' = [mark EXCEPT ![Reader] = Len(owner)]
     /\ skip' = [skip EXCEPT ![Reader] = J!SkipAtJoin]
-    /\ UNCHANGED <<leaderVars, readerVars>>
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed, outboxVars>>
 
 \* A turn runs only while a TUI holds the session and its socket listens.
 HolderOpen == holder \in Tui /\ alive[holder] /\ listening[holder]
 
-TurnStart == HolderOpen /\ J!Start /\ UNCHANGED <<leaderVars, readerVars>>
+\* The two planted sinks that leave an update out of the running copy: delivery-skips-copy
+\* every update, prompt-not-in-copy only the turn's prompt, its first update (the TUI's user
+\* chunk, which the sink keeps with RunningCopy.addChunk). The owner and the joined connections
+\* still get it (SendPastCopy).
+SkipsCopy == Planted = "delivery-skips-copy" \/ (Planted = "prompt-not-in-copy" /\ sent = 0)
+
+TurnStart == HolderOpen /\ J!Start /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 \* The planted copy-outside-lock splits an update in two. The running copy takes it
 \* first (CopyFirst), and the owner and the joined connections get it under the
 \* audience lock later (Deliver). A load between the two replays the update from the
 \* copy before the owner has it, and the update then arrives live a second time.
 \* Without the planted bug, Send does both at once.
-TurnSend == HolderOpen /\ Planted /= "copy-outside-lock" /\ J!Send /\ UNCHANGED <<leaderVars, readerVars>>
-TurnSave == HolderOpen /\ Len(runItems) = sent /\ J!Save /\ UNCHANGED <<leaderVars, readerVars>>
+TurnSend == HolderOpen /\ Planted /= "copy-outside-lock" /\ ~SkipsCopy /\ J!Send /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+\* The commit and the copy's release run in one hold of the audience lock (prompt.zig:4468-4482,
+\* "the copy goes in this same hold"), so a turn is saved only while no join holds that lock.
+\* The two planted orders split the save and run it outside the hold (SplitSave, below).
+TurnSave ==
+    /\ HolderOpen /\ Planted \notin {"release-before-commit", "release-outside-hold"}
+    /\ Len(runItems) = sent /\ ~J!Blocked
+    /\ J!Save /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 CopyFirst ==
     /\ HolderOpen /\ Planted = "copy-outside-lock"
@@ -346,8 +382,8 @@ CopyFirst ==
     /\ runItems' = Append(runItems, J!SendItem)
     /\ copy' = IF J!Keeps THEN Append(copy, J!SendItem) ELSE copy
     /\ dropped' = (dropped \/ ~J!Keeps)
-    /\ UNCHANGED <<turn, phase, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
-    /\ UNCHANGED <<leaderVars, readerVars>>
+    /\ UNCHANGED <<turn, phase, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 Deliver ==
     /\ HolderOpen /\ Planted = "copy-outside-lock"
@@ -356,10 +392,67 @@ Deliver ==
     /\ owner' = Append(owner, J!SendItem)
     /\ got' = [j \in {Reader} |-> IF J!Hears(j) THEN Append(got[j], J!SendItem) ELSE got[j]]
     /\ early' = [j \in {Reader} |-> early[j] \/ (joiner[j] \in {"listed", "resuming"} /\ J!Hears(j))]
-    /\ UNCHANGED <<turn, phase, runItems, copy, dropped, log, joiner, mark, skip, closedLen, changed>>
+    /\ UNCHANGED <<turn, phase, runItems, copy, dropped, log, joiner, mark, skip, closedLen, changed, outboxVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+\* An update that a planted sink sends to the owner and the joined connections but not into the
+\* running copy, with no drop marked: a load during the turn misses it, and no notice says so.
+SendPastCopy ==
+    /\ HolderOpen /\ SkipsCopy
+    /\ phase = "running" /\ sent < MaxSends /\ ~J!Blocked
+    /\ sent' = sent + 1
+    /\ runItems' = Append(runItems, J!SendItem)
+    /\ owner' = Append(owner, J!SendItem)
+    /\ J!Deliver(J!SendItem)
+    /\ UNCHANGED <<turn, phase, copy, dropped, log, mark, skip, closedLen, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+
+\* A turn's updates before its last stand for its command's output while the command runs.
+\* Each ends inside a character, whose bytes the sink holds back until the next chunk completes
+\* it (turn_updates.zig sendCommandOutput). At the call card's update while the command still
+\* runs (a yield), the sink asks whether it runs (TurnUpdates.command_running, from the TUI's
+\* managed executions) and keeps the held bytes (finishCommandOutput). The planted
+\* command-not-held answers that no command runs, so such an update goes out with its held
+\* bytes cut. Without the plant nothing sets broken, so the rules config gains no state.
+CmdCut ==
+    /\ HolderOpen /\ Planted = "command-not-held"
+    /\ sent + 1 < MaxSends
+    /\ J!Send
+    /\ broken' = TRUE
     /\ UNCHANGED <<leaderVars, readerVars>>
-TurnSendTail == HolderOpen /\ J!SendTail /\ UNCHANGED <<leaderVars, readerVars>>
-TurnRelease == HolderOpen /\ J!Release /\ UNCHANGED <<leaderVars, readerVars>>
+
+TurnSendTail == HolderOpen /\ J!SendTail /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+TurnRelease == HolderOpen /\ J!Release /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+
+\* The two planted save orders, each run outside the audience hold. Both split the save
+\* into its commit and its release, so a join can read between the two steps.
+SplitSave == {"release-before-commit", "release-outside-hold"}
+
+\* Planted release-before-commit: the copy is freed while the turn is still running and
+\* not yet in the log, so a joiner reads neither. CopyHoldsUntilCommit must be violated.
+ReleaseEarly ==
+    /\ HolderOpen /\ Planted = "release-before-commit"
+    /\ phase = "running" /\ copy /= <<>>
+    /\ copy' = <<>> /\ dropped' = FALSE
+    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+
+\* The commit of a split save: the log takes the turn; the copy keeps it until its release.
+TurnCommit ==
+    /\ HolderOpen /\ Planted \in SplitSave
+    /\ phase = "running" /\ Len(runItems) = sent
+    /\ phase' = "saved" /\ log' = log \o runItems
+    /\ UNCHANGED <<turn, sent, runItems, copy, dropped, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
+
+\* Planted release-outside-hold: the copy is freed after the commit, outside the audience
+\* hold, so a join in between reads the turn from the log and from the copy. CommitAndReleaseTogether
+\* must be violated.
+LateRelease ==
+    /\ HolderOpen /\ Planted = "release-outside-hold"
+    /\ phase = "saved" /\ copy /= <<>>
+    /\ copy' = <<>> /\ dropped' = FALSE
+    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
+    /\ UNCHANGED <<leaderVars, readerVars, tuiVars>>
 
 Next ==
     \/ \E p \in Procs :
@@ -369,6 +462,8 @@ Next ==
     \/ JoinListLoad \/ JoinListResume \/ JoinAnswer \/ JoinClose \/ MutJoinLoad
     \/ TurnStart \/ TurnSend \/ TurnSave \/ TurnSendTail \/ TurnRelease
     \/ CopyFirst \/ Deliver
+    \/ ReleaseEarly \/ TurnCommit \/ LateRelease
+    \/ SendPastCopy \/ CmdCut
 
 \* Weak fairness: a holder that can record its socket does so, and a holder that
 \* can remove a dead folder does so.
@@ -387,6 +482,7 @@ TypeOK ==
     /\ ftarget \in Procs \cup {None} /\ fconn \in Procs \cup {None}
     /\ foundOk \in BOOLEAN /\ staleOk \in BOOLEAN
     /\ J!TypeOK
+    /\ broken \in BOOLEAN
 
 \* Forbids listing a session whose lock the process does not hold.
 LeadsImpliesHolds == \A p \in Procs : leads[p] => holder = p
@@ -446,6 +542,24 @@ DropIsNoted == J!DropIsNoted
 \* joiner (AcpTuiLeaderJoinToday). A holder's crash closes the reader's connection
 \* even when it never joined (DropTurn), so "closed" is allowed here.
 NoJoinListed == joiner[Reader] \in {"out", "closed"}
+
+\* While a turn runs and before its save, the copy keeps every update it did not drop, so a
+\* join that reads the log and the copy cannot miss an update (the release follows the commit).
+CopyHoldsUntilCommit ==
+    phase = "running" => \A i \in DOMAIN runItems : runItems[i] \in J!Range(copy) \/ dropped
+
+\* A turn's update is never in the log and in the copy at once: the commit and the copy's
+\* release run in one hold of the audience lock, so no join reads the turn twice.
+CommitAndReleaseTogether == ~(\E x \in J!Range(log) : x \in J!Range(copy))
+
+\* Forbids a copy or live update given to the reader in another member's version: the reader
+\* lists no extension, so it takes each one without (G1, the copy keeps every member kind's
+\* version: RunningCopy.add's with and without).
+OwnKind == \A i \in DOMAIN ver[Reader] : ~ver[Reader][i]
+
+\* Forbids held command bytes sent cut while their command still runs (G6): a joiner, and the
+\* TUI, get each character of a running command's output whole.
+HeldWhileRunning == ~broken
 
 \* Witnesses: each must be violated, so the model is not vacuous.
 WitnessJoined == joiner[Reader] \notin {"loaded", "resumed"}
