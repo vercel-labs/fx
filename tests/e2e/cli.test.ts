@@ -61,7 +61,7 @@ import {
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
-import { bunSpawnFx } from "./fx-spawn";
+import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 /** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
 function turnOnGoogle(home: string): void {
@@ -8353,7 +8353,7 @@ describe("cli: ask input validation", () => {
   }, 180_000);
 
   test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const version = spawnSync(FX_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
