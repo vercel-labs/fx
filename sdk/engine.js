@@ -1661,7 +1661,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const send = (message) => {
     if (closing) throw new Error("fx agent is closing");
     emit("acp.send", { message });
-    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new Error("Cancelled");
+    // A cancelled turn sends no prompt, except the resume that ends it as
+    // cancelled, which asks the model nothing.
+    if (message.method === "session/prompt" && activeTurn?.cancelled && message.params?._meta?.fx?.cancelled !== true) throw new Error("Cancelled");
     runtime.write(`${JSON.stringify(message)}\n`);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
@@ -2471,9 +2473,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     // a turn counts as done only once its end is durable, and a failure
     // among those records fails the turn.
     turn.result = response
-      .then(async (value) => {
+      .then(async (answer) => {
+        let value = answer;
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
+        if (value.stopReason === "yielded" && cancelled && journal && !handedOff && !closing) {
+          // The turn stopped at its yield before the core took the cancel, so
+          // the journal keeps it open. End it as a cancelled resume does, so
+          // its end is stored before the result says cancelled and no later
+          // start continues it (`tests/tla/sdk/CancelMark.tla` `SaidAfterMark`).
+          try { value = await sendPrompt([], true, null, turn.id, [], undefined, true, false, true); } catch {}
+          await journalSettled().catch(() => {});
+          if (journalFailure) throw reportJournalFailure();
+        }
         if (value.stopReason === "yielded" && !cancelled) {
           // The core keeps the turn open: `resume()` continues it here, or
           // a later agent continues it from the journal.

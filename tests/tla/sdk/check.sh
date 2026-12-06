@@ -312,9 +312,10 @@ VERDICTS
 # rule: NoMark is fx before the journal mark, ResumeIgnoresMark a resume
 # that continues a marked turn, ResumeThenCancel durable.js resuming and only
 # then cancelling, SnapshotDropsMark a snapshot taken while the mark stands,
-# and ResultSkipsSettle a result that says cancelled before the mark is
-# stored. A run ends in a state with nothing left to do, so deadlock is not
-# checked.
+# ResultSkipsSettle a result that says cancelled before the mark is stored,
+# and SayAtYield a result that says cancelled for a turn the core kept open
+# at its yield. A run ends in a state with nothing left to do, so deadlock is
+# not checked.
 echo "== CancelMark"
 # Every CancelMark check runs: this script's arguments are not config names.
 # shellcheck disable=SC2119
@@ -326,5 +327,6 @@ CancelMark CancelMark-ResumeIgnoresMark CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-ResumeThenCancel CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-SnapshotDropsMark CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-ResultSkipsSettle SaidAfterMark -deadlock
+CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
 VERDICTS
 exit "$status"

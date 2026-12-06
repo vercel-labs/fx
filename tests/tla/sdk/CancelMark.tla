@@ -15,10 +15,14 @@
 (* The core sends the mark at once, while a progress is on record, and    *)
 (* never waits for it: after a cancel it refuses every request to the     *)
 (* host. The turn then ends (`CancelEnd`), or yields first when the yield *)
-(* raced the cancel. The engine says "cancelled" (`SayCancelled`) only    *)
-(* once every event the turn sent is stored (engine.js `journalSettled`), *)
-(* so the mark is stored first. A snapshot is refused while the mark      *)
-(* stands (libfx `Journal.yieldedQuiet`), since it has no place for it.   *)
+(* raced the cancel. A cancel can also come after the core stopped the    *)
+(* turn at its yield (`LateCancel`): the core is idle and writes nothing, *)
+(* so the engine ends the turn with a cancelled resume (`EndYielded`).    *)
+(* The engine says "cancelled" (`SayCancelled`) only for a turn that      *)
+(* ended, once every event it sent is stored (engine.js                   *)
+(* `journalSettled`), so the mark is stored first. A snapshot is refused  *)
+(* while the mark stands (libfx `Journal.yieldedQuiet`), since it has no  *)
+(* place for it.                                                          *)
 (*                                                                         *)
 (* With Durable, the person's cancel is first stored in the session's log *)
 (* (`DurableCancel`, durable.js `cancel`); the worker then hands it to the *)
@@ -39,7 +43,12 @@
 (*     the turn ends", libfx_journal.zig "a journal open reports a turn   *)
 (*     its host cancelled as cancelled and still open"                    *)
 (*   Resume (ResumeIgnoresMark, NoMark): test-journal.mjs "a process that *)
-(*     dies after a turn's cancel never continues the turn"               *)
+(*     dies after a turn's cancel never continues the turn", and "a new   *)
+(*     prompt after a turn's cancel and a crash ends that turn as         *)
+(*     cancelled"                                                         *)
+(*   LateCancel, EndYielded (SayAtYield): test-journal.mjs "a cancel that *)
+(*     comes after the turn yielded ends the turn before the result says  *)
+(*     cancelled"                                                         *)
 (*   Resume with Durable (ResumeThenCancel): test-durable-core.mjs "a     *)
 (*     cancel the log holds for the open turn ends it at its resume", and *)
 (*     test-journal.mjs "a resume of a turn whose cancel only the host    *)
@@ -56,13 +65,15 @@ CONSTANTS
     ResumeThenCancel,   \* planted: a worker that finds the log's cancel resumes
                         \* the turn and only then cancels it (durable.js before)
     SnapshotDropsMark,  \* planted: a snapshot is taken while the mark stands
-    ResultSkipsSettle   \* planted: the result says cancelled before the turn's
+    ResultSkipsSettle,  \* planted: the result says cancelled before the turn's
                         \* events are stored
+    SayAtYield          \* planted: the result says cancelled for a turn the core
+                        \* kept open at its yield (engine.js before)
 
 ASSUME Durable \in BOOLEAN
 ASSUME MaxSends \in Nat /\ MaxCrashes \in Nat
 ASSUME NoMark \in BOOLEAN /\ ResumeIgnoresMark \in BOOLEAN /\ ResumeThenCancel \in BOOLEAN
-ASSUME SnapshotDropsMark \in BOOLEAN /\ ResultSkipsSettle \in BOOLEAN
+ASSUME SnapshotDropsMark \in BOOLEAN /\ ResultSkipsSettle \in BOOLEAN /\ SayAtYield \in BOOLEAN
 
 Events == {"p", "y", "m", "e"}
 
@@ -183,10 +194,29 @@ Store ==
     /\ act' = "store"
     /\ UNCHANGED <<phase, heard, marked, snap, worldCancel, said, late, sends, sentAfter, crashes, yields>>
 
-\* The engine says the turn is cancelled, once every event it sent is stored.
+\* The cancel comes after the core stopped the turn at its yield: the core is
+\* idle, so nothing is written.
+LateCancel ==
+    /\ phase = "yielded" /\ ~heard
+    /\ heard' = TRUE
+    /\ act' = "late_cancel"
+    /\ UNCHANGED <<phase, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+
+\* The engine ends a cancelled turn the core kept open at its yield, with a
+\* resume that asks the model nothing.
+EndYielded ==
+    /\ phase = "yielded" /\ heard /\ ~SayAtYield
+    /\ phase' = "ended"
+    /\ marked' = FALSE
+    /\ Send("e")
+    /\ act' = "end_yielded"
+    /\ UNCHANGED <<heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+
+\* The engine says the turn is cancelled, once it ended and every event it
+\* sent is stored.
 SayCancelled ==
     /\ ~said /\ heard
-    /\ phase \in {"ended", "yielded"}
+    /\ phase = "ended" \/ (SayAtYield /\ phase = "yielded")
     /\ pending = <<>> \/ ResultSkipsSettle
     /\ said' = TRUE
     /\ act' = "say_cancelled"
@@ -228,7 +258,8 @@ Resume ==
 
 Next ==
     \/ Start \/ ModelRequest \/ DurableCancel \/ HearCancel \/ CancelEnd
-    \/ Yield \/ Store \/ SayCancelled \/ Snapshot \/ Crash \/ Resume
+    \/ Yield \/ LateCancel \/ EndYielded \/ Store \/ SayCancelled
+    \/ Snapshot \/ Crash \/ Resume
 
 Spec == Init /\ [][Next]_vars
 

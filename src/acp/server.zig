@@ -4830,8 +4830,9 @@ fn handleUserCancel(state: *ServerState) bool {
 /// before the cancel flag is set, so the turn's end comes after it. The
 /// write is one notification on the host's pipe, never a disk write. The
 /// web core reads no ACP message while a prompt runs, so there the turn
-/// writes it when it sees its host close steering for the cancel
-/// (`prompt.zig` `cancelOnHostSteeringClosed`).
+/// writes it as soon as it sees the cancel: its host closed steering
+/// (`prompt.zig` `cancelOnHostSteeringClosed`, `takeSteeringBoundary`), or
+/// a host tool call came back cancelled (`callHostToolWithSchemaTypes`).
 pub fn markJournalCancel(state: *ServerState, session: *ActiveSessionState) void {
     if (session.journal == null) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());

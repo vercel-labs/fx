@@ -1366,7 +1366,16 @@ fn callHostToolWithSchemaTypes(
     defer arena_state.deinit();
     const sent = try hostToolArguments(arena_state.allocator(), state.host_tools.dynamic_tools, name, arguments_json);
     if (comptime host_target.is_wasm) {
-        return js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
+        const result = js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
+        // The web core reads no ACP message while a host tool runs, so it
+        // learns of a user cancel when the call comes back cancelled: the
+        // cancel's journal mark goes now, before the turn's end.
+        if (result) |_| {} else |err| {
+            if (err == error.Cancelled and js_host_steering.state() == .closed) {
+                if (state.active_session) |*session| server.markJournalCancel(state, session);
+            }
+        }
+        return result;
     }
     return callHostTool(raw_state, alloc, name, call_id, sent, max_result_bytes, cancel_flag);
 }
@@ -2367,6 +2376,12 @@ pub fn handlePromptWithInputId(
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
+    // A web host opens its steering before it sends the prompt, so a cancel
+    // that closes it before the turn's first pulse still reads as the user's,
+    // as one in a retry wait does (`cancelOnHostSteeringClosed`).
+    if (comptime host_target.is_wasm) {
+        if (js_host_steering.state() == .open) ctx.saw_host_steering_open = true;
+    }
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
@@ -2489,9 +2504,12 @@ pub fn handlePromptWithInputId(
             },
         };
     } else if (session.journal) |*journal| {
-        // A new prompt instead of a resume ends the open turn as interrupted.
+        // A new prompt instead of a resume ends the open turn as interrupted,
+        // and a turn its host cancelled as cancelled.
         if (journal.pending_resume) |pending| {
-            try persistAcpHistoryTurn(alloc, session, pending.interruptedTurn(), null, null);
+            var turn = pending.interruptedTurn();
+            if (journal.cancel_marked) turn.interrupted.terminal_reason = .cancelled;
+            try persistAcpHistoryTurn(alloc, session, turn, null, null);
             journal.dropPendingResume(state.alloc);
         }
     }

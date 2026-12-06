@@ -172,7 +172,7 @@ const requests = [];
 const sessionHeaders = [];
 // While armed, the model request that follows the tool step of "use the
 // tool, then hold" stays open with no response, so a test can cancel it.
-const hold = { armed: false, responses: [], onHeld: null };
+const hold = { armed: false, responses: [], onHeld: null, busyOnce: false };
 const server = createServer((request, response) => {
   let body = "";
   request.setEncoding("utf8");
@@ -190,6 +190,14 @@ const server = createServer((request, response) => {
     Object.defineProperty(prompt, "toolChoice", { value: toolChoice?.type ?? null });
     requests.push(prompt);
     sessionHeaders.push([request.headers["x-session-id"], request.headers["x-session-affinity"]]);
+    if (scriptText(prompt) === "retry please" && hold.busyOnce) {
+      // A 503 whose Retry-After keeps the core in its retry wait until the
+      // test cancels the turn.
+      hold.busyOnce = false;
+      response.writeHead(503, { "content-type": "application/json", "retry-after": "30" });
+      response.end(JSON.stringify({ error: { message: "busy for the test", type: "server_error" } }));
+      return;
+    }
     if (scriptText(prompt) === "fail please") {
       response.writeHead(400, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { message: "refused for the test", type: "invalid_request_error" } }));
@@ -1702,6 +1710,156 @@ test("a process that dies after a turn's cancel never continues the turn: resume
   assert.equal((await run(resumed, "after the cancel")).result.stopReason, "end_turn");
   await resumed.close();
   assertContiguous(crashed.events);
+});
+
+// A new prompt after the crash, instead of a resume, ends the marked turn as
+// cancelled too, and runs only itself.
+test("a new prompt after a turn's cancel and a crash ends that turn as cancelled", async () => {
+  const { events } = await cancelWhileHeld("native");
+  const crashed = eventJournal(events.slice(0, events.findIndex(endsTurn)));
+  const reopened = await createFxEngine(options(targetBackend, crashed));
+  const before = requests.length;
+  assert.equal((await run(reopened, "something new")).result.stopReason, "end_turn");
+  await reopened.close();
+  assert.equal(requests.length - before, 1, "only the new prompt asked the model");
+  const ended = crashed.events.find((event) => event.type === "turn_committed");
+  assert.equal(ended?.data?.kind, "interrupted", JSON.stringify(ended).slice(0, 300));
+  assert.equal(ended?.data?.terminal_reason, "cancelled", JSON.stringify(ended).slice(0, 300));
+  assertContiguous(crashed.events);
+});
+
+// The web core reads no ACP message while a host tool runs: it learns of the
+// cancel when the call comes back cancelled, and stores the mark then, before
+// the turn's end, as the native core does as it takes the cancel.
+test("a cancel during a host tool call is stored before the turn's end on both cores, and a crash after it never continues the turn", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    let started;
+    const toolStarted = new Promise((resolveStarted) => { started = resolveStarted; });
+    const slow = {
+      ...lookup,
+      // Runs until the cancel aborts it.
+      execute: (_input, { signal }) => new Promise((resolveTool) => {
+        started();
+        signal.addEventListener("abort", () => resolveTool("stopped"), { once: true });
+      }),
+    };
+    const journal = eventJournal();
+    const agent = await createFxEngine(options(backend, journal, { tools: [slow] }));
+    const turn = agent.prompt("use the tool");
+    const drained = (async () => { for await (const _ of turn) {} })();
+    await toolStarted;
+    turn.cancel();
+    assert.equal((await turn.result).stopReason, "cancelled");
+    await drained;
+    await agent.close();
+    const types = `${backend}: ${journal.events.map((event) => event.type).join(",")}`;
+    const mark = journal.events.findIndex((event) => event.type === "turn_cancelling");
+    const end = journal.events.findIndex(endsTurn);
+    assert.ok(mark >= 0 && end > mark, `the cancel is stored, and before the turn's end; ${types}`);
+    // The process died before the turn's end was stored.
+    const crashed = eventJournal(journal.events.slice(0, end));
+    const resumed = await createFxEngine(options(backend === "native" ? "wasm" : "native", crashed));
+    const before = requests.length;
+    const again = resumed.resume();
+    for await (const _ of again) {}
+    assert.equal((await again.result).stopReason, "cancelled", types);
+    assert.equal(requests.length - before, 0, `a cancelled turn sends no model request; ${types}`);
+    await resumed.close();
+  }
+});
+
+// During a retry wait the native core stores the mark as it takes the
+// cancel. The web core reads no message there: the first record it sends
+// after the cancel is the mark or the turn's end.
+test("a cancel during a retry wait is stored before the turn's end, or the end is its first record", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    let waiting;
+    const retryWait = new Promise((resolveWait) => { waiting = resolveWait; });
+    let cancelSent = false;
+    const afterCancel = [];
+    // The core says it waits to send the request again.
+    const onEvent = (event) => {
+      if (event.type !== "acp.receive") return;
+      if (event.message?.method === "session/update" && /retry/i.test(JSON.stringify(event.message.params))) waiting();
+      if (cancelSent && event.message?.method === "libfx/journal_append") afterCancel.push(...event.message.params.events.map((sent) => sent.type));
+    };
+    const journal = eventJournal();
+    const agent = await createFxEngine(options(backend, journal, { onEvent }));
+    await run(agent, "first");
+    hold.busyOnce = true;
+    const turn = agent.prompt("retry please");
+    const drained = (async () => { for await (const _ of turn) {} })();
+    await retryWait;
+    cancelSent = true;
+    turn.cancel();
+    assert.equal((await turn.result).stopReason, "cancelled");
+    await drained;
+    await agent.close();
+    hold.busyOnce = false;
+    const types = `${backend}: after the cancel ${afterCancel.join(",")}`;
+    const first = afterCancel[0];
+    assert.ok(first === "turn_cancelling" || (backend !== "native" && endsTurn({ type: first })), `the cancel's first record is its mark or the turn's end; ${types}`);
+    assert.ok(afterCancel.some((type) => endsTurn({ type })), `the turn ended; ${types}`);
+  }
+});
+
+// A cancel that comes after the core stopped the turn at its yield, before
+// the turn's result settled: the engine ends the turn as cancelled first, so
+// the result's "cancelled" is true of the journal too. The host cancels as
+// the core's answer arrives, the last moment before the result settles.
+test("a cancel that comes after the turn yielded ends the turn before the result says cancelled", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    const journal = eventJournal();
+    let turn;
+    const onEvent = (event) => {
+      if (event.type === "acp.receive" && event.message?.result?.stopReason === "yielded") turn.cancel();
+    };
+    // The tool asks the turn to stop at its next safe point.
+    const yielding = { ...lookup, execute: async (input) => { void turn.yield(); return lookup.execute(input); } };
+    const agent = await createFxEngine(options(backend, journal, { onEvent, tools: [yielding] }));
+    turn = agent.prompt("use the tool");
+    const drained = (async () => { for await (const _ of turn) {} })();
+    assert.equal((await turn.result).stopReason, "cancelled");
+    await drained;
+    await agent.close();
+    const types = `${backend}: ${journal.events.map((event) => event.type).join(",")}`;
+    const yielded = journal.events.findIndex((event) => event.type === "turn_yielded");
+    const ended = journal.events.findIndex(endsTurn);
+    assert.ok(yielded >= 0 && ended > yielded, `the turn's end is stored after its yield; ${types}`);
+    assert.equal(journal.events[ended].data?.terminal_reason, "cancelled", types);
+    // Nothing is left to continue.
+    const reopened = await createFxEngine(options(backend === "native" ? "wasm" : "native", eventJournal(journal.events)));
+    assert.equal(reopened.resume(), null, types);
+    await reopened.close();
+  }
+});
+
+// A cancel while the engine still reads a prompt's image comes before the
+// prompt reaches the core: nothing of the turn is on record, so nothing can
+// continue it.
+test("a cancel while a prompt's image is read leaves nothing on record to continue", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    const journal = eventJournal();
+    const agent = await createFxEngine(options(backend, journal, visionCatalog));
+    await run(agent, "first");
+    const stored = journal.events.length;
+    let finishRead;
+    class SlowBlob extends Blob {
+      arrayBuffer() { return new Promise((resolveRead) => { finishRead = resolveRead; }); }
+    }
+    const before = requests.length;
+    const turn = agent.prompt([{ type: "text", text: "look" }, { type: "image", data: new SlowBlob([Buffer.from(pngData, "base64")], { type: "image/png" }) }]);
+    await Promise.resolve();
+    turn.cancel();
+    assert.equal((await turn.result).stopReason, "cancelled");
+    finishRead(Buffer.from(pngData, "base64"));
+    await agent.close();
+    assert.equal(requests.length - before, 0, `${backend}: the cancelled prompt asked the model nothing`);
+    assert.equal(journal.events.length, stored, `${backend}: the cancelled prompt wrote nothing`);
+    const reopened = await createFxEngine(options(backend, eventJournal(journal.events), visionCatalog));
+    assert.equal(reopened.resume(), null);
+    await reopened.close();
+  }
 });
 
 // `tests/tla/sdk/CancelMark.tla` `Resume` with the host's cancel: planted bug
