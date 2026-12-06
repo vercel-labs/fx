@@ -11,8 +11,10 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import check_boundaries
+from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
@@ -55,6 +57,8 @@ NAMED_FILES = (
     "src/core/session_manager/api.zig",
     # The tmux door.
     "src/ui/tmux_command.zig",
+    # GatewayRouting's own file, which the gateway-routing rule allows.
+    "src/core/config/model_capabilities.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
@@ -73,6 +77,20 @@ ODD_NAMES = (
 )
 
 
+# Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the review and the gate of #4560).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
+
+
 def git(cwd: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -88,7 +106,7 @@ class Repo:
         self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
-        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py"):
+        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
             shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
         for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
             shutil.copy(check, self.path / "scripts" / check.name)
@@ -133,7 +151,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -822,6 +840,38 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"api.zig", result.stderr)
 
 
+class GatewayRoutingTests(unittest.TestCase):
+    def test_routing_set_by_hand_is_found_in_code_and_tests_and_not_in_its_own_file(self) -> None:
+        text = (
+            "fn config(provider: ProviderId, settings: Settings) Config {\n"
+            "    return .{\n"
+            "        .provider_order = if (provider == .gateway) settings.provider_order else &.{},\n"
+            "        .provider_strict = provider == .gateway and settings.provider_strict,\n"
+            "        .gateway_routing = .on(provider, settings.provider_order, settings.provider_strict),\n"
+            "    };\n"
+            "}\n"
+            "fn summary(provider_options: *Options, settings: Settings) void {\n"
+            "    provider_options.provider_order = settings.provider_order;\n"
+            "    if (provider_options.provider_strict == settings.provider_strict) return;\n"
+            "}\n"
+            "// provider_options.provider_order = settings.provider_order;\n"
+            'test "x" {\n'
+            "    if (job.provider == .gateway) options.provider_strict = true;\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/app/agent.zig": text, "src/core/config/model_capabilities.zig": "fn apply(routed: *Options) void {\n    routed.provider_order = order;\n    options.provider_strict = strict;\n}\n"})
+        result = repo.check("gateway-routing")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (3, 4, 9, 14):
+            self.assertIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
+        # GatewayRouting.on, a comparison, and a comment are not hand routing,
+        # and GatewayRouting's own file may route.
+        for line in (5, 10, 12):
+            self.assertNotIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"model_capabilities.zig:", result.stderr)
+
+
 class ThreadStartTests(unittest.TestCase):
     def test_a_raw_thread_start_or_detach_outside_the_list_is_found(self) -> None:
         listed_path, listed_function = check_boundaries.THREAD_STARTS_BEFORE[1]
@@ -1026,6 +1076,11 @@ class TmuxDoorTests(unittest.TestCase):
             'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
             'const narrow = "the tmux display is narrower than fx needs";',
             'const files = "tmux ls-files is not a tmux command";',
+            # A comment after a string runs nothing (#4482 deep review F4),
+            # nor does one on its own line.
+            'const x = "ok"; // never runs tmux kill-server',
+            '_ = .{ "a", "b" }; // "tmux", "ls"',
+            '// _ = .{ "sh", "-c", "tmux kill-server" };',
         )
         lines = ['const std = @import("std");', "fn found() !void {"]
         lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]

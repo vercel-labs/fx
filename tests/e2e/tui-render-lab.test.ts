@@ -10,7 +10,7 @@ import {
 } from "./render-lab/analyzer";
 import { renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
-import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShell } from "./tmux-helpers";
+import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShellCommand } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 120_000;
@@ -206,7 +206,7 @@ test.skipIf(SKIP)("a render-lab pane mutes fx on a tmux server that already runs
       "#!/bin/sh",
       `env > ${quoted(envPath)}`,
       `${quoted(FX_BIN)} config list --json > ${quoted(configPath)} 2>&1`,
-      `${tmuxShell(socket)} wait-for -S probe-done`,
+      tmuxShellCommand(["wait-for", "-S", "probe-done"], socket),
       "",
     ].join("\n"),
     { mode: 0o755 },

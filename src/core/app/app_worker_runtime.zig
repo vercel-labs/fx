@@ -19,6 +19,7 @@ const permission_request = @import("../permissions/permission_request.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
@@ -642,13 +643,14 @@ pub fn Runtime(comptime App: type) type {
         /// Shows the effort a turn settled for a launch `--effort`
         /// (`WorkerRuntime.settleLaunchEffort`) as the session's, unless the
         /// person chose an effort since. A launch effort that the model did
-        /// not list is not tried again in the sessions this launch opens.
-        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+        /// not list is not tried again in the sessions this launch opens,
+        /// also when it equals the effort the turn runs at.
+        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, settled: model_capabilities.SettledLaunchEffort) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
             const launch = agent.session_persistence.process_effort_override orelse return;
-            if (!launch.eql(effort)) agent.session_persistence.process_effort_override = null;
+            if (settled.refused) agent.session_persistence.process_effort_override = null;
             if (!agent.effort.eql(launch)) return;
-            agent.effort = effort;
+            agent.effort = settled.effort;
             app.shell.render_requests.request(.footer);
         }
 
@@ -1513,7 +1515,7 @@ pub fn Runtime(comptime App: type) type {
                         observeTokenPassDenial(app, notice);
                         try handlers.semantic_notice(handlers.ctx, notice);
                     },
-                    .launch_effort_settled => |effort| applySettledLaunchEffort(app, agent, effort),
+                    .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled),
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
@@ -3241,6 +3243,51 @@ test "core.app_worker_runtime fatal linearization blocks the next frame admissio
     );
     try std.testing.expectEqual(@as(usize, 1), app.frame_commits);
     try std.testing.expect(app.should_exit);
+}
+
+test "core.app_worker_runtime drops a refused launch effort for later sessions, also one equal to the effort its turn runs at" {
+    const EffortApp = struct {
+        main_agent: struct {
+            session_persistence: struct { process_effort_override: ?types.ReasoningEffort = null } = .{},
+            effort: types.ReasoningEffort = .auto,
+        } = .{},
+        shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
+    };
+    const apply = Runtime(EffortApp).applySettledLaunchEffort;
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    const low = types.ReasoningEffort.literal("low");
+    var app = EffortApp{};
+    const agent = &app.main_agent;
+
+    // The model refused the launch effort, and the turn runs at the session's
+    // own, which is the same effort: the launch does not try it again.
+    agent.session_persistence.process_effort_override = xhigh;
+    agent.effort = xhigh;
+    apply(&app, agent, .{ .effort = xhigh, .refused = true });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(xhigh, agent.effort);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+
+    // A refused launch effort with another session effort: the footer shows it.
+    agent.session_persistence.process_effort_override = xhigh;
+    apply(&app, agent, .{ .effort = low, .refused = true });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(low, agent.effort);
+
+    // A listed launch effort, or one no catalog could check, stays for the
+    // sessions the launch opens later.
+    agent.session_persistence.process_effort_override = xhigh;
+    agent.effort = xhigh;
+    apply(&app, agent, .{ .effort = xhigh, .refused = false });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(xhigh, agent.effort);
+
+    // An effort the person chose since stays on screen; the refused launch
+    // effort is still dropped.
+    agent.effort = .literal("medium");
+    apply(&app, agent, .{ .effort = low, .refused = true });
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), agent.session_persistence.process_effort_override);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), agent.effort);
 }
 
 test "core.app_worker_runtime pushes worker events" {

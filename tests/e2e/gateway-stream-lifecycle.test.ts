@@ -1961,6 +1961,45 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("ask --config values shape one run, and a new session started under them saves the settings' effort and Fast", async () => {
+    const root = createFixtureRoot("ask-config-seed");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ model: MODEL, effort: "low", fast_mode: false }) + "\n");
+    const gateway = startDynamicFakeGateway(
+      () => fakeGatewayFinalText("CONFIG_SEED_COMPLETE"),
+      {
+        models: [{
+          id: MODEL,
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          fast_options: [{ type: "toggle" }],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        }],
+      },
+    );
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_MODEL: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const ask = (flags: string[]) =>
+      runFx(["ask", "--json", "--auto", ...flags], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    try {
+      const configured = await ask(["--config", "effort=high", "--config", "fast_mode=on", "first"]);
+      expect(configured.code).toBe(0);
+      expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({ reasoning: "high", providerOptions: { gateway: { speed: "fast" } } });
+      // The resume runs with what the session saved: the settings' values.
+      const resumed = await ask(["--resume", "last", "second"]);
+      expect(resumed.code).toBe(0);
+      const second = JSON.parse(gateway.requests[1]!.body);
+      expect(second).toMatchObject({ reasoning: "low" });
+      expect(second).not.toHaveProperty("providerOptions.gateway.speed");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("issue applies the agent-run flags to the gateway request", async () => {
     const root = createFixtureRoot("issue-agent-run-flags");
     const tracePath = join(root.root, "trace.log");

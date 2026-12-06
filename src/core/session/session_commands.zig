@@ -177,6 +177,7 @@ fn postCommitResolutionError(
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
             .invalid_review_model_override,
+            .invalid_permission_mode_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
             .ignored_project_user_only_setting,

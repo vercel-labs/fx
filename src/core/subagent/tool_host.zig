@@ -5043,14 +5043,16 @@ fn waitForRuns(fixture: *MailboxFixture, count: usize) !void {
     }
 }
 
-/// How long a test waits for the host or a fixture to reach a state: the one
-/// limit of every such wait in this file.
+/// How long a test waits for the host or a fixture to reach a state: the
+/// limit of such waits here and in `src/main.zig`. The approval poll in
+/// `expectCancelBeforeRefusal`, the 30 s that `waitForSlotEnd` gives the
+/// owner's own wait, and `testing_event.setInTime`'s own 5 s are apart.
 pub const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
 /// How long a fixture thread that a test holds waits to be let go before it
 /// fails. Longer than `test_wait_limit`, so a test whose own wait ran out
 /// lets its holds go before they run out too.
-const test_hold_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+pub const test_hold_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
 
 /// A thread that a test starts, joined on every way out of the test (R3.9):
 /// `defer thread.end()` goes right after `start`. On a way out before the
