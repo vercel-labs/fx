@@ -6156,6 +6156,7 @@ test {
     _ = @import("core/app/app_session_leader_runtime.zig");
     _ = @import("core/app/tui_served_session.zig");
     _ = @import("core/app/tui_leader_connection.zig");
+    _ = @import("core/app/tui_messages.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");

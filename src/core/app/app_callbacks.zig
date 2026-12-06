@@ -1554,7 +1554,17 @@ pub fn Bindings(comptime App: type) type {
                 .mcp_tool = messageMcpTool,
                 .history = messageHistory,
                 .draw = .{ .ctx = agent, .text = messagePushReplyText, .semantic = semanticPresentationSink(agent) },
+                .served = if (comptime @hasField(App, "session_leader")) appOf(agent).session_leader.servedSession() else null,
+                .session_id = messageSessionId,
             };
+        }
+
+        /// The id of the main agent's saved session, lent for the call.
+        fn messageSessionId(context: *anyopaque) ?[]const u8 {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            const v2 = agent.session_persistence.v2 orelse return null;
+            return v2.id();
         }
 
         /// Whether `agent`'s reply is drawn from its turn's messages, not by

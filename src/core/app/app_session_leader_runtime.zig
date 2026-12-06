@@ -40,6 +40,10 @@ const UnsupportedRuntime = struct {
     pub fn holdForCommit(_: *UnsupportedRuntime, _: *libfx.session_adapter.Session) CommitHold {
         return .{};
     }
+
+    pub fn servedSession(_: *UnsupportedRuntime) ?*ServedSession {
+        return null;
+    }
 };
 
 /// The audience hold around a save of the TUI's turn; see `ServedSession.CommitHold`.
@@ -117,6 +121,13 @@ const LeaderRuntime = struct {
     }
 
     /// Shows `settings` in the next joiner's answer.
+    /// The served session that the TUI's turn sends its messages to (`tui_messages.zig`). It is
+    /// made before the first session opens and freed after the last turn ended.
+    pub fn servedSession(self: *LeaderRuntime) ?*ServedSession {
+        const served = self.served orelse return null;
+        return served.session;
+    }
+
     pub fn publishSettings(self: *LeaderRuntime, settings: tui_served_session.Settings) void {
         const served = self.served orelse return;
         _ = served.session.publishSettings(settings) catch |err| {

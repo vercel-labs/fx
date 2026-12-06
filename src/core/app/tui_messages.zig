@@ -37,19 +37,35 @@ const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
 const tui_reply_reader = @import("tui_reply_reader.zig");
+const tui_served_session = @import("tui_served_session.zig");
+const session_join = @import("../../acp/session_join.zig");
+const connection = @import("../../protocol/libfx/connection.zig");
+const frame_writer = @import("../../protocol/libfx/writer.zig");
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
+const ServedSession = tui_served_session.ServedSession;
+
+/// The session id in the messages of a turn whose session has no saved log. Such a session is not
+/// served on the leader socket, so its messages reach only the TUI's own shadow.
+const unsaved_session_id = "tui";
 
 /// What only the TUI knows for a turn's messages: its tool registry and the
 /// MCP tool a call runs, for a call's card, its history, for the next
-/// compaction's number, and where the reply the messages carry is drawn.
+/// compaction's number, where the reply the messages carry is drawn, and the
+/// session its leader socket serves to joiners.
 pub const Reads = struct {
     context: *anyopaque,
     tool_registry: *const fn (context: *anyopaque) tool_dispatch.Registry,
     mcp_tool: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8) ?types.McpToolName,
     history: *const fn (context: *anyopaque) []const types.HistoryTurn,
     draw: tui_reply_reader.Draw,
+    /// The leader socket's served session, which lives until the TUI's turns have ended, or null
+    /// when the TUI has no leader socket.
+    served: ?*ServedSession,
+    /// The id of the session the turn runs in, lent for the call, or null when it has no saved log.
+    session_id: *const fn (context: *anyopaque) ?[]const u8,
 };
 
 /// How the turn ended, kept from its end until its finished prompt brings the summary.
@@ -76,6 +92,15 @@ const State = struct {
     reader: tui_reply_reader.Reader = .{},
     /// The last turn's end, until its finished prompt.
     turn_end: ?TurnEnd = null,
+    /// The running turn's session id, owned, made with its messages: the served session that its
+    /// messages also go to, and the id in them. Null for a session with no saved log.
+    session_id: ?[]u8 = null,
+    /// Where the running turn's messages go besides the shadow: the leader socket's served session.
+    served: ?*ServedSession = null,
+    /// The served session's entry while a sender holds the sink: its audience lock is held, so a
+    /// message, its copy, and the questions about its joiners see one audience (G5). Guarded by
+    /// `write_mutex`.
+    held: ?*ServedSession.Entry = null,
 };
 
 /// The one state, made with the process, so the TUI's reply always has its
@@ -114,7 +139,7 @@ const sink_vtable: turn_sink.Sink.VTable = .{
     .hold = sinkHold,
     .release = sinkRelease,
     .deliver = sinkDeliver,
-    .write_each = sinkDeliver,
+    .write_each = sinkWriteEach,
     .deliver_user_chunk = sinkDeliverUserChunk,
     .keep_progress = sinkKeepProgress,
     .any_lists = sinkAnyLists,
@@ -126,12 +151,20 @@ fn stateOf(context: *anyopaque) *State {
     return @ptrCast(@alignCast(context));
 }
 
+/// Holds the shadow, then the served session's audience lock, so the sender's questions and its
+/// messages see one audience of joiners. Both hold only memory (s14a3 part 4).
 fn sinkHold(context: *anyopaque) void {
-    stateOf(context).write_mutex.lockUncancelable(io_mod.getIo());
+    const self = stateOf(context);
+    self.write_mutex.lockUncancelable(io_mod.getIo());
+    const served = self.served orelse return;
+    self.held = served.holdSession(self.session_id orelse return);
 }
 
 fn sinkRelease(context: *anyopaque) void {
-    stateOf(context).write_mutex.unlock(io_mod.getIo());
+    const self = stateOf(context);
+    if (self.held) |entry| self.served.?.releaseSession(entry);
+    self.held = null;
+    self.write_mutex.unlock(io_mod.getIo());
 }
 
 /// The `sh.fx` extensions the shadow's client lists: each one that changes
@@ -172,9 +205,23 @@ fn takes(need: turn_sink.Need) bool {
     };
 }
 
-/// One message, in the version the shadow's client takes. The caller holds the sink.
+/// One message: each joiner of the served session gets the version it takes, the running copy
+/// keeps both for a later joiner, and the shadow takes its own. The caller holds the sink.
 fn sinkDeliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
     const self = stateOf(context);
+    if (self.held) |entry| self.served.?.deliverLocked(entry, alloc, method, need, with, without);
+    try deliverToShadow(self, alloc, method, need, with, without);
+}
+
+/// One message as `sinkDeliver` sends it, which the running copy does not keep.
+fn sinkWriteEach(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
+    const self = stateOf(context);
+    if (self.held) |entry| entry.joiners.writeEachLocked(alloc, entry.id, method, need, with, without);
+    try deliverToShadow(self, alloc, method, need, with, without);
+}
+
+/// One message, in the version the shadow's client takes.
+fn deliverToShadow(self: *State, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) !void {
     const params = if (takes(need)) with else without orelse return;
     if (self.reads) |reads| self.reader.message(alloc, reads.draw, method, params);
     const file = self.file orelse return;
@@ -188,14 +235,23 @@ fn sinkDeliverUserChunk(_: *anyopaque, _: Allocator, _: []const u8, _: turn_sink
     return 0;
 }
 
-fn sinkKeepProgress(_: *anyopaque, _: []const u8) void {}
-
-fn sinkAnyLists(_: *anyopaque, extension: sh_fx.Extension) bool {
-    return listed_extensions.contains(extension);
+fn sinkKeepProgress(context: *anyopaque, params: []const u8) void {
+    const self = stateOf(context);
+    if (self.held) |entry| self.served.?.keepProgressLocked(entry, params);
 }
 
-fn sinkLacks(_: *anyopaque, need: turn_sink.Need) bool {
-    return !takes(need);
+/// Whether the shadow or a joiner lists `extension`, as fx acp asks its owner and its members.
+fn sinkAnyLists(context: *anyopaque, extension: sh_fx.Extension) bool {
+    if (listed_extensions.contains(extension)) return true;
+    const entry = stateOf(context).held orelse return false;
+    return entry.joiners.anyListsLocked(extension);
+}
+
+/// Whether the shadow or a joiner does not take `need`'s `with` version.
+fn sinkLacks(context: *anyopaque, need: turn_sink.Need) bool {
+    if (!takes(need)) return true;
+    const entry = stateOf(context).held orelse return false;
+    return entry.joiners.someLacksLocked(need);
 }
 
 fn sinkReachedNobody(_: *anyopaque) bool {
@@ -209,9 +265,16 @@ fn turnOf(self: *State, reads: ?Reads) ?*turn_updates.TurnUpdates {
     if (reads) |value| self.reads = value;
     if (self.updates) |updates| return updates;
     const updates = std.heap.c_allocator.create(turn_updates.TurnUpdates) catch return null;
+    if (reads) |value| {
+        self.served = value.served;
+        if (value.session_id(value.context)) |id| self.session_id = std.heap.c_allocator.dupe(u8, id) catch {
+            std.heap.c_allocator.destroy(updates);
+            return null;
+        };
+    }
     updates.* = .{
         .alloc = std.heap.c_allocator,
-        .session_id = "tui",
+        .session_id = self.session_id orelse unsaved_session_id,
         .sink = .{ .context = self, .vtable = &sink_vtable },
         .command_running = commandRunning,
     };
@@ -454,10 +517,126 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, disposition: ?types.Provi
     turn_messages.endTurn(updates, outcome, cancel_requested);
     updates.deinit();
     std.heap.c_allocator.destroy(updates);
+    endServedTurn(self);
+}
+
+/// Forgets the ended turn's session id and served session.
+fn endServedTurn(self: *State) void {
+    if (self.session_id) |id| std.heap.c_allocator.free(id);
+    self.session_id = null;
+    self.served = null;
 }
 
 test "a unit test build makes no messages, and every hook does nothing" {
     try std.testing.expect(!enabled());
     endTurn(.completed, null, false);
     commandOutput(null, .stdout, "x");
+}
+
+/// A served session, one listed joiner that lists no extension and keeps what it is sent, and a
+/// shadow state whose turn sends to both, as the TUI's turn does.
+const TestTurn = struct {
+    served: *ServedSession,
+    /// Only compared by the served session, never used: the test closes no session.
+    handle: session_adapter.Session = undefined,
+    joiner_bytes: std.ArrayList(u8) = .empty,
+    joiner_writer: frame_writer.Writer = undefined,
+    state: State = .{},
+    updates: turn_updates.TurnUpdates = undefined,
+
+    const session_id = "s-test";
+
+    fn init(self: *TestTurn) !void {
+        const alloc = std.testing.allocator;
+        self.* = .{ .served = try ServedSession.create(alloc) };
+        errdefer self.served.destroy();
+        try self.served.publishSession(&self.handle, session_id, "/w");
+        self.joiner_writer = .initCallback(self, writeJoiner);
+        const member = try alloc.create(tui_served_session.Member);
+        member.* = .{ .connection_id = connection.newConnectionId(), .writer = &self.joiner_writer, .extensions = .empty, .client_notices = false, .client_compaction = false };
+        const entry = self.served.current.?;
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        entry.joiners.members.ensureUnusedCapacity(alloc, 1) catch |err| {
+            member.destroy(alloc);
+            return err;
+        };
+        _ = entry.joiners.listLocked(member);
+        self.state = .{ .reads = testReads(self), .served = self.served, .session_id = try alloc.dupe(u8, session_id) };
+        self.updates = .{ .alloc = alloc, .session_id = session_id, .sink = .{ .context = &self.state, .vtable = &sink_vtable }, .command_running = commandRunning };
+    }
+
+    fn deinit(self: *TestTurn) void {
+        const alloc = std.testing.allocator;
+        self.updates.deinit();
+        alloc.free(self.state.session_id.?);
+        _ = self.served.retireSession(&self.handle);
+        self.served.destroy();
+        self.joiner_bytes.deinit(alloc);
+    }
+
+    fn writeJoiner(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *TestTurn = @ptrCast(@alignCast(raw.?));
+        try self.joiner_bytes.appendSlice(std.testing.allocator, frame);
+    }
+
+    fn testReads(self: *TestTurn) Reads {
+        return .{
+            .context = self,
+            .tool_registry = noTools,
+            .mcp_tool = noMcpTool,
+            .history = noHistory,
+            .draw = .{ .ctx = self, .text = drawNothing, .semantic = null },
+            .served = self.served,
+            .session_id = sessionIdOf,
+        };
+    }
+
+    fn noTools(_: *anyopaque) tool_dispatch.Registry {
+        return .{ .tools = &.{} };
+    }
+
+    fn noMcpTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) ?types.McpToolName {
+        return null;
+    }
+
+    fn noHistory(_: *anyopaque) []const types.HistoryTurn {
+        return &.{};
+    }
+
+    fn drawNothing(_: *anyopaque, _: []const u8) anyerror!void {}
+
+    fn sessionIdOf(_: *anyopaque) ?[]const u8 {
+        return session_id;
+    }
+
+    /// The running copy's entries of the served session.
+    fn copyEntries(self: *TestTurn) []const session_join.RunningCopy.Entry {
+        return self.served.current.?.running_copy.entries.items;
+    }
+};
+
+test "a turn with a tool call stores both versions of its card in the served copy, and the joiner gets its own with the session's id" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    _ = try turn_messages.startCall(&turn.updates, hostOf(&turn.state), arena_state.allocator(), .{ .id = "call_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" });
+    if (!connection.follow_supported) return;
+    var card: ?session_join.RunningCopy.Entry = null;
+    for (turn.copyEntries()) |entry| switch (entry.need) {
+        .extension => |extension| if (extension == .tool_call) {
+            card = entry;
+        },
+        else => {},
+    };
+    const kept = card orelse return error.TestCardNotKept;
+    try std.testing.expect(std.mem.find(u8, kept.with, "sh.fx/toolCall") != null);
+    try std.testing.expect(std.mem.find(u8, kept.without.?, "sh.fx/toolCall") == null);
+    // The joiner lists no extension: it gets the card without the extension, under the real id.
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"tool_call\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "sh.fx/toolCall") == null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"s-test\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"tui\"") == null);
 }

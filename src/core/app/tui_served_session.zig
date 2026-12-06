@@ -156,6 +156,18 @@ pub const Audience = struct {
         }
     }
 
+    /// Whether some member lists `extension`.
+    pub fn anyListsLocked(self: *const Audience, extension: sh_fx.Extension) bool {
+        for (self.members.items) |member| if (member.extensions.contains(extension)) return true;
+        return false;
+    }
+
+    /// Whether some member does not take `need`'s `with` version.
+    pub fn someLacksLocked(self: *const Audience, need: turn_sink.Need) bool {
+        for (self.members.items) |member| if (!session_join.memberTakes(member.joiner(), need)) return true;
+        return false;
+    }
+
     /// Drops every member before the session's memory goes, as fx acp's `closeMembers` does.
     pub fn closeLocked(self: *Audience, alloc: Allocator, session_id: []const u8) void {
         for (self.members.items) |member| {
@@ -394,8 +406,40 @@ pub fn ServedSessionOf(comptime Handle: type) type {
         pub fn deliver(self: *Self, entry: *Entry, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) void {
             entry.audience.lockUncancelable(io_mod.getIo());
             defer entry.audience.unlock(io_mod.getIo());
+            self.deliverLocked(entry, alloc, method, need, with, without);
+        }
+
+        /// The audience hold that one message of the TUI's turn is sent under (the turn's sink hold,
+        /// G5): the served entry of `id` with its audience lock held, or null when the TUI serves no
+        /// session with that id. The entry is found under the `ServedSession` lock, which is held
+        /// until the audience lock is taken (the lock order above), so a retire, which takes that
+        /// audience lock before it frees the entry, waits for `releaseSession`. The hold touches
+        /// only memory (s14a3 part 4), so the UI thread never waits on a client for it.
+        pub fn holdSession(self: *Self, id: []const u8) ?*Entry {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            const entry = self.current orelse return null;
+            if (!std.mem.eql(u8, entry.id, id)) return null;
+            entry.audience.lockUncancelable(io_mod.getIo());
+            return entry;
+        }
+
+        /// Ends a hold that `holdSession` took.
+        pub fn releaseSession(_: *Self, entry: *Entry) void {
+            entry.audience.unlock(io_mod.getIo());
+        }
+
+        /// `deliver` for a caller that holds `entry`'s audience lock: the joiners get the version
+        /// each one takes, and the copy keeps both versions for a later joiner
+        /// (`tests/tla/acp/AcpTuiLeader.tla` OwnKind, the planted `copy-one-kind`).
+        pub fn deliverLocked(self: *Self, entry: *Entry, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) void {
             entry.joiners.writeEachLocked(alloc, entry.id, method, need, with, without);
             entry.running_copy.add(self.alloc, method, need, with, without);
+        }
+
+        /// Keeps the turn's latest progress for a later joiner. The caller holds `entry`'s audience lock.
+        pub fn keepProgressLocked(self: *Self, entry: *Entry, params: []const u8) void {
+            entry.running_copy.setProgress(self.alloc, params);
         }
 
         /// The audience hold around the TUI's save of a finished turn: the save, then the release
