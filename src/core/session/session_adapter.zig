@@ -489,6 +489,20 @@ pub const Store = struct {
         return store.manager.isBusy(id) catch true;
     }
 
+    /// The PID of the process that has session `id` open, with one try of
+    /// its lock and no wait (`lockStatus`); null when the lock is free, the
+    /// holder recorded no PID, or the try fails, which is traced.
+    pub fn holderPid(store: *Store, id: []const u8) ?i64 {
+        const status = store.manager.lockStatus(id) catch |err| {
+            debug_trace.logf("session", "event=holder_pid_unread session={s} err={s}", .{ id, @errorName(err) });
+            return null;
+        };
+        return switch (status) {
+            .free => null,
+            .busy => |pid| pid,
+        };
+    }
+
     /// A child's whole history, read without its lock: every turn, oldest
     /// first. Free with `types.freeHistoryTurnSlice`.
     pub fn childHistory(store: *Store, alloc: Allocator, child_id: []const u8) ![]types.HistoryTurn {
@@ -2451,7 +2465,12 @@ pub const Session = struct {
     }
 
     /// As `resumeSession`, but SessionBusy at once when another process has
-    /// the session open, for the session picker (D38).
+    /// the session open, for the session picker (D38) and ACP's
+    /// `session/load` and `session/resume` (D109). An fx that is exiting
+    /// still holds the lock for a few ms, so this one try can say busy just
+    /// before the session frees. That is safe for ACP: the desktop app
+    /// watches the holder's PID with a kernel exit event and loads again the
+    /// moment it exits.
     pub fn resumeSessionWithoutWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host) !*Session {
         return resumeWaiting(alloc, store, target, workspace, host, 0, store.notice);
     }
