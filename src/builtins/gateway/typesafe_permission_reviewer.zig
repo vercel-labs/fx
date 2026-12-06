@@ -19,6 +19,7 @@ const secret = @import("../../core/auth/secret.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const net_proxy = @import("../../core/shared/net_proxy.zig");
 const gateway_client = @import("../../gateway/client.zig");
+const model_capabilities = @import("../../core/config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -96,6 +97,15 @@ fn resolveRoute(direct_api_key: ?[]const u8, direct_base_url: ?[]const u8, gatew
     };
 }
 
+/// Why `route` may not carry the review, or null when it may. AI Gateway's
+/// evaluation endpoint takes no provider list, so under `provider_strict` the
+/// review is unavailable. A direct TypeSafe key is the person's own choice of
+/// service, outside the AI Gateway setting.
+fn routeRefusal(route: Route, routing: model_capabilities.GatewayRouting) ?permission_auto_classifier.InvalidReason {
+    if (route.via_gateway and routing.restricts()) return .routing_restricted;
+    return null;
+}
+
 /// Whether a resolved review-model id selects the TypeSafe Jev reviewer.
 /// Accepts the gateway catalog spelling as an alias.
 pub fn isJevModelId(model: []const u8) bool {
@@ -127,6 +137,10 @@ pub fn review(
         debug_trace.logf("permission", "event=auto_review_typesafe result=permanent_failure reason=missing_reviewer_credential", .{});
         return .{ .invalid = .transport_unconfigured };
     };
+    if (routeRefusal(route, input.gateway_routing)) |reason| {
+        debug_trace.logf("permission", "event=auto_review_typesafe result=permanent_failure reason={t}", .{reason});
+        return .{ .invalid = reason };
+    }
     var config = Config{
         .api_key = route.api_key,
         .endpoint = route.endpoint,
@@ -765,6 +779,20 @@ test "route resolution prefers TypeSafe direct and derives the gateway evaluatio
 
     try std.testing.expect(resolveRoute(null, null, "", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf) == null);
     try std.testing.expect(resolveRoute(null, null, "gw-key", "https://example.test/chat", &buf) == null);
+}
+
+test "under provider_strict the review through AI Gateway is refused and the direct one is not" {
+    var buf: [4096]u8 = undefined;
+    const order = [_][]const u8{"azure"};
+    const strict: model_capabilities.GatewayRouting = .{ .order = &order, .strict = true };
+    const gateway = resolveRoute(null, null, "gw-key", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf).?;
+    const direct = resolveRoute("ts-key", null, "gw-key", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf).?;
+
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.routing_restricted, routeRefusal(gateway, strict).?);
+    try std.testing.expect(routeRefusal(direct, strict) == null);
+    // The order alone, or strict with no list, sends no `only` list.
+    try std.testing.expect(routeRefusal(gateway, .{ .order = &order }) == null);
+    try std.testing.expect(routeRefusal(gateway, .{ .strict = true }) == null);
 }
 
 test "gateway transport posts to the evaluation-model endpoint with protocol headers" {

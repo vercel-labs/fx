@@ -507,8 +507,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run = commands.add_parser("run", help="fuzz one target")
     run.add_argument("--target", required=True)
     run.add_argument("--out", required=True, type=pathlib.Path)
-    run.add_argument("--budget-seconds", type=float, default=DEFAULT_BUDGET_SECONDS)
-    run.add_argument("--round-timeout-seconds", type=float, default=DEFAULT_ROUND_TIMEOUT_SECONDS)
+    run.add_argument("--budget-seconds", type=child_process.time_limit_option, default=DEFAULT_BUDGET_SECONDS)
+    run.add_argument("--round-timeout-seconds", type=child_process.time_limit_option, default=DEFAULT_ROUND_TIMEOUT_SECONDS)
 
     report_parser = commands.add_parser("report", help="open or update the target's issue")
     report_parser.add_argument("--target", required=True)

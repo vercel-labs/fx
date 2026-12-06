@@ -168,6 +168,8 @@ function framesFor(prompt) {
   ];
 }
 
+// A model the catalog lists with the Ultrafast tier.
+const ultrafastModel = "openai/journal-ultrafast";
 const requests = [];
 const sessionHeaders = [];
 // While armed, the model request that follows the tool step of "use the
@@ -180,7 +182,10 @@ const server = createServer((request, response) => {
   request.on("end", () => {
     if (request.method === "GET") {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ object: "list", data: [{ id: "journal/model", type: "language" }] }));
+      response.end(JSON.stringify({ object: "list", data: [
+        { id: "journal/model", type: "language" },
+        { id: ultrafastModel, type: "language", owned_by: "openai", pricing: { service_tiers: { ultrafast: { input: 0.00006, output: 0.0003 } } } },
+      ] }));
       return;
     }
     const { prompt, toolChoice } = JSON.parse(body);
@@ -329,6 +334,21 @@ test("a journaled session restores on another backend", async () => {
   const ownTurn = journal.events.slice(firstTurnEvents);
   assert.equal(ownTurn.length, firstTurnEvents);
   assertTurn(ownTurn);
+});
+
+test("an Ultrafast turn's progress says it runs Ultrafast", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal, { model: { id: ultrafastModel, ultrafast: true } }));
+  // The loopback reply does not confirm the tier, so fx adds a notice after the answer.
+  assert.match((await run(agent, "go fast")).text, /^answer to go fast/);
+  await agent.close();
+  const progress = journal.events.filter((event) => event.type === "turn_progress");
+  assert.ok(progress.length > 0, JSON.stringify(journal.events.map((event) => event.type)));
+  // A resume after a crash compares this record with the turn's settings,
+  // so it must say how the turn ran.
+  for (const event of progress) {
+    assert.match(JSON.stringify(event.data), /"requested_ultrafast_mode":true/, JSON.stringify(event.data).slice(0, 600));
+  }
 });
 
 test("a tool turn records progress before each model request", async () => {
