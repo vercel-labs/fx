@@ -1351,6 +1351,70 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT * 2,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "a subagent's hook in the TUI names the chat in FX_SESSION_ID and the subagent in FX_AGENT, as main's names the chat",
+  async () => {
+    const fixture = makeFixture();
+    const report = join(fixture.workspace, "tui-hook-ids");
+    // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "shell",
+            hooks: [
+              {
+                type: "command",
+                id: "ids",
+                command: `printf 'S=%s A=%s P=%s\\n' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" >> '${report}'`,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await trust(fixture, "ids");
+    const typed = "Run a command, then delegate one in the TUI.";
+    const run = await launchGateway(
+      fixture,
+      startDynamicFakeGateway(
+        (body) => {
+          if (isAppChildRequest(body, [typed])) {
+            if (body.includes("tui-child-ids")) return fakeGatewayFinalText("TUI_CHILD_IDS_DONE");
+            return fakeShellRun("tui-child-ids", "true");
+          }
+          if (isReportTurn(body)) return fakeGatewayFinalText("TUI_PARENT_IDS_DONE");
+          if (body.includes("tui-delegate-ids")) return fakeGatewayFinalText("TUI_PARENT_IDS_SENT");
+          if (body.includes("tui-main-ids")) {
+            return fakeGatewayToolCall("tui-delegate-ids", "subagent", {
+              request: { action: "message", agent: "marker", message: "Run one command." },
+            });
+          }
+          return fakeShellRun("tui-main-ids", "true");
+        },
+        { models: () => catalog },
+      ),
+      // The outer fx's values: its chat stays as FX_PARENT_SESSION_ID, and its names reach no hook.
+      { FX_SESSION_ID: "outer-chat-03", FX_AGENT: "outer-agent" },
+    );
+    await run.session.sendText(typed);
+    await run.session.waitForText("TUI_PARENT_IDS_DONE", TEST_TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+
+    const lines = readFileSync(report, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(2);
+    const main = lines.find((line) => line.includes(" A=unset "));
+    const child = lines.find((line) => line.includes(" A=marker "));
+    expect({ main: main !== undefined, child: child !== undefined }).toEqual({ main: true, child: true });
+    const chat = /^S=(\S+) /.exec(main!)?.[1] ?? "";
+    expect(chat.length).toBeGreaterThan(0);
+    expect(chat).not.toBe("unset");
+    expect(main).toBe(`S=${chat} A=unset P=outer-chat-03`);
+    expect(child).toBe(`S=${chat} A=marker P=outer-chat-03`);
+  },
+  TEST_TIMEOUT * 2,
+);
+
 // Three seed turns of about 17 KB each: the newest stays in the kept suffix, so the older ones are what /compact
 // summarizes. The compaction activity test's failure seed uses the same shape.
 const COMPACT_SEED_TURNS = 3;

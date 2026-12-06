@@ -16,8 +16,8 @@
 // than replayed through TLC.
 //
 //   bun test ./tests/tla/drivers/subagent/view-waits.test.ts
-//   FX_BIN=<binary>   drives another build (the fail-before run points it at a
-//                     scratch copy of b205b3bfd4)
+//   FX_TLA_BIN=<binary>   drives another build (the fail-before run points it at a
+//                         scratch copy of b205b3bfd4)
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch } from "node:fs";
 import { tmpdir } from "node:os";

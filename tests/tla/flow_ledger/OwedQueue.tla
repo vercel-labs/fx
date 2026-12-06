@@ -10,9 +10,12 @@
 \* only once nothing is owed. A frame cut after some of its bytes owes the
 \* rest of the split character and a cleanup (CAN) after what it already
 \* owes; a frame that took none of its bytes owes nothing. A control write
-\* (an event, or a progress report) is queued whole, then drained. A progress
-\* report that waits whole gives way to a newer one; one the terminal took
-\* part of finishes first.
+\* (an event) goes straight to the terminal once nothing is owed, and only
+\* the rest the terminal did not take is queued. A progress report that waits
+\* whole gives way to a newer one; one the terminal took part of finishes
+\* first. Owed bytes drain whenever the terminal takes bytes, with no frame
+\* needed (`drainOwedBytes`): a busy terminal eventually reads again
+\* (fairness on DrainWrite), and then nothing stays owed (OwedDrains).
 \*
 \* Variant:
 \*   "design"                    the queue above
@@ -20,6 +23,9 @@
 \*                               as `OwedBytes.replace` did before this design
 \*   "mutant_progress_appends"   every progress report is queued, so a long
 \*                               stall fills the queue with stale copies
+\*   "mutant_drain_needs_frame"  owed bytes go out only with a frame, as before
+\*                               this design: once nothing changes on screen,
+\*                               they stay owed
 EXTENDS Naturals, Sequences
 
 CONSTANTS MaxSteps, Variant
@@ -87,28 +93,42 @@ ProgressWrite ==
        /\ intended' = SelectSeq(intended, keepMeant) \o <<Prog(n, 1), Prog(n, 2)>>
        /\ UNCHANGED tty
 
-EventWrite ==
+\* An event of two bytes, written straight to the terminal once what is owed
+\* went out; only the rest the terminal did not take is queued.
+EventWrite(take) ==
     LET n == steps + 1
+        fromQ == Min2(take, Len(q))
+        q1 == SubSeq(q, fromQ + 1, Len(q))
+        event == <<Event(n), Event(n)>>
+        taken == IF q1 = <<>> THEN Min2(take - fromQ, 2) ELSE 0
     IN /\ steps < MaxSteps
        /\ steps' = n
-       /\ q' = q \o Tag(<<Event(n)>>, n)
-       /\ intended' = intended \o <<Event(n)>>
-       /\ UNCHANGED tty
+       /\ tty' = tty \o Bytes(SubSeq(q, 1, fromQ)) \o SubSeq(event, 1, taken)
+       /\ q' = q1 \o Tag(SubSeq(event, taken + 1, 2), n)
+       /\ intended' = intended \o event
 
-\* A write that sends only owed bytes, as the drain after a control write.
+\* The terminal reads again and takes owed bytes, with no frame: the loop
+\* wakes on POLLOUT and drains (`drainOwedBytes`). In the mutant only a
+\* frame drains, and frames come only while something changes.
 DrainWrite(take) ==
+    /\ Variant # "mutant_drain_needs_frame"
     /\ q # <<>>
     /\ tty' = tty \o Bytes(SubSeq(q, 1, Min2(take, Len(q))))
     /\ q' = SubSeq(q, Min2(take, Len(q)) + 1, Len(q))
     /\ UNCHANGED <<intended, steps>>
 
+Drain == \E take \in 1..3 : DrainWrite(take)
+
 Next ==
     \/ \E take \in 0..4 : FrameWrite(take)
     \/ ProgressWrite
-    \/ EventWrite
-    \/ \E take \in 1..3 : DrainWrite(take)
+    \/ \E take \in 0..3 : EventWrite(take)
+    \/ Drain
 
 Spec == Init /\ [][Next]_vars
+
+\* A busy terminal reads again sooner or later.
+FairSpec == Spec /\ WF_vars(Drain)
 
 \* Nothing owed is lost or sent out of order: what the terminal took, then
 \* what is owed, is what fx meant it to get.
@@ -124,6 +144,10 @@ CharactersWhole == \A i \in 1..Len(tty) :
 \* However long the terminal stays busy, at most two progress reports are
 \* owed: one the terminal took part of, and the newest.
 ProgressBounded == Len(SelectSeq(q, LAMBDA e : e[1][1] = "prog" /\ e[1][3] = 2)) <= 2
+
+\* Owed bytes never wait for a frame: once fx stops writing, the terminal
+\* gets everything it was owed.
+OwedDrains == <>[](q = <<>>)
 
 TypeOK == steps \in 0..MaxSteps
 =============================================================================

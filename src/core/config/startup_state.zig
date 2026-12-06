@@ -50,6 +50,21 @@ pub const StartupState = struct {
     provider: model_provider.ProviderId = .gateway,
     selected_model: []u8 = &.{},
     configured_model: []u8 = &.{},
+    /// The model a `--provider` flag's provider resolves to from the settings
+    /// files and its own default alone, without `--config`, `FX_MODEL` or
+    /// `--model`. Owned; null without the flag, or when that provider has no
+    /// default and the settings name no model for it. A session keeps a
+    /// flagged provider with this model (`session_codec.runChoices`).
+    durable_provider_model: ?[]u8 = null,
+    /// The provider and model a new session starts with: the provider the
+    /// settings files name, else AI Gateway, with its model from the
+    /// settings files or its own default. Never a flag, an environment
+    /// value or `--config`, which a session keeps only as the run's choices
+    /// (`session_codec.runChoices`). A provider with neither, such as Codex
+    /// with no saved model, gives AI Gateway and its default, since a
+    /// session keeps a provider only with a model of that provider.
+    seed_provider: model_provider.ProviderId = .gateway,
+    seed_model: []u8 = &.{},
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -78,6 +93,10 @@ pub const StartupState = struct {
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     effort: types.ReasoningEffort = .auto,
+    /// The effort a turn uses instead of a launch `--effort` that the model
+    /// does not list: the one the settings chose. Null without a launch
+    /// effort (`AgentTurnSettings.effort_if_unlisted`).
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Owned gateway provider slugs in preference order; empty leaves routing
     /// to the gateway.
     provider_order: [][]const u8 = &.{},
@@ -132,6 +151,8 @@ pub const StartupState = struct {
         if (self.credential) |*credential| credential.deinit(alloc);
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
+        if (self.durable_provider_model) |model| alloc.free(model);
+        if (self.seed_model.len > 0) alloc.free(self.seed_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
@@ -183,15 +204,19 @@ pub const StartupState = struct {
         return credential.gatewayTeam();
     }
 
+    /// Moves the credential out. Startup's read no longer holds it, so
+    /// `takeCredentialRead` gives nothing after this.
     pub fn takeCredential(self: *StartupState) ?credentials.Credential {
         const value = self.credential;
         self.credential = null;
+        self.credential_read = null;
         return value;
     }
 
     /// Moves out what startup's credential read found when that read is the
     /// one the caller would make: `provider`'s credential with `preferred`,
-    /// in `mode`. Each Keychain read starts a helper process, so the caller
+    /// in `mode`, compared as `credentials.resolveForProvider` reads
+    /// `preferred` (`credentials.effectivePreferred`). Each Keychain read starts a helper process, so the caller
     /// takes this result instead of reading the store again. Null when startup
     /// made another read or none, or when its credential has since reached
     /// its refresh deadline, so the caller's own read refreshes it.
@@ -202,7 +227,8 @@ pub const StartupState = struct {
         mode: CredentialLoadMode,
     ) ?credentials.Resolution {
         const read = self.credential_read orelse return null;
-        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, preferred) or read.mode != mode) return null;
+        const effective = credentials.effectivePreferred(provider, preferred);
+        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, effective) or read.mode != mode) return null;
         if (self.credential) |credential| {
             if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
         }
@@ -238,7 +264,12 @@ pub const StartupState = struct {
     /// Applies per-launch turn overrides after session preferences are
     /// configured, so they shape runtime state without rewriting persistence.
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
+        if (effort) |value| {
+            // The first turn checks it against the model's levels, also when
+            // it equals the saved effort, since the person named it.
+            self.effort_if_unlisted = self.effort;
+            self.effort = value;
+        }
         if (fast) |value| {
             self.fast_mode = value;
             // An explicit --fast is bound to the launch model selection so the
@@ -601,7 +632,8 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
-/// The inputs of one `credentials.resolveForProvider` call.
+/// The inputs of one `credentials.resolveForProvider` call, with `preferred`
+/// as that call acts on it (`credentials.effectivePreferred`).
 const CredentialRead = struct {
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
@@ -680,6 +712,18 @@ fn loadStartupStateWithKeychainRead(
     else
         try config_runtime.loadMergedSettingsDetailed(alloc, state.workspace_root);
     defer detailed.deinit(alloc);
+    // Read before this run's --config values join the settings: they apply
+    // to the run alone. A provider that only --config defines has no such
+    // model.
+    state.durable_provider_model = if (provider_override) |override| durable: {
+        const bound = override.bind(detailed.settings.providers orelse .{}) catch break :durable null;
+        const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
+        break :durable try alloc.dupe(u8, selection.model);
+    } else null;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
+        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    state.seed_provider = seed.provider;
+    state.seed_model = try alloc.dupe(u8, seed.model);
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
@@ -767,7 +811,7 @@ fn loadStartupStateWithKeychainRead(
             state.fx_login_status = resolution.fx_login_status;
             state.credential_read = .{
                 .provider = state.provider,
-                .preferred = settings.credential_source,
+                .preferred = credentials.effectivePreferred(state.provider, settings.credential_source),
                 .mode = mode,
             };
         }
@@ -1256,6 +1300,22 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
+test "a launch --effort marks the first turn's check, also when it equals the saved effort" {
+    const xhigh = types.ReasoningEffort.literal("xhigh");
+    var other = StartupState{ .agent_step_limit = 0, .effort = .literal("low") };
+    other.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(xhigh, other.effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .literal("low")), other.effort_if_unlisted);
+
+    var same = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    same.applyLaunchTurnOverrides(xhigh, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, xhigh), same.effort_if_unlisted);
+
+    var none = StartupState{ .agent_step_limit = 0, .effort = xhigh };
+    none.applyLaunchTurnOverrides(null, null, null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), none.effort_if_unlisted);
+}
+
 test "host-managed startup skips every local credential source" {
     var env = try TestEnv.install(std.testing.allocator, &.{
         .{ .key = "AI_GATEWAY_API_KEY", .value = "must-not-load" },
@@ -1547,4 +1607,78 @@ fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !vo
     var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), text);
+}
+
+/// A startup state that read an fx login for the Gateway with `.fx_login`
+/// preferred. The caller frees it with `deinit`.
+fn testStartupWithRead(alloc: Allocator, refresh_after_ms: ?i64) Allocator.Error!StartupState {
+    return .{
+        .agent_step_limit = 1,
+        .credential = .{
+            .token = try alloc.dupe(u8, "startup-token"),
+            .source = .fx_login,
+            .refresh_after_ms = refresh_after_ms,
+        },
+        .credential_read = .{ .provider = .gateway, .preferred = .fx_login, .mode = .refresh_if_needed },
+    };
+}
+
+test "startup's credential read is taken once, by the read the caller would make" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+
+    const taken = state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed).?;
+    var credential = taken.credential.?;
+    defer credential.deinit(alloc);
+    try std.testing.expectEqualStrings("startup-token", credential.token);
+    try std.testing.expect(state.credential == null);
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+}
+
+test "a startup credential past its refresh deadline is left for a fresh read" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, 1);
+    defer state.deinit(alloc);
+
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+    try std.testing.expect(state.credential != null);
+}
+
+test "another provider, preference, or mode does not take startup's credential read" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { provider: model_provider.ProviderId, preferred: ?credentials.Source, mode: CredentialLoadMode }{
+        .{ .provider = .codex, .preferred = .fx_login, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = .stored_key, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = null, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = .fx_login, .mode = .stored },
+    };
+    for (cases) |case| {
+        var state = try testStartupWithRead(alloc, null);
+        defer state.deinit(alloc);
+        try std.testing.expect(state.takeCredentialRead(case.provider, case.preferred, case.mode) == null);
+        try std.testing.expect(state.credential != null);
+    }
+}
+
+test "a startup read is taken by a preference that the provider reads the same way" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+    // Settings preferred a Codex login while the Gateway was selected, which
+    // the Gateway's read treats as no preference.
+    state.credential_read.?.preferred = credentials.effectivePreferred(.gateway, .chatgpt_subscription);
+
+    var taken = state.takeCredentialRead(.gateway, null, .refresh_if_needed).?;
+    if (taken.credential) |*credential| credential.deinit(alloc);
+}
+
+test "takeCredential leaves no startup read to take" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+
+    var credential = state.takeCredential().?;
+    defer credential.deinit(alloc);
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
 }

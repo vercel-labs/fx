@@ -292,6 +292,11 @@ class PipelinePaths:
         """The startup functions in first-use order, for the candidate link."""
         return self.logs / "startup-order.txt"
 
+    @property
+    def startup_exempt(self) -> pathlib.Path:
+        """The exempted cold startup functions, marked `optsize` before profile use."""
+        return self.logs / "startup-exempt.txt"
+
 
 @dataclasses.dataclass(frozen=True)
 class CandidateEvidence:
@@ -303,8 +308,10 @@ class CandidateEvidence:
 
 
 # LLVM IR names, for ordering the outlined helpers after their callers.
+# LLVM's AsmWriter prints quoted identifiers via printEscapedString: `\\` for a
+# literal backslash and `\XX` for `"` (`\22`) and non-printable/non-ASCII bytes.
 _LLVM_FUNCTION_NAME = re.compile(
-    r'@("(?:[^"\\]|\\[0-9a-fA-F]{2})*"|[A-Za-z$._][A-Za-z$._0-9]*)\('
+    r'@("(?:[^"\\]|\\\\|\\[0-9a-fA-F]{2})*"|[-A-Za-z$._][-A-Za-z$._0-9]*)\('
 )
 
 
@@ -321,8 +328,17 @@ def _decode_llvm_identifier(value: str) -> str:
     index = 0
     while index < len(raw):
         if raw[index] == "\\":
-            decoded.append(int(raw[index + 1:index + 3], 16))
-            index += 3
+            if index + 1 < len(raw) and raw[index + 1] == "\\":
+                decoded.append(0x5C)
+                index += 2
+            elif index + 2 < len(raw):
+                try:
+                    decoded.append(int(raw[index + 1 : index + 3], 16))
+                except ValueError as error:
+                    raise PgsoError("invalid escape in LLVM function name") from error
+                index += 3
+            else:
+                raise PgsoError("invalid escape in LLVM function name")
         else:
             decoded.extend(raw[index].encode())
             index += 1
@@ -330,6 +346,36 @@ def _decode_llvm_identifier(value: str) -> str:
         return decoded.decode()
     except UnicodeDecodeError as error:
         raise PgsoError("invalid UTF-8 in LLVM function name") from error
+
+
+def _find_llvm_function_at(line: str) -> int:
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if character == '"':
+            index += 1
+            while index < length and line[index] != '"':
+                if line[index] == "\\":
+                    index += 2
+                else:
+                    index += 1
+            if index >= length:
+                raise PgsoError("invalid LLVM function definition")
+            index += 1
+        elif character == "@":
+            return index
+        else:
+            index += 1
+    raise PgsoError("invalid LLVM function definition")
+
+
+def parse_llvm_function_name(line: str) -> str:
+    at_index = _find_llvm_function_at(line)
+    match = _LLVM_FUNCTION_NAME.match(line, at_index)
+    if match is None:
+        raise PgsoError("invalid LLVM function definition")
+    return _decode_llvm_identifier(match.group(1))
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
@@ -430,6 +476,7 @@ def profile_use_argv(
     profile_path: pathlib.Path | None = None,
     output: pathlib.Path | None = None,
     *,
+    input_bitcode: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> tuple[str, ...]:
     # A benchmark trained on its own workload uses the higher cold cutoff, so
@@ -442,7 +489,7 @@ def profile_use_argv(
         str(toolchain.opt),
         *flags,
         f"-profile-file={profile}",
-        str(paths.bitcode),
+        str(input_bitcode or paths.bitcode),
         "-o",
         str(output or paths.profile_use_base_bitcode),
     )
@@ -1214,6 +1261,7 @@ def exempt_cold_startup_functions(
     ]
     order = first_use + sorted(startup - set(first_use))
     paths.startup_order.write_text("".join(f"{name}\n" for name in order), encoding="utf-8")
+    paths.startup_exempt.write_text("".join(f"{name}\n" for name in sorted(exempt)), encoding="utf-8")
     return {
         "scenarios": list(scenarios),
         "startup_profile_sha256": sha256_file(startup_profile),
@@ -1227,6 +1275,7 @@ def exempt_cold_startup_functions(
         "profile_sha256": sha256_file(paths.merged_profile),
         "startup_order_functions": len(order),
         "startup_order_sha256": sha256_file(paths.startup_order),
+        "startup_exempt_sha256": sha256_file(paths.startup_exempt),
     }
 
 
@@ -1274,32 +1323,64 @@ def apply_profile(
     expected_bitcode_sha256: str,
     *,
     profile_path: pathlib.Path | None = None,
+    opt_size_functions: pathlib.Path | None = None,
     no_outline_functions: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
+    The functions listed in `opt_size_functions`, one per line, are marked
+    `optsize` (never `minsize`) before profile use so exempted cold startup
+    functions compile for size at `-Os` without `minsize` or `cold-memops`.
     The functions listed in `no_outline_functions`, one per line, are marked
-    `nooutline` first, so neither outliner moves their code into shared
-    helpers placed elsewhere. `production_flags` gives a benchmark the
+    `nooutline` before outlining, so neither outliner moves their code into
+    shared helpers placed elsewhere. `production_flags` gives a benchmark the
     production profile-use flags.
     """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
     _require_nonempty_file(profile, "merged profile")
-    run_checked(
-        profile_use_argv(
-            toolchain,
-            paths,
-            profile,
-            production_flags=production_flags,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "profile-use.json",
-        require_empty_stderr=True,
-    )
+    profile_use_input: pathlib.Path | None = None
+    staged_opt_size: pathlib.Path | None = None
+    if opt_size_functions is not None:
+        if not opt_size_functions.is_file():
+            raise PgsoError(f"opt-size function list is missing: {opt_size_functions}")
+        if opt_size_functions.read_text(encoding="utf-8").strip():
+            staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "opt-size",
+                    paths.bitcode,
+                    staged_opt_size,
+                    ("--functions", str(opt_size_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "opt-size.json",
+                require_empty_stderr=True,
+            )
+            _require_bitcode_header(staged_opt_size)
+            profile_use_input = staged_opt_size
+    try:
+        run_checked(
+            profile_use_argv(
+                toolchain,
+                paths,
+                profile,
+                input_bitcode=profile_use_input,
+                production_flags=production_flags,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "profile-use.json",
+            require_empty_stderr=True,
+        )
+    finally:
+        if staged_opt_size is not None and staged_opt_size.exists():
+            staged_opt_size.unlink()
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",

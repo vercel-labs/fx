@@ -39,6 +39,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from scripts import child_process
+from scripts.zig_imports import show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 REGISTRY_PATH = pathlib.PurePosixPath("tests/fuzz/targets.json")
@@ -486,7 +487,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(report(result, repo=args.repo, run_url=args.run_url, commit=args.commit))
         return 0
     except FuzzNightlyError as error:
-        print(f"error: {error}", file=sys.stderr)
+        show_error("error", error)
         return 2
 
 

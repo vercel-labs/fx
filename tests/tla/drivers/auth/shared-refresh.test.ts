@@ -1,5 +1,5 @@
 // SharedLoginRefresh: real fx processes (`fx ask` from zig-out/bin/fx, or
-// FX_BIN) share one saved fx login against the fakes in
+// FX_TLA_BIN) share one saved fx login against the fakes in
 // tests/e2e/shared-login-fakes.ts: an issuer that rotates the refresh token
 // on every refresh, and a gateway that then takes only the newest access
 // token. Each scenario's ordered log, what the fakes saw and what the harness
@@ -13,8 +13,8 @@
 // Controls: a log with a planted redundant refresh, one with a resend that no
 // 401 called for, an impossible record, and an empty log must not be
 // accepted.
-import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -211,14 +211,66 @@ function randomRounds(): Scenario[] {
 
 const runs = new Map<string, { events: SharedLoginEvent[]; procs: string[]; verdict: Verdict }>();
 
+// What drive started and has not cleaned up yet: each home, with its world
+// while that world runs. A case that times out never reaches drive's finally,
+// but Bun still runs afterEach, which stops each world before it removes its
+// home. Every home goes, also when a world's stop throws; the first error is
+// thrown after the last home.
+const live = new Map<string, SharedLoginWorld | null>();
+function cleanupLive(): void {
+  const entries = [...live];
+  live.clear();
+  let failed = false;
+  let firstError: unknown;
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  };
+  for (const [home, world] of entries) {
+    attempt(() => world?.stop());
+    attempt(() => rmSync(home, { recursive: true, force: true }));
+  }
+  if (failed) throw firstError;
+}
+
+// A drive whose home afterEach already removed belongs to a case that timed
+// out. It ends there: it checks no trace, and it never settles, so nothing
+// reaches the test Bun already ended. A test can wait for that point.
+let onAbandoned: (name: string) => void = () => {};
+function abandon(name: string): Promise<never> {
+  onAbandoned(name);
+  return new Promise<never>(() => {});
+}
+// The trace check a run makes; a test can hold it open.
+let traceCheck: typeof checkTrace = checkTrace;
+
+// After each test: clean up what it left running, and put the hooks back also
+// when that cleanup throws, since Bun skips later afterEach hooks after a
+// throw, and a stub left in place would let a later run pass on its result.
+function cleanUpAfterTest(): void {
+  try {
+    cleanupLive();
+  } finally {
+    onAbandoned = () => {};
+    traceCheck = checkTrace;
+  }
+}
+afterEach(cleanUpAfterTest);
+
 async function drive(scenario: Scenario): Promise<Verdict> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-auth-${scenario.name}-`));
-  let hold: Hold | undefined;
-  issuerHold = () => Promise.resolve();
-  const before = scenario.issuer?.beforeAnswer;
-  let world: SharedLoginWorld;
+  live.set(home, null);
+  // The home goes when drive ends on any path: a start, a case, or a stop
+  // that throws, and the trace check. A timeout is left to afterEach.
   try {
-    world = startSharedLoginWorld({
+    let hold: Hold | undefined;
+    issuerHold = () => Promise.resolve();
+    const before = scenario.issuer?.beforeAnswer;
+    const world = startSharedLoginWorld({
       home,
       provider: scenario.provider,
       issuer: {
@@ -230,24 +282,156 @@ async function drive(scenario: Scenario): Promise<Verdict> {
       },
       hold: (label, attempt) => hold?.(label, attempt),
     });
-  } catch (error) {
-    rmSync(home, { recursive: true, force: true });
-    throw error;
-  }
-  const labels = Array.from({ length: scenario.procs }, (_, i) => `p${i + 1}`);
-  try {
-    await scenario.drive(world, (h) => {
-      hold = h;
-    }, labels);
+    live.set(home, world);
+    const labels = Array.from({ length: scenario.procs }, (_, i) => `p${i + 1}`);
+    let caseFailure: { error: unknown } | null = null;
+    try {
+      await scenario.drive(world, (h) => {
+        hold = h;
+      }, labels);
+    } catch (error) {
+      caseFailure = { error };
+    } finally {
+      world.stop();
+    }
+    // afterEach stopped the world, which let the case end, returning or
+    // throwing.
+    if (!live.has(home)) return abandon(scenario.name);
+    live.set(home, null);
+    if (caseFailure) throw caseFailure.error;
+    const events = [...world.events];
+    // A timeout can also come while the trace check runs.
+    let verdict: Verdict;
+    try {
+      verdict = await traceCheck(events, labels, join(artifacts, scenario.name));
+    } catch (error) {
+      if (!live.has(home)) return abandon(scenario.name);
+      throw error;
+    }
+    if (!live.has(home)) return abandon(scenario.name);
+    runs.set(scenario.name, { events, procs: labels, verdict });
+    return verdict;
   } finally {
-    world.stop();
     rmSync(home, { recursive: true, force: true });
+    live.delete(home);
   }
-  const events = [...world.events];
-  const verdict = await checkTrace(events, labels, join(artifacts, scenario.name));
-  runs.set(scenario.name, { events, procs: labels, verdict });
-  return verdict;
 }
+
+// Bun cannot keep a case that times out on purpose, so these do what Bun does
+// after a timeout: they call the afterEach cleanup while drive's case still
+// waits. The stop lets the case end, and drive must then end without a trace
+// check, whether the case returns or throws.
+for (const ending of ["returns", "throws"] as const) {
+  test(`the cleanup after a timed-out drive stops its world, removes its home, and ends the run when its case ${ending}`, async () => {
+    const name = `abandoned-case-${ending}`;
+    const started = Promise.withResolvers<SharedLoginWorld>();
+    const release = Promise.withResolvers<void>();
+    const abandoned = Promise.withResolvers<string>();
+    onAbandoned = abandoned.resolve;
+    let settled = "";
+    try {
+      drive({
+        name,
+        procs: 1,
+        drive: async (world) => {
+          started.resolve(world);
+          await release.promise;
+          if (ending === "throws") throw new Error("released after the cleanup");
+        },
+      }).then(() => (settled = "resolved"), () => (settled = "rejected"));
+      const world = await started.promise;
+      try {
+        cleanupLive();
+        expect(await fetch(world.issuerUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+        expect(existsSync(world.home)).toBe(false);
+      } finally {
+        release.resolve();
+      }
+      expect(await abandoned.promise).toBe(name);
+      // A run that settled would have run its callbacks before this
+      // macrotask, since a promise settles in microtasks.
+      await new Promise<void>((done) => setImmediate(done));
+      expect({ settled, traced: runs.has(name) }).toEqual({ settled: "", traced: false });
+    } finally {
+      onAbandoned = () => {};
+    }
+  });
+}
+
+// A timeout that comes while the trace check runs: the cleanup runs while a
+// held trace check waits, and drive must end without a result, whether the
+// check then returns or throws.
+for (const ending of ["returns", "throws"] as const) {
+  test(`the cleanup during a timed-out drive's trace check ends the run when the check ${ending}`, async () => {
+    const name = `abandoned-check-${ending}`;
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const abandoned = Promise.withResolvers<string>();
+    onAbandoned = abandoned.resolve;
+    traceCheck = async () => {
+      checking.resolve();
+      await release.promise;
+      if (ending === "throws") throw new Error("the check failed after the cleanup");
+      return { verdict: "ACCEPTED" } as Verdict;
+    };
+    let settled = "";
+    drive({ name, procs: 1, drive: async () => {} }).then(() => (settled = "resolved"), () => (settled = "rejected"));
+    try {
+      await checking.promise;
+      cleanupLive();
+    } finally {
+      release.resolve();
+    }
+    expect(await abandoned.promise).toBe(name);
+    await new Promise<void>((done) => setImmediate(done));
+    expect({ settled, traced: runs.has(name) }).toEqual({ settled: "", traced: false });
+  });
+}
+
+// The trace-check tests above hold the check with a stub. The stub must not
+// reach a later test, which would then pass on its result.
+test("a trace check stub from an earlier test is gone in the next one", () => {
+  expect(traceCheck).toBe(checkTrace);
+});
+
+test("a drive case that throws with no timeout rejects with its own error and removes its home", async () => {
+  let home = "";
+  const run = drive({
+    name: "case-throws",
+    procs: 1,
+    drive: async (world) => {
+      home = world.home;
+      throw new Error("the case failed");
+    },
+  });
+  await expect(run).rejects.toThrow("the case failed");
+  expect({ homeExists: existsSync(home), live: live.has(home), traced: runs.has("case-throws") }).toEqual({ homeExists: false, live: false, traced: false });
+});
+
+test("the cleanup removes every home and stops every world, also when stops throw, and throws the first error", async () => {
+  const firstThrowing = mkdtempSync(join(tmpdir(), "fx-tla-auth-stop-throws-first-"));
+  const secondThrowing = mkdtempSync(join(tmpdir(), "fx-tla-auth-stop-throws-second-"));
+  const after = mkdtempSync(join(tmpdir(), "fx-tla-auth-after-"));
+  const world = startSharedLoginWorld({ home: after });
+  live.set(firstThrowing, { stop() { throw new Error("the first stop to fail"); } } as unknown as SharedLoginWorld);
+  live.set(secondThrowing, { stop() { throw new Error("the second stop to fail"); } } as unknown as SharedLoginWorld);
+  live.set(after, world);
+  expect(() => cleanupLive()).toThrow("the first stop to fail");
+  expect([firstThrowing, secondThrowing, after].map((home) => existsSync(home))).toEqual([false, false, false]);
+  expect(live.size).toBe(0);
+  expect(await fetch(world.issuerUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+});
+
+test("the cleanup after each test puts the real trace check and abandon hook back, also when cleanupLive throws", () => {
+  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-auth-reset-"));
+  live.set(throwing, { stop() { throw new Error("the stop failed"); } } as unknown as SharedLoginWorld);
+  const stub: typeof checkTrace = async () => ({ verdict: "ACCEPTED" }) as Verdict;
+  const hook = (_name: string) => {};
+  traceCheck = stub;
+  onAbandoned = hook;
+  expect(() => cleanUpAfterTest()).toThrow("the stop failed");
+  expect({ realCheck: traceCheck === checkTrace, hookReset: onAbandoned !== hook, homeExists: existsSync(throwing) }).toEqual({ realCheck: true, hookReset: true, homeExists: false });
+});
 
 for (const scenario of [...named, ...randomRounds()]) {
   test(

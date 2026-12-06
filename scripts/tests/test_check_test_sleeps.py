@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import check_test_sleeps as sleeps
+from scripts import zig_facts
 
 # A file with four sleep calls in its test code, on lines 13, 21, 27 and 31:
 # in a fixture and a helper that only tests use, and in two tests. The sleeps
@@ -106,6 +110,7 @@ class TreeTests(unittest.TestCase):
             "field": "pub const Gate = struct {\n    wait: bool = false,\n};\n",
             "method": "pub const Gate = struct {\n    pub fn wait(self: *Gate) void {\n        _ = self;\n    }\n};\n",
             "enum": "pub const State = enum { idle, wait };\n",
+            "union": "pub const State = union(enum) { idle, wait };\n",
         }
         for kind, text in production.items():
             with self.subTest(kind=kind):
@@ -113,6 +118,56 @@ class TreeTests(unittest.TestCase):
                 self.write("src/a.zig", source)
                 line = source.split("\n").index("    io.sleep(.fromMilliseconds(5), .awake) catch {};") + 1
                 self.assertEqual(sleeps.sleeps(self.root), {"src/a.zig": [line]})
+
+    def test_a_quoted_name_is_the_same_name(self) -> None:
+        # The deep review of #4366: `fn @"wait"` called as `wait()`, and the
+        # other way around, did not count as a use, so the helper's sleep
+        # was not counted.
+        for declared, called in (('@"wait"', "wait"), ("wait", '@"wait"')):
+            with self.subTest(declared=declared):
+                self.write(
+                    "src/a.zig",
+                    f'const std = @import("std");\n\nfn {declared}(io: std.Io) void {{\n    io.sleep(.fromMilliseconds(5), .awake) catch {{}};\n}}\n\ntest "t" {{\n    {called}(std.testing.io);\n}}\n',
+                )
+                self.assertEqual(sleeps.sleeps(self.root), {"src/a.zig": [4]})
+
+    def test_an_exported_helper_is_not_test_code(self) -> None:
+        # Code outside the file can call an `export` function, as it can a
+        # `pub` one.
+        self.write(
+            "src/a.zig",
+            'const std = @import("std");\n\nexport fn entry() void {\n    std.testing.io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\n\ntest "t" {\n    entry();\n}\n',
+        )
+        self.assertEqual(sleeps.sleeps(self.root), {})
+
+    def test_a_baseline_that_is_not_counts_is_refused(self) -> None:
+        self.write("src/a.zig", COUNTED)
+        for text in ("{not json", "[4]", '{"src/a.zig": "4"}', '{"src/a.zig": -1}', '{"src/a.zig": true}', '{"src/a.zig": 1' + "0" * 5000 + "}", "[" * 10**6 + "]" * 10**6):
+            with self.subTest(text=text[:24]):
+                self.write(str(sleeps.BASELINE), text)
+                with self.assertRaises(sleeps.BaselineError):
+                    sleeps.check(self.root)
+
+    def test_main_exits_0_1_or_2_and_shows_an_error_safely(self) -> None:
+        self.write("src/a.zig", COUNTED)
+        self.baseline({"src/a.zig": 4})
+
+        def run(argv: list[str]) -> tuple[int, str]:
+            stderr = io.StringIO()
+            with mock.patch.object(sleeps, "REPO_ROOT", self.root), contextlib.redirect_stderr(stderr):
+                return sleeps.main(argv), stderr.getvalue()
+
+        self.assertEqual((0, ""), run(["check_test_sleeps"]))
+        self.assertEqual(2, run(["check_test_sleeps", "--bad"])[0])
+        self.baseline({"src/a.zig": 3})
+        self.assertEqual(1, run(["check_test_sleeps"])[0])
+        self.write(str(sleeps.BASELINE), "{not json")
+        code, said = run(["check_test_sleeps"])
+        self.assertEqual(1, code)
+        self.assertEqual(1, len(said.splitlines()), said)
+        with mock.patch.object(sleeps, "check", side_effect=zig_facts.FactsError("src/\x1b[31ma.zig: cannot read")):
+            code, said = run(["check_test_sleeps"])
+        self.assertEqual((1, "check_test_sleeps: src/\\x1b[31ma.zig: cannot read\n"), (code, said))
 
     def test_counts_that_match_the_baseline_pass(self) -> None:
         self.write("src/a.zig", COUNTED)

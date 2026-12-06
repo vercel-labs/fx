@@ -1079,6 +1079,8 @@ fn copyEvent(alloc: std.mem.Allocator, ev: hooks.Event) std.mem.Allocator.Error!
         .scope = .{
             .surface = ev.scope.surface,
             .session_id = try dupeOptional(alloc, ev.scope.session_id),
+            .chat_session_id = try dupeOptional(alloc, ev.scope.chat_session_id),
+            .agent = try dupeOptional(alloc, ev.scope.agent),
             .turn_id = ev.scope.turn_id,
             .subagent_id = ev.scope.subagent_id,
             .cwd = try alloc.dupe(u8, ev.scope.cwd),
