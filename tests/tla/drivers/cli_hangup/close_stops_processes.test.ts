@@ -568,7 +568,16 @@ const BLOCK_SIGHUP =
 // Each stops by its own kind: the terminal by its own stop, which ends the
 // command. On #4350's head the hang-up SIGKILLed the terminal's launcher
 // first, the terminal was lost, and the command ran on after fx ended.
-test.skipIf(!tmuxAvailable())("the interactive app's idle hang-up ends a tty command that ignores SIGHUP", async () => {
+//
+// The plain form closes the window with SIGHUP free, as a person does. There
+// fx can end by SIGHUP before its own stop runs, which leaves a job-control
+// command running (FXC-426), so that form checks only the clean stderr: on
+// macOS the terminal's release once answered ENOENT, and fx printed it as an
+// unexpected errno.
+for (const form of ["blocked", "plain"] as const)
+test.skipIf(!tmuxAvailable())(form === "blocked"
+  ? "the interactive app's idle hang-up ends a tty command that ignores SIGHUP"
+  : "the interactive app's window close, with SIGHUP free, leaves a clean stderr", async () => {
   const idle = "TTY_COMMAND_RUNS_ON";
   const run = await startRun("tui", "tty-hup", idle);
   // With no turn running, the hang-up runs no closer.
@@ -578,7 +587,7 @@ test.skipIf(!tmuxAvailable())("the interactive app's idle hang-up ends a tty com
   let session: any = null;
   try {
     session = await helpers.TmuxSession.create({
-      cmd: `${BLOCK_SIGHUP} ${shellQuote(binary)}`,
+      cmd: form === "blocked" ? `${BLOCK_SIGHUP} ${shellQuote(binary)}` : shellQuote(binary),
       cwd: run.workspace,
       env: run.env,
       stderrPath: join(run.root, "tui-stderr.log"),
@@ -597,14 +606,15 @@ test.skipIf(!tmuxAvailable())("the interactive app's idle hang-up ends a tty com
     const ranAfterEnd = await eventually(() => existsSync(run.finished), 4_000);
     const launcherFirstMs = await terminal();
     mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
-    writeFileSync(join(artifacts, "close-stops-processes", "tui-idle-hangup-tty-hup.trace.log"), lines(run.trace).join("\n"));
+    writeFileSync(join(artifacts, "close-stops-processes", `tui-idle-hangup-tty-hup-${form}.trace.log`), lines(run.trace).join("\n"));
+    expect(readFileSync(join(run.root, "tui-stderr.log"), "utf8")).toBe("");
+    if (form === "plain") return;
     expect({ rule: "StopsByKind", ranAfterEnd, launcherEndedFirst: launcherFirstMs >= 100 }).toEqual({
       rule: "StopsByKind",
       ranAfterEnd: false,
       launcherEndedFirst: false,
     });
     expect(lines(run.trace).filter((line) => line.includes("terminal launcher kept until its session ends"))).toEqual([]);
-    expect(readFileSync(join(run.root, "tui-stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();
     run.stop();
