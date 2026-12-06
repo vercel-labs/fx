@@ -468,6 +468,24 @@ pub fn settingsModelFor(
     };
 }
 
+test "a run's model for a provider is its settings entry, else fx's default for it, else the run's, else the not-selected error" {
+    const alloc = std.testing.allocator;
+    var models: model_preferences.Preferences = .{};
+    defer models.deinit(alloc);
+    // fx's own default for a provider that has one, before the run's model.
+    try std.testing.expectEqualStrings("gateway/default", try settingsModelFor("gateway/default", &models, .gateway, "run/model"));
+    try std.testing.expectEqualStrings(google_gemini_models.default_model, try settingsModelFor("gateway/default", &models, .google, null));
+    // A provider with no default of fx's own takes the run's model, or none.
+    try std.testing.expectEqualStrings("run/model", try settingsModelFor("gateway/default", &models, .codex, "run/model"));
+    try std.testing.expectError(error.CodexModelNotSelected, settingsModelFor("gateway/default", &models, .codex, null));
+    try std.testing.expectError(error.GrokModelNotSelected, settingsModelFor("gateway/default", &models, .grok, null));
+    // The settings' entry wins over both.
+    try models.putCopy(alloc, .gateway, "settings/gateway");
+    try models.putCopy(alloc, .codex, "settings-codex");
+    try std.testing.expectEqualStrings("settings/gateway", try settingsModelFor("gateway/default", &models, .gateway, "run/model"));
+    try std.testing.expectEqualStrings("settings-codex", try settingsModelFor("gateway/default", &models, .codex, "run/model"));
+}
+
 /// Why a run on `provider` has no model when nothing names one, or null when
 /// fx has a model of its own for it (`model_provider.hasDefaultModel`).
 pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {

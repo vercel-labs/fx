@@ -9018,7 +9018,7 @@ test.skipIf(!tmuxAvailable())(
 // open session closes (`tests/tla/session_picker/SessionOpen.tla`
 // OldKeptUntilInstall), and sends nothing.
 test.skipIf(!tmuxAvailable())(
-  "/resume of a session that saved no model keeps the open session while its provider has no model, then opens it on that provider's settings model",
+  "/resume of a session that saved no model keeps the open session while its provider has no model, opens it on that provider's settings model, and refuses its fork once the settings name none",
   async () => {
     const f = createConfiguredProviderFixture();
     const stderrPath = join(f.home, "stderr.log");
@@ -9088,6 +9088,24 @@ test.skipIf(!tmuxAvailable())(
       expect(JSON.stringify(third.body.messages)).not.toContain("ACTIVE_SESSION_MARKER");
       expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+
+      // The session still saves no model. Once the settings name none for
+      // remote again, a fork of it is refused before the fork exists, and
+      // the open session goes on.
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const sessionsBeforeFork = rootSessionIds(f.home).length;
+      await active.sendText("/fork");
+      await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
+      expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("FOURTH_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const fourth = f.requests.at(-1)!;
+      expect({ model: fourth.body.model, authorization: fourth.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(JSON.stringify(fourth.body.messages)).toContain("THIRD_PROMPT");
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);

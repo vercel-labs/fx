@@ -2170,6 +2170,15 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(source_id);
             const prompt = try app.alloc.dupe(u8, point.prompt);
             errdefer app.alloc.free(prompt);
+            // A session that saved no model forks only when its provider has a
+            // model now, as its resume does (`resumeModel`). Only a session's
+            // start saves no model, so the source's newest preferences say it;
+            // the refusal comes before the fork exists.
+            {
+                var source_preferences = try source.currentPreferences(app.alloc);
+                defer source_preferences.deinit(app.alloc);
+                if (try resumeModel(app, agent, source_preferences)) |model| app.alloc.free(model);
+            }
             const fork = try source.fork(app.alloc, .{
                 .before_turn = point.turn,
                 .workspace = app.workspace_root,
@@ -2179,8 +2188,8 @@ pub fn Runtime(comptime App: type) type {
             });
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
-            // A fork that saved no model and finds none for its provider is
-            // refused before the source closes
+            // The fork's own preferences decide its model; their refusal still
+            // comes before the source closes
             // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
             {
                 var fork_preferences = try fork.currentPreferences(app.alloc);
