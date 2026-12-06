@@ -6,7 +6,7 @@
 //   FX_TLA_ASSISTANT_STREAM_VARIANT   design_a (default) or current
 //   FX_TLA_ASSISTANT_STREAM_ALL=1     every sequence up to 4 tokens, not the cover
 //   FX_TLA_ASSISTANT_STREAM_SEQUENCES "w nl w|o c", a list of sequences to run instead
-//   FX_WORKTREE, FX_BIN, FX_TLA_OUT   see ../lib/context.ts
+//   FX_WORKTREE, FX_TLA_BIN, FX_TLA_OUT   see ../lib/context.ts
 import { beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

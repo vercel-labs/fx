@@ -225,7 +225,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       (fixture.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       fixture.save();
       const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const created = await runFx(["ask", "--json", "remember remote"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: "remote" } });
+      // A session keeps a --provider flag; FX_PROVIDER applies to one run.
+      const created = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: fixture.workspace, env });
       if (created.code !== 0) throw new Error(created.stdout + created.stderr);
       const id = JSON.parse(created.stdout).session_id;
       for (const [index, override] of [undefined, "local"].entries()) {
@@ -256,7 +257,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       (fixture.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       fixture.save();
       const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const created = await runFx(["ask", "--json", "remember remote"], { cwd: fixture.workspace, env: { ...env, FX_PROVIDER: "remote" } });
+      // A session keeps a --provider flag; FX_PROVIDER applies to one run.
+      const created = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: fixture.workspace, env });
       if (created.code !== 0) throw new Error(created.stdout + created.stderr);
       const id = JSON.parse(created.stdout).session_id;
       session = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${JSON.stringify(id)}`, cwd: fixture.workspace, env: { ...env, FX_TEST_PROVIDER_TOKEN: undefined } });

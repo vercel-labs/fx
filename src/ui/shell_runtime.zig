@@ -91,6 +91,8 @@ fn pollResultFromRevents(revents: i16) PollResult {
 
 pub const PollResult = struct {
     readable: bool = false,
+    /// The terminal has room again (`pollInputOrWritable`).
+    writable: bool = false,
     hung_up: bool = false,
     has_error: bool = false,
 
@@ -415,6 +417,29 @@ pub const TerminalState = struct {
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
         return pollResultFromRevents(fds[0].revents);
+    }
+
+    /// Waits as `pollInput` does, and also wakes when `output`, a terminal
+    /// that held back owed bytes, has room again. The loop asks only while
+    /// bytes are owed, so it never spins on a terminal that is always
+    /// writable, and a terminal that stays full leaves it asleep.
+    pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        const wake_fd = self.resize_wake_pipe[0];
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            // poll skips a negative descriptor.
+            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+        };
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        if (wake_fd >= 0 and (fds[1].revents & std.posix.POLL.IN) != 0) {
+            drainNonblockingPipe(wake_fd);
+        }
+        // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
+        var result = pollResultFromRevents(fds[0].revents);
+        result.writable = fds[2].revents != 0;
+        return result;
     }
 
     fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {

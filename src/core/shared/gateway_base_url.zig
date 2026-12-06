@@ -336,18 +336,18 @@ test "decide and warningText keep their rules on fuzzed bytes" {
     // Each value with the secret put at its start, after `http://`, and after `http://user:pw@`, between
     // a value's first `@` and its last.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 15 }} };
-    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "",
-            "http://127.0.0.1:8080",
-            "http://user:pw@127.0.0.1",
-            "http://user:pw@127.0.0.1:8080",
-            "user:pw@host?next=https://x",
-            "https:/example.com/v1?token=abc&next=https://other.com",
-            "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
-            "Svn+SSH.v-2://u@h/x?k#f",
-        }, tails) ++ @import("fuzz_corpus").gateway_base_url.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "http://127.0.0.1:8080",
+        "http://user:pw@127.0.0.1",
+        "http://user:pw@127.0.0.1:8080",
+        "user:pw@host?next=https://x",
+        "https:/example.com/v1?token=abc&next=https://other.com",
+        "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
+        "Svn+SSH.v-2://u@h/x?k#f",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzGatewayBaseUrl, &seeds);
+    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_base_url.*) });
 }
 
 test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds" {

@@ -818,8 +818,10 @@ pub const ipv6_loopback: Io.net.HostName = .{ .bytes = "::1" };
 /// Whether `uri` is plain http to `[::1]` with no user name or password, its
 /// host as written, never percent-decoded. That is the only IPv6 literal
 /// the client connects to: https to one, or any other, fails as it did.
+/// The scheme is std's own spelling, since `client.request` speaks no
+/// other: a connection opened for `HTTP://[::1]` would carry no request.
 pub fn isIpv6Loopback(uri: std.Uri) bool {
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    if (!std.mem.eql(u8, uri.scheme, "http")) return false;
     if (uri.user != null or uri.password != null) return false;
     const written = switch (uri.host orelse return false) {
         .raw, .percent_encoded => |bytes| bytes,
@@ -1956,6 +1958,9 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
         .{ .before = "http://[::1]:80:", .after = "/mcp" },
         .{ .before = "http://user@[::1]:", .after = "/mcp" },
         .{ .before = "http://%5B::1%5D:", .after = "/mcp" },
+        // `std.http` speaks only its own lowercase scheme, so a connection
+        // opened for this one would carry no request.
+        .{ .before = "HTTP://[::1]:", .after = "/mcp" },
     };
     for (written) |w| {
         var url_buffer: [96]u8 = undefined;
