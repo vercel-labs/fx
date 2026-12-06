@@ -29,6 +29,7 @@ FRONT_DOORS = {
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
+    "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
@@ -390,6 +391,27 @@ class FrontDoorTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'\nbuild.zig:2:@import("{folder}/inner.zig")\n'.encode(), result.stderr)
                 self.assertNotIn(b"build.zig:1:", result.stderr)
+
+    def test_the_test_roots_may_import_an_inner_file(self) -> None:
+        # src/fuzz_targets.zig imports the very file that holds each fuzz
+        # target (scripts/tests/test_fuzz_nightly.py), and
+        # src/unit_test_files.zig imports every file with tests; neither is a
+        # dependency, but any other file is still held to the front door.
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                root = f'test {{\n    _ = @import("{folder.removeprefix("src/")}/inner.zig");\n}}\n'
+                repo.write({
+                    f"{folder}/inner.zig": "",
+                    "src/fuzz_targets.zig": root,
+                    "src/unit_test_files.zig": root,
+                    "src/tools/bad.zig": f'const inner = @import("{inner_import(folder, "inner.zig")}");\n',
+                })
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/tools/bad.zig:1:@import("{inner_import(folder, "inner.zig")}")'.encode(), result.stderr)
+                self.assertNotIn(b"fuzz_targets.zig", result.stderr)
+                self.assertNotIn(b"unit_test_files.zig", result.stderr)
 
     def test_a_folder_name_that_holds_an_import_of_an_inner_file_is_no_crossing(self) -> None:
         for name, (folder, _) in FRONT_DOORS.items():

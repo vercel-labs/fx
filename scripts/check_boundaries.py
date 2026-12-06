@@ -41,6 +41,11 @@ from scripts.zig_imports import ImportPathError, display, import_path, real_path
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
 UNIT_TEST_LIST = "src/unit_test_files.zig"
+# The root of the `zig build fuzz` test binary. It imports the very file that
+# holds each fuzz target (scripts/tests/test_fuzz_nightly.py), which can be an
+# inner file of a module, and holds only that test block of imports; it is not
+# a dependency either.
+FUZZ_ROOT = "src/fuzz_targets.zig"
 # How long `git ls-files` may take. A git that hangs, such as on a lock or a
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
@@ -345,6 +350,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
         ),
     ),
+    "tool-bridge": (
+        FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
+        OwnImports(
+            "src/core/tool_bridge",
+            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, and the fx mcp call client that bridge.zig's tests drive:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
+            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/mcp_host/mcp_call_client.zig"),
+        ),
+    ),
     "toolbox": (
         NameFrontDoor(
             "src/core/tooling/toolbox.zig",
@@ -523,7 +538,7 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)
