@@ -373,8 +373,8 @@ pub fn run(
             .fast_mode = config.tool_context.fast_mode,
             .ultrafast_mode = ultrafast_mode,
             .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
+            .provider_order = config.tool_context.provider_order,
+            .provider_strict = config.tool_context.provider_strict,
         },
     };
     // The profile the child started in, cached when its admission resolved.
@@ -470,8 +470,8 @@ pub fn run(
             .fast_mode = config.tool_context.fast_mode,
             .ultrafast_mode = ultrafast_mode,
             .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
+            // The child's own provider decides, not its parent's.
+            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
             .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,

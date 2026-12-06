@@ -1199,8 +1199,8 @@ const AcpContext = struct {
             .fast_mode = route.fast_mode,
             .ultrafast_mode = route.ultrafast_mode,
             .effort = route.effort,
-            .provider_order = if (route.provider == .gateway) self.state.provider_order else &.{},
-            .provider_strict = route.provider == .gateway and self.state.provider_strict,
+            .provider_order = self.state.provider_order,
+            .provider_strict = self.state.provider_strict,
             .first_call_tool_choice = session.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
@@ -2998,8 +2998,7 @@ fn buildAgentConfig(
         .fast_mode = session.fast_mode,
         .ultrafast_mode = session.ultrafast_mode,
         .effort = session.effort,
-        .provider_order = if (session.provider == .gateway) state.provider_order else &.{},
-        .provider_strict = session.provider == .gateway and state.provider_strict,
+        .gateway_routing = .on(session.provider, state.provider_order, state.provider_strict),
         .first_call_tool_choice = session.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
@@ -7971,22 +7970,27 @@ test "a gateway turn's request and tool context carry the server's provider rout
     const session = &state.active_session.?;
 
     const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.provider_order);
-    try std.testing.expect(gateway_config.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.gateway_routing.order);
+    try std.testing.expect(gateway_config.gateway_routing.strict);
     const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.provider_order);
-    try std.testing.expect(gateway_tools.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.gatewayRouting().order);
+    try std.testing.expect(gateway_tools.gatewayRouting().strict);
     try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
 
-    // Another provider has no gateway routing, as in the terminal and `fx ask`.
+    // Another provider's requests send no gateway routing, as in the
+    // terminal and `fx ask`.
     session.provider = .codex;
     const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqual(@as(usize, 0), codex_config.provider_order.len);
-    try std.testing.expect(!codex_config.provider_strict);
+    try std.testing.expectEqual(@as(usize, 0), codex_config.gateway_routing.order.len);
+    try std.testing.expect(!codex_config.gateway_routing.strict);
     const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
-    try std.testing.expectEqual(@as(usize, 0), codex_tools.provider_order.len);
-    try std.testing.expect(!codex_tools.provider_strict);
+    try std.testing.expectEqual(@as(usize, 0), codex_tools.gatewayRouting().order.len);
+    try std.testing.expect(!codex_tools.gatewayRouting().strict);
     try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
+    // The context keeps the session's settings, so a subagent on AI Gateway
+    // that this turn messages still sends them.
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.provider_order);
+    try std.testing.expect(codex_tools.provider_strict);
 }
 
 test "a refresh and a tool call share the server's sign-in" {

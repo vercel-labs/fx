@@ -1294,8 +1294,8 @@ const AskContext = struct {
             .fast_mode = self.turn_settings.fast_mode,
             .ultrafast_mode = self.turn_settings.ultrafast_mode,
             .effort = self.turn_settings.effort,
-            .provider_order = if (self.provider == .gateway) self.turn_settings.provider_order else &.{},
-            .provider_strict = self.provider == .gateway and self.turn_settings.provider_strict,
+            .provider_order = self.turn_settings.provider_order,
+            .provider_strict = self.turn_settings.provider_strict,
             .first_call_tool_choice = self.turn_settings.first_call_tool_choice,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
@@ -2496,8 +2496,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .fast_mode = ctx.turn_settings.fast_mode,
         .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
         .effort = ctx.turn_settings.effort,
-        .provider_order = if (ctx.provider == .gateway) ctx.turn_settings.provider_order else &.{},
-        .provider_strict = ctx.provider == .gateway and ctx.turn_settings.provider_strict,
+        .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
         .first_call_tool_choice = ctx.turn_settings.first_call_tool_choice,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
@@ -9127,8 +9126,8 @@ fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *con
     try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
     try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
     try std.testing.expectEqual(job.agent_settings.ultrafast_mode, cfg.ultrafast_mode);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.provider_order);
-    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.provider_strict);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.gateway_routing.order);
+    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.gateway_routing.strict);
     try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, cfg.max_tool_result_bytes);
     try std.testing.expectEqual(job.agent_settings.auto_compact_percent, cfg.auto_compact_percent);
     try std.testing.expectEqual(job.agent_settings.first_call_tool_choice, cfg.first_call_tool_choice);

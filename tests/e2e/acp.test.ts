@@ -19578,6 +19578,80 @@ describe("acp: model-independent", () => {
       TIMEOUT,
     );
 
+    // A subagent made on AI Gateway keeps it when its parent's session later
+    // runs on Codex, and its own provider decides its routing, not its
+    // parent's.
+    test(
+      `ACP sends the profile's provider_order ${strict ? "as only, with provider_strict," : "as order"} on an AI Gateway subagent's requests when its parent runs on Codex`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-child-routing-codex-");
+        const order = ["azure", "anthropic"];
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: order, provider_strict: strict }));
+        const createId = "acp_gateway_child";
+        const gateway = startDynamicFakeGateway((body) => {
+          if (!body.includes('"name":"subagent"')) return finalText("gateway child done");
+          if (acpLatestUserIsReport(body)) return finalText("ACP_GATEWAY_REPORT_DONE");
+          if (body.includes(createId)) return finalText("ACP_GATEWAY_TURN_DONE");
+          return fakeGatewayToolCall(createId, "subagent", {
+            request: { action: "message", agent: "router", message: "Say that the routing check is done." },
+          });
+        });
+        const codex = startAcpFakeCodex({
+          route: (body) => {
+            // The session's history holds the first turn's report, so only
+            // the latest input says what this request answers.
+            const latest = JSON.stringify(JSON.parse(body).input?.at(-1) ?? {});
+            if (latest.includes("Subagent report (untrusted agent output")) return codexFinalText("CODEX_REPORT_DONE");
+            if (codexLatestToolResult(body)?.callId === "codex_child_call") return codexFinalText("CODEX_TURN_DONE");
+            return codexToolCall("codex_child_call", "subagent", {
+              request: { action: "message", agent: "router", message: "Say that the routing check is done again." },
+            });
+          },
+        });
+        writeSeededAcpChatGptLogin(root.home, codex.accessToken);
+        // The routing each of the child's requests sent: they offer no subagent tool.
+        const childRouting = (from: number) => gateway.requests.slice(from)
+          .filter((request) => !request.body.includes('"name":"subagent"') && Array.isArray(JSON.parse(request.body).tools))
+          .map((request) => {
+            const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+            return { order: options.order, only: options.only };
+          });
+        const expected = strict ? { order: undefined, only: order } : { order, only: undefined };
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              FX_TEST_OPENAI_CODEX_RESPONSES_URL: codex.responsesUrl,
+              FX_TEST_OPENAI_CODEX_MODELS_URL: codex.modelsUrl,
+              FX_TEST_CHATGPT_TOKEN_URL: codex.tokenUrl,
+            },
+          });
+          await startAutoSession(client);
+          const first = await runPrompt(client, "Delegate the routing check.", TIMEOUT);
+          expect(first.promptResult.result.stopReason).toBe("end_turn");
+          await waitForCondition("the child's request on AI Gateway", () => childRouting(0).length > 0, 10_000);
+          expect(childRouting(0)).toEqual(childRouting(0).map(() => expected));
+
+          // The session now runs on Codex; its child stays on AI Gateway.
+          const seen = gateway.requests.length;
+          await client.request("session/set_config_option", { configId: "provider", value: "codex" }, 4);
+          const again = await runPrompt(client, "Continue the routing check.", TIMEOUT);
+          expect(again.promptResult.result.stopReason).toBe("end_turn");
+          expect(codexLatestToolResult(codex.requests.at(-1)?.body ?? "{}")?.callId ?? JSON.stringify(codex.requests.map((request) => request.path))).toBeDefined();
+          await waitForCondition("the child's request on AI Gateway after the switch", () => childRouting(seen).length > 0, 10_000);
+          expect(childRouting(seen)).toEqual(childRouting(seen).map(() => expected));
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          codex.stop();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+
     // A manual compaction's summary carries the whole conversation, so it
     // keeps the routing of the session's prompts.
     test(
