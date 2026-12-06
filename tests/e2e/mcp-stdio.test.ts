@@ -7560,10 +7560,10 @@ describe("MCP deny rules by permission mode", () => {
     expect(hidden(run, [...UNDENIED, ["open_large", LARGE_TOOL], ["run", LARGE_TOOL]])).toEqual([]);
   }, 240_000);
 
-  test("edge: a subagent whose profile sets full access under a host in auto ignores the rule, as the mode it runs in says", async () => {
+  test("guard: a subagent whose profile sets full access under a host in auto still gets the rule, since its mode is capped at auto", async () => {
     const run = await runPaths({ bin: FX_BIN, mode: "auto", childMode: "full", agent: "child", rules, label: "child-full-under-auto" });
     ok(run);
-    expect(hidden(run, DENIED)).toEqual([]);
+    expect(shown(run, DENIED)).toEqual([]);
     expect(hidden(run, UNDENIED)).toEqual([]);
   }, 240_000);
 
