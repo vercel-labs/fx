@@ -859,6 +859,28 @@ test "a control write longer than the queue goes straight to a terminal that tak
     try std.testing.expectEqual(@as(u64, big.len), try file.length(std.testing.io));
 }
 
+test "a control write longer than the queue that a busy terminal cuts ends with CAN" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 100 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    var big: [OwedBytes.capacity + 1024]u8 = @splat('x');
+    @memcpy(big[0..5], "\x1b]52;");
+    try std.testing.expectEqual(ControlWrite.dropped, try writeControlBytes(&shell, &metrics, .event, &big));
+    // The terminal is inside the sequence: CAN ends it before any later byte.
+    try std.testing.expectEqualStrings("\x18", shell.terminal_owed.pending());
+    try std.testing.expectEqual(@as(u64, 100), try file.length(std.testing.io));
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "") == .complete);
+    var wire: [101]u8 = undefined;
+    _ = try file.readPositionalAll(std.testing.io, &wire, 0);
+    try std.testing.expectEqualStrings(big[0..100], wire[0..100]);
+    try std.testing.expectEqual(@as(u8, 0x18), wire[100]);
+}
+
 test "only the rest a busy terminal did not take is queued, and it finishes before a newer report" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

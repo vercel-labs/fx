@@ -874,9 +874,7 @@ pub fn approvalInlineRestoreTransition(
 pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
-    terminal.alternate_screen_owner = .none;
-    terminal.alternate_frame_layout = .{};
-    shell.forgetScreenPaintCut();
+    setAlternateScreenOwner(terminal, shell, .none);
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -960,8 +958,7 @@ pub fn handoffFullTranscriptToApproval(
             .full => "full",
         }},
     );
-    terminal.alternate_screen_owner = .file_approval;
-    terminal.alternate_frame_layout = .{};
+    setAlternateScreenOwner(terminal, shell, .file_approval);
 }
 
 fn setFullTranscriptProjection(
@@ -998,9 +995,7 @@ fn enterAlternateScreen(
     if (terminal.alternate_screen_owner == owner) return;
     if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
     // Keep the flag set if the write fails so shutdown still attempts a restore.
-    terminal.alternate_screen_owner = owner;
-    terminal.alternate_frame_layout = .{};
-    shell.forgetScreenPaintCut();
+    setAlternateScreenOwner(terminal, shell, owner);
     try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
 }
 
@@ -1016,8 +1011,20 @@ fn leaveAlternateScreen(
     );
     try writeLifecycleTerminalBytes(shell, metrics, restore);
     terminal.alternate_mouse_tracking_active = false;
-    terminal.alternate_screen_owner = .none;
+    setAlternateScreenOwner(terminal, shell, .none);
+}
+
+/// Every change of the alternate screen's owner goes through here. The new
+/// owner starts with no frame layout and no kept paint: a paint cut on one
+/// screen never resumes on another (`TranscriptRuntime.writeScreenFrame`).
+fn setAlternateScreenOwner(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    owner: shell_runtime.AlternateScreenOwner,
+) void {
+    terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
+    shell.forgetScreenPaintCut();
 }
 
 fn setAlternateScreenMouseTracking(
@@ -2105,4 +2112,47 @@ test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs
     master.?.close(io_mod.getIo());
     master = null;
     try std.testing.expectError(error.TerminalHungUp, writeLifecycleTerminalBytes(&shell, &metrics, "abc"));
+}
+
+test "every change of the alternate screen's owner drops a kept paint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-changes.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    const kept = "\x1b[?25l\x1b[1;1Hrow one";
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try handoffFullTranscriptToApproval(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try enterCatalogMenuScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
 }
