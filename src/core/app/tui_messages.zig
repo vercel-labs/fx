@@ -32,14 +32,14 @@ const turn_updates = @import("../../protocol/libfx/turn_updates.zig");
 const turn_messages = @import("../../protocol/libfx/turn_messages.zig");
 const tool_call_presentation = @import("../../protocol/libfx/tool_call_presentation.zig");
 const libfx_steering = @import("../../protocol/libfx/libfx_steering.zig");
+const connection = @import("../../protocol/libfx/connection.zig");
+const session_join = @import("../../acp/session_join.zig");
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
 const tui_reply_reader = @import("tui_reply_reader.zig");
 const tui_served_session = @import("tui_served_session.zig");
-const session_join = @import("../../acp/session_join.zig");
-const connection = @import("../../protocol/libfx/connection.zig");
 const frame_writer = @import("../../protocol/libfx/writer.zig");
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
 const acp_types = @import("../../protocol/acp/types.zig");
@@ -192,20 +192,29 @@ const listed_extensions = sh_fx.Set.initMany(&.{
     .raw_text,
 });
 
+/// The shadow's client as fx acp's audience sees a member: it lists
+/// `listed_extensions`, shows notices and takes compaction updates. Its
+/// connection id is one no connection gets, since ids count up from 1, so it
+/// is never the sender. `memberTakes` reads no writer.
+const shadow_joiner: session_join.Joiner = .{
+    .connection_id = if (connection.follow_supported) std.math.maxInt(u64) else {},
+    .writer = undefined,
+    .extensions = listed_extensions,
+    .client_notices = true,
+    .client_compaction = true,
+};
+
 /// Whether the shadow's client takes the `with` params of a message that
-/// needs `need`, by fx acp's rule for a member (`memberTakes` in
-/// src/acp/server.zig) for a client that shows notices and compactions and
-/// sends no prompt of its own here.
+/// needs `need`: fx acp's rule for a member (`memberTakes` in
+/// src/acp/session_join.zig), except for the user's own chunks. The shadow
+/// is the session's owner, the TUI itself, not a joiner: a prompt with no
+/// sender is the TUI's own prompt, which the TUI shows itself, and the TUI
+/// sends its steers in-process.
 fn takes(need: turn_sink.Need) bool {
     return switch (need) {
-        .none => true,
-        .extension => |extension| listed_extensions.contains(extension),
-        .notices, .compaction => true,
         .prompt_chunk => |chunk| chunk.listed and chunk.sender != null,
         .steer_chunk => |chunk| chunk.listed and !chunk.steer_input,
-        .context_text => false,
-        .fx_text_notice => |text| text.notices and listed_extensions.contains(.fx_text) == text.listed,
-        .except_sender => true,
+        else => session_join.memberTakes(shadow_joiner, need),
     };
 }
 
@@ -827,4 +836,43 @@ test "a call that the loop refused gets its failed update with the refusal's tex
     const before = bytes.len;
     try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "again", null, null);
     try std.testing.expectEqual(before, turn.joiner_bytes.items.len);
+}
+
+test "takes gives the answers of the rule it had before it called memberTakes, for every Need" {
+    if (comptime !connection.follow_supported) return error.SkipZigTest;
+    const before = struct {
+        fn takes(need: turn_sink.Need) bool {
+            return switch (need) {
+                .none => true,
+                .extension => |extension| listed_extensions.contains(extension),
+                .notices, .compaction => true,
+                .prompt_chunk => |chunk| chunk.listed and chunk.sender != null,
+                .steer_chunk => |chunk| chunk.listed and !chunk.steer_input,
+                .context_text => false,
+                .fx_text_notice => |text| text.notices and listed_extensions.contains(.fx_text) == text.listed,
+                .except_sender => true,
+            };
+        }
+    };
+    var needs: std.ArrayList(turn_sink.Need) = .empty;
+    defer needs.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    try needs.appendSlice(alloc, &.{ .none, .notices, .compaction });
+    for (std.enums.values(sh_fx.Extension)) |extension| try needs.append(alloc, .{ .extension = extension });
+    const senders = [_]connection.ConnectionId{ connection.no_connection, 1, 7 };
+    for ([_]bool{ true, false }) |flag| {
+        try needs.append(alloc, .{ .prompt_chunk = .{ .listed = flag, .sender = null } });
+        for (senders) |sender| try needs.append(alloc, .{ .prompt_chunk = .{ .listed = flag, .sender = sender } });
+        for ([_]bool{ true, false }) |steer_input| try needs.append(alloc, .{ .steer_chunk = .{ .listed = flag, .steer_input = steer_input } });
+        try needs.append(alloc, .{ .context_text = .{ .listed = flag } });
+        for ([_]bool{ true, false }) |notices| try needs.append(alloc, .{ .fx_text_notice = .{ .notices = notices, .listed = flag } });
+    }
+    for (senders) |sender| try needs.append(alloc, .{ .except_sender = sender });
+
+    var seen = std.EnumSet(std.meta.Tag(turn_sink.Need)).empty;
+    for (needs.items) |need| {
+        seen.insert(std.meta.activeTag(need));
+        try std.testing.expectEqual(before.takes(need), takes(need));
+    }
+    try std.testing.expect(seen.eql(.full));
 }
