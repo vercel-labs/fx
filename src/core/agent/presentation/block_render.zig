@@ -405,14 +405,19 @@ fn parseColumnAlignments(alloc: Allocator, buf: []const u8, alignments: []payloa
     }
 }
 
+/// Writes `table` as plain text. A piece of a streamed table writes only its
+/// own rows, with the widths that the table's header and layout rows give,
+/// so its pieces line up as one table.
 pub fn renderTablePayload(alloc: Allocator, table: payload.TablePayload, out: *std.ArrayList(u8)) !void {
     if (table.rows.len == 0 or table.column_count == 0) return;
 
     const widths = try alloc.alloc(usize, table.column_count);
     defer alloc.free(widths);
-    computeTablePayloadWidths(table.rows, widths);
+    const whole = table.first_row == 0 and table.closes;
+    const measured = if (whole) table.rows else table.rows[0..@min(table.rows.len, 1 + payload.layout_rows)];
+    computeTablePayloadWidths(measured, widths);
 
-    for (table.rows, 0..) |row, row_idx| {
+    for (table.rows[@min(table.first_row, table.rows.len)..], table.first_row..) |row, row_idx| {
         const is_header = row_idx == 0;
         try writeTablePayloadRow(alloc, row.cells, widths, table.alignments, is_header, out);
         if (is_header) try writeTableSeparator(alloc, widths, out);

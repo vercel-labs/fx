@@ -5,6 +5,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
+const payload_mod = @import("../../core/agent/presentation/payload.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -197,6 +198,8 @@ pub const TranscriptBlockKind = enum {
     user_turn,
     assistant_turn,
     assistant_table,
+    /// A later piece of a streamed table, drawn under the piece before it.
+    assistant_table_rows,
     assistant_code_block,
     assistant_thematic_rule,
     turn_summary,
@@ -284,7 +287,7 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
         .semantic_notice => |e| blockKindForNoticeTone(e.tone),
         .user_turn => .user_turn,
         .assistant_turn => .assistant_turn,
-        .assistant_table => .assistant_table,
+        .assistant_table => |e| if (e.table.first_row > 0) .assistant_table_rows else .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
         .question_answers => .unknown_raw,
@@ -335,6 +338,7 @@ pub const BlockGapPolicy = struct {
         if (prev == .tool_status and next == .command_output) return 0;
         if (prev == .command_output and next == .command_output) return 0;
         if (prev == .subagent_status and next == .subagent_status) return 0;
+        if (next == .assistant_table_rows and (prev == .assistant_table or prev == .assistant_table_rows)) return 0;
         return self.default_gap_rows;
     }
 };
@@ -1121,7 +1125,9 @@ pub fn renderTableForTranscript(
     const widths = try alloc.alloc(usize, table.column_count);
     defer alloc.free(widths);
     measureTableColumns(table, columns);
-    switch (table_layout.choose(columns, cols, widths)) {
+    const layout = table_layout.choose(columns, cols, widths);
+    if (isStreamedPiece(table)) table_layout.fill(layout, cols, widths);
+    switch (layout) {
         .boxed => try renderBoxedGrid(alloc, table, widths, &rendered),
         .borderless => try renderBorderlessGrid(alloc, table, widths, &rendered),
         .cards => try renderCards(alloc, table, cols, &rendered),
@@ -1132,9 +1138,22 @@ pub fn renderTableForTranscript(
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
 pub const table_min_column_width = table_layout.min_column_cells;
 
+/// A piece of a table that streamed row by row, not a whole table.
+fn isStreamedPiece(table: assistant_presentation.TablePayload) bool {
+    return table.first_row > 0 or !table.closes;
+}
+
+/// The rows that decide the widths. A streamed table's pieces all use its
+/// header and first `layout_rows` body rows, so a row that ends later never
+/// changes the rows shown before it. A whole table uses all its rows.
+fn layoutRows(table: assistant_presentation.TablePayload) []const assistant_presentation.TableRow {
+    if (!isStreamedPiece(table)) return table.rows;
+    return table.rows[0..@min(table.rows.len, 1 + payload_mod.layout_rows)];
+}
+
 fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column) void {
     @memset(columns, .{});
-    for (table.rows, 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
+    for (layoutRows(table), 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
         if (col >= columns.len) break;
         columns[col].addCell(cell, row_index > 0);
     };
@@ -1450,8 +1469,9 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
-    try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
-    for (table.rows, 0..) |row, row_index| {
+    if (table.first_row == 0) try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
+    for (table.rows[@min(table.first_row, table.rows.len)..], table.first_row..) |row, row_index| {
+        if (row_index > 1) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
         const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
         for (0..row_height) |line_index| {
             try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
@@ -1463,10 +1483,9 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
             }
             try out.append(alloc, '\n');
         }
-        if (row_index == 0 and table.rows.len > 1) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
-        if (row_index > 0 and row_index + 1 < table.rows.len) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
+        if (row_index == 0 and (table.rows.len > 1 or !table.closes)) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
     }
-    try appendTableBorder(alloc, out, "└", "┴", "┘", widths);
+    if (table.closes) try appendTableBorder(alloc, out, "└", "┴", "┘", widths);
 }
 
 /// The space between two borderless columns.
@@ -1481,25 +1500,23 @@ fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePay
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
-    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines);
-    try appendBorderlessRule(alloc, out, widths);
-
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(alloc);
-    // Where each body row ends in `body`.
-    const row_ends = try alloc.alloc(usize, table.rows.len - 1);
-    defer alloc.free(row_ends);
-    var body_wraps = false;
-    for (row_ends, 1..) |*row_end, row_index| {
-        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines) > 1) body_wraps = true;
-        row_end.* = body.items.len;
+    if (table.first_row == 0) {
+        _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines);
+        try appendBorderlessRule(alloc, out, widths);
     }
-    if (!body_wraps) return out.appendSlice(alloc, body.items);
-    var row_start: usize = 0;
-    for (row_ends, 0..) |row_end, index| {
-        if (index > 0) try out.append(alloc, '\n');
-        try out.appendSlice(alloc, body.items[row_start..row_end]);
-        row_start = row_end;
+
+    // The layout rows decide whether body rows are a blank line apart, so a
+    // row that ends later never moves the rows before it.
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(alloc);
+    var body_wraps = false;
+    for (1..layoutRows(table).len) |row_index| {
+        scratch.clearRetainingCapacity();
+        if (try appendBorderlessRow(alloc, &scratch, table, row_index, widths, cell_lines) > 1) body_wraps = true;
+    }
+    for (@max(table.first_row, 1)..table.rows.len) |row_index| {
+        if (body_wraps and row_index > 1) try out.append(alloc, '\n');
+        _ = try appendBorderlessRow(alloc, out, table, row_index, widths, cell_lines);
     }
 }
 
@@ -1804,7 +1821,8 @@ fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, col
         for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines);
         return;
     }
-    for (table.rows[1..], 0..) |row, row_index| {
+    const first_body = @max(table.first_row, 1);
+    for (table.rows[@min(first_body, table.rows.len)..], first_body - 1..) |row, row_index| {
         if (row_index > 0) try appendCardRule(alloc, out, width);
         for (0..table.column_count) |col| {
             try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines);
@@ -1879,7 +1897,7 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
     }
     var field: std.ArrayList(u8) = .empty;
     defer field.deinit(alloc);
-    for (table.rows[1..]) |row| for (0..table.column_count) |col| {
+    for (table.rows[@min(@max(table.first_row, 1), table.rows.len)..]) |row| for (0..table.column_count) |col| {
         field.clearRetainingCapacity();
         try field.appendSlice(alloc, cellAt(header, col));
         try field.appendSlice(alloc, ": ");
@@ -3637,7 +3655,7 @@ fn tailVisibleBlockKindOmittingEntries(
                 if (e.segments.text.items.len == 0) continue;
                 return .assistant_turn;
             },
-            .assistant_table => return .assistant_table,
+            .assistant_table => return blockKindForEntry(entry),
             .assistant_code_block => return .assistant_code_block,
             .assistant_thematic_rule => return .assistant_thematic_rule,
             .question_answers => return .unknown_raw,
@@ -6798,6 +6816,141 @@ test "a streaming table never changes back to a wider layout" {
             const layout: u8 = @backingInt(table_layout.choose(columns, cols, widths));
             try std.testing.expect(layout >= widest);
             widest = layout;
+        }
+    };
+}
+
+const tall_table_source =
+    "Here is the comparison:\n\n" ++
+    "| # | Service | Region | Owner | Notes |\n" ++
+    "|---|---|---|---|---|\n" ++
+    "| 1 | api-gateway | iad1 | platform | Handles every public request and retries idempotent calls |\n" ++
+    "| 2 | auth | sfo1 | identity | Short |\n" ++
+    "| 3 | billing | fra1 | payments | Talks to the ledger through a queue with at-least-once delivery |\n" ++
+    "| 4 | search-indexer-with-a-long-name | hnd1 | discovery | Rebuilds nightly |\n" ++
+    "| 5 | cdn | global | edge | Caches static assets for a day |\n" ++
+    "| 6 | queue | iad1 | platform | x |\n" ++
+    "| 7 | ledger | fra1 | payments | Append-only, never rewritten in place |\n" ++
+    "| 8 | notifications | sfo1 | growth | Sends email, push, and SMS with per-user rate limits |\n" ++
+    "| 9 | metrics | iad1 | observability | |\n" ++
+    "| 10 | logs | iad1 | observability | Kept for thirty days |\n" ++
+    "\nThe table ends here.\n";
+
+/// The rows a person sees while `events` are committed and `tail` is the
+/// live preview: text and table blocks in order, as the transcript draws them.
+fn streamedEventRowsForTest(
+    alloc: Allocator,
+    committed: []const assistant_presentation.Event,
+    committed_text: []const u8,
+    tail: []const assistant_presentation.Event,
+    cols: u16,
+) ![][]u8 {
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    var id: u32 = 1;
+    for (committed) |event| {
+        switch (event) {
+            .text => |text| try appendAssistantTestEntry(&entries, alloc, id, text),
+            .table => |table| {
+                var copy = try table.clone(alloc);
+                errdefer copy.deinit(alloc);
+                try entries.append(alloc, .{ .assistant_table = .{ .id = id, .table = copy } });
+            },
+            else => return error.UnexpectedCommittedEvent,
+        }
+        id += 1;
+    }
+    if (committed_text.len > 0) try appendAssistantTestEntry(&entries, alloc, id, committed_text);
+    var tail_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&tail_entries, alloc);
+    var tail_id: u32 = std.math.maxInt(u32) - 64;
+    for (tail) |event| {
+        switch (event) {
+            .text => |text| try appendAssistantTestEntry(&tail_entries, alloc, tail_id, text),
+            .table => |table| {
+                var copy = try table.clone(alloc);
+                errdefer copy.deinit(alloc);
+                try tail_entries.append(alloc, .{ .assistant_table = .{ .id = tail_id, .table = copy } });
+            },
+            else => return error.UnexpectedTailEvent,
+        }
+        tail_id += 1;
+    }
+    var rendered = try renderEntriesForPreparation(alloc, entries.items, cols, .{}, .{ .tail = tail_entries.items });
+    defer rendered.deinit(alloc);
+    return visibleRowsForTest(alloc, rendered.bytes);
+}
+
+/// Collects a stream's committed text and tables in order, as the TUI's
+/// transcript receives them.
+const StreamedEvents = struct {
+    alloc: Allocator,
+    events: *std.ArrayList(assistant_presentation.Event),
+    sink: assistant_presentation.TableCompletion = undefined,
+
+    fn completions(self: *StreamedEvents) assistant_presentation.MarkdownCompletions {
+        self.sink = .{ .ctx = self, .deliver = deliver };
+        return .{ .table = &self.sink };
+    }
+
+    fn deliver(raw: *anyopaque, table: assistant_presentation.TablePayload, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *StreamedEvents = @ptrCast(@alignCast(raw));
+        try self.flushText(out);
+        try self.events.append(self.alloc, .{ .table = table });
+    }
+
+    fn flushText(self: *StreamedEvents, out: *std.ArrayList(u8)) !void {
+        if (out.items.len == 0) return;
+        const text = try self.alloc.dupe(u8, out.items);
+        errdefer self.alloc.free(text);
+        try self.events.append(self.alloc, .{ .text = text });
+        out.clearRetainingCapacity();
+    }
+};
+
+test "a streamed table shows each row once, as the finished table shows it" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{ tall_table_source, risk_table_source, decision_table_source, short_columns_table_source };
+    for (sources) |source| for ([_]u16{ 30, 42, 58, 78, 118 }) |cols| {
+        var final_events: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &final_events);
+        {
+            var processor = assistant_presentation.MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            var collector = StreamedEvents{ .alloc = alloc, .events = &final_events };
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try processor.pushWithCompletions(alloc, source, &text, collector.completions());
+            try processor.flushWithCompletions(alloc, &text, collector.completions());
+            try collector.flushText(&text);
+        }
+        const final_rows = try streamedEventRowsForTest(alloc, final_events.items, "", &.{}, cols);
+        defer alloc.free(final_rows);
+        defer freeRowsForTest(alloc, final_rows);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &committed);
+        var collector = StreamedEvents{ .alloc = alloc, .events = &committed };
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..source.len) |index| {
+            try processor.pushWithCompletions(alloc, source[index .. index + 1], &text, collector.completions());
+            var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+            defer assistant_presentation.deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisional(alloc, &tail);
+            const rows = try streamedEventRowsForTest(alloc, committed.items, text.items, tail.items, cols);
+            defer alloc.free(rows);
+            defer freeRowsForTest(alloc, rows);
+            for (rows, 0..) |row, row_index| {
+                if (row.len == 0) continue;
+                const final_row: []const u8 = if (row_index < final_rows.len) final_rows[row_index] else "";
+                if (!std.mem.startsWith(u8, final_row, row)) {
+                    std.debug.print("cols={d} byte={d} row={d}\n shown: \"{s}\"\n final: \"{s}\"\n", .{ cols, index, row_index, row, final_row });
+                    return error.ShownRowChanged;
+                }
+            }
         }
     };
 }
