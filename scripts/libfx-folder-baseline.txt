@@ -27,8 +27,6 @@ src/libfx/agent/runtime/tests/assistant_tail_flow.zig -> src/host/agent/assistan
 src/libfx/agent/runtime/tests/finalization_flow.zig -> src/core/hooks_host/hooks_host.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/auth/credential_authority.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/images/image_attachments.zig
-src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/images/png_downscale.zig
-src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/output/full_transcript_metadata.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/provider_set.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/terminal/shell_snapshot.zig
