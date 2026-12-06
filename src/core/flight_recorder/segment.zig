@@ -3,7 +3,6 @@
 //! (.open -> .seg rename + unmap), and unlink.
 
 const std = @import("std");
-const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const format = @import("format.zig");
@@ -39,11 +38,11 @@ pub const ParsedName = struct {
 };
 
 pub fn openFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []const u8 {
-    return fmt_rt.bufPrint(buf, "{x:0>16}-{d:0>8}.open", .{ instance, index }) catch unreachable;
+    return std.mem.print(buf, "{x:0>16}-{d:0>8}.open", .{ instance, index }) catch unreachable;
 }
 
 pub fn sealedFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []const u8 {
-    return fmt_rt.bufPrint(buf, "{x:0>16}-{d:0>8}.seg", .{ instance, index }) catch unreachable;
+    return std.mem.print(buf, "{x:0>16}-{d:0>8}.seg", .{ instance, index }) catch unreachable;
 }
 
 pub const SegmentName = struct {
