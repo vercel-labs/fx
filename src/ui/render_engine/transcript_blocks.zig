@@ -1914,9 +1914,14 @@ const notice_osc8_close = "\x1b]8;;\x1b\\";
 /// an omission marker after such text writes `link_close` first, so the
 /// marker and what the terminal draws after it stay out of the link.
 pub fn linkOpenAfter(text: []const u8) bool {
+    return openLinkAfter(text) != null;
+}
+
+/// The OSC 8 sequence that opened the link still open after `text`, or null.
+pub fn openLinkAfter(text: []const u8) ?[]const u8 {
     var link: ?[]const u8 = null;
     updateNoticeHyperlinkState(text, &link);
-    return link != null;
+    return link;
 }
 
 pub const link_close = notice_osc8_close;
