@@ -215,6 +215,19 @@ fn decodePaddedOptions(flags: u8, fill_encoded: u8, width: u8) std.fmt.Options {
     };
 }
 
+fn writeHexMag(buf: *[24]u8, value: u64, upper: bool) []const u8 {
+    const digits = if (upper) "0123456789ABCDEF" else "0123456789abcdef";
+    var n = value;
+    var i: usize = buf.len;
+    while (true) {
+        i -= 1;
+        buf[i] = digits[@as(usize, @intCast(n & 0x0f))];
+        n >>= 4;
+        if (n == 0) break;
+    }
+    return buf[i..];
+}
+
 fn emitOp(
     writer: *std.Io.Writer,
     op: u8,
@@ -225,21 +238,41 @@ fn emitOp(
     switch (op) {
         op_str => {
             const slice = readSlice(words, wi);
+            if (options.width == null) return writer.writeAll(slice);
             try writer.alignBufferOptions(slice, options);
         },
-        op_u64_dec, op_u64_hex_lo, op_u64_hex_hi => {
+        op_u64_dec => {
             const val = words[wi.*];
             wi.* += 1;
-            const base: u8 = if (op == op_u64_dec) 10 else 16;
-            const case: std.fmt.Case = if (op == op_u64_hex_hi) .upper else .lower;
-            try writer.printInt(val, base, case, options);
+            try writer.printInt(val, 10, .lower, options);
         },
-        op_i64_dec, op_i64_hex_lo, op_i64_hex_hi => {
+        op_i64_dec => {
             const val: i64 = @bitCast(words[wi.*]);
             wi.* += 1;
-            const base: u8 = if (op == op_i64_dec) 10 else 16;
-            const case: std.fmt.Case = if (op == op_i64_hex_hi) .upper else .lower;
-            try writer.printInt(val, base, case, options);
+            try writer.printInt(val, 10, .lower, options);
+        },
+        op_u64_hex_lo, op_u64_hex_hi => {
+            var buf: [24]u8 = undefined;
+            const val = words[wi.*];
+            wi.* += 1;
+            const digits = writeHexMag(&buf, val, op == op_u64_hex_hi);
+            if (options.width == null) return writer.writeAll(digits);
+            try writer.alignBufferOptions(digits, options);
+        },
+        op_i64_hex_lo, op_i64_hex_hi => {
+            var buf: [24]u8 = undefined;
+            const val: i64 = @bitCast(words[wi.*]);
+            wi.* += 1;
+            const neg = val < 0;
+            const mag: u64 = if (neg) @intCast(-@as(i128, val)) else @intCast(val);
+            const digits = writeHexMag(&buf, mag, op == op_i64_hex_hi);
+            const slice = if (!neg and options.width == null) digits else blk: {
+                const start_idx = buf.len - digits.len - 1;
+                buf[start_idx] = if (neg) '-' else '+';
+                break :blk buf[start_idx..];
+            };
+            if (options.width == null) return writer.writeAll(slice);
+            try writer.alignBufferOptions(slice, options);
         },
         op_hex_bytes_lo, op_hex_bytes_hi => {
             const slice = readSlice(words, wi);
@@ -248,6 +281,7 @@ fn emitOp(
         op_char => {
             const byte: u8 = @intCast(words[wi.*]);
             wi.* += 1;
+            if (options.width == null) return writer.writeByte(byte);
             try writer.alignBufferOptions(&.{byte}, options);
         },
         else => unreachable,
@@ -784,4 +818,109 @@ test "fmt_rt rejects unsupported specifiers, types, options, and malformed templ
     try expectRejected("{s}", @TypeOf(.{ "one", "two" }));
     try expectRejected("{s", @TypeOf(.{"unclosed"}));
     try expectRejected("bad}", @TypeOf(.{}));
+}
+
+fn expectPairMatchesStd(comptime fmt: []const u8, args: anytype) !void {
+    var std_buf: [256]u8 = undefined;
+    var rt_buf: [256]u8 = undefined;
+    var w_std: std.Io.Writer = .fixed(&std_buf);
+    var w_rt: std.Io.Writer = .fixed(&rt_buf);
+    try w_std.print(fmt, args);
+    try print(&w_rt, fmt, args);
+    try std.testing.expectEqualStrings(w_std.buffered(), w_rt.buffered());
+}
+
+test "fmt_rt matches std.Io.Writer.print across randomized values and option combinations" {
+    var prng = std.Random.DefaultPrng.init(0xf472_0001);
+    const r = prng.random();
+
+    const u64_edges = [_]u64{
+        0,
+        1,
+        0x9,
+        0xa,
+        0xf,
+        0x10,
+        0xff,
+        0xdead_beef,
+        std.math.maxInt(u32),
+        std.math.maxInt(u64) - 1,
+        std.math.maxInt(u64),
+    };
+    const i64_edges = [_]i64{
+        std.math.minInt(i64),
+        std.math.minInt(i64) + 1,
+        -0x1_0000_0000,
+        -255,
+        -16,
+        -15,
+        -1,
+        0,
+        1,
+        15,
+        16,
+        255,
+        0x1_0000_0000,
+        std.math.maxInt(i64) - 1,
+        std.math.maxInt(i64),
+    };
+
+    const hex_fmts = .{
+        "{x}",        "{X}",        "{d}",
+        "{x:0}",      "{X:0}",      "{d:0}",
+        "{x:1}",      "{X:1}",      "{d:1}",
+        "{x:0>1}",    "{X:0>1}",    "{d:0>1}",
+        "{x:0>4}",    "{X:0>4}",    "{d:0>4}",
+        "{x:0>16}",   "{X:0>16}",   "{d:0>20}",
+        "{x:<8}",     "{X:<8}",     "{d:<8}",
+        "{x:^9}",     "{X:^9}",     "{d:^9}",
+        "{x:>8}",     "{X:>8}",     "{d:>8}",
+        "{x:_<10}",   "{X:_^11}",   "{x:->12}",
+        "{x:\x00>8}", "{X:\x00<8}", "{d:\x00^9}",
+        "{x:0>24}",   "{X:0>24}",   "{d:0>24}",
+    };
+
+    inline for (hex_fmts) |fmt| {
+        for (u64_edges) |v| try expectPairMatchesStd(fmt, .{v});
+        for (i64_edges) |v| try expectPairMatchesStd(fmt, .{v});
+        for (0..128) |_| {
+            try expectPairMatchesStd(fmt, .{r.int(u64)});
+            try expectPairMatchesStd(fmt, .{r.int(i64)});
+        }
+    }
+
+    const str_fmts = .{
+        "{s}",        "{s:0}",        "{s:1}",      "{s:<8}",
+        "{s:^9}",     "{s:>8}",       "{s:_<12}",   "{s:0>10}",
+        "{s:\x00>8}", "{s:<28}{s}\n", "{s}: {s}\n",
+    };
+    const sample_strs = [_][]const u8{
+        "",
+        "a",
+        "hello",
+        "0123456789abcdef0123456789abcdef",
+        "ctrl\x00\x01\x1b\n\t",
+        "utf8 日本語 🚀",
+        "bad\x80\xfe\xff",
+    };
+    inline for (str_fmts) |fmt| {
+        if (comptime std.mem.count(u8, fmt, "{s") == 1) {
+            for (sample_strs) |s| try expectPairMatchesStd(fmt, .{s});
+            for (0..64) |_| {
+                var raw: [32]u8 = undefined;
+                const n = r.uintLessThan(usize, raw.len + 1);
+                r.bytes(raw[0..n]);
+                try expectPairMatchesStd(fmt, .{raw[0..n]});
+            }
+        } else {
+            for (sample_strs) |a| {
+                for (sample_strs) |b| try expectPairMatchesStd(fmt, .{ a, b });
+            }
+        }
+    }
+
+    const char_fmts = .{ "{c}", "{c:0}", "{c:1}", "{c:<4}", "{c:^5}", "{c:>4}", "{c:_>6}", "{c:\x00<4}" };
+    inline for (char_fmts) |fmt| {
+        for (0..256) |b| try expectPairMatchesStd(fmt, .{@as(u8, @intCast(b))});
+    }
 }

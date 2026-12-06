@@ -742,6 +742,23 @@ function readFilesRecursively(path: string): string {
   return output;
 }
 
+/** Every OSC 0 title fx wrote, in order. */
+function oscTitles(output: string): string[] {
+  return [...output.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+}
+
+/**
+ * The title is the build and folder until the session has a title, then the
+ * session title alone: no activity mark and no product prefix, because the
+ * terminal shows activity from OSC 9;4 and OSC 7501. Exit clears it.
+ */
+function expectPlainTitles(titles: string[], sessionTitle: string) {
+  expect(titles).toContain(sessionTitle);
+  const live = titles.slice(0, -1);
+  expect(live.filter((title) => title !== sessionTitle && !title.startsWith("fx v"))).toEqual([]);
+  expect(titles.at(-1)).toBe("");
+}
+
 async function openApprovalPrompt(
   label: string,
   env: Record<string, string | undefined> = {},
@@ -1954,13 +1971,10 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         " [1] Yes [2] Yes, and don't ask again for this exact command [3] No",
       );
 
-      // Inside tmux, OSC 0 title updates still reflect live working/blocked/idle
-      // status while OSC 9;4 progress reporting stays suppressed.
-      const titles = [...stdout.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)]
-        .map((match) => Buffer.from(match[1]!, "latin1").toString("utf8"));
-      expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
-      expect(titles.some((title) => title.startsWith("? "))).toBe(true);
-      expect(titles.at(-1)).toBe("");
+      // Inside tmux, the title stays the session title through working and
+      // the approval, and OSC 9;4 progress reporting stays suppressed.
+      const titles = oscTitles(stdout).map((title) => Buffer.from(title, "latin1").toString("utf8"));
+      expectPlainTitles(titles, "Run the generic approval fixture.");
       expect(stdout).not.toContain("\x1b]9;4;");
     },
     TIMEOUT,
@@ -4830,7 +4844,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
 describe("terminal status signals on a direct PTY", () => {
   test(
-    "Ghostty PTY emits OSC 0 title status, OSC 9;4 progress, and OSC 7501 across approval and clears on exit",
+    "Ghostty PTY keeps the OSC 0 title plain and emits OSC 9;4 progress and OSC 7501 across approval and clears on exit",
     async () => {
       const root = createIsolatedRoot("ask");
       const gateway = startFakeGateway([
@@ -4872,13 +4886,9 @@ describe("terminal status signals on a direct PTY", () => {
         expect(pty.stderr()).toBe("");
 
         const out = pty.output();
-        const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
-        expect(titles.length).toBeGreaterThanOrEqual(5);
+        const titles = oscTitles(out);
         expect(titles[0]).toContain("fx v");
-        expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
-        expect(titles.some((title) => title.startsWith("? "))).toBe(true);
-        expect(titles.some((title) => title.startsWith("fx / "))).toBe(true);
-        expect(titles.at(-1)).toBe("");
+        expectPlainTitles(titles, "Run the direct PTY signal check.");
         expect(out).not.toContain("\x07");
 
         const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
@@ -4893,7 +4903,7 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "legacy iTerm2 PTY emits OSC 0 title status without OSC 9;4 sequences",
+    "legacy iTerm2 PTY keeps the OSC 0 title plain without OSC 9;4 sequences",
     async () => {
       const root = createIsolatedRoot("ask");
       const gateway = startFakeGateway([
@@ -4930,9 +4940,7 @@ describe("terminal status signals on a direct PTY", () => {
         expect(pty.stderr()).toBe("");
 
         const out = pty.output();
-        const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
-        expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
-        expect(titles.at(-1)).toBe("");
+        expectPlainTitles(oscTitles(out), "Finish one turn cleanly.");
         expect(out).not.toContain("\x1b]9;4;");
         expect(out).not.toContain("\x07");
       } finally {
@@ -4943,7 +4951,7 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "PTY terminals emit OSC 0 title status, and OSC 9;4 only where the terminal shows it as progress",
+    "PTY terminals keep the OSC 0 title plain, and emit OSC 9;4 only where the terminal shows it as progress",
     async () => {
       const cases = [
         {
@@ -5044,9 +5052,7 @@ describe("terminal status signals on a direct PTY", () => {
           expect(pty.stderr()).toBe("");
 
           const out = pty.output();
-          const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
-          expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
-          expect(titles.at(-1)).toBe("");
+          expectPlainTitles(oscTitles(out), `Finish ${tc.name} turn.`);
           expect(out).not.toContain("\x07");
           const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
           if (tc.progress) {

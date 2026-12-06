@@ -391,6 +391,48 @@ const ResetKeptFlow = struct {
 /// their owner: this frame's own, the previous anchor's, or after a reset
 /// the ones it set aside, while `flow` still starts with the bytes they were
 /// computed from.
+/// Goes before the rest of a cut screen paint: a screen paint keeps the
+/// cursor hidden from its first bytes on, and the cut frame's cleanup showed
+/// it (`render_engine.terminal_diff.cutCleanup`).
+const screen_paint_resume_prefix = "\x1b[?25l";
+
+/// Where a screen paint starts writing after the kept start of a cut one
+/// (`TranscriptRuntime.writeScreenFrame`): after those bytes when the paint
+/// starts with exactly them, or 0 for the whole paint.
+fn screenPaintResumeOffset(held: []const u8, bytes: []const u8) usize {
+    if (held.len == 0 or !std.mem.startsWith(u8, bytes, held)) return 0;
+    return held.len;
+}
+
+/// The last row start of `bytes` after `from` and at or before `reached`, or
+/// `from` when the terminal took no row whole after it.
+fn lastScreenPaintRowStart(bytes: []const u8, from: usize, reached: usize) usize {
+    var index = reached;
+    while (index > from) : (index -= 1) {
+        if (isScreenPaintRowStart(bytes, index)) return index;
+    }
+    return from;
+}
+
+/// A screen paint writes each row from its first column, after the row
+/// before it ended with the style reset (and maybe an erase to its end), as
+/// `approval_screen.paint` does. There the terminal is in the state a cut
+/// frame's cleanup leaves, so the rest of the paint can start there.
+fn isScreenPaintRowStart(bytes: []const u8, index: usize) bool {
+    const reset_style = "\x1b[0m";
+    const before = bytes[0..index];
+    if (!std.mem.endsWith(u8, before, reset_style) and
+        !std.mem.endsWith(u8, before, reset_style ++ "\x1b[K"))
+    {
+        return false;
+    }
+    const rest = bytes[index..];
+    if (!std.mem.startsWith(u8, rest, "\x1b[")) return false;
+    var at: usize = 2;
+    while (at < rest.len and std.ascii.isDigit(rest[at])) : (at += 1) {}
+    return at > 2 and std.mem.startsWith(u8, rest[at..], ";1H");
+}
+
 fn takeCommittedFlowBoundaries(
     transition: *TranscriptTransition,
     previous: *TranscriptCommitState,
@@ -5625,6 +5667,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "shadow_vt",
     "shadow_vt_alloc",
     "terminal_owed",
+    "screen_paint_cut",
     "detached_commit_alloc",
     "ui_observer",
 };
@@ -5882,6 +5925,10 @@ pub const TranscriptRuntime = struct {
     /// Bytes the terminal must get before any other byte, such as the rest
     /// of a cut frame's cleanup a busy terminal did not take.
     terminal_owed: transcript_io.OwedBytes = .{},
+    /// The first bytes of a full-screen paint a busy terminal cut, up to the
+    /// last row it took whole; empty when no cut paint waits
+    /// (`writeScreenFrame`).
+    screen_paint_cut: std.ArrayList(u8) = .empty,
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
     /// This allocator releases that commit state without claiming ownership
@@ -5956,6 +6003,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
+        self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
         self.discardInstalledFullTranscriptPage();
@@ -9372,6 +9420,7 @@ pub const TranscriptRuntime = struct {
         );
         const min_body_rows = self.min_visible_viewport_rows;
         self.reflow_clear_guard_rows = 0;
+        self.forgetScreenPaintCut();
         self.resize_history_row_delta = null;
         self.viewport_clear_pending = false;
         // Job-control resume (and other full resets) reanchor at row 1. Drop
@@ -13067,15 +13116,88 @@ pub const TranscriptRuntime = struct {
     /// Writes a whole control sequence to the terminal after the bytes it
     /// still owes (`transcript_io.writeControlBytes`). What a busy terminal
     /// does not take stays owed and goes out first; a sequence that does not
-    /// fit in the queue fails with `error.WouldBlock`, none of it written.
+    /// fit in the queue fails with `error.TerminalOwedBytesFull`.
     pub fn writeTerminalBytes(self: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
         switch (try transcript_io.writeControlBytes(self, metrics, .event, bytes)) {
             .written, .owed => {},
             .dropped => {
                 debug_trace.logf("terminal", "control write dropped bytes={d} owed={d}: the queue is full", .{ bytes.len, self.terminal_owed.len });
-                return error.WouldBlock;
+                return error.TerminalOwedBytesFull;
             },
         }
+    }
+
+    /// What became of a full-screen paint (`writeScreenFrame`).
+    pub const ScreenWrite = enum {
+        /// The terminal took all of it.
+        complete,
+        /// A busy terminal took only part of it. Its cleanup is owed, and
+        /// the next paint of the same screen writes only the rows the
+        /// terminal did not take whole.
+        cut,
+    };
+
+    /// Writes a full-screen paint, such as the approval screen, as a frame:
+    /// after the bytes the terminal still owes, never through the bounded
+    /// control queue, so a paint of any size goes out. A busy terminal that
+    /// takes only part of it is owed the same cleanup a cut frame is
+    /// (`render_engine.terminal_diff.cutCleanup`), and the paint's first
+    /// bytes up to the last row the terminal took whole are kept
+    /// (`screen_paint_cut`). The next paint whose bytes start with those same
+    /// bytes writes only the rest, so a screen larger than one write of a
+    /// busy terminal still reaches it whole, a part each time it reads. A
+    /// paint that starts with other bytes, because the screen changed, is
+    /// written from its first byte. A hang-up or another write error is
+    /// returned.
+    pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        const resume_at = screenPaintResumeOffset(self.screen_paint_cut.items, bytes);
+        const resumed: ?[]u8 = if (resume_at == 0) null else try std.mem.concat(alloc, u8, &.{ screen_paint_resume_prefix, bytes[resume_at..] });
+        defer if (resumed) |wire| alloc.free(wire);
+        const wire = resumed orelse bytes;
+        const partial = switch (transcript_io.writeFrameBytes(self, metrics, wire)) {
+            .complete => {
+                self.forgetScreenPaintCut();
+                return .complete;
+            },
+            .partial => |partial| partial,
+        };
+        if (partial.err != error.WouldBlock) return partial.err;
+        if (partial.accepted_bytes > 0) {
+            var cleanup_buf: render_engine.terminal_diff.CutCleanupBuffer = undefined;
+            const autowrap = if (self.shadow_vt) |grid| grid.autowrap else false;
+            const cleanup = render_engine.terminal_diff.cutCleanup(&cleanup_buf, wire, partial.accepted_bytes, false, autowrap);
+            if (!transcript_io.oweFrameBytes(self, cleanup)) return error.TerminalSyncRecoveryFailed;
+        }
+        const prefix_len = if (resume_at > 0) screen_paint_resume_prefix.len else 0;
+        const reached = @min(bytes.len, resume_at + (partial.accepted_bytes -| prefix_len));
+        const held = lastScreenPaintRowStart(bytes, resume_at, reached);
+        if (held == 0) {
+            self.forgetScreenPaintCut();
+        } else if (held > resume_at) {
+            self.screen_paint_cut.clearRetainingCapacity();
+            try self.screen_paint_cut.appendSlice(alloc, bytes[0..held]);
+        }
+        debug_trace.logf("terminal", "screen paint cut bytes={d} resumed_at={d} accepted_bytes={d} held={d} owed={d}", .{ bytes.len, resume_at, partial.accepted_bytes, held, self.terminal_owed.len });
+        return .cut;
+    }
+
+    /// Drops the kept start of a cut screen paint, when the screen it was
+    /// painted on is gone: the alternate screen opened or closed, or the
+    /// terminal was reset.
+    pub fn forgetScreenPaintCut(self: *TranscriptRuntime) void {
+        self.screen_paint_cut.clearRetainingCapacity();
+    }
+
+    /// Writes what a busy terminal is owed once it takes bytes again, with or
+    /// without a frame (`transcript_io.drainOwedBytes`).
+    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) void {
+        transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    /// The terminal the loop watches for room while it holds back owed bytes
+    /// (`transcript_io.owedOutputHandle`).
+    pub fn owedOutputHandle(self: *const TranscriptRuntime) ?std.posix.fd_t {
+        return transcript_io.owedOutputHandle(self);
     }
 
     /// False while a busy terminal still cannot take the rest of the last
@@ -17531,4 +17653,92 @@ test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves expli
     explicit.history_slice_bytes = 1024;
     try explicit.initViewport(&metrics, 1);
     try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
+}
+
+fn testScreenPaint(alloc: Allocator, first_row: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("\x1b[?25l\x1b[H\x1b[2J");
+    for (1..41) |row| {
+        try out.writer.print("\x1b[{d};1H\x1b[0m\x1b[K", .{row});
+        if (row == 1) try out.writer.writeAll(first_row) else try out.writer.print("row {d} 日本語テスト ", .{row});
+        try out.writer.splatByteAll('x', 90);
+        try out.writer.writeAll("\x1b[0m");
+    }
+    return out.toOwnedSlice();
+}
+
+fn testScreenWire(alloc: Allocator, file: std.Io.File) ![]u8 {
+    const len: usize = @intCast(try file.length(std.testing.io));
+    const bytes = try alloc.alloc(u8, len);
+    errdefer alloc.free(bytes);
+    _ = try file.readPositionalAll(std.testing.io, bytes, 0);
+    return bytes;
+}
+
+test "a screen paint a busy terminal cuts goes on after the rows it took, and starts again when the screen changed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "screen-paint.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const paint = try testScreenPaint(alloc, "first ");
+    defer alloc.free(paint);
+    var writes: usize = 0;
+    while (true) : (writes += 1) {
+        try std.testing.expect(writes < 20);
+        tty.budget = 1000;
+        if (try shell.writeScreenFrame(alloc, &metrics, paint) == .complete) break;
+        // What is kept is the paint's own start, up to a row start.
+        const held = shell.screen_paint_cut.items;
+        try std.testing.expect(held.len > 0 and held.len < paint.len);
+        try std.testing.expect(std.mem.startsWith(u8, paint, held));
+        try std.testing.expect(isScreenPaintRowStart(paint, held.len));
+    }
+    try std.testing.expect(writes > 3);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+
+    // The terminal ends with the cells of the whole paint, and got far less
+    // than the paint again for each write.
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expect(wire.len < paint.len + 400 * writes);
+    var want = try vt_emulator.Grid.init(alloc, 140, 40);
+    defer want.deinit();
+    try want.feed(paint);
+    var got = try vt_emulator.Grid.init(alloc, 140, 40);
+    defer got.deinit();
+    try got.feed(wire);
+    var want_row: std.ArrayList(u8) = .empty;
+    defer want_row.deinit(alloc);
+    var got_row: std.ArrayList(u8) = .empty;
+    defer got_row.deinit(alloc);
+    for (1..41) |row| {
+        want_row.clearRetainingCapacity();
+        got_row.clearRetainingCapacity();
+        try want.rowText(@intCast(row), &want_row);
+        try got.rowText(@intCast(row), &got_row);
+        try std.testing.expectEqualStrings(want_row.items, got_row.items);
+    }
+    try std.testing.expect(!got.cursor_visible);
+
+    // A cut, then a paint of a changed screen: it goes out from its first byte.
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, paint));
+    try std.testing.expect(shell.screen_paint_cut.items.len > 0);
+    const changed = try testScreenPaint(alloc, "changed ");
+    defer alloc.free(changed);
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.complete, try shell.writeScreenFrame(alloc, &metrics, changed));
+    const after = try testScreenWire(alloc, file);
+    defer alloc.free(after);
+    try std.testing.expect(std.mem.endsWith(u8, after, changed));
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
 }

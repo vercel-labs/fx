@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { buildShardPlan, restrictToFiles, selectShard, shardUnits } from "./ci-shards";
 import { parsePart } from "./e2e-part";
-import { wholeEnvTmuxLines } from "./whole-env-scan";
 
 const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
 
@@ -786,133 +785,35 @@ describe("parts of a split E2E file", () => {
   }, 120_000);
 });
 
-// TmuxSession removes the names in DEFAULT_UNSET_ENV_KEYS itself, and it
-// writes each variable it is given into the pane's launch script, so a whole
-// environment from fxChildEnv(...) would only copy every variable of the
-// developer's or the runner's shell into that file (tests/AGENTS.md).
-describe("TmuxSession environments", () => {
-  test("the scan finds a whole environment given to TmuxSession in each way the tests build one", () => {
-    const whole = {
-      inline: `await TmuxSession.create({ cmd, env: fxChildEnv({ HOME: home }) });`,
-      variable: `const env = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ cmd, env });`,
-      spread: `const base = fxChildEnv();\nawait TmuxSession.create({ env: { ...base, FX_SOUND: "0" } });`,
-      assign: `const env = {};\nObject.assign(env, fxChildEnv());\nawait TmuxSession.create({ env });`,
-      helper: `const gatewayEnv = (home: string) => fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: gatewayEnv(home) });`,
-      aliasedImport: `import { fxChildEnv as childEnv } from "../evals/eval-helpers";\nawait TmuxSession.create({ env: childEnv({ HOME: home }) });`,
-      aliasedVariable: `import { FX_BIN, fxChildEnv as childEnv } from "../evals/eval-helpers";\nconst env = childEnv();\nawait TmuxSession.create({ env });`,
-      destructuredAlias: `const { fxChildEnv: makeEnv } = await import("../evals/eval-helpers");\nawait TmuxSession.create({ env: makeEnv() });`,
-      namespace: `import * as helpers from "../evals/eval-helpers";\nawait TmuxSession.create({ env: helpers.fxChildEnv() });`,
-      assignedAlias: `const makeEnv = fxChildEnv;\nawait TmuxSession.create({ env: makeEnv({ HOME: home }) });`,
-      assignedAliasTyped: `const makeEnv: typeof fxChildEnv = fxChildEnv;\nawait TmuxSession.create({ env: makeEnv({ HOME: home }) });`,
-      dollarPrefixVar: `const $env = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: $env });`,
-      dollarSuffixVar: `const env$ = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: env$ });`,
-      dollarFn: `const $make = () => fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: $make() });`,
-      dollarDestructure: `function fix() { return { env: fxChildEnv() }; }\nconst { env: $e } = fix();\nawait TmuxSession.create({ env: $e });`,
-      dollarCopyLoop: [
-        `const $env: Record<string, string> = {};`,
-        `for (const [$k, v] of Object.entries(fxChildEnv())) if (v !== undefined) $env[$k] = v;`,
-        `await TmuxSession.create({ env: $env });`,
-      ].join("\n"),
-      uninitLetThenAssign: `let env: Record<string, string | undefined>;\nenv = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      uninitLetSimple: `let env;\nenv = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      returnRegexBacktick: "function isTick() { return /`/; }\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      returnRegexQuote: "function isQuote() { return /'/; } await TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      objectAssignFreshTarget: `const base = fxChildEnv({ HOME: home });\nconst env = Object.assign({ FX_SOUND: "0" }, base);\nawait TmuxSession.create({ env });`,
-      templateCommentBrace: "const s = `${/* } */ x}`;\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      secondDeclaratorInit: `let base = 1, env = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      secondDeclaratorLater: `let other = 1, env;\nenv = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      secondDeclaratorTyped: `const base: Record<string, string> = {}, env: Record<string, string | undefined> = fxChildEnv();\nawait TmuxSession.create({ env });`,
-      nullishAssign: `let env: Record<string, string | undefined> | undefined;\nenv ??= fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      orAssign: `let env: Record<string, string | undefined> | undefined;\nenv ||= fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      andAssign: `let env: Record<string, string | undefined> = { HOME: home };\nenv &&= fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
-      awaitRegex: "async function tick() { return await /`/; }\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      arrowRegex: "const hasTick = (s: string) => /`/.test(s);\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      ifRegex: "if (ok) /'/.test(s); await TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      whileRegex: "while (more()) /`/.test(next());\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      forRegex: "for (const s of list) /`/.test(s);\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
-      // A `/` after a call's `)` is a division. Read as a regex, it would
-      // run to the comment's `/` and hide the call.
-      divisionAfterCall: "const r = size(a) / 2; await TmuxSession.create({ env: fxChildEnv({ HOME: home }) }); // /",
-      copiedInFixture: [
-        `function fixture() {`,
-        `  const env: Record<string, string> = {};`,
-        `  for (const [key, value] of Object.entries(fxChildEnv())) if (value !== undefined) env[key] = value;`,
-        `  return { home, env };`,
-        `}`,
-        `const f = fixture();`,
-        `await TmuxSession.create({ env: f.env });`,
-      ].join("\n"),
-    };
-    const own = {
-      literal: `await TmuxSession.create({ env: { HOME: home, PATH: process.env.PATH ?? "" } });`,
-      otherProcess: `const env = fxChildEnv({ HOME: home });\nBun.spawn([bin], { env });\nawait TmuxSession.create({ env: { HOME: home } });`,
-      otherFunction: [
-        `function ask() { const env = fxChildEnv(); return Bun.spawn([bin], { env }); }`,
-        `function tui() { const env = { HOME: home }; return TmuxSession.create({ env }); }`,
-      ].join("\n"),
-      inString: `await TmuxSession.create({ env: { NOTE: "fxChildEnv({}) is text here" } });`,
-      otherMember: [
-        `function fixture() {`,
-        `  const env = fxChildEnv();`,
-        `  return { home: "/tmp/home", env };`,
-        `}`,
-        `const f = fixture();`,
-        `await TmuxSession.create({ env: { HOME: f.home } });`,
-      ].join("\n"),
-      aliasOfOther: `import { fxChildEnv as makeEnv, localEnv as childEnv } from "./envs";\nawait TmuxSession.create({ env: childEnv() });`,
-      // Without semicolons: `let env` has no initializer, and the next
-      // line's `=` belongs to `other`.
-      asiLetFalsePositive: `let env\nconst other = fxChildEnv({ HOME: home })\nenv = { HOME: home }\nawait TmuxSession.create({ env })`,
-      dollarNameOwn: `const $env = { HOME: home };\nconst env = fxChildEnv();\nawait TmuxSession.create({ env: $env });`,
-      secondDeclaratorOwn: `let env = { HOME: home }, other = fxChildEnv();\nawait TmuxSession.create({ env });`,
-    };
-    const scan = (cases: Record<string, string>) =>
-      Object.fromEntries(Object.entries(cases).map(([name, source]) => [name, wholeEnvTmuxLines(source)]));
-    expect(scan(whole)).toEqual({
-      inline: [1], variable: [2], spread: [2], assign: [3], helper: [2],
-      aliasedImport: [2], aliasedVariable: [3], destructuredAlias: [2], namespace: [2],
-      assignedAlias: [2], assignedAliasTyped: [2],
-      dollarPrefixVar: [2], dollarSuffixVar: [2], dollarFn: [2], dollarDestructure: [3], dollarCopyLoop: [3],
-      uninitLetThenAssign: [3], uninitLetSimple: [3],
-      returnRegexBacktick: [2], returnRegexQuote: [1],
-      objectAssignFreshTarget: [3], templateCommentBrace: [2],
-      secondDeclaratorInit: [2], secondDeclaratorLater: [3], secondDeclaratorTyped: [2],
-      nullishAssign: [3], orAssign: [3], andAssign: [3],
-      awaitRegex: [2], arrowRegex: [2], ifRegex: [1], whileRegex: [2], forRegex: [2], divisionAfterCall: [1],
-      copiedInFixture: [7],
-    });
-    expect(scan(own)).toEqual({
-      literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [], aliasOfOther: [],
-      asiLetFalsePositive: [], dollarNameOwn: [], secondDeclaratorOwn: [],
-    });
-  });
-
-  test("no TmuxSession under tests/e2e or tests/tla gets the whole environment that fxChildEnv builds", () => {
+describe("TLA+ driver binary", () => {
+  test("the TLA+ drivers take their binary from FX_TLA_BIN, never from FX_BIN, which fx sets for every command", () => {
     const repo = join(import.meta.dir, "..", "..");
-    // TmuxSession's own tests give it a whole environment on purpose, to check its launch script.
-    const ownTests = new Set(["tests/e2e/tmux-helpers.test.ts"]);
     const sources: string[] = [];
     const walk = (dir: string) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
         const path = join(dir, entry.name);
         if (entry.isDirectory()) walk(path);
-        else if (/\.(ts|mjs)$/.test(entry.name)) sources.push(path);
+        else if (/\.(ts|mjs|sh)$/.test(entry.name)) sources.push(path);
       }
     };
-    walk(join(repo, "tests", "e2e"));
     walk(join(repo, "tests", "tla"));
 
-    let calls = 0;
+    // A read of FX_BIN, or a value set for it, in a driver or its checker.
+    // FX_BIN alone in a driver is the constant from tests/evals/eval-helpers.ts.
+    const scriptUses = /\bFX_BIN=|\$\{?FX_BIN\b/;
+    const driverUses = /\b(?:process|Bun)\.env(?:\.FX_BIN\b|\[\s*["']FX_BIN["']\s*\])|\bFX_BIN\s*:|\bFX_BIN=/;
+    let reads = 0;
     const found: string[] = [];
     for (const path of sources) {
-      const file = relative(repo, path);
       const source = readFileSync(path, "utf8");
-      if (ownTests.has(file) || !source.includes("TmuxSession.create")) continue;
-      calls += source.match(/TmuxSession\.create\s*\(/g)?.length ?? 0;
-      for (const line of wholeEnvTmuxLines(source)) found.push(`${file}:${line}`);
+      const uses = path.endsWith(".sh") ? scriptUses : driverUses;
+      reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
+      source.split("\n").forEach((line, index) => {
+        if (uses.test(line)) found.push(`${relative(repo, path)}:${index + 1}`);
+      });
     }
-    expect(calls).toBeGreaterThan(100);
+    expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
   });
 });

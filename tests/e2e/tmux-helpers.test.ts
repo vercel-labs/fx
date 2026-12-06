@@ -554,6 +554,33 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   }
 });
 
+// A pane starts from its tmux server's environment, so a server that a
+// TmuxSession starts must hold FX_SOUND=0 even when the tests run with sound.
+// Every tmux call here names the test's own socket, and TMUX and TMUX_PANE
+// are cleared while it runs, so it never reaches a developer's tmux server.
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = { FX_SOUND: process.env.FX_SOUND, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.FX_SOUND = "max";
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
   const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
   const settings = new Set<string>();
@@ -1825,6 +1852,92 @@ test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large wor
   expect(built.sessionEnvArgs).toEqual(["-e", `AI_GATEWAY_API_KEY=${secret}`]);
   expect(built.launchScript).toContain("RUNNER_VAR_119=");
   expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
+});
+
+// A pane's launch with `env`, with `inherited` as this process's environment.
+function launchWith(env: Record<string, string | undefined>, inherited: Record<string, string | undefined>) {
+  return buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/tmp/fx-env-rule",
+    env,
+    exitStatusPath: "/tmp/fx-env-rule.exit-status",
+    launchScriptPath: "/tmp/fx-env-rule.launch.sh",
+    inheritedEnv: inherited,
+  });
+}
+
+test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environment", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const copies: Record<string, Record<string, string | undefined>> = {
+    spread: { ...inherited },
+    assign: Object.assign({}, inherited),
+    clone: structuredClone(inherited),
+    spreadWithOwnValues: { ...inherited, HOME: "/Users/example", FX_AUTO_UPGRADE: "0" },
+  };
+  for (const [form, env] of Object.entries(copies)) {
+    expect(() => launchWith(env, inherited), form).toThrow(
+      "TmuxSession env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+    );
+  }
+});
+
+test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
+  const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
+  const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ HOME: "/Users/example", ...own }, inherited);
+  for (const [key, value] of Object.entries(own)) {
+    expect(built.launchScript).toContain(shellQuote(`${key}=${value}`));
+  }
+});
+
+test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
+  expect(built.launchScript).toContain(shellQuote("FOO=1"));
+});
+
+test("buildTmuxLaunchCommand takes a test's own FX_MODEL over the runner's", () => {
+  const inherited = { FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_MODEL: "test/model" }, inherited);
+  expect(built.launchScript).toContain(shellQuote("FX_MODEL=test/model"));
+});
+
+test("buildTmuxLaunchCommand passes a credential at the runner's value", () => {
+  const inherited = { AI_GATEWAY_API_KEY: "runner-key", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ AI_GATEWAY_API_KEY: "runner-key" }, inherited);
+  expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=runner-key"]);
+});
+
+test("buildTmuxLaunchCommand takes an explicit unset of a runner's name", () => {
+  const inherited = { FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_DEBUG_RECORD: undefined }, inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+});
+
+test("TmuxSession.create refuses a copy of process.env before it starts tmux", async () => {
+  const socketName = `fx-env-copy-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...process.env } }),
+    ).rejects.toThrow("FX_TEST_RUNNER_CANARY");
+    expect(spawnSync("tmux", ["-L", socketName, "list-sessions"]).status).not.toBe(0);
+  } finally {
+    spawnSync("tmux", ["-L", socketName, "kill-server"]);
+  }
+});
+
+test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
+  const helpers = join(import.meta.dirname, "tmux-helpers.ts");
+  const child = spawnSync(
+    process.execPath,
+    ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
+    { env: fxChildEnv(), encoding: "utf8" },
+  );
+  expect(child.stdout.trim(), child.stderr).toBe("1");
+  expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
+  expect(fxChildEnv()).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
 });
 
 tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
