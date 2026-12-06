@@ -6772,8 +6772,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   }, 90_000);
 
   // A reply line 4 bytes under the 16 MiB stdout line limit (`src/mcp/io/limits.zig`). fx's envelope
-  // around that result is about 13 bytes longer, which is over the bridge's 16 MiB result cap
-  // (`src/core/tooling/mcp_call_capability.zig`), so fx cuts the result to its text.
+  // around that result is about 13 bytes longer, over the bridge's 16 MiB result cap
+  // (`src/core/tooling/mcp_call_capability.zig`), but the structured data alone fits, so it comes whole.
   const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
 
   test("a structured result whose text copy brings the answer near fx's line limit saves its structured data whole, as a small one does", async () => {
