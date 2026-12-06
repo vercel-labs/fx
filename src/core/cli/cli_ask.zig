@@ -5037,7 +5037,12 @@ fn resolveAskSubagentAuthority(
 const AskUsageProblem = union(enum) {
     none,
     flag: cli_flags.Failure,
-    invalid_value: struct { flag: []const u8, value: []const u8 },
+    invalid_value: struct {
+        flag: []const u8,
+        value: []const u8,
+        /// `agent_run_flags.valueRule` of an agent-run flag.
+        rule: ?[]const u8 = null,
+    },
     config: cli_config.OverrideProblem,
     resume_folder: []const u8,
 };
@@ -5105,7 +5110,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
         const id = ask_flag_ids[match.index].?;
         if (agent_run_flags.fromId(id)) |flag| {
             opts.agent.apply(alloc, flag, value) catch |err| switch (err) {
-                error.InvalidAgentRunValue => return invalidAskValue(problem, match, value),
+                error.InvalidAgentRunValue => return invalidAskValue(problem, match, value, agent_run_flags.valueRule(flag)),
                 else => |other| return other,
             };
             continue;
@@ -5129,12 +5134,12 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .quiet => opts.quiet = true,
             .prompt_permissions => opts.prompt_permissions = true,
             .timeout => opts.timeout_ms = parseTimeoutMs(value) orelse
-                return invalidAskValue(problem, match, value),
+                return invalidAskValue(problem, match, value, null),
             .no_save => opts.no_save = true,
             .no_color => opts.no_color = true,
             .@"resume" => {
                 const target = std.mem.trim(u8, value, " \t\r\n");
-                if (target.len == 0) return invalidAskValue(problem, match, value);
+                if (target.len == 0) return invalidAskValue(problem, match, value, null);
                 const next = try parseAskResumeTarget(alloc, problem, target);
                 if (opts.resume_target) |*previous| freeAskResumeTarget(alloc, previous);
                 opts.resume_target = next;
@@ -5173,7 +5178,10 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
             try failure.write(&out.writer);
             try flag_placement.writeLaunchFlagHint(&out.writer, "ask", failure);
         },
-        .invalid_value => |bad| try out.writer.print("fx ask: invalid value for {s}: {f}", .{ bad.flag, text_utils.terminalSafe(bad.value) }),
+        .invalid_value => |bad| if (bad.rule) |rule|
+            try out.writer.print("fx ask: {s}", .{rule})
+        else
+            try out.writer.print("fx ask: invalid value for {s}: {f}", .{ bad.flag, text_utils.terminalSafe(bad.value) }),
         .config => |bad| {
             const message = try cli_config.formatOverrideProblem(alloc, bad);
             defer alloc.free(message);
@@ -5207,10 +5215,11 @@ fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
     }
 }
 
-fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
+fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8, rule: ?[]const u8) error{InvalidAskArgs} {
     problem.* = .{ .invalid_value = .{
         .flag = cli_flags.flagName(builtin_commands.ask_options.flag(match.index)),
         .value = value,
+        .rule = rule,
     } };
     return error.InvalidAskArgs;
 }
@@ -7361,6 +7370,14 @@ test "preflightAskImages resolves image paths from the workspace" {
     try std.testing.expect(try preflightAskImages(alloc, workspace_root, &options, deps));
     try std.testing.expectEqual(@as(usize, 1), options.images.items.len);
     try std.testing.expectEqualStrings(expected_path, options.images.items[0].path);
+}
+
+test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, &problem));
+    try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, &problem));
+    try std.testing.expect(problem.invalid_value.rule == null);
 }
 
 test "parse options rejects unknown flags and bad timeouts and accepts dash prompts after sentinel" {

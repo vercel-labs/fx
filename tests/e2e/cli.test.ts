@@ -640,7 +640,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         [["--model"], "fx acp: --model needs a value\n"],
         [["--log-file"], "fx acp: --log-file needs a value\n"],
         [["--effort", "high effort"], "fx acp: invalid value for --effort: high effort\n"],
-        [["--permission-mode", "never"], "fx acp: invalid value for --permission-mode: never\n"],
+        [["--permission-mode", "never"], "fx acp: --permission-mode accepts ask, auto, or full-access\n"],
         // ACP sessions don't apply gateway provider routing.
         [["--provider-order", "a"], "fx acp: unknown flag --provider-order\n"],
         [["--add-dir", "/tmp"], "fx acp: unknown flag --add-dir; it goes before the command: fx --add-dir <path> acp\n"],
@@ -653,6 +653,28 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
           problem +
             "usage: fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
         );
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a value an agent-run flag refuses gets the rule its global launch flag says",
+    async () => {
+      const providerOrderRule =
+        "--provider-order accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats";
+      const cases: [string[], string][] = [
+        [["--provider-order", ","], providerOrderRule],
+        [["--provider-order", "a,b,c,d,e,f,g,h,i"], providerOrderRule],
+        [["--permission-mode", "ful-access"], "--permission-mode accepts ask, auto, or full-access"],
+      ];
+      for (const [args, rule] of cases) {
+        const global = await runFx([...args, "ask", "hello"]);
+        expect([global.code, global.stdout, global.stderr.split("\n")[0]]).toEqual([2, "", `fx: ${rule}`]);
+        for (const command of [["ask", ...args, "hello"], ["pr", ...args]]) {
+          const result = await runFx(command);
+          expect([result.code, result.stdout, result.stderr.split("\n")[0]]).toEqual([2, "", `fx ${command[0]}: ${rule}`]);
+        }
       }
     },
     TIMEOUT,
