@@ -1206,6 +1206,9 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// writes, owes one when repair closed as interrupted or lost a work whose
 /// spawn named a report rule: `started_by` is who started that work, as the
 /// spawn says, and null for a spawn that named none. `Repair` always reports.
+/// fx itself writes data on every interrupted or lost finish
+/// (`finishLineData`), so only repair, or an fx older than that, leaves it
+/// out there.
 pub const FinishOwed = struct {
     owed: bool,
     end: EndFacts,
@@ -1416,6 +1419,16 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
     };
 }
 
+/// The data of a finish line that ended as `outcome`, as `finishData` gives
+/// it. A finish with no data that ended interrupted or lost reads as crash
+/// repair's, which owes the report (`finishOwed`), so such a finish that
+/// owes nothing says so.
+fn finishLineData(arena: Allocator, outcome: session_adapter.ChildOutcome, failure: ?[]const u8, report_owed: bool, end: EndFacts) Allocator.Error!?[]const u8 {
+    if (try finishData(arena, failure, report_owed, end)) |data| return data;
+    if (outcome != .interrupted and outcome != .lost) return null;
+    return try arena.dupe(u8, "{\"report\":false}");
+}
+
 /// The data for a finish with `failure` and `report_owed`, or null when it
 /// has neither, so a finish that owes nothing is written as before.
 fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts) Allocator.Error!?[]const u8 {
@@ -1614,7 +1627,7 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const fingerprint: [64]u8 = @splat('0');
     const work: ActiveWork = .{ .id = @constCast("w"), .message = @constCast(""), .created_at_ms = 0, .replaces = replaces };
     const spawn = try spawnData(arena, name, &fingerprint, null, rule, started_by, null, null, work);
-    const finish = try finishData(arena, failure, owed, end);
+    const finish = if (outcome) |ended| try finishLineData(arena, ended, failure, owed, end) else try finishData(arena, failure, owed, end);
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
         .work_id = @constCast("w"),
@@ -1643,12 +1656,8 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
         var child = loaded;
         defer child.deinit(std.testing.allocator);
         try std.testing.expect(!open and outcome != null);
-        // fx writes no data for a finish that owes nothing and saved no
-        // failure, so a work that ended interrupted or lost reads as repair
-        // closed it, which owes the report when the spawn named a rule.
-        const repaired = finish == null and rule != null and (outcome == .interrupted or outcome == .lost);
-        try std.testing.expectEqual(owed or repaired, child.last_report_owed);
-        try std.testing.expectEqual(if (owed) end else if (repaired) EndFacts{ .started_by = started_by } else EndFacts{}, child.last_end);
+        try std.testing.expectEqual(owed, child.last_report_owed);
+        try std.testing.expectEqual(if (owed) end else EndFacts{}, child.last_end);
         try expectSameFailure(failure, child.last_failure);
         try std.testing.expectEqual(rule orelse .final, child.report_rule);
         try expectSameName(name, child.agentName());
@@ -1656,6 +1665,19 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
         error.OutOfMemory => return err,
         // A fold loads only a child whose newest work finished.
         error.InvalidState => try std.testing.expect(open or outcome == null),
+    }
+
+    // The same work as crash repair closes it: interrupted or lost, with no
+    // fx data. It owes the report when its spawn named a rule, and who
+    // started it comes from that spawn.
+    if (outcome == .interrupted or outcome == .lost) {
+        var repaired = entry;
+        repaired.open = false;
+        repaired.finish_data = null;
+        var child = try childFromFolded(std.testing.allocator, repaired);
+        defer child.deinit(std.testing.allocator);
+        try std.testing.expectEqual(rule != null, child.last_report_owed);
+        try std.testing.expectEqual(if (rule != null) EndFacts{ .started_by = started_by } else EndFacts{}, child.last_end);
     }
 
     // The same child closed for good, as fx closes it.
@@ -1831,9 +1853,8 @@ test "a failure saved as the most byte values that fit reads whole for the child
 }
 
 test "a work that crash repair closed owes its report for the child as for the parent's reports" {
-    // The gate of #4478: the child read a finish with no fx data as owing
-    // nothing, while the parent's reports owed the report that repair
-    // always gives.
+    // The child once read a finish with no fx data as owing nothing, while
+    // the parent's reports owed the report that repair always gives.
     const lines = [_]struct { outcome: session_adapter.ChildOutcome, spawn: []const u8, owed: bool }{
         .{ .outcome = .interrupted, .spawn = fuzz_spawn_line, .owed = true },
         .{ .outcome = .lost, .spawn = fuzz_spawn_line, .owed = true },
@@ -2542,11 +2563,12 @@ fn planLines(arena: Allocator, old: Registry, next: Registry) ![]session_adapter
             if (after_work == null or !std.mem.eql(u8, after_work.?, work_id)) {
                 const last = after.last_work_id orelse return error.InvalidState;
                 if (!std.mem.eql(u8, last, work_id)) return error.InvalidState;
+                const outcome = try v2Outcome(after.last_outcome orelse return error.InvalidState);
                 try lines.append(arena, .{ .finished = .{
                     .child = after.id,
                     .work_id = work_id,
-                    .outcome = try v2Outcome(after.last_outcome orelse return error.InvalidState),
-                    .data = try finishData(arena, if (after.last_failure) |failure| failure.view() else null, after.last_report_owed, after.last_end),
+                    .outcome = outcome,
+                    .data = try finishLineData(arena, outcome, if (after.last_failure) |failure| failure.view() else null, after.last_report_owed, after.last_end),
                 } });
             }
         }
@@ -3290,6 +3312,52 @@ test "a finish that owes a report says so on its line, and the fold reads it bac
         defer registry.deinit(alloc);
         try std.testing.expectEqual(fold.owed, registry.children[0].last_report_owed);
     }
+}
+
+test "an interrupted finish that owes nothing says so, so neither the child nor the parent's reports read it as repair's" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent_id = "01J00000000000000000000000";
+    const named = "01J00000000000000000000002";
+    var old = try Registry.init(alloc, parent_id);
+    defer old.deinit(alloc);
+    var next = try old.clone(alloc);
+    var first = try testWork(alloc, "work-1", 0xab);
+    defer first.deinit(alloc);
+    try next.appendPersistent(alloc, named, "reviewer", "", first);
+    const spawned = try planLines(a, old, next);
+    advance(alloc, &old, next);
+
+    // A stop by the parent, or a closed tree, ends the work interrupted and
+    // owing nothing, under a spawn that names a report rule.
+    next = try old.clone(alloc);
+    try next.finishWithReport(alloc, named, "work-1", .interrupted, null, false, .{});
+    const finished = try planLines(a, old, next);
+    advance(alloc, &old, next);
+    try std.testing.expectEqualStrings("{\"report\":false}", finished[0].finished.data orelse "");
+
+    const entry: session_adapter.Child = .{
+        .id = @constCast(named),
+        .work_id = @constCast("work-1"),
+        .open = false,
+        .outcome = finished[0].finished.outcome,
+        .spawn_data = @constCast(spawned[0].spawned.data.?),
+        .finish_data = if (finished[0].finished.data) |data| @constCast(data) else null,
+        .seq = 2,
+    };
+    var child = try childFromFolded(alloc, entry);
+    defer child.deinit(alloc);
+    try std.testing.expect(!child.last_report_owed);
+    try std.testing.expectEqual(EndFacts{}, child.last_end);
+    var fold: reports.PendingFold = .{};
+    defer fold.deinit(alloc);
+    const spawn = spawned[0].spawned;
+    const finish = finished[0].finished;
+    try fold.step(alloc, .{ .spawned = .{ .child = spawn.child, .work_id = spawn.work_id, .data = spawn.data } });
+    try fold.step(alloc, .{ .finished = .{ .child = finish.child, .work_id = finish.work_id, .outcome = finish.outcome, .data = finish.data } });
+    try std.testing.expectEqual(@as(usize, 0), fold.pending.items.len);
 }
 
 test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
