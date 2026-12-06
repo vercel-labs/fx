@@ -1416,6 +1416,19 @@ fn validateCliTeamCredential(
     };
 }
 
+/// The `fx provider` error for a custom connection whose credential is missing.
+/// Caller owns the text.
+fn configuredCredentialDetail(alloc: Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
+    const where = try config_runtime.connectionAuthHome(alloc, definition);
+    defer alloc.free(where);
+    return alloc.print("configure the connection's auth in {s} first", .{where});
+}
+
+/// What `fx login` says after it signs in a custom connection.
+fn configuredLoginNotice() []const u8 {
+    return profile_paths.displayText("Custom connections configure auth in ~/.fx/settings.json or in their mod.\n");
+}
+
 fn writeProviderActivationError(
     alloc: Allocator,
     deps: RunDeps,
@@ -1859,6 +1872,9 @@ fn activateProviderSelectionFallible(
     else if (prepared_credential) |*value|
         value
     else {
+        var configured_detail: ?[]u8 = null;
+        defer if (configured_detail) |text| alloc.free(text);
+        const definition = if (settings.providers) |*registry| registry.get(target.label()) else null;
         try writeProviderActivationError(
             alloc,
             deps,
@@ -1868,7 +1884,10 @@ fn activateProviderSelectionFallible(
                 .grok => "Grok credential is unavailable",
                 .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
-                .configured => "configure the connection's auth in ~/.fx/settings.json first",
+                .configured => blk: {
+                    configured_detail = try configuredCredentialDetail(alloc, definition);
+                    break :blk configured_detail.?;
+                },
             },
         );
         return false;
@@ -2311,7 +2330,7 @@ fn runNonInteractiveWithDeps(
                 .codex => try writeStdout(deps, "Signed in with Codex.\n"),
                 .grok => try writeStdout(deps, "Signed in with Grok.\n"),
                 .google => unreachable,
-                .configured => try writeStdout(deps, "Custom connections configure auth in ~/.fx/settings.json.\n"),
+                .configured => try writeStdout(deps, configuredLoginNotice()),
             }
             try switch_notice.write(deps);
             return .handled_success;
@@ -3810,7 +3829,7 @@ fn statusSnapshotFromStartupWithBuild(
         .effort = startup.effort,
         .provider = startup.provider,
         .auth = startup.auth,
-        .auth_help = startup.auth.missingHelp(.cli),
+        .auth_help = if (startup.auth_help) |help| help else startup.auth.missingHelp(.cli),
         .permission_mode = permissionModeForSnapshot(startup.permission_mode),
         .workspace_root = startup.workspace_root,
         .history_turns = 0,
@@ -10065,6 +10084,47 @@ const CreditsProviderProbe = struct {
 
 fn ownedCreditsErrorSnapshot(alloc: Allocator, message: []const u8) output_contracts.CreditsSnapshot {
     return .{ .err_message = alloc.dupe(u8, message) catch null };
+}
+
+test "a custom connection without its credential names its mod, or settings.json, in the fx provider error" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+
+    const from_mod = try configuredCredentialDetail(alloc, mod_registry.get("vault"));
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("configure the connection's auth in mod demo-kit first", from_mod);
+    const from_settings = try configuredCredentialDetail(alloc, settings_registry.get("vault"));
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("configure the connection's auth in ~/.fx/settings.json first", from_settings);
+    const unknown = try configuredCredentialDetail(alloc, null);
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("configure the connection's auth in ~/.fx/settings.json or its mod first", unknown);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try configuredCredentialDetail(alloc, settings_registry.get("vault"));
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("configure the connection's auth in $FX_HOME/settings.json first", moved);
+}
+
+test "fx login names settings.json or the mod for a custom connection's auth" {
+    try std.testing.expectEqualStrings(
+        "Custom connections configure auth in ~/.fx/settings.json or in their mod.\n",
+        configuredLoginNotice(),
+    );
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqualStrings(
+        "Custom connections configure auth in $FX_HOME/settings.json or in their mod.\n",
+        configuredLoginNotice(),
+    );
 }
 
 test "formatLoginProviderSwitchNotice formats cross-provider switches and returns null when unchanged" {

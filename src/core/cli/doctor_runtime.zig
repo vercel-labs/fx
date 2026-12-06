@@ -435,10 +435,11 @@ fn appendConfiguredAuthCheck(
             try appendCheckOwned(checks, alloc, "auth", .ok, detail);
         },
         .bearer => |env| {
-            if (auth.missingHelp(.cli)) |help| {
+            if (try auth.missingHelpFor(alloc, .cli, definition)) |help| {
+                errdefer alloc.free(help);
                 const fix = try connectionAuthFix(alloc, definition);
                 errdefer alloc.free(fix);
-                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = fix, .owned_fix = fix });
+                try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .owned_detail = help, .fix = fix, .owned_fix = fix });
                 return;
             }
             const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type bearer ({s})", .{ definition.id, env });
@@ -1233,6 +1234,34 @@ fn connectionFix(alloc: Allocator, registry: *const configured_provider.Registry
     const provider = try model_provider.parse(id).?.bind(registry.*);
     try appendAuthCheck(&checks, alloc, auth, provider, registry);
     return alloc.dupe(u8, checks.items[0].fix.?);
+}
+
+test "a connection's missing credential detail names its mod, or settings.json, by where the connection came from" {
+    const alloc = std.testing.allocator;
+    const auth: auth_runtime.StatusSnapshot = .{ .required_source = .configured };
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault_mod\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v2\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault_settings\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"VAULT_TOKEN\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try appendAuthCheck(&checks, alloc, auth, try model_provider.parse("vault_mod").?.bind(mod_registry), &mod_registry);
+    try appendAuthCheck(&checks, alloc, auth, try model_provider.parse("vault_settings").?.bind(settings_registry), &settings_registry);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in mod demo-kit; no other provider was selected.", checks.items[0].detail);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.", checks.items[1].detail);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try appendAuthCheck(&checks, alloc, auth, try model_provider.parse("vault_settings").?.bind(settings_registry), &settings_registry);
+    try std.testing.expectEqualStrings("The configured provider credential is unavailable. Check the connection's auth in $FX_HOME/settings.json; no other provider was selected.", checks.items[2].detail);
 }
 
 test "format config presence names existing layers" {
