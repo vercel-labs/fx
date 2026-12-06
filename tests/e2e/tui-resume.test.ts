@@ -15461,8 +15461,7 @@ function enabledTtyFlags(sttyOutput: string): string[] {
 }
 
 function alternateScreenOn(session: TmuxSession): boolean {
-  const state = execFileSync(
-    "tmux",
+  const state = session.run(
     ["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"],
     { encoding: "utf8" },
   ).trim();

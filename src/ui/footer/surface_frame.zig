@@ -653,7 +653,8 @@ fn buildFooterSurfaceProjection(
             settings_picker_row_budget,
         )
     else if (show_mcp_menu)
-        mcp_host_menu_presentation.menuRowCount(
+        try mcp_host_menu_presentation.menuRowCount(
+            alloc,
             ctx.mcp_host_menu,
             shell.layout.cols,
             mcp_picker_row_budget,
