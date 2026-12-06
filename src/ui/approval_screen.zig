@@ -411,6 +411,8 @@ fn paintCommandApproval(
 
     var encoded = try approval_ui.projectCommandText(alloc, command);
     defer encoded.deinit(alloc);
+    const marks = try approval_ui.encodeSegmentMarks(alloc, command, request.segment_annotations);
+    defer if (marks.len != 0) alloc.free(marks);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -434,6 +436,7 @@ fn paintCommandApproval(
     const max_scroll_rows = try writeCommandRows(
         &out.writer,
         encoded.bytes,
+        marks,
         screen_state.document_scroll_rows,
         screen_layout.command_start_row,
         screen_layout.command_rows,
@@ -541,6 +544,7 @@ fn writeApprovalPanelScreenRow(
 fn writeCommandRows(
     writer: *std.Io.Writer,
     command: []const u8,
+    marks: []const approval_ui.CommandSegmentMark,
     scroll_rows: usize,
     start_row: u16,
     row_count: u16,
@@ -564,7 +568,17 @@ fn writeCommandRows(
             try writer.print("\x1b[{d};1H", .{start_row + painted_rows});
             try writer.writeAll(ui_render.tag_style);
             try writer.writeAll(if (visual_row == 0) "  $ " else "    ");
-            try writer.writeAll(segment);
+            if (marks.len == 0) {
+                try writer.writeAll(segment);
+            } else {
+                // The segment is a slice of `command`, so the offset is exact.
+                try approval_ui.writeSegmentMarkedText(
+                    writer,
+                    segment,
+                    @intFromPtr(segment.ptr) - @intFromPtr(command.ptr),
+                    marks,
+                );
+            }
             try writer.writeAll(ui_render.reset_style);
             try writer.writeAll("\x1b[K");
             painted_rows += 1;
