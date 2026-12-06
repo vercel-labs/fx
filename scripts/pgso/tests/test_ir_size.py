@@ -1323,6 +1323,85 @@ class NoOutlineTests(LlvmCase):
         self.assertIn("is defined", result.stderr)
         self.assertFalse(output.exists())
 
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM with libLLVM is not installed")
+class OptSizeTests(LlvmCase):
+    IR = (
+        "define void @startup_cold() { ret void }\n"
+        "define void @startup_shared() { ret void }\n"
+        "define void @other() { ret void }\n"
+        "declare void @external()\n"
+    )
+
+    def opt_size(self, source: pathlib.Path, names: str) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+        functions = self.root / "opt_size_functions.txt"
+        functions.write_text(names)
+        output = self.root / "optsized.bc"
+        result = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "--functions", str(functions),
+             "opt-size", str(source), str(output)],
+            capture_output=True,
+            text=True,
+        )
+        return result, output
+
+    def test_marks_only_listed_defined_functions_with_optsize_and_not_minsize(self) -> None:
+        result, output = self.opt_size(self.assemble("functions", self.IR), "startup_cold\nexternal\nmissing\n")
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            {"pass": "opt-size", "listed_functions": 3, "marked_functions": 1},
+            json.loads(result.stdout),
+        )
+        text = subprocess.run(
+            [str(LLVM_BIN / "llvm-dis"), str(output), "-o", "-"], check=True, capture_output=True, text=True
+        ).stdout
+        startup = next(line for line in text.splitlines() if line.startswith("define void @startup_cold"))
+        shared = next(line for line in text.splitlines() if line.startswith("define void @startup_shared"))
+        other = next(line for line in text.splitlines() if line.startswith("define void @other"))
+        group = startup.split("#")[1].split()[0]
+        attrs = next(line for line in text.splitlines() if line.startswith(f"attributes #{group} "))
+        self.assertIn("optsize", attrs)
+        self.assertNotIn("minsize", attrs)
+        self.assertNotIn("#", shared)
+        self.assertNotIn("#", other)
+
+    def test_optsize_and_nooutline_compose_without_minsize(self) -> None:
+        result, optsized = self.opt_size(self.assemble("functions", self.IR), "startup_cold\n")
+        self.assertEqual(0, result.returncode, result.stderr)
+        no_out_list = self.root / "no_outline_functions.txt"
+        no_out_list.write_text("startup_cold\nstartup_shared\n")
+        output = self.root / "both.bc"
+        result2 = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "--functions", str(no_out_list),
+             "no-outline", str(optsized), str(output)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, result2.returncode, result2.stderr)
+        text = subprocess.run(
+            [str(LLVM_BIN / "llvm-dis"), str(output), "-o", "-"], check=True, capture_output=True, text=True
+        ).stdout
+        startup = next(line for line in text.splitlines() if line.startswith("define void @startup_cold"))
+        shared = next(line for line in text.splitlines() if line.startswith("define void @startup_shared"))
+        group_s = startup.split("#")[1].split()[0]
+        attrs_s = next(line for line in text.splitlines() if line.startswith(f"attributes #{group_s} "))
+        self.assertIn("optsize", attrs_s)
+        self.assertIn('"nooutline"', attrs_s)
+        self.assertNotIn("minsize", attrs_s)
+        group_b = shared.split("#")[1].split()[0]
+        attrs_b = next(line for line in text.splitlines() if line.startswith(f"attributes #{group_b} "))
+        self.assertIn('"nooutline"', attrs_b)
+        self.assertNotIn("optsize", attrs_b)
+        self.assertNotIn("minsize", attrs_b)
+
+    def test_fails_when_no_listed_function_is_defined(self) -> None:
+        result, output = self.opt_size(self.assemble("functions", self.IR), "external\nmissing\n")
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn("is defined", result.stderr)
+        self.assertFalse(output.exists())
+
 ZERO_FILL_STATE = (
     "@target = internal global i32 7, align 4\n"
     "@state = internal unnamed_addr global { [8192 x i8], i32, ptr, i64 } "

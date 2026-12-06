@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const model_provider = @import("model_provider.zig");
 const image_route = @import("../images/image_route.zig");
 
@@ -381,9 +382,13 @@ pub fn chosenEffortRejection(
         if (index > 0) try set.appendSlice(alloc, ", ");
         try set.appendSlice(alloc, option.label());
     }
+    // Every host shows this text as it is. An effort's name has only the
+    // characters `types.ReasoningEffort` takes, but a model id comes from a
+    // flag or a catalog and can hold escape bytes, so it is made
+    // terminal-safe here, once for every host.
     return try alloc.print(
-        "Reasoning effort \"{s}\" is not available for model \"{s}\" (available: {s})",
-        .{ effort.label(), model, set.items },
+        "Reasoning effort \"{s}\" is not available for model \"{f}\" (available: {s})",
+        .{ effort.label(), text_utils.terminalSafe(model), set.items },
     );
 }
 
@@ -991,6 +996,21 @@ test "chosenEffortRejection names the advertised set" {
     try std.testing.expect(std.mem.find(u8, rejection, "\"max\"") != null);
     try std.testing.expect(std.mem.find(u8, rejection, "provider/model") != null);
     try std.testing.expect(std.mem.find(u8, rejection, "low, high") != null);
+}
+
+test "chosenEffortRejection keeps the escape bytes of a model id off the terminal" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    const rejection = (try chosenEffortRejection(alloc, capabilities, .literal("xhigh"), "openai/evil\x1b[31mRED\x1b]0;t\x07")).?;
+    defer alloc.free(rejection);
+    try std.testing.expect(std.mem.findScalar(u8, rejection, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, rejection, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, rejection, "RED") != null);
 }
 
 test "chosenEffortRejection reports models without advertised efforts" {

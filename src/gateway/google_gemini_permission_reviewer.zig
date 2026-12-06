@@ -33,6 +33,7 @@ fn reviewWithSend(
         else => .gemini_api_key,
     };
     return responses_reviewer.review(alloc, input, request, .{
+        .provider = .google,
         .source = source,
         .model = reviewerModel(input, source),
         .validate_fn = validateCredential,

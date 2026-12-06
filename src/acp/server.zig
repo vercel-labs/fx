@@ -3045,6 +3045,7 @@ fn startPromptWithInputId(
         }
     };
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
+    try awaitSkills(state);
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
@@ -4212,13 +4213,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     if (comptime !host_target.is_wasm) {
-        if (!state.cfg.minimalKernel()) {
-            var loaded_skills = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
-            errdefer loaded_skills.deinit(alloc);
-            skill_runtime.traceDiagnostics("acp_startup", loaded_skills.diagnostics);
-            try state.skills.replaceLoadedWithMods(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics, loaded_skills.mod_pins);
-            loaded_skills = .{};
-        }
+        if (!state.cfg.minimalKernel()) try startSkillsLoad(state, state.workspace_root);
     }
 
     if (!state.cfg.minimalKernel()) {
@@ -4284,6 +4279,50 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_sse = false,
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+}
+
+/// Starts loading the skills of `workspace_root` beside the request loop, so
+/// no reply waits for them; a prompt waits for them first (`awaitSkills`). A
+/// load already running finishes first, and this one runs for the server's
+/// workspace root at that time.
+pub fn startSkillsLoad(state: *ServerState, workspace_root: []const u8) !void {
+    const alloc = state.alloc;
+    if (state.skills.dir.len == 0) {
+        // An empty catalog records the managed directory the load scans.
+        if (try skill_loading.resolveManagedSkillsDir(alloc)) |dir| {
+            state.skills.replaceLoaded(alloc, dir, &.{}, &.{}) catch |err| {
+                alloc.free(dir);
+                return err;
+            };
+        }
+    }
+    const home = try skill_loading.resolveSkillsHome(alloc);
+    defer if (home) |value| alloc.free(value);
+    _ = try state.skills.requestRefresh(alloc, workspace_root, home, builtin_skills.root_policy);
+}
+
+/// Waits for the skills load that `startSkillsLoad` started, and every load
+/// queued behind it, so a prompt sees every skill of its workspace. A load
+/// that failed is done again here, as `initialize` did before it loaded
+/// skills beside the request loop.
+fn awaitSkills(state: *ServerState) !void {
+    if (comptime host_target.is_wasm) return;
+    if (state.cfg.minimalKernel()) return;
+    const alloc = state.alloc;
+    while (state.skills.refreshActive()) {
+        switch (try state.skills.awaitRefresh(alloc, state.workspace_root, builtin_skills.root_policy)) {
+            .adopted => skill_runtime.traceDiagnostics("acp_skills", state.skills.diagnostics),
+            .failed => {
+                debug_trace.logf("skills", "acp skills load failed; loading them before the prompt", .{});
+                var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
+                errdefer loaded.deinit(alloc);
+                skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
+                try state.skills.replaceLoadedWithMods(alloc, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+                loaded = .{};
+            },
+            .none, .unchanged => {},
+        }
+    }
 }
 
 /// The selected model's capabilities from `provider`'s catalog, loading it
@@ -4410,9 +4449,6 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     return true;
 }
 
-/// Pure decision for a host-supplied effort override: returns an owned
-/// rejection message naming the model's advertised efforts, or null when the
-/// effort is usable. Caller frees the returned slice.
 /// Applies a host-supplied fast-lane override to sessions created after
 /// initialize. Enabling fast mode requires the selected model to offer a fast
 /// path whenever the catalog resolves; a catalog outage leaves the override in
@@ -6222,6 +6258,133 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
     const reads_before_logout_read = keychain.load_calls;
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null) == null);
     try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+}
+
+test "ACP initialize answers while a slow skill directory loads, and a prompt sent at once sees every skill" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const FailingCatalog = struct {
+        fn fetch(_: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try home.dir.createDirPath(io, ".fx/skills/slow-skill");
+    try home.dir.writeFile(io, .{
+        .sub_path = ".fx/skills/slow-skill/SKILL.md",
+        .data = "---\nname: slow-skill\ndescription: Found behind a slow directory.\n---\nbody\n",
+    });
+    try home.dir.createDirPath(io, "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, home.dir, "workspace");
+    defer alloc.free(workspace_path);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var slow: skill_runtime.SlowDiscovery = .{};
+    slow.install();
+    defer skill_runtime.SlowDiscovery.uninstall();
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.home_override = home_path;
+    cfg.workspace_root_override = workspace_path;
+    cfg.auth_mode = .host_managed;
+    cfg.provider_set.gateway.model_catalog = .{ .context = null, .fetch_fn = FailingCatalog.fetch, .reports_connection = true };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+    };
+    defer state.deinit();
+    // Runs before `state.deinit`, which ends a load the directory still holds.
+    defer slow.release();
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    try handleInitialize(&state, alloc, &msg);
+    try std.testing.expect(state.initialized);
+    if (slow.timed_out.load(.acquire)) {
+        std.debug.print("the initialize reply waited {d} ms for the slow skill directory\n", .{skill_runtime.SlowDiscovery.hold_limit_ms});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.skills.items.len);
+
+    // The directory answers; a prompt sent now waits for the whole load.
+    slow.release();
+    try awaitSkills(&state);
+    var catalog = state.skills.acquireCatalog();
+    defer catalog.deinit();
+    const found = for (catalog.items) |skill| {
+        if (std.mem.eql(u8, skill.name, "slow-skill")) break true;
+    } else false;
+    try std.testing.expect(found);
+}
+
+test "a session's skills, loaded while the launch folder's still load, are the ones its prompt sees" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    for ([_][]const u8{ "launch", "session" }) |name| {
+        var dir_buf: [64]u8 = undefined;
+        const dir = try std.mem.print(&dir_buf, "{s}/.fx/skills/{s}-skill", .{ name, name });
+        try home.dir.createDirPath(io, dir);
+        var path_buf: [96]u8 = undefined;
+        var data_buf: [128]u8 = undefined;
+        try home.dir.writeFile(io, .{
+            .sub_path = try std.mem.print(&path_buf, "{s}/SKILL.md", .{dir}),
+            .data = try std.mem.print(&data_buf, "---\nname: {s}-skill\ndescription: A project skill.\n---\nbody\n", .{name}),
+        });
+    }
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    const launch_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "launch");
+    defer alloc.free(launch_root);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var slow: skill_runtime.SlowDiscovery = .{};
+    slow.install();
+    defer skill_runtime.SlowDiscovery.uninstall();
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "session"),
+    };
+    defer state.deinit();
+    defer slow.release();
+
+    // `initialize` started the launch folder's load, and the directory holds it.
+    try startSkillsLoad(&state, launch_root);
+    // A session for another folder starts its own load before the first ends.
+    try startSkillsLoad(&state, state.workspace_root);
+    slow.release();
+    try awaitSkills(&state);
+
+    var catalog = state.skills.acquireCatalog();
+    defer catalog.deinit();
+    var names: [2]bool = .{ false, false };
+    for (catalog.items) |skill| {
+        if (std.mem.eql(u8, skill.name, "launch-skill")) names[0] = true;
+        if (std.mem.eql(u8, skill.name, "session-skill")) names[1] = true;
+    }
+    try std.testing.expect(!names[0]);
+    try std.testing.expect(names[1]);
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

@@ -839,6 +839,9 @@ const AskContext = struct {
     /// This run's turn captures, when `workspace_capture` is on (D98).
     turn_capture: turn_capture.TurnCapture = .{},
     requested_resume: ?ResumeTarget = null,
+    /// What a new session starts with (`StartupState.seed_provider`); the
+    /// run's flags then join it as its choices.
+    seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []const u8 = "",
     command_timeout_ms: ?usize = null,
     session: SessionRuntime,
@@ -1147,7 +1150,7 @@ const AskContext = struct {
         }
         const store = &self.v2_store.?;
         const seed_preferences = session_codec.DurableSessionPreferences{
-            .provider = self.provider,
+            .provider = self.seed_provider,
             .model = @constCast(self.seed_model),
             .effort = self.turn_settings.effort,
             .fast_mode = self.turn_settings.fast_mode,
@@ -1384,9 +1387,9 @@ const AskContext = struct {
 
     fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
+        const reviewer = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -2104,7 +2107,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.command_timeout_ms = options.command_timeout_ms;
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
-    ctx.seed_model = startup.configured_model;
+    ctx.seed_provider = startup.seed_provider;
+    ctx.seed_model = startup.seed_model;
     ctx.requested_resume = options.resume_target;
     ctx.agent_step_limit = startup.agent_step_limit;
     ctx.context_limits = startup.context_limits;
@@ -2151,68 +2155,57 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
-    // Ask flags win over startup and over a resumed session's preferences,
-    // and are the person's choices for the session from this run on, so they
-    // are saved below (`session_codec.RunChoices`).
-    var run_choices: session_codec.RunChoices = .{};
+    // Ask flags win over startup and over a resumed session's preferences.
+    // Each value goes to `session_codec.runChoices` with its source, and what
+    // it returns is saved below as the session's choices.
+    var run_values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
     if (options.provider_override != null) {
-        run_choices.provider = ctx.provider;
-        run_choices.model = ctx.model;
+        run_values.provider = .{ .value = ctx.provider, .source = .flag };
+    } else if (config_runtime.providerEnvOverride() != null) {
+        run_values.provider = .{ .value = ctx.provider, .source = .env };
+    }
+    if (startup.model_source == .process_override) {
+        run_values.model = .{ .value = ctx.model, .source = .env };
     }
     if (options.model_override) |model| {
         ctx.model = model;
-        run_choices.model = model;
+        run_values.model = .{ .value = model, .source = .flag };
     }
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
-        run_choices.effort = effort;
+        run_values.effort = .{ .value = effort, .source = .flag };
     }
     if (options.fast_override) |fast| {
         ctx.turn_settings.fast_mode = fast;
         if (fast) ctx.turn_settings.ultrafast_mode = false;
-        run_choices.fast_mode = fast;
+        run_values.fast_mode = .{ .value = fast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
         // Default fast mode applies to the compiled default model only; an
-        // explicit model override drops it unless --fast restores it.
+        // explicit model override drops it unless --fast restores it, so
+        // the --model flag chose it off.
         ctx.turn_settings.fast_mode = false;
-        run_choices.fast_mode = false;
+        run_values.fast_mode = .{ .value = false, .source = .flag };
     }
     if (options.ultrafast_override) |ultrafast| {
         ctx.turn_settings.ultrafast_mode = ultrafast;
         if (ultrafast) ctx.turn_settings.fast_mode = false;
-        run_choices.ultrafast_mode = ultrafast;
+        run_values.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
         // Ultrafast mode must never follow an explicit model override by default.
         ctx.turn_settings.ultrafast_mode = false;
-        run_choices.ultrafast_mode = false;
+        run_values.ultrafast_mode = .{ .value = false, .source = .flag };
     }
+    const run_choices = session_codec.runChoices(run_values);
     if (options.provider_order_override) |order| {
         ctx.turn_settings.provider_order = order;
     }
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
-    if (options.effort_override) |effort| {
-        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
-            defer alloc.free(message);
-            if (options.output_mode != .json) {
-                try ctx.writeStderr("fx ask: ");
-                try ctx.writeStderr(message);
-                try ctx.writeStderr("\n");
-            }
-            return error.UnavailableReasoningEffort;
-        }
-    }
-    if (run_choices.any()) if (ctx.v2) |v2| {
-        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer ctx.session_write_mutex.unlock(io_mod.getIo());
-        try saveRunChoices(alloc, v2, run_choices);
-    };
-
     if (options.output_mode.isTerminal()) {
         presenter = try ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -2336,6 +2329,34 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
         }
     }
+
+    // The one point where the run's model and its catalog access are final:
+    // after sign-in and Token Pass, and before the first request. The effort
+    // check reads the model's real catalog here, and the run's choices are
+    // saved only once the run goes ahead.
+    if (options.effort_override) |effort| {
+        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
+            defer alloc.free(message);
+            if (options.output_mode != .json) {
+                try ctx.writeStderr("fx ask: ");
+                try ctx.writeStderr(message);
+                try ctx.writeStderr("\n");
+            }
+            return error.UnavailableReasoningEffort;
+        }
+    }
+    if (run_choices.any()) if (ctx.v2) |v2| {
+        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.session_write_mutex.unlock(io_mod.getIo());
+        try saveRunChoices(alloc, v2, run_choices);
+    };
+    if (run_choices.provider_not_kept) |not_kept| if (ctx.v2 != null) {
+        const line = try not_kept.text(alloc);
+        defer alloc.free(line);
+        try ctx.writeStderr("fx ask: note: ");
+        try ctx.writeStderr(line);
+        try ctx.writeStderr("\n");
+    };
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     scope.restored_image_catalog = restored_image_catalog;
@@ -5833,6 +5854,7 @@ fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provi
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.configured_model = try alloc.dupe(u8, default_model);
+    state.seed_model = try alloc.dupe(u8, default_model);
     return state;
 }
 
@@ -6679,6 +6701,88 @@ test "fx ask refuses a refreshed login on another team" {
     try std.testing.expectError(error.CredentialAuthorityChanged, adoptRefreshedAskCredential(&ctx, alloc, &refreshed));
     try std.testing.expectEqualStrings("stale-token", ctx.api_key);
     try std.testing.expectEqualStrings("team_123", ctx.gateway_team.?);
+}
+
+test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+    const configured_provider = @import("../config/configured_provider.zig");
+    const Reviewer = struct {
+        var calls: usize = 0;
+
+        fn review(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: permission_auto_classifier.ProviderInput,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            calls += 1;
+            return .evidence_incomplete;
+        }
+
+        fn configuredBundle(_: ?*anyopaque, _: *const configured_provider.Definition) provider_set.Bundle {
+            return .{ .permission_reviewer = .{ .review_fn = review } };
+        }
+    };
+    Reviewer.calls = 0;
+
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    var cfg = testConfig();
+    cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
+    cfg.provider_set.definitions = &definitions;
+    cfg.provider_set.configured_fn = Reviewer.configuredBundle;
+    var ctx = AskContext.init(
+        alloc,
+        cfg,
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    const call: ToolCall = .{
+        .id = "review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch review.txt\"}",
+    };
+    const review_turn = TestReviewTurn.init("Create review.txt.", call);
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = review_turn.context(),
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = call.name, .arguments_json = call.arguments_json } },
+    };
+
+    // A ChatGPT token never goes to AI Gateway's reviewer, and the review
+    // is unavailable, which never approves (R4.2, R4.8).
+    ctx.provider = .gateway;
+    ctx.api_key = "tok_test_chatgpt";
+    ctx.credential_source = .chatgpt_subscription;
+    try std.testing.expectEqual(
+        permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing },
+        try ctx.admissionAutoClassifier().review(alloc, request),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Reviewer.calls);
+
+    // An AI Gateway key, a sign-in the host manages, and a custom
+    // connection with no key each still reach their reviewer.
+    ctx.api_key = "tok_test_123";
+    ctx.credential_source = .ai_gateway_api_key;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), Reviewer.calls);
+    ctx.api_key = "";
+    ctx.credential_source = .host_managed;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 2), Reviewer.calls);
+    ctx.provider = model_provider.parse("local").?;
+    ctx.credential_source = .configured;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 3), Reviewer.calls);
 }
 
 test "fx ask ChatGPT route disables Gateway-backed auxiliary providers" {
@@ -7636,6 +7740,8 @@ test "fx ask automatic review observes worker cancellation" {
         "/tmp/workspace",
     );
     defer ctx.deinit();
+    // A sign-in AI Gateway takes, so the review reaches its reviewer.
+    ctx.credential_source = .ai_gateway_api_key;
     ctx.worker.worker_cancel_requested.store(true, .seq_cst);
 
     const call: ToolCall = .{

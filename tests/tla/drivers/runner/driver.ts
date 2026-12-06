@@ -656,7 +656,7 @@ function nextBlocker(): string | null {
   if (!existsSync(join(worktree, "src", "core", "runner"))) {
     return "src/core/runner/ is not in this checkout: the runner code these models describe is missing";
   }
-  if (!existsSync(binary)) return `missing ${binary}; run zig build first or set FX_BIN`;
+  if (!existsSync(binary)) return `missing ${binary}; run zig build first or set FX_TLA_BIN`;
   return null;
 }
 
