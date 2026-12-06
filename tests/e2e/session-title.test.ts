@@ -22,6 +22,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 
 const MAIN_MODEL = "openai/gpt-5.5";
 const TITLE_MODEL = "openai/gpt-5.6-luna";
@@ -474,7 +475,7 @@ test("fx ask exits promptly on SIGINT while its title request never answers", as
       return new Promise<Response>(() => {});
     }],
   });
-  const child = Bun.spawn([FX_BIN, "ask", "refactor the renderer loop to fix the crash"], {
+  const child = bunSpawnFx(["ask", "refactor the renderer loop to fix the crash"], {
     cwd: root.workspace,
     env: baseEnv(root, gateway),
     stdout: "pipe",

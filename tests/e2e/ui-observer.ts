@@ -5,7 +5,6 @@
  * freshly built fx binary in tmux, arms one observer checkpoint, releases one
  * fixture transition, and saves terminal plus replay artifacts for review.
  */
-import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -30,6 +29,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
+import { execFxSync } from "./fx-spawn";
 
 const TIMEOUT_MS = 20_000;
 
@@ -286,7 +286,7 @@ async function captureArtifacts(
   const marker = `ui-observer:${scenario}:${context.checkpoint}:frame:${sequence}`;
   const tapePath = join(context.artifactDir, "session.fxtp");
   const replayDir = join(context.artifactDir, "replay");
-  execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", replayDir], {
+  execFxSync(["replay", tapePath, "--frames-dir", replayDir], {
     cwd: context.artifactDir,
     stdio: "pipe",
   });

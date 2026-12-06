@@ -1750,3 +1750,91 @@ test("u3 passes", () => {
     });
   });
 });
+
+// Each place in a file under tests/e2e that starts fx directly: FX_BIN as the
+// program of a spawn or exec call, or a path to zig-out/bin/fx built from the
+// checkout. fx-spawn.ts is the door for those starts; TmuxSession and runFx
+// build their own command. Each start is `file:line: text`.
+//
+// The scan reads the source text. It sees FX_BIN only where it is the
+// program, so a start through another program (`sh -c 'exec "$0"' FX_BIN`) or
+// through a variable that holds FX_BIN passes. conformance/ is its own npm
+// package, and starts the fx path its runner gives it.
+function directFxStarts(root: string): string[] {
+  const doors = new Set(["fx-spawn.ts"]);
+  const programStart = /(?<![\w$])[\w$.]*(?:[sS]pawn|[eE]xec)[\w$]*\s*\(\s*(?:\{\s*cmd\s*:\s*)?\[?\s*FX_BIN\b/g;
+  const binPath = /(?<![\w$.])(?:resolve|join)\(\s*(?:import\.meta\.dir(?:name)?|__dirname|REPO_ROOT)\s*,[^)]*?(?:zig-out\/bin\/fx\b|["']zig-out["']\s*,\s*["']bin["']\s*,\s*["']fx["'])/g;
+  const starts: string[] = [];
+  const walk = (dir: string) => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      const name = relative(root, path);
+      if (entry.isDirectory()) {
+        if (entry.name !== "node_modules" && name !== "conformance") walk(path);
+        continue;
+      }
+      if (!/\.(ts|mjs|js)$/.test(entry.name) || doors.has(name)) continue;
+      const text = readFileSync(path, "utf8");
+      const matches = [...text.matchAll(programStart), ...text.matchAll(binPath)].sort((a, b) => a.index - b.index);
+      for (const match of matches) {
+        const line = text.slice(0, match.index).split("\n").length;
+        starts.push(`${name}:${line}: ${match[0].replace(/\s+/g, " ")}`);
+      }
+    }
+  };
+  walk(root);
+  return starts;
+}
+
+describe("fx process door", () => {
+  test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
+    expect(directFxStarts(import.meta.dir)).toEqual([]);
+  });
+
+  test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
+    // Each "@" keeps this file's own text out of the scan; the files get the
+    // text without it.
+    const write = (path: string, lines: string[]) => writeFileSync(path, lines.join("\n").replaceAll("@", ""));
+    const dir = mkdtempSync(join(tmpdir(), "fx-door-scan-"));
+    try {
+      mkdirSync(join(dir, "conformance"));
+      mkdirSync(join(dir, "sub"));
+      write(join(dir, "fx-spawn.ts"), ["spawn(@FX_BIN, args);"]);
+      write(join(dir, "conformance", "client.ts"), ["spawn(@FX_BIN, args);"]);
+      write(join(dir, "a.test.ts"), [
+        'spawn(@FX_BIN, ["acp"], { env });',
+        'nodeSpawn(@FX_BIN, ["acp"]);',
+        'Bun.spawn([@FX_BIN, "ask"], { env });',
+        "Bun.spawnSync({",
+        '  cmd: [@FX_BIN, "replay", tape],',
+        "});",
+        "execFileSync(",
+        "  @FX_BIN,",
+        '  ["replay", tape],',
+        ");",
+        'const fx = resolve(@import.meta.dir, "../../zig-out/bin/fx");',
+        'const other = join(@REPO_ROOT, "zig-out", "bin", "fx");',
+      ]);
+      write(join(dir, "sub", "b.ts"), [
+        'bunSpawnFx(["ask"], { env });',
+        'spawnFxSync(["--version"]);',
+        "TmuxSession.create({ cmd: shellQuote(FX_BIN) });",
+        "Bun.spawn([\"sh\", \"-c\", 'exec \"$0\"', FX_BIN]);",
+        'const fake = join(repo, "zig-out", "bin", "fx");',
+        "spawnSync(FX_BIN_DIR, []);",
+      ]);
+      expect(directFxStarts(dir)).toEqual([
+        "a.test.ts:1: spawn(@FX_BIN",
+        "a.test.ts:2: nodeSpawn(@FX_BIN",
+        "a.test.ts:3: Bun.spawn([@FX_BIN",
+        "a.test.ts:4: Bun.spawnSync({ cmd: [@FX_BIN",
+        "a.test.ts:7: execFileSync( @FX_BIN",
+        'a.test.ts:11: resolve(@import.meta.dir, "../../zig-out/bin/fx',
+        'a.test.ts:12: join(@REPO_ROOT, "zig-out", "bin", "fx"',
+      ].map((start) => start.replaceAll("@", "")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

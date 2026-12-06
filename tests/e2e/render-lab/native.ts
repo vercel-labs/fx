@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
+import { execFxSync } from "../fx-spawn";
 import { shellQuote } from "../tmux-helpers";
 import { analyzeRun, PROMPT_TEXT } from "./analyzer";
 import {
@@ -798,8 +799,7 @@ function writeFrame(manifest: RenderLabManifest, frame: RenderLabFrame): void {
 
 async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
   try {
-    const output = execFileSync(
-      FX_BIN,
+    const output = execFxSync(
       ["replay", manifest.tapePath, "--json", "--golden", manifest.finalGridPath],
       { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );

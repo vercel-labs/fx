@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown, runTeardownSync } from "../evals/eval-helpers";
+import { bunSpawnFxSync } from "./fx-spawn";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
@@ -176,7 +177,8 @@ export class Profile {
 
   /// Whether a later fx opens session `id`, as `fx --resume <id>` would.
   async resumable(id: string): Promise<boolean> {
-    const result = Bun.spawnSync([this.bin, "session", "--id", id, "--json"], {
+    const result = bunSpawnFxSync(["session", "--id", id, "--json"], {
+      bin: this.bin,
       cwd: this.workspace,
       env: { PATH: process.env.PATH ?? "", HOME: this.home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1" },
       stdout: "pipe",
