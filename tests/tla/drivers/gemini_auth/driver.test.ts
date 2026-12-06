@@ -251,6 +251,12 @@ for (const ending of ["returns", "throws"] as const) {
   });
 }
 
+// The trace-check tests above hold the check with a stub. The stub must not
+// reach a later test, which would then pass on its result.
+test("a trace check stub from an earlier test is gone in the next one", () => {
+  expect(traceCheck).toBe(checkTrace);
+});
+
 test("a withWorld body that throws with no timeout rejects with its own error and removes its home", async () => {
   let home = "";
   const run = withWorld("body-throws", {}, { procs: [] }, async (world) => {

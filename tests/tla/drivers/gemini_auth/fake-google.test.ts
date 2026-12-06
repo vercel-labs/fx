@@ -26,16 +26,20 @@ function runAfterTest(): void {
 }
 afterEach(runAfterTest);
 
-test("the cleanup after each test runs every step, newest first, also when one throws", () => {
+test("the cleanup after each test runs every step, newest first, also when steps throw, and throws the first error", () => {
   const ran: string[] = [];
   afterTest.push(() => ran.push("first"));
   afterTest.push(() => {
-    ran.push("throws");
-    throw new Error("cleanup failed");
+    ran.push("throws second");
+    throw new Error("the second cleanup to fail");
+  });
+  afterTest.push(() => {
+    ran.push("throws first");
+    throw new Error("the first cleanup to fail");
   });
   afterTest.push(() => ran.push("last"));
-  expect(() => runAfterTest()).toThrow("cleanup failed");
-  expect(ran).toEqual(["last", "throws", "first"]);
+  expect(() => runAfterTest()).toThrow("the first cleanup to fail");
+  expect(ran).toEqual(["last", "throws first", "throws second", "first"]);
   expect(afterTest).toEqual([]);
 });
 
