@@ -1,0 +1,13 @@
+[
+  {
+    "story_session_run": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcat\u001b[39m\u001b[38;5;245m \u001b[38;5;252m>\u001b[39m\u001b[38;5;245m notes.md \u001b[38;5;252m<<\u001b[39m\u001b[38;5;245m\u001b[38;5;250m'EOF'\u001b[39m\u001b[38;5;245m The model\u001b[38;5;250m's notes # done EOF sleep 3; printf STORY_SESSION_DONE\u001b[39m\u001b[38;5;245m\u001b[0m",
+      "end completed ● Still running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcat\u001b[39m\u001b[38;5;245m \u001b[38;5;252m>\u001b[39m\u001b[38;5;245m notes.md \u001b[38;5;252m<<\u001b[39m\u001b[38;5;245m\u001b[38;5;250m'EOF'\u001b[39m\u001b[38;5;245m The model\u001b[38;5;250m's notes # done EOF sleep 3; printf STORY_SESSION_DONE\u001b[39m\u001b[38;5;245m\u001b[0m"
+    ],
+    "story_session_wait": [
+      "progress ● Waiting for\u001b[0m \u001b[38;5;245mcat > notes.md <<'EOF' The model's notes # done EOF sleep 3; printf STORY_SESSION_DONE\u001b[0m",
+      "end completed ● Observed\u001b[0m \u001b[38;5;245mcat > notes.md <<'EOF' The model's notes # done EOF sleep 3; printf STORY_SESSION_DONE\u001b[0m"
+    ]
+  },
+  {}
+]

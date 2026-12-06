@@ -1,0 +1,17 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msleep\u001b[39m\u001b[38;5;245m 2\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mcd\u001b[39m\u001b[38;5;245m \u001b[38;5;252m~\u001b[39m\u001b[38;5;245m/.fx/sessions/v2\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-l\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-i\u001b[39m\u001b[38;5;245m \u001b[38;5;250m\"Chief Of Staff\u001b[39m\u001b[38;5;245m\u001b[38;5;250m\"\u001b[39m\u001b[38;5;245m \u001b[38;5;252m*\u001b[39m\u001b[38;5;245m/log.jsonl \u001b[38;5;250m2\u001b[39m\u001b[38;5;245m\u001b[38;5;252m>\u001b[39m\u001b[38;5;245m/dev/null \u001b[38;5;252m|\u001b[39m\u001b[38;5;245m \u001b[38;5;252mhead\u001b[39m\u001b[38;5;245m\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[0m",
+      "end completed ● Still running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msleep\u001b[39m\u001b[38;5;245m 2\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mcd\u001b[39m\u001b[38;5;245m \u001b[38;5;252m~\u001b[39m\u001b[38;5;245m/.fx/sessions/v2\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-l\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-i\u001b[39m\u001b[38;5;245m \u001b[38;5;250m\"Chief Of Staff\u001b[39m\u001b[38;5;245m\u001b[38;5;250m\"\u001b[39m\u001b[38;5;245m \u001b[38;5;252m*\u001b[39m\u001b[38;5;245m/log.jsonl \u001b[38;5;250m2\u001b[39m\u001b[38;5;245m\u001b[38;5;252m>\u001b[39m\u001b[38;5;245m/dev/null \u001b[38;5;252m|\u001b[39m\u001b[38;5;245m \u001b[38;5;252mhead\u001b[39m\u001b[38;5;245m\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[0m"
+    ],
+    "story_call_+1": [
+      "progress ● Waiting for\u001b[0m \u001b[38;5;245msleep 2; cd ~/.fx/sessions/v2; grep -l -i \"Chief Of Staff\" */log.jsonl 2>/dev/null | head; \u001b[0m",
+      "end completed ● Observed\u001b[0m \u001b[38;5;245msleep 2; cd ~/.fx/sessions/v2; grep -l -i \"Chief Of Staff\" */log.jsonl 2>/dev/null | head; \u001b[0m"
+    ],
+    "story_call_+2": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcd\u001b[39m\u001b[38;5;245m \u001b[38;5;252m~\u001b[39m\u001b[38;5;245m/.fx/sessions/v2\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-l\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-i\u001b[39m\u001b[38;5;245m \u001b[38;5;250m\"Chief Of Staff\u001b[39m\u001b[38;5;245m\u001b[38;5;250m\"\u001b[39m\u001b[38;5;245m \u001b[38;5;252m*\u001b[39m\u001b[38;5;245m/log.jsonl \u001b[38;5;250m2\u001b[39m\u001b[38;5;245m\u001b[38;5;252m>\u001b[39m\u001b[38;5;245m/dev/null \u001b[38;5;252m|\u001b[39m\u001b[38;5;245m \u001b[38;5;252mhead\u001b[39m\u001b[38;5;245m\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mcd\u001b[39m\u001b[38;5;245m \u001b[38;5;252m~\u001b[39m\u001b[38;5;245m/.fx/sessions/v2\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mgrep\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-l\u001b[39m\u001b[38;5;245m \u001b[38;5;250m-i\u001b[39m\u001b[38;5;245m \u001b[38;5;250m\"Chief Of Staff\u001b[39m\u001b[38;5;245m\u001b[38;5;250m\"\u001b[39m\u001b[38;5;245m \u001b[38;5;252m*\u001b[39m\u001b[38;5;245m/log.jsonl \u001b[38;5;250m2\u001b[39m\u001b[38;5;245m\u001b[38;5;252m>\u001b[39m\u001b[38;5;245m/dev/null \u001b[38;5;252m|\u001b[39m\u001b[38;5;245m \u001b[38;5;252mhead\u001b[39m\u001b[38;5;245m\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[0m"
+    ]
+  },
+  {}
+]

@@ -1,0 +1,8 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m hostile.sh\u001b[0m",
+      "end failed ● Exited 3\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m hostile.sh\u001b[0m"
+    ]
+  }
+]

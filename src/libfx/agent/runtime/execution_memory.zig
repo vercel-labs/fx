@@ -1533,9 +1533,10 @@ fn retainCommandReplay(
 /// Text budget for the full-diff rows a committed file presentation keeps for
 /// a resumed session. Every history copy, recovery checkpoint, and saved turn
 /// carries these rows, and they grow with the change, not the file. The
-/// budget only bounds diffs as large as a whole rewritten file: 4 MiB keeps
-/// every row of any write the former 4 MiB file limit allowed.
-const max_captured_review_bytes: usize = 4 * 1024 * 1024;
+/// budget only bounds diffs as large as a whole rewritten file
+/// (`diff.max_review_bytes`), and a front end that lists
+/// `sh.fx/toolPresentation` gets the same rows.
+const max_captured_review_bytes = diff_mod.max_review_bytes;
 
 /// The full-diff rows a resumed session shows for `handoff`, or null when
 /// the handoff has no full view or the review cannot be indexed. Caller owns

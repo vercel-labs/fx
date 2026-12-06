@@ -502,6 +502,23 @@ pub fn modelProviderFilterKeeps(item: ModelMenuItem, filter: ModelProviderFilter
     return providerMatchesFilter(item.provider, filter);
 }
 
+/// The cache that `app` holds: the TUI keeps a pointer to the cache that
+/// `Runtime.create` made, and a test app keeps one by value.
+pub fn heldBy(app: anytype) *Runtime {
+    return switch (@typeInfo(@TypeOf(app.model_cache))) {
+        .pointer => app.model_cache,
+        else => &app.model_cache,
+    };
+}
+
+/// The cache type behind an app's `model_cache` field, held by pointer or by value.
+pub fn HeldType(comptime Field: type) type {
+    return switch (@typeInfo(Field)) {
+        .pointer => |pointer| pointer.child,
+        else => Field,
+    };
+}
+
 pub const Runtime = struct {
     const Self = @This();
 
@@ -545,6 +562,9 @@ pub const Runtime = struct {
     token_pass_epoch: u32 = 0,
     first_frame_painted: bool = false,
     deferred_trigger: ?LoadTrigger = null,
+    /// Grows each time `catalog` is replaced or emptied, under `mutex`, so a
+    /// reader on another thread can tell that the catalog it read changed.
+    catalog_generation: u64 = 0,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -553,11 +573,50 @@ pub const Runtime = struct {
         };
     }
 
+    /// A cache at a stable address, for the TUI, whose app moves by value
+    /// while other threads (the fetch, the leader socket) already hold the
+    /// cache. The caller frees it with `destroy`.
+    pub fn create(alloc: Allocator, models_path: []const u8) Allocator.Error!*Self {
+        const self = try alloc.create(Self);
+        self.* = .init(alloc, models_path);
+        return self;
+    }
+
+    /// Frees a cache made by `create`. No other thread reads it after this.
+    pub fn destroy(self: *Self) void {
+        const alloc = self.alloc;
+        self.deinit();
+        alloc.destroy(self);
+    }
+
     pub fn deinit(self: *Self) void {
         self.cancelAndJoin();
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
+    }
+
+    /// The catalog as a thread other than the UI's reads it. `entries` is
+    /// empty until the catalog is ready.
+    pub const CatalogRead = struct {
+        entries: []const model_catalog.ModelCatalogEntry,
+        generation: u64,
+    };
+
+    /// Holds the cache lock for a reader on another thread, such as the
+    /// leader socket's session answer, until `unlockCatalog`. The entries are
+    /// valid only while it is held. No path holds this lock across a fetch
+    /// or a join, so the reader never waits on the network.
+    pub fn lockCatalog(self: *Self) CatalogRead {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        return .{
+            .entries = if (self.state == .ready) self.catalog.items else &.{},
+            .generation = self.catalog_generation,
+        };
+    }
+
+    pub fn unlockCatalog(self: *Self) void {
+        self.mutex.unlock(io_mod.getIo());
     }
 
     pub fn noteFirstFramePainted(self: *Self) ?LoadTrigger {
@@ -752,6 +811,7 @@ pub const Runtime = struct {
         if (!preserve_public) {
             model_catalog.freeModelCatalog(self.alloc, &self.catalog);
             self.catalog = .empty;
+            self.catalog_generation +%= 1;
             self.outcome = .{};
         }
         self.state = .idle;
@@ -804,6 +864,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
         self.catalog = .empty;
+        self.catalog_generation +%= 1;
         self.outcome = .{};
         self.from_profile_settings = false;
         self.shows_display_names = false;
@@ -828,6 +889,7 @@ pub const Runtime = struct {
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
+        self.catalog_generation +%= 1;
         token_pass_team.publishCatalog(self.catalog.items);
         self.outcome = .{ .loaded = .{
             .access = model_catalog.AccessMetadata.init(access),
@@ -1151,6 +1213,7 @@ pub const Runtime = struct {
                 } else {
                     model_catalog.freeModelCatalog(self.alloc, &self.catalog);
                     self.catalog = catalog;
+                    self.catalog_generation +%= 1;
                     self.outcome = .{ .loaded = loaded.provenance };
                     token_pass_team.publishCatalog(self.catalog.items);
                 }
@@ -1479,6 +1542,88 @@ const StaleCatalog = struct {
         return .{ .context = self, .fetch_fn = fetch };
     }
 };
+
+test "model cache: another thread reads the catalog under its lock while the UI thread refreshes it" {
+    const cache = try Runtime.create(std.testing.allocator, "/v1/models");
+    defer cache.destroy();
+    const model_ids = [_][]const u8{ "first", "second" };
+    const refreshes = 40;
+
+    const Reader = struct {
+        cache: *Runtime,
+        stop: std.atomic.Value(bool) = .init(false),
+        reads: usize = 0,
+        last_generation: u64 = 0,
+        generation_went_back: bool = false,
+        unknown_entry: bool = false,
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const read = self.cache.lockCatalog();
+                defer self.cache.unlockCatalog();
+                if (read.generation < self.last_generation) self.generation_went_back = true;
+                self.last_generation = read.generation;
+                for (read.entries) |entry| {
+                    const known = std.mem.eql(u8, entry.id, model_ids[0]) or std.mem.eql(u8, entry.id, model_ids[1]);
+                    if (!known) self.unknown_entry = true;
+                }
+                self.reads += 1;
+            }
+        }
+    };
+    var reader: Reader = .{ .cache = cache };
+    const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    var joined = false;
+    defer if (!joined) {
+        reader.stop.store(true, .release);
+        thread.join();
+    };
+
+    // The UI thread's refresh: a fetch on the cache's own thread, then the
+    // publication boundary of the next tick, which adopts a revalidation.
+    for (0..refreshes) |index| {
+        var source = AuthChangeCatalog{ .model_id = model_ids[index % model_ids.len] };
+        var provider = source.provider();
+        provider.refresh_interval_ms = 0;
+        cache.startWarmup(provider, .{ .public_only = .no_credential }, .activity);
+        try waitForWarmup(cache);
+    }
+    reader.stop.store(true, .release);
+    thread.join();
+    joined = true;
+
+    try std.testing.expect(reader.reads > 0);
+    try std.testing.expect(!reader.generation_went_back);
+    try std.testing.expect(!reader.unknown_entry);
+    const read = cache.lockCatalog();
+    defer cache.unlockCatalog();
+    try std.testing.expectEqual(@as(u64, refreshes), read.generation);
+    try std.testing.expectEqualStrings(model_ids[(refreshes - 1) % model_ids.len], read.entries[0].id);
+}
+
+test "model cache: a reader on another thread sees no catalog until it is ready, and a reset empties it" {
+    const cache = try Runtime.create(std.testing.allocator, "/v1/models");
+    defer cache.destroy();
+    {
+        const read = cache.lockCatalog();
+        defer cache.unlockCatalog();
+        try std.testing.expectEqual(@as(usize, 0), read.entries.len);
+        try std.testing.expectEqual(@as(u64, 0), read.generation);
+    }
+    var catalog = try testCatalog(std.testing.allocator, "gateway/one");
+    cache.adoptOwnedCatalog(authenticatedCatalogAccess("key", null), &catalog, false, .gateway);
+    {
+        const read = cache.lockCatalog();
+        defer cache.unlockCatalog();
+        try std.testing.expectEqualStrings("gateway/one", read.entries[0].id);
+        try std.testing.expectEqual(@as(u64, 1), read.generation);
+    }
+    cache.resetForProviderChange();
+    const read = cache.lockCatalog();
+    defer cache.unlockCatalog();
+    try std.testing.expectEqual(@as(usize, 0), read.entries.len);
+    try std.testing.expect(read.generation > 1);
+}
 
 test "model cache expires successful catalogs only when the provider requests refresh" {
     for ([_]bool{ false, true }) |expires| {

@@ -72,6 +72,13 @@ const TRACE_CFG = [
   "    MaxSends <- TMaxSends",
   "    Limit <- TLimit",
   "    Rules <- TRules",
+  // fx acp's join writes nothing to a client under the audience lock: its replay and
+  // live frames go through the connection's queue. These plans queue a few frames at
+  // most, far below the 4 MiB cap, so a cap of 64 frames never drops a member.
+  "    Outbox = TRUE",
+  "    Cap = 64",
+  // The driver's followers list no extension version check (OwnVersion is checked in MCAcpJoin.cfg).
+  "    Listing = {}",
   "    JoinPlanted = \"none\"",
   "INIT TraceInit",
   "NEXT TraceNext",

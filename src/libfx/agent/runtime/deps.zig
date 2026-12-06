@@ -325,9 +325,22 @@ pub const AgentRuntimeDeps = struct {
     request_prepared_file_mutation_permission: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *file_mutation_preparation.PreparedFileMutationCall, review_turn: review_contract.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) anyerror!command_admission.PermissionOutcome = null,
     resolve_tool_action_display_target: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 = null,
     resolve_command_placement: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?types.CommandPlacement = null,
-    describe_tool_action: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
-    describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
-    describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// The row a call's start, success, or denial words, from the call, its
+    /// display target, and whether its tool is a dynamic tool the step offered
+    /// that the host's MCP host had: core's answer from
+    /// `dynamic_tool_available`, which the card and the outcome carry as
+    /// `mcpToolAvailable`. The hooks read no state of their own about the
+    /// call beyond these.
+    describe_tool_action: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) anyerror![]const u8,
+    describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) anyerror![]const u8,
+    describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) anyerror![]const u8,
+    /// Whether `name` is a dynamic tool the step offered (one of
+    /// `advertised_dynamic_tool_names`) that the host's MCP host has now: the
+    /// test by which the host's describe hooks word a row as an MCP call.
+    /// Core asks it at a call's start and at its end, for a name the tool
+    /// registry does not know, and the card and the outcome carry the
+    /// answer. A host whose rows never name an MCP tool leaves it unset.
+    dynamic_tool_available: ?*const fn (ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool = null,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     /// Walks the target a call acts on and says whether it names an existing
     /// folder, both from that one walk. The engine keeps the answer for the
