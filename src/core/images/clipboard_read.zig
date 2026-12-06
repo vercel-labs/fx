@@ -575,7 +575,7 @@ test "clipboard reads keep one read at a time on fuzzed step sequences" {
     const seeds = [_][]const u8{
         "",
         // A starts, the read finds no image, a second finish does nothing,
-        // B's start is refused while the outcome waits, and A takes it.
+        // B's start is refused, and A takes the outcome.
         fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(0) ++ Seed.step(1) ++ Seed.step(0) ++ [_]Read{ no, no } ++ Seed.step(2))),
         // A starts, B's start is refused, B is forgotten, A's second start is
         // refused, the read times out, A takes it, and nothing is left.
@@ -585,8 +585,39 @@ test "clipboard reads keep one read at a time on fuzzed step sequences" {
         fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(2) ++ Seed.step(5) ++ [_]Read{ no, no } ++ Seed.step(4) ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(2))),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzClipboardRead, seeds[1..]);
+    // The steps each seed plays, in order: a seed that lost or gained a read
+    // plays others.
+    const plays = [_][]const u8{ &.{ 0, 1, 1, 0, 2 }, &.{ 0, 0, 3, 0, 1, 2, 2 }, &.{ 0, 1, 5, 4, 0, 2 } };
+    for (seeds[1..], plays) |seed, play| {
+        var smith: std.testing.Smith = .{ .in = seed };
+        var played: PlayedSteps = .{ .inner = .{ .smith = &smith } };
+        try playSequence(&played);
+        try std.testing.expectEqualSlices(u8, play, played.steps[0..played.len]);
+    }
     try std.testing.fuzz({}, fuzzClipboardRead, .{ .corpus = &(seeds ++ @import("fuzz_corpus").clipboard_read.*) });
 }
+
+/// `SmithSteps` that keeps the step numbers it reads, for the seeds' test.
+const PlayedSteps = struct {
+    inner: SmithSteps,
+    steps: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn step(self: *PlayedSteps) ?u8 {
+        const number = self.inner.step() orelse return null;
+        if (self.len < self.steps.len) {
+            self.steps[self.len] = number;
+            self.len += 1;
+        }
+        return number;
+    }
+    fn flag(self: *PlayedSteps) bool {
+        return self.inner.flag();
+    }
+    fn pick(self: *PlayedSteps, n: u8) u8 {
+        return self.inner.pick(n);
+    }
+};
 
 fn fuzzClipboardRead(_: void, smith: *std.testing.Smith) !void {
     try playSequence(SmithSteps{ .smith = smith });
