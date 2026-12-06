@@ -21947,6 +21947,36 @@ test "forkSession copies finished turns, marks title once, leaves source untouch
     try testing.expectEqualStrings(source_id, last);
 }
 
+test "holderPid names the process that has a session open, and is null when it cannot say" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const created = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    try created.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, created.id());
+    defer alloc.free(id);
+    created.close();
+
+    // Nobody has it open (`lockStatus` is `.free`).
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
+    // `lockStatus` fails: there is no such session.
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid("no-such-session"));
+
+    const holder = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+    defer holder.close();
+    try testing.expectEqual(@as(?i64, std.c.getpid()), t.store.holderPid(id));
+    // The holder's lock file names no PID (`lockStatus` is `.busy(null)`).
+    const lock_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "lock" });
+    defer alloc.free(lock_path);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = lock_path, .data = "not-a-pid" });
+    try testing.expect(try t.store.manager.isBusy(id));
+    try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
+}
+
 test "forkSession forks a live session with an open turn without taking its lock" {
     const alloc = testing.allocator;
     var t: TestHome = undefined;

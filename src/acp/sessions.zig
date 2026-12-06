@@ -3303,7 +3303,7 @@ test "ACP load titles a read with the call from an earlier turn" {
     try std.testing.expect(std.mem.find(u8, captured, "Searching zig build test output for \\\"error:\\\"") != null);
 }
 
-test "ACP load of a session another open holds is busy at once and names the holder's PID" {
+test "ACP load and resume of a session another open holds are busy at once and name the holder's PID" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3322,7 +3322,11 @@ test "ACP load of a session another open holds is busy at once and names the hol
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-busy.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var elapsed_ms: i64 = undefined;
+    const requests = [_]struct { method: []const u8, handler: *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void }{
+        .{ .method = "session/load", .handler = handleLoadSession },
+        .{ .method = "session/resume", .handler = handleResumeSession },
+    };
+    var elapsed_ms: [requests.len]i64 = undefined;
     {
         var state = try initAcpSessionTestState(arena, workspace_path, capture);
         defer state.deinit();
@@ -3346,22 +3350,94 @@ test "ACP load of a session another open holds is busy at once and names the hol
         try params.writer.writeAll("{\"sessionId\":");
         try writeJsonStr(sid, &params.writer);
         try params.writer.writeAll(",\"mcpServers\":[]}");
-        var load_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = params.writer.buffered() };
-        const started = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds();
-        try handleLoadSession(&state, arena, &load_msg);
-        elapsed_ms = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds() - started;
-        try std.testing.expect(state.active_session == null);
+        for (requests, 0..) |request, index| {
+            var msg = jsonrpc.Message{ .id = .{ .integer = @intCast(index + 2) }, .method = request.method, .params_raw = params.writer.buffered() };
+            const started = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds();
+            try request.handler(&state, arena, &msg);
+            elapsed_ms[index] = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds() - started;
+            try std.testing.expect(state.active_session == null);
+        }
         try capture.sync(io_mod.getIo());
     }
-    // A load that waited the default 2 s for the lock would take that long.
-    try std.testing.expect(elapsed_ms < 1000);
     var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-busy.jsonl", .{});
     defer captured_file.close(io_mod.getIo());
     const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
     defer alloc.free(captured);
-    const want = try alloc.print("\"id\":2,\"error\":{{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{{\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}}}}}", .{std.c.getpid()});
-    defer alloc.free(want);
-    try std.testing.expect(std.mem.find(u8, captured, want) != null);
+    for (elapsed_ms, 0..) |ms, index| {
+        // A request that waited the default 2 s for the lock would take that long.
+        try std.testing.expect(ms < 1000);
+        const want = try alloc.print("\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{{\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}}}}}", .{ index + 2, std.c.getpid() });
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.find(u8, captured, want) != null);
+    }
+}
+
+test "a busy answer leaves data out when the holder's PID cannot be read" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-busy-no-pid.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    {
+        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        defer state.deinit();
+        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        try state.active_session.?.sink.v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("hold me") },
+            .assistant = @constCast("held"),
+        } }, types.ConversationLanguage.default());
+        const sid = try arena.dupe(u8, state.active_session.?.session_id);
+        try server.releaseActiveSession(&state);
+
+        // The lock is free by the time the PID is read: the holder just exited.
+        var free_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load" };
+        try handleLoadFailure(&state, arena, &free_msg, sid, error.SessionBusy);
+        // The PID read fails: here the session is not in the store.
+        var missing_msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/load" };
+        try handleLoadFailure(&state, arena, &missing_msg, "no-such-session", error.SessionBusy);
+
+        // The holder's lock file names no PID.
+        const holder = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+        defer holder.close();
+        const lock_path = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "lock" });
+        defer alloc.free(lock_path);
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = lock_path, .data = "not-a-pid" });
+        var params: std.Io.Writer.Allocating = .init(arena);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(sid, &params.writer);
+        try params.writer.writeAll(",\"mcpServers\":[]}");
+        var load_msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/load", .params_raw = params.writer.buffered() };
+        try handleLoadSession(&state, arena, &load_msg);
+        try std.testing.expect(state.active_session == null);
+        try capture.sync(io_mod.getIo());
+    }
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-busy-no-pid.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
+    defer alloc.free(captured);
+    for ([_]u8{ 2, 3, 4 }) |id| {
+        const want = try alloc.print("\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"Session is busy\"}}}}\n", .{id});
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.find(u8, captured, want) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, captured, "holderPid") == null);
 }
 
 test "the history replay sends no empty agent chunk" {
