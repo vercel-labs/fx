@@ -309,9 +309,10 @@ class PgsoCorpusTests(unittest.TestCase):
             load_corpus(self.write_manifest(payload), repo_root=self.root)
 
     def test_load_rejects_an_empty_command_or_nonpositive_timeout(self) -> None:
-        cases = (("argv", []), ("timeout_seconds", 0))
+        # The deep review of #4559 (follow-up 1): JSON's NaN and Infinity passed.
+        cases = (("argv", []), ("timeout_seconds", 0), ("timeout_seconds", float("nan")), ("timeout_seconds", float("inf")))
         for field, value in cases:
-            with self.subTest(field=field):
+            with self.subTest(field=field, value=value):
                 payload = self.manifest()
                 scenarios = payload["scenarios"]
                 assert isinstance(scenarios, list)
