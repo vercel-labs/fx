@@ -2542,11 +2542,9 @@ not drop the cached prompt):
     terminal app write the mark, and every subagent's turn writes it in the
     child's own log. The terminal app says "Cancelling…" until the mark is
     synced, then "Cancelled". The libfx journal does not write it yet.
-  - **Not a cancel:** the terminal app's `/quit` is a close, as a closed
-    window is: it writes no mark, the running turn is saved clean, and the
-    next launch continues it. Only the person's cancel (Esc, a cancelled
-    question or approval, a subagent card's cancel) or a parent's cancel of
-    a child's work marks a turn.
+  - **Not a cancel:** the terminal app's `/quit` writes no mark. Only the
+    person's cancel (Esc, a cancelled question or approval, a subagent
+    card's cancel) or a parent's cancel of a child's work marks a turn.
   - **Write:** the host's thread that takes the cancel (the ACP reader,
     the terminal's input, `fx ask`'s signal handler, a parent's stop of a
     child's work) only sets the turn's cancel

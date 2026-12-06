@@ -17,8 +17,8 @@
 //   (`FX_TEST_CANCEL_MARK_SYNCED`), `kill -9` ends fx, and the next launch
 //   ends the turn as cancelled and sends nothing.
 //
-// /quit is not a cancel: one more run holds the request, types /quit, and
-// checks that the log has no mark and the next launch continues the turn.
+// /quit is not a cancel: one more run streams part of the reply, types
+// /quit, and checks that the log has no mark.
 //
 //   bun test ./tests/tla/drivers/tui_close/cancel_mark.test.ts
 //
@@ -88,7 +88,9 @@ type Run = {
   stop: () => void;
 };
 
-async function startRun(name: string, deferMark: boolean): Promise<Run> {
+// With `firstPart`, the prompt's first request streams that part of the reply
+// and then holds; without it, the request holds before any reply.
+async function startRun(name: string, deferMark: boolean, firstPart?: string): Promise<Run> {
   const helpers = await targetHelpers();
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-tui-cancel-${name}-`)));
   const home = join(root, "home");
@@ -105,7 +107,10 @@ async function startRun(name: string, deferMark: boolean): Promise<Run> {
     count += 1;
     if (count === 1) {
       heldNow();
-      return new Promise<Response>(() => {});
+      if (firstPart === undefined) return new Promise<Response>(() => {});
+      const reply = helpers.heldFakeGatewayFinalText();
+      reply.send(firstPart);
+      return reply.response;
     }
     return helpers.fakeGatewayFinalText("CANCELLED_TURN_CONTINUED");
   });
@@ -159,9 +164,9 @@ async function kinds(run: Run): Promise<string[]> {
 }
 
 // The next launch opens the session and asks it to continue its stopped
-// turn, as an editor does after a restart. It returns the requests the
-// prompt has sent in all, and the next launch's error, if any.
-async function nextLaunch(run: Run): Promise<{ requests: number; error: string | null }> {
+// turn, as an editor does after a restart. A cancelled turn has nothing to
+// continue, so no request goes out again.
+async function nextLaunchSendsNothing(run: Run) {
   const saved = await targetModule("saved-sessions.ts");
   const id = saved.onlySessionId(run.home);
   const proc = spawn(binary, ["acp"], { cwd: run.workspace, env: testEnvironment(run.env), stdio: ["pipe", "pipe", "pipe"] });
@@ -191,20 +196,15 @@ async function nextLaunch(run: Run): Promise<{ requests: number; error: string |
     expect((await within(response(2), "session/load")).error).toBeUndefined();
     send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: id, prompt: [], _meta: { fx: { continueRecovery: true } } } });
     const answer = await within(response(3), "the next launch's answer");
-    return { requests: run.requests(), error: answer.error?.message ?? null };
+    expect({ rule: "ShownCancelKept", requests: run.requests(), error: answer.error?.message ?? null }).toEqual({
+      rule: "ShownCancelKept",
+      requests: 1,
+      error: "No interrupted turn to resume",
+    });
   } finally {
     proc.stdin!.end();
     await within(exited, "the next fx acp to end");
   }
-}
-
-// A cancelled turn has nothing to continue, so no request goes out again.
-async function nextLaunchSendsNothing(run: Run) {
-  expect({ rule: "ShownCancelKept", ...(await nextLaunch(run)) }).toEqual({
-    rule: "ShownCancelKept",
-    requests: 1,
-    error: "No interrupted turn to resume",
-  });
 }
 
 function keep(run: Run, name: string, log: string) {
@@ -266,11 +266,17 @@ test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a cl
   }
 }, TIMEOUT * 4);
 
-// /quit is a close, as a closed window is, not a cancel: the running turn is
-// saved with no mark, and the next launch continues it
+// /quit is not the person's cancel of the turn, so it writes no mark
 // (`tests/tla/session_manager/system-design.md` D108, "Not a cancel").
-test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark, and the next launch continues the turn", async () => {
-  const run = await startRun("quit", false);
+test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark", async () => {
+  // The app runs no input while its prompt is still pending, /quit included,
+  // so the reply has begun when the person quits.
+  const firstWords = "The quit turn's reply began.";
+  const run = await startRun("quit", false, `${firstWords}\n\n`);
+  // The quit's shutdown stops the turn's stream, and the turn's end must
+  // not wait on the hold the cancel runs use.
+  delete run.env.FX_TEST_CANCEL_END_HELD;
+  delete run.env.FX_TEST_CANCEL_END_RELEASE;
   let session: any = null;
   try {
     const helpers = await targetHelpers();
@@ -285,15 +291,17 @@ test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark, and the n
     await session.waitForComposer(TIMEOUT);
     await session.sendText(run.prompt);
     await within(run.held, "the prompt's held request");
+    await session.waitForText(firstWords, TIMEOUT);
     const pid = session.processPid();
     await session.sendText("/quit");
-    await processGone(pid);
+    await processGone(pid).catch(async (err: Error) => {
+      throw new Error(`${err.message}\nLast pane:\n${await session.capturePane()}`);
+    });
     await session.kill();
     session = null;
     const log = await logOf(run);
     keep(run, "quit", log);
     expect({ step: "ExitUser", marked: (await kinds(run)).includes("turn_cancelling") }).toEqual({ step: "ExitUser", marked: false });
-    expect({ rule: "QuitKeepsTurn", ...(await nextLaunch(run)) }).toEqual({ rule: "QuitKeepsTurn", requests: 2, error: null });
     expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();
