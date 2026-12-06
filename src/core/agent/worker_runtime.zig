@@ -136,15 +136,15 @@ pub const AgentTurnSettings = struct {
 };
 
 /// A `StartupState` field that is not a turn setting, and why.
-pub const OutsideSetting = struct {
+const OutsideSetting = struct {
     field: []const u8,
     reason: []const u8,
 };
 
 /// Every `StartupState` field that `AgentTurnSettings` does not carry. A new
 /// startup field is a turn setting (a field of `AgentTurnSettings`) or is
-/// listed here with its reason; the build fails until it is one of them.
-pub const outside_turn_settings = [_]OutsideSetting{
+/// listed here once with its reason; the build fails until it is one of them.
+const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "workspace_root", .reason = "where the session works; the host's tool context and Config carry it" },
     .{ .field = "workspace_access", .reason = "the folders the session may reach; the host's tool context carries them" },
     .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
@@ -208,10 +208,6 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "theme_notice", .reason = "a terminal notice" },
 };
 
-/// The first field of `Startup` that is neither a field of `AgentTurnSettings`
-/// nor listed in `outside`, or the first entry of `outside` that names no
-/// field of `Startup` or one `AgentTurnSettings` carries; null when every
-/// field has exactly one place.
 /// A startup field the guard cannot place, and why.
 const Misclassified = struct {
     field: []const u8,
@@ -222,9 +218,18 @@ const Misclassified = struct {
         stale,
         /// Listed, but the turn settings carry it too.
         doubled,
+        /// Listed more than once.
+        repeated,
+        /// Listed with an empty reason.
+        no_reason,
     },
 };
 
+/// The first field of `Startup` that is neither a field of `AgentTurnSettings`
+/// nor listed in `outside`, or the first entry of `outside` with no reason,
+/// one that repeats an earlier entry, or one that names no field of `Startup`
+/// or one `AgentTurnSettings` carries; null when every field has exactly one
+/// place.
 fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
@@ -232,7 +237,11 @@ fn misclassifiedSetting(comptime Startup: type, comptime outside: []const Outsid
             if (std.mem.eql(u8, entry.field, name)) break;
         } else return .{ .field = name, .problem = .unplaced };
     }
-    for (outside) |entry| {
+    for (outside, 0..) |entry, index| {
+        if (entry.reason.len == 0) return .{ .field = entry.field, .problem = .no_reason };
+        for (outside[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier.field, entry.field)) return .{ .field = entry.field, .problem = .repeated };
+        }
         if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
         if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
     }
@@ -245,6 +254,8 @@ comptime {
         .unplaced => "StartupState." ++ found.field ++ " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason",
         .stale => "outside_turn_settings lists " ++ found.field ++ ", which StartupState no longer has; remove the entry",
         .doubled => "outside_turn_settings lists " ++ found.field ++ ", which AgentTurnSettings also carries; keep one",
+        .repeated => "outside_turn_settings lists " ++ found.field ++ " more than once; keep one entry",
+        .no_reason => "outside_turn_settings lists " ++ found.field ++ " with no reason; say why it is not a turn setting",
     } ++ " (src/core/agent/worker_runtime.zig)");
 }
 
@@ -1218,8 +1229,11 @@ pub const WorkerRuntime = struct {
     /// frees in `deinit` with `alloc` (hosts use the C allocator for
     /// worker-owned memory). Queued prompts borrow its lists in place of the
     /// old ones, which it frees. Call it while the worker runs no turn: an
-    /// active turn's settings borrow the old lists.
+    /// active turn's settings borrow the old lists. It holds `worker_mutex`,
+    /// as every other change to the settings and the queue does.
     pub fn adoptTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, settings: AgentTurnSettings) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.deinit(alloc);
         self.agent_turn_settings = settings;
         for (self.queued_prompts.items) |*prompt| {
@@ -9871,6 +9885,31 @@ test "the turn settings guard names a startup field with no place, and a stale o
     // An entry for a field the turn settings carry.
     const doubled = [_]OutsideSetting{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "fast_mode", .reason = "doubled" } };
     try std.testing.expectEqualDeep(Misclassified{ .field = "fast_mode", .problem = .doubled }, comptime misclassifiedSetting(Classified, &doubled).?);
+}
+
+test "the turn settings guard names an entry listed twice or with no reason" {
+    const Classified = struct { fast_mode: bool, theme: u8, monitor: bool };
+    const repeated = [_]OutsideSetting{
+        .{ .field = "theme", .reason = "a terminal preference" },
+        .{ .field = "monitor", .reason = "a host service" },
+        .{ .field = "theme", .reason = "listed again" },
+    };
+    // Runtime copies, so a guard that finds nothing fails the check, not the build.
+    var found_repeated: ?Misclassified = comptime misclassifiedSetting(Classified, &repeated);
+    _ = &found_repeated;
+    try std.testing.expect(found_repeated != null);
+    try std.testing.expectEqualStrings("theme", found_repeated.?.field);
+    try std.testing.expectEqualStrings("repeated", @tagName(found_repeated.?.problem));
+
+    const no_reason = [_]OutsideSetting{
+        .{ .field = "theme", .reason = "a terminal preference" },
+        .{ .field = "monitor", .reason = "" },
+    };
+    var found_no_reason: ?Misclassified = comptime misclassifiedSetting(Classified, &no_reason);
+    _ = &found_no_reason;
+    try std.testing.expect(found_no_reason != null);
+    try std.testing.expectEqualStrings("monitor", found_no_reason.?.field);
+    try std.testing.expectEqualStrings("no_reason", @tagName(found_no_reason.?.problem));
 }
 
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {
