@@ -1332,9 +1332,11 @@ test "app_bootstrap_runtime applies interactive launch flag overrides" {
     try std.testing.expectEqual(@as(?bool, true), capture.fast_process_override);
     try std.testing.expectEqual(@as(?model_provider.ProviderId, null), capture.provider_process_override);
     // The flags are the person's choices for the sessions this launch opens;
-    // its --effort waits for a turn's check before a session keeps it.
+    // its --effort waits for a turn's check, and its --model for the
+    // catalog, before a session keeps them.
     const persistence = &app.agent().session_persistence;
-    try std.testing.expectEqualStrings("launch-model", persistence.launch_choices.pair.?.model);
+    try std.testing.expect(persistence.launch_choices.pair == null);
+    try std.testing.expectEqualStrings("launch-model", persistence.launch_pair_choice.?.model);
     try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
     try std.testing.expectEqual(@as(?bool, false), persistence.launch_choices.ultrafast_mode);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), persistence.launch_choices.effort);
@@ -1738,5 +1740,6 @@ test "app_bootstrap_runtime keeps launch profile model for main agent while keep
     try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launchDefaults().model_override);
     // A launch profile's model is a setting, so no session keeps it.
     try std.testing.expect(app.agent().session_persistence.launch_choices.pair == null);
+    try std.testing.expect(app.agent().session_persistence.launch_pair_choice == null);
     try std.testing.expect(app.instances.seed.launch_choices.pair == null);
 }

@@ -620,6 +620,24 @@ test.skipIf(!tmuxAvailable())("a launch --effort the model does not list is not 
   expect([resumed.model, resumed.reasoning]).toEqual([MODEL, "default"]);
 }, TIMEOUT * 2);
 
+// A launch --model that its provider's catalog does not list runs, but no
+// session keeps it, as fx ask's run does not, and fx says so once the
+// catalog has answered (`settleLaunchPair`).
+test.skipIf(!tmuxAvailable())("a launch --model the catalog does not list runs, fx says it is not kept, and the session does not keep it", async () => {
+  const env = { FX_MODEL: undefined };
+  const unlisted = "acme/unlisted";
+  const current = await launch({ args: `--model ${unlisted}`, env, width: 200 });
+  await current.session.waitForText(`--model ${unlisted} is not kept for this session`, 15_000);
+  await current.session.sendText("question");
+  await current.session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await current.session.waitForComposer(10_000);
+  expect(current.gateway.requests.at(-1)!.headers.get("ai-language-model-id")).toBe(unlisted);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  const resumed = await askOnce("--resume last", env, current);
+  expect(resumed.model).not.toBe(unlisted);
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
   // GPT-6 drops its whole prompt cache when the request's own effort changes
   // (D106).
