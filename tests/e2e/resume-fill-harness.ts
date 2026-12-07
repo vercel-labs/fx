@@ -184,6 +184,19 @@ export function historyWritten(trace: string): boolean {
   return lastOwed === -1 || lastOwed < trace.lastIndexOf("owed bytes drained");
 }
 
+/// Where the commit of the frame a stopped terminal cut begins in `trace`:
+/// the last `recovering` commit after a refused write (`err=WouldBlock`),
+/// both traced after `stoppedAt`, or null while there is none. A refused
+/// write or a commit from before the stop never counts.
+export function refusalAfterStop(trace: string, stoppedAt: number): number | null {
+  const sinceStop = trace.slice(stoppedAt);
+  const refused = sinceStop.indexOf("err=WouldBlock");
+  if (refused === -1) return null;
+  const commit = sinceStop.lastIndexOf("transcript_transition_commit state=recovering");
+  if (commit < refused) return null;
+  return stoppedAt + commit;
+}
+
 const REPLY_TEXT = LINE_FILL.slice(0, 60);
 
 /// The rows `replyWhileStopped` streams, numbered from 1.
@@ -412,14 +425,17 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       }
       const owedAtStop = !historyWritten(trace());
       const before = cpuSeconds(fxPid);
+      // Only what fx traces after the stop counts: a refused write or a
+      // reply row from before it must not satisfy a wait below.
+      const stoppedAt = trace().length;
+      const sinceStop = () => trace().slice(stoppedAt);
       process.kill(serverPid, "SIGSTOP");
       try {
         if (scenario.replyWhileStopped !== undefined) hold.send(replyRows(scenario.replyWhileStopped, scenario.replyRowText));
         // The refused write, and the commit of the frame it cut.
-        const cutCommitted = /err=WouldBlock[\s\S]*transcript_transition_commit state=recovering/;
-        await waitFor(() => cutCommitted.test(trace()), "a write the stopped terminal refused", TIMEOUT);
+        await waitFor(() => refusalAfterStop(trace(), stoppedAt) !== null, "a write the stopped terminal refused", TIMEOUT);
         // Frames fx plans from here on, while nothing reads the terminal.
-        const refusedAt = trace().lastIndexOf("transcript_transition_commit state=recovering");
+        const refusedAt = refusalAfterStop(trace(), stoppedAt)!;
         terminalRefused();
         if (scenario.toolWhileStopped) await waitFor(() => held, "the turn's tool rows while the terminal is stopped", TIMEOUT);
         if (scenario.resizeWhileStopped) {
@@ -428,7 +444,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         }
         if (scenario.textWhileStopped !== undefined) {
           hold.send(scenario.textWhileStopped);
-          await waitFor(() => trace().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
+          await waitFor(() => sinceStop().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
         }
         if (scenario.progressWhileStopped) {
           const owedReports = () => trace().slice(refusedAt).split("progress owed bytes=").length - 1;

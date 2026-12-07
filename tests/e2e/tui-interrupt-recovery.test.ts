@@ -860,7 +860,7 @@ while :; do sleep 1; done
   );
 
   test(
-    "late successful tool settlement stays truthful after Escape",
+    "a cancelled search row never changes when the search ends after Escape",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-tool-success-")));
       const home = join(root, "home");
@@ -924,9 +924,12 @@ while :; do sleep 1; done
       expect(readTrace(tracePath)).not.toContain(
         `event=after_tool_execution call_id=${callId}`,
       );
+      const shownRows = rowsNaming(await session.capturePane(), pattern);
+      expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
       writeFileSync(releasePath, "");
       await waitForTrace(tracePath, `event=after_tool_execution`, TIMEOUT);
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, pattern, shownRows);
 
       const trace = readTrace(tracePath);
       const traceLines = trace.split("\n");
@@ -940,13 +943,82 @@ while :; do sleep 1; done
       const cancelIndex = traceLines.findIndex((line) => line.includes("event=cancel_requested"));
       expect(cancelIndex).toBeGreaterThanOrEqual(0);
       expect(cancelIndex).toBeLessThan(completedToolIndex);
-      await session.waitForText(`Searched ${pattern}`, TIMEOUT);
+      expect(trace).toContain("late terminal kept cancelled row");
       const scrollback = await session.captureFullScrollback();
-      expect(scrollback).toContain(`Searched ${pattern}`);
+      expect(scrollback).not.toContain(`Searched ${pattern}`);
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
-      expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a cancelled shell command row names its command at once and never changes",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cancel-row-shell-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const workspaceRoot = realpathSync(workspace);
+      const pidPath = join(workspaceRoot, "hold.pid");
+      // Ignoring TERM makes the stop wait out its grace period before the
+      // kill, the longest a cancelled command takes to end.
+      writeFileSync(
+        join(workspaceRoot, "hold.sh"),
+        `#!/bin/sh
+trap '' TERM
+echo $$ > hold.pid
+while :; do sleep 1; done
+`,
+      );
+      chmodSync(join(workspaceRoot, "hold.sh"), 0o755);
+
+      gateway = startFakeGateway([
+        fakeShellRun("cancel-row-hold", "./hold.sh", { timeout_ms: 600_000 }),
+      ]);
+      session = await TmuxSession.create({
+        cwd: workspaceRoot,
+        stderrPath,
+        width: 120,
+        height: 40,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-cancel-row-shell-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "full-access",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity`,
+          FX_TRACE_LOG: tracePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Run the held command.");
+      await waitForCondition(
+        () => existsSync(pidPath) && readFileSync(pidPath, "utf8").trim().length > 0,
+        "held command start",
+      );
+
+      await session.sendKeys("C-c");
+      await session.waitForText("What can fx do differently?", TIMEOUT);
+      const shownRows = rowsNaming(await session.capturePane(), "hold.sh");
+      expect(shownRows.join("\n")).toContain("Cancelled ./hold.sh");
+      // The command's own end, after its stop's grace period, reaches the
+      // transcript, which keeps the row it showed.
+      await waitForTrace(tracePath, "late terminal kept cancelled row", TIMEOUT);
+      await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, "hold.sh", shownRows);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
     },
@@ -1124,4 +1196,27 @@ async function waitForCondition(
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
+}
+
+function rowsNaming(screen: string, needle: string): string[] {
+  return screen
+    .split("\n")
+    .map((row) => row.trimEnd())
+    .filter((row) => row.includes(needle));
+}
+
+// The reported bug: a cancelled row changed to another text about two
+// seconds after it showed. The tool's end and the turn's end have both
+// happened when this runs, so the screen has no event left to wait on; it
+// samples the rows for three seconds and each sample must match.
+async function expectRowsUnchanged(
+  session: TmuxSession,
+  needle: string,
+  shownRows: string[],
+): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    expect(rowsNaming(await session.capturePane(), needle)).toEqual(shownRows);
+    await Bun.sleep(100);
+  }
 }

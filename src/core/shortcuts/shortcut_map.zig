@@ -589,15 +589,19 @@ test "shortcut map parses or is refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the shortcut_map fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").shortcut_map);
+test "every saved input of the shortcut_map fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").shortcut_map, shortcut_map_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzShortcutMap` reads. A saved input past it
+/// reads as empty.
+const shortcut_map_buffer_bytes = 4096;
 
 /// Whatever bytes the profile holds, the map is refused or keeps its laws:
 /// each chord is canonical and appears once, and each action keeps its own
 /// rules for models and commands.
 fn fuzzShortcutMap(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [shortcut_map_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{}) catch return;
     defer parsed.deinit();

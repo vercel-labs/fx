@@ -660,7 +660,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     app.alloc,
                     text,
                     max_input_len,
-                    .preserve,
                 )) {
                     .inserted => maybeOpenPastedSkillMenu(app, start, start + text.len),
                     .inactive => unreachable,
@@ -694,7 +693,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 app.alloc,
                 placeholder,
                 max_input_len,
-                .preserve,
             ) == .inserted);
             app.input_runtime.entities.registerPastedBlockAssumeCapacity(.{
                 .id = id,
@@ -807,7 +805,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     app.alloc,
                     stage.replacement.items,
                     max_input_len,
-                    .preserve,
                 )) {
                     .inserted => {
                         app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
@@ -867,7 +864,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 app.alloc,
                 stage.replacement.items,
                 max_input_len,
-                .preserve,
             ) == .inserted);
             for (stage.images.items) |image| {
                 agent.pending_images.appendAssumeCapacity(image);

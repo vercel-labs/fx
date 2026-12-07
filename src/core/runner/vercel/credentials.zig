@@ -770,8 +770,8 @@ test "auth.json parses to one of three results, and a token equals its JSON stri
     try std.testing.fuzz({}, fuzzAuthJson, .{ .corpus = &(seeds ++ @import("fuzz_corpus").vercel_auth_json.*) });
 }
 
-test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_auth_json);
+test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_auth_json, max_auth_file_bytes);
 }
 
 /// The fuzz oracle for config.json: the same rules, written again from the standard parser.
@@ -823,6 +823,6 @@ test "config.json gives a team id or none, and a team id is non-empty, bounded, 
     });
 }
 
-test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_cli_config);
+test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_cli_config, max_cli_config_bytes);
 }

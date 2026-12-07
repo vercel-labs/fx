@@ -118,6 +118,12 @@ const workspace_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "clear", .description = "Remove all additional directories" },
 };
 
+pub const theme_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "list", .description = "List the themes /theme offers, with why one does not load (default)", .options = &.{json_option}, .aliases = &.{"ls"} },
+    .{ .usage = "show", .description = "Show the theme in use, where it comes from, and its light or dark mode", .options = &.{json_option} },
+    .{ .usage = "check <name|path>", .description = "Check a theme's files: every value fx can't use, and every key it ignores", .options = &.{json_option} },
+};
+
 const config_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the values set in each settings file (default)", .options = &config_options },
     .{ .usage = "get <key>", .description = "Print the value fx uses for a setting", .options = &config_options },
@@ -614,6 +620,19 @@ const top_level_specs_src = [_]TopLevelSpec{
             "schema prints a JSON Schema that editors use to complete and check ~/.fx/settings.json, and --project prints the one for .fx.json. A file whose \"$schema\" names https://fx.sh/schemas/settings.json or https://fx.sh/schemas/fx.json gets the same check.",
         },
     },
+    .{
+        .kind = .theme,
+        .token = "theme",
+        .usage = "theme [list|show|check <name|path>] [--json]",
+        .summary = "List fx's color themes and show the one in use",
+        .subcommands = &theme_subcommands,
+        .options = &json_only_option_docs,
+        .details = &.{
+            "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx config set theme <name>.",
+            "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
+            "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
+        },
+    },
     command_specs.slack_install_spec,
 };
 
@@ -658,6 +677,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .permissions, .usage = "permissions" },
         .{ .kind = .workspace, .usage = "workspace" },
         .{ .kind = .config, .usage = "config" },
+        .{ .kind = .theme, .usage = "theme" },
         .{ .kind = .upgrade, .usage = "upgrade|update", .summary = "Upgrade fx on the selected release channel" },
         .{ .kind = .acp, .usage = "acp" },
         .{ .kind = .completion, .usage = "completion <shell>" },
@@ -737,7 +757,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)",
+        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ saved_choice,
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -749,11 +769,11 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--model <id>",
-        .description = "Override the model for an interactive session",
+        .description = "Override the model for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--effort <level>",
-        .description = "Override the reasoning effort for an interactive session",
+        .description = "Override the reasoning effort for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--profile <name>",
@@ -765,11 +785,11 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--fast, --no-fast",
-        .description = "Turn Fast mode on or off for an interactive session",
+        .description = "Turn Fast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--ultrafast, --no-ultrafast",
-        .description = "Request Ultrafast mode on or off for an interactive session",
+        .description = "Request Ultrafast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--permission-mode <mode>",
