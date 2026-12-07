@@ -676,6 +676,14 @@ pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8
     return sessionFolderIn(manager, alloc, id);
 }
 
+/// `sessionFolderInProfile` for an open store: the session picker's worker
+/// reads it before it opens the session, which would move the session to
+/// the app's folder (`session_persistence.SessionPickerOpen`). Caller owns
+/// the result.
+pub fn sessionFolder(store: *Store, alloc: Allocator, id: []const u8) !?[]u8 {
+    return sessionFolderIn(store.manager, alloc, id);
+}
+
 fn sessionFolderIn(manager: *sm.Manager, alloc: Allocator, id: []const u8) !?[]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();

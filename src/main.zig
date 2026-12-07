@@ -703,6 +703,8 @@ const App = struct {
     approval_screen: ApprovalScreenState = .{},
 
     should_exit: bool = false,
+    /// The restart the picker's folder question asked for, which the exit runs.
+    session_folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
     /// The clipboard image read for /paste and Ctrl+V, off the input loop.
@@ -1319,6 +1321,12 @@ const App = struct {
         self: *App,
     ) ?auto_upgrade.RelaunchRequest {
         return UpgradeAppRuntime.takeRelaunchForExit(self);
+    }
+
+    pub fn takeSessionFolderRelaunch(self: *App) ?app_session_runtime.FolderRelaunch {
+        const relaunch = self.session_folder_relaunch;
+        self.session_folder_relaunch = null;
+        return relaunch;
     }
 
     /// Native interactive exit. Runs only the work whose effects outlive the

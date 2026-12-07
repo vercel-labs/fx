@@ -10,7 +10,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
@@ -18,6 +18,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
+  fakeShellRun,
   hasEmptyComposer,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -733,6 +734,158 @@ test.skipIf(!tmuxAvailable())(
       fixture.gateway.stop();
       if (passed) rmSync(fixture.root, { recursive: true, force: true });
       else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// A session saved by `fx ask` in `first`, and the picker opened in `other`
+/// (D112). A prompt that holds FOLDER_PWD runs `pwd` in the shell.
+async function setupTwoFolders() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-folder-")));
+  const home = join(root, "home");
+  const first = join(root, "projA");
+  const other = join(root, "projB");
+  for (const folder of [home, first, other]) mkdirSync(folder, { recursive: true });
+  const stderrPath = join(root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const gateway = startDynamicFakeGateway((body) => {
+    if (!body.includes("FOLDER_PWD")) return fakeGatewayFinalText("FOLDER_STARTED");
+    return body.includes("pwd_1") ? fakeGatewayFinalText("PWD_DONE") : fakeShellRun("pwd_1", "pwd");
+  });
+  const env = {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-tui-resume-folder-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_PERMISSION_MODE: "full-access",
+  };
+  const created = Bun.spawn([FX_BIN, "ask", "--json", "FOLDER_START"], {
+    cwd: first,
+    env: fxChildEnv(env) as Record<string, string>,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr] = await Promise.all([new Response(created.stdout).text(), new Response(created.stderr).text()]);
+  expect(await created.exited, stderr).toBe(0);
+  const id: string = JSON.parse(stdout).session_id;
+  return { root, home, first, other, stderrPath, gateway, env, id };
+}
+
+/// The folder each saved session works in, as `fx sessions --all --json` lists it.
+async function sessionFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>): Promise<string[][]> {
+  const listed = Bun.spawn([FX_BIN, "sessions", "--all", "--json"], {
+    cwd: fixture.other,
+    env: fxChildEnv(fixture.env) as Record<string, string>,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stdout = await new Response(listed.stdout).text();
+  expect(await listed.exited).toBe(0);
+  return (JSON.parse(stdout).sessions as Array<{ id: string; workspace_root: string }>).map((session) => [session.id, session.workspace_root]);
+}
+
+/// `fx -r` in the other folder, with the picker on every folder's sessions
+/// and the session's row selected.
+async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>): Promise<TmuxSession> {
+  const active = await TmuxSession.create({
+    cmd: `"${FX_BIN}" -r`,
+    cwd: fixture.other,
+    env: fixture.env,
+    stderrPath: fixture.stderrPath,
+    width: 200,
+    height: 30,
+  });
+  await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+  await active.sendKeys("Tab");
+  await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+  return active;
+}
+
+const folderQuestion = (folder: string) => `This session works in ${folder}. Restart fx there?`;
+
+test.skipIf(!tmuxAvailable())(
+  "a session from another folder asks where to work, and n opens it here with the line that says it moved (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPickerOnAllFolders(fixture);
+      await active.sendKeys("Enter");
+      const asked = await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      expect(stripAnsi(asked)).toContain("enter restart there     n open here     esc back");
+      // Nothing moved the session while the person chooses.
+      expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
+
+      await active.sendLiteral("n");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.other]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Esc on the folder question goes back to the list, and Enter on it restarts fx in the session's folder (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPickerOnAllFolders(fixture);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume") && text.includes("FOLDER_START");
+      }, TIMEOUT);
+
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      // fx starts again in the session's folder, and the session opens there unmoved.
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("FOLDER_PWD");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      const afterShell = fixture.gateway.requests.find((request) => request.body.includes("FOLDER_PWD") && request.body.includes("pwd_1"));
+      expect(afterShell?.body).toContain(fixture.first);
+      expect(afterShell?.body).not.toContain(fixture.other);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
     }
   },
   TIMEOUT * 3,
