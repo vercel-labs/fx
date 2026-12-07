@@ -252,6 +252,16 @@ const PendingLegacyUrl = struct {
     }
 };
 
+/// Where an active session's model, effort, Fast, and Ultrafast came from:
+/// what it saved (`.session`), the environment's (`.env`), or a change the
+/// client made in this process (`.flag`), which is the session's own choice.
+pub const RunSources = struct {
+    model: session_codec.ValueSource = .session,
+    effort: session_codec.ValueSource = .session,
+    fast_mode: session_codec.ValueSource = .session,
+    ultrafast_mode: session_codec.ValueSource = .session,
+};
+
 pub const ActiveSessionState = struct {
     observer_hooks: ?@import("libfx_hooks.zig").Config = null,
     session_id: []u8,
@@ -263,6 +273,9 @@ pub const ActiveSessionState = struct {
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
+    /// Where the session's model and speeds came from, so a store that keeps
+    /// the whole session keeps only its own choices (`session_codec.runChoices`).
+    run_sources: RunSources = .{},
     session_write_mutex: std.Io.Mutex = .init,
     /// Input plus output tokens of the latest main-model completion, the
     /// context `usage_update` reports; 0 until a completion reports both.
@@ -428,6 +441,15 @@ pub const ServerState = struct {
     turn_settings: AgentTurnSettings = .{},
     configured_ultrafast_mode: bool = false,
     process_ultrafast_override: ?bool = null,
+    /// The effort and Fast the settings give, before the environment's
+    /// (`FX_EFFORT`, `FX_FAST`, which fx-core.wasm reads) replace them: what
+    /// a new session keeps.
+    configured_effort: types.ReasoningEffort = .auto,
+    configured_fast_mode: bool = false,
+    /// The environment's effort and Fast, which every session of the process
+    /// runs with and none keeps (`session_codec.RunChoices`).
+    process_effort_override: ?types.ReasoningEffort = null,
+    process_fast_override: ?bool = null,
     context_enabled: bool = true,
     session_titles: bool = true,
     cache_warming: bool = true,
@@ -4268,6 +4290,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.turn_settings = turn_settings;
     state.turn_settings.fast_mode = startup.fast_mode and
         (state.cfg.model_override == null or startup.fast_mode_source != .compiled_default);
+    state.configured_effort = state.turn_settings.effort;
+    state.configured_fast_mode = state.turn_settings.fast_mode;
+    state.process_effort_override = null;
+    state.process_fast_override = null;
     configureUltrafastStartup(state, &startup);
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel()) startTokenPassCheck(state, alloc, startup.model_source);
@@ -4497,6 +4523,7 @@ fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provide
 /// false after writing the rejection response.
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
     state.turn_settings.effort = effort;
+    state.process_effort_override = effort;
     if (!model_capabilities.effortNeedsCatalog(effort)) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -4546,6 +4573,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// accepted. Returns false after writing the rejection response.
 fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, fast: bool) !bool {
     state.turn_settings.fast_mode = fast;
+    state.process_fast_override = fast;
     if (!fast) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -5044,9 +5072,12 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                         .message = "Failed to update session model",
                     });
                 const previous_model = session.model;
+                const previous_source = session.run_sources.model;
                 session.model = next_model;
+                session.run_sources.model = .flag;
                 sessions.commitWasmSession(session) catch {
                     session.model = previous_model;
+                    session.run_sources.model = previous_source;
                     alloc.free(next_model);
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.internal_error,
@@ -5461,9 +5492,12 @@ fn commitActiveSessionEffort(
 ) !void {
     if (host_target.is_wasm) {
         const previous = session.turn_settings.effort;
+        const previous_source = session.run_sources.effort;
         session.turn_settings.effort = effort;
+        session.run_sources.effort = .flag;
         sessions.commitWasmSession(session) catch |err| {
             session.turn_settings.effort = previous;
+            session.run_sources.effort = previous_source;
             return err;
         };
         return;
@@ -5615,9 +5649,12 @@ fn storeSessionFast(
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
     if (host_target.is_wasm) {
         const previous = session.turn_settings.fast_mode;
+        const previous_source = session.run_sources.fast_mode;
         session.turn_settings.fast_mode = fast;
+        session.run_sources.fast_mode = .flag;
         sessions.commitWasmSession(session) catch |err| {
             session.turn_settings.fast_mode = previous;
+            session.run_sources.fast_mode = previous_source;
             return err;
         };
         return;

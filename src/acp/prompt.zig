@@ -5298,7 +5298,7 @@ fn commitContextCompaction(
     // history the compaction leaves.
     if (comptime host_target.is_wasm) {
         if (session.sink.keeps(.whole_session)) {
-            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session), session.turn_settings.ultrafast_mode);
+            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
             if (active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
             }
