@@ -739,7 +739,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
 
   serialTest(
-    "Escape keeps the model picker dismissed until the model trigger restarts",
+    "Escape hides the model picker until the next edit",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-model-picker-dismissal-"));
       const gateway = startFakeGateway([], {
@@ -782,11 +782,19 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
             !pane.includes("xai/grok-build-0.1"),
           TIMEOUT,
         );
+        await session.sendKeys("Left");
+        await session.sendKeys("Right");
+        await session.waitForPane(
+          (pane) =>
+            composerContains(pane, "/model") &&
+            !pane.includes("xai/grok-build-0.1"),
+          TIMEOUT,
+        );
         await session.sendLiteral("x");
         await session.waitForPane(
           (pane) =>
             composerContains(pane, "/model x") &&
-            !pane.includes("xai/grok-build-0.1"),
+            pane.includes("xai/grok-build-0.1"),
           TIMEOUT,
         );
 

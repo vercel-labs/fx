@@ -14,8 +14,13 @@
 (*     goes through `installPendingSubmission`;                            *)
 (*   - a command that changes the session, such as /new, which clears the  *)
 (*     waiting prompt (`clearPendingSubmissionForSessionTransition`);      *)
-(*   - /close, which closes the agent with its waiting prompt              *)
-(*     (src/core/app/app_agents_runtime.zig `dropUnsentPrompts`).          *)
+(*   - /close, which closes the agent with its waiting prompt and its      *)
+(*     subagents with theirs (src/core/app/app_agents_runtime.zig          *)
+(*     `closeInstance`, `closeFirstInstance`, `closeBranch`).              *)
+(* A hidden subagent of the agent can hold prompts the person sent on its  *)
+(* own screen, which wait before its worker too. A session change or a     *)
+(* close drops them with the agent's (`stopSubagentsForSwitch`, `dropSet`) *)
+(* and says how many in the same notice.                                   *)
 (* Ctrl+C, or a failure before the worker has it, takes the pending prompt *)
 (* away (`cancelPendingSubmission`, `finishPendingSubmissionFailure`), and *)
 (* so does a cancelled sign-in (`cancelPromptRetryAfterAuth`).             *)
@@ -70,7 +75,7 @@ CONSTANTS
 Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "flush_after_release", "flush_before_finalize",
             "drop_held_on_cancel", "no_cap", "close_silently",
-            "promote_on_sign_in_cancel"}
+            "promote_on_sign_in_cancel", "switch_misses_child_prompts"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -99,10 +104,13 @@ VARIABLES
   heldPrompts,    \* the prompts held behind the pending one, in order
   arrived,        \* the prompts in the order the worker got them
   accounted,      \* prompts that left with a notice or by the person's Ctrl+C
-  cancelledSignIn \* prompts that waited when the person cancelled their sign-in
+  cancelledSignIn, \* prompts that waited when the person cancelled their sign-in
+  childHeld,      \* prompts a hidden subagent waits to send, before its worker
+  childSent       \* prompts that subagent's worker got
 
+childVars == <<childHeld, childSent>>
 vars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-          arrived, accounted, cancelledSignIn>>
+          arrived, accounted, cancelledSignIn, childHeld, childSent>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -117,6 +125,8 @@ Init ==
   /\ arrived = <<>>
   /\ accounted = {}
   /\ cancelledSignIn = {}
+  /\ childHeld = {}
+  /\ childSent = {}
 
 (* ------------------------------ The prompt ------------------------------ *)
 
@@ -127,6 +137,7 @@ Advance ==
      \/ phase = "awaiting_auth" /\ phase' = "adopted"
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* `collectPendingSubmissionFacts`: the pending prompt is queued in the    *)
 (* worker, the held prompts go after it, and then the turn-start hold is   *)
@@ -143,6 +154,7 @@ Finalize ==
      ELSE /\ arrived' = Append(arrived, pendingId) \o heldPrompts
           /\ heldPrompts' = <<>>
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, accounted, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* The planted bug's flush, a step after the hold was let go.              *)
 LateFlush ==
@@ -153,6 +165,7 @@ LateFlush ==
   /\ heldPrompts' = <<>>
   /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, accounted,
                  cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 WorkerBegins ==
   /\ phase = "queued"
@@ -160,12 +173,14 @@ WorkerBegins ==
   /\ pendingCount' = 0
   /\ pendingId' = 0
   /\ UNCHANGED <<held, silentDrop, sent, heldPrompts, arrived, accounted, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 TurnEnds ==
   /\ phase = "running"
   /\ phase' = "idle"
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* Ctrl+C, or a failure with its notice, takes the pending prompt away.    *)
 (* Before the worker has it, the first held prompt takes its place and     *)
@@ -183,6 +198,7 @@ PendingLeaves ==
             /\ heldPrompts' = <<>>
             /\ pendingCount' = 0
   /\ UNCHANGED <<held, silentDrop, sent, arrived, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* The person cancels the sign-in the pending prompt waits for: Esc in the *)
 (* sign-in picker, typing to dismiss it, or an OAuth cancel or failure     *)
@@ -204,6 +220,7 @@ SignInCancelled ==
             /\ heldPrompts' = <<>>
             /\ pendingCount' = 0
   /\ UNCHANGED <<held, silentDrop, sent, arrived>>
+  /\ UNCHANGED childVars
 
 (* ------------------------------- Enter ---------------------------------- *)
 
@@ -240,6 +257,7 @@ EnterPrompt ==
        THEN UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, accounted>>
        ELSE Install(sent + 1)
   /\ UNCHANGED <<held, silentDrop, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* Whether submit lets a local command through in this phase.             *)
 Routes(p) ==
@@ -252,6 +270,7 @@ EnterLocalCommand ==
   /\ held' = (held \/ ~Routes(phase))
   /\ UNCHANGED <<phase, pendingCount, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* The command runs only when it is routed; its prompt then reaches        *)
 (* installPendingSubmission.                                               *)
@@ -261,6 +280,7 @@ EnterPromptCommand ==
   /\ sent' = sent + 1
   /\ Install(sent + 1)
   /\ UNCHANGED <<held, silentDrop, cancelledSignIn>>
+  /\ UNCHANGED childVars
 
 (* A session change, such as /new, runs only when it is routed. It clears  *)
 (* the waiting prompt and the ones held behind it; one the worker has      *)
@@ -268,19 +288,26 @@ EnterPromptCommand ==
 SaysDrop == Design = "design" /\ Mutant # "drop_silently"
 
 (* The waiting prompt and the ones held behind it leave, with a notice     *)
-(* when `says`.                                                            *)
-DropWaiting(says) ==
+(* when `says`, and so do the hidden subagent's, counted in it when        *)
+(* `saysChild`.                                                            *)
+DropWaiting(says, saysChild) ==
   /\ phase' = "idle"
   /\ pendingCount' = 0
   /\ pendingId' = 0
   /\ heldPrompts' = <<>>
-  /\ silentDrop' = (silentDrop \/ (phase \in BeforeWorker /\ ~says))
-  /\ accounted' = IF phase \in BeforeWorker /\ says
-                    THEN accounted \cup {pendingId} \cup Range(heldPrompts)
-                    ELSE accounted
-  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn>>
+  /\ silentDrop' = (silentDrop \/ (phase \in BeforeWorker /\ ~says) \/ (childHeld # {} /\ ~saysChild))
+  /\ accounted' = accounted
+                    \cup (IF phase \in BeforeWorker /\ says THEN {pendingId} \cup Range(heldPrompts) ELSE {})
+                    \cup (IF saysChild THEN childHeld ELSE {})
+  /\ childHeld' = {}
+  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, childSent>>
 
-EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop)
+(* The switch counts its subagents' prompts with the agent's in the new    *)
+(* session's notice. The planted bug writes their notice where the switch  *)
+(* then clears the transcript, so the new session counts only the agent's. *)
+SaysSwitchChildDrop == SaysDrop /\ Mutant # "switch_misses_child_prompts"
+
+EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop)
 
 (* /close, or the close of the first instance while another runs, takes    *)
 (* the agent's waiting prompt and the ones held behind it, and the agent   *)
@@ -288,7 +315,23 @@ EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop)
 (* Enter. Before this, the close freed them with only a trace line.        *)
 SaysCloseDrop == Design = "design" /\ Mutant # "close_silently"
 
-EnterClose == Routes(phase) /\ DropWaiting(SaysCloseDrop)
+EnterClose == Routes(phase) /\ DropWaiting(SaysCloseDrop, SaysCloseDrop)
+
+(* The person sends a prompt on the hidden subagent's screen, and it waits *)
+(* before that subagent's worker, or the worker gets it.                   *)
+EnterChildPrompt ==
+  /\ sent < MaxSent
+  /\ sent' = sent + 1
+  /\ childHeld' = childHeld \cup {sent + 1}
+  /\ UNCHANGED <<phase, pendingCount, held, silentDrop, pendingId, heldPrompts, arrived,
+                 accounted, cancelledSignIn, childSent>>
+
+ChildPromptStarts ==
+  /\ \E id \in childHeld :
+       /\ childHeld' = childHeld \ {id}
+       /\ childSent' = childSent \cup {id}
+  /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts, arrived,
+                 accounted, cancelledSignIn>>
 
 Next ==
   \/ Advance
@@ -298,6 +341,8 @@ Next ==
   \/ TurnEnds
   \/ PendingLeaves
   \/ SignInCancelled
+  \/ EnterChildPrompt
+  \/ ChildPromptStarts
   \/ EnterPrompt
   \/ EnterLocalCommand
   \/ EnterPromptCommand
@@ -318,6 +363,8 @@ PromptKept ==
     \/ id \in Range(heldPrompts)
     \/ id \in Range(arrived)
     \/ id \in accounted
+    \/ id \in childHeld
+    \/ id \in childSent
 
 InOrder ==
   \A i, j \in 1..Len(arrived) : i < j => arrived[i] < arrived[j]
@@ -341,4 +388,6 @@ TypeOK ==
   /\ Len(arrived) <= MaxSent
   /\ accounted \subseteq 1..MaxSent
   /\ cancelledSignIn \subseteq 1..MaxSent
+  /\ childHeld \subseteq 1..MaxSent
+  /\ childSent \subseteq 1..MaxSent
 =============================================================================

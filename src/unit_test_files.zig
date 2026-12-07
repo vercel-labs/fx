@@ -650,6 +650,7 @@ test {
     _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/upgrade/upgrade_runtime.zig");
+    _ = @import("core/wait/wait.zig");
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/capture_store.zig");

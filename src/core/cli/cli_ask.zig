@@ -883,8 +883,9 @@ const AskContext = struct {
     raw_has_output: bool = false,
     /// The answer on stdout was written last and did not end its line. A
     /// pipe can merge stdout and stderr, so runtime text on stderr starts a
-    /// line of its own then.
-    answer_line_open: bool = false,
+    /// line of its own then. Atomic: tool progress, command output, and the
+    /// MCP bridge write stderr from other tasks while the answer streams.
+    answer_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
     command_output_line_open: bool = false,
     assistant_output: std.ArrayList(u8) = .empty,
@@ -1436,7 +1437,7 @@ const AskContext = struct {
 
     fn writeStderr(self: *AskContext, text: []const u8) !void {
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
-        if (text.len > 0) self.answer_line_open = false;
+        if (text.len > 0) self.answer_line_open.store(false, .release);
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -4202,7 +4203,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .quiet, .json, .stream_events, .raw => {
                 // No tool row ends the answer's line here, as it does in
                 // the terminal, so a cut tool start leaves it open.
-                if (ctx.answer_line_open and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
+                if (ctx.answer_line_open.load(.acquire) and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
                 try ctx.writeStderr(text);
             },
         },
@@ -4254,7 +4255,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
-    if (ctx.output_mode == .raw) ctx.answer_line_open = text[text.len - 1] != '\n';
+    if (ctx.output_mode == .raw) ctx.answer_line_open.store(text[text.len - 1] != '\n', .release);
     ctx.raw_has_output = true;
     var trailing: usize = 0;
     while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
@@ -11146,6 +11147,48 @@ test "fx ask raw output still propagates prompt failure" {
     );
     try std.testing.expectEqualStrings("partial résumé", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+}
+
+/// The answer writer and a stderr writer on another task, such as tool
+/// progress or the MCP bridge, sharing one ask. The writers drop their bytes,
+/// so only the ask's own state is shared. A ThreadSanitizer build
+/// (`-Dsanitize-thread=true`) reports any of that state without
+/// synchronization.
+const AnswerLineRace = struct {
+    const rounds = 2000;
+
+    fn discard(_: ?*anyopaque, _: []const u8) anyerror!void {}
+
+    fn writeAnswer(ctx: *AskContext) void {
+        for (0..rounds) |_| writeRawAssistantBytes(ctx, "x") catch return;
+    }
+
+    fn writeProgress(ctx: *AskContext) void {
+        for (0..rounds) |_| ctx.writeStderr("Reading src/main.zig\n") catch return;
+    }
+};
+
+test "piped fx ask keeps the answer's open line safe for stderr writers on other tasks" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stdout = AnswerLineRace.discard;
+    deps.write_stderr = AnswerLineRace.discard;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const answer = try std.Thread.spawn(.{}, AnswerLineRace.writeAnswer, .{&ctx});
+    const progress = try std.Thread.spawn(.{}, AnswerLineRace.writeProgress, .{&ctx});
+    answer.join();
+    progress.join();
+
+    // The last answer byte leaves the line open; a later stderr line closes it.
+    try ctx.writeStderr("done\n");
+    try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
 }
 
 test "piped fx ask starts a notice on its own line after an unended answer line" {
