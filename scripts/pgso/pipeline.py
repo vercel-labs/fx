@@ -16,6 +16,9 @@ from typing import Any
 from scripts.pgso.model import (
     ArtifactEvidence,
     PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    path_error,
     sha256_file,
     size_gate,
 )
@@ -232,7 +235,11 @@ class PipelinePaths:
         selector: str = "fx",
     ) -> "PipelinePaths":
         root = root.resolve()
-        if not root.is_dir():
+        try:
+            found = checked_is_dir(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        if not found:
             raise PgsoError(f"pipeline output directory does not exist: {root}")
         return cls._initialize(root, selector=selector, require_empty=False)
 
@@ -248,10 +255,6 @@ class PipelinePaths:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
         _, binary_name, bitcode_name = ARTIFACT_LAYOUTS[selector]
         root = root.resolve()
-        if require_empty and root.exists() and any(root.iterdir()):
-            raise PgsoError(f"pipeline output directory is not empty: {root}")
-        root.mkdir(parents=True, exist_ok=True)
-
         control_prefix = root / "control"
         ir_prefix = root / "ir"
         instrumented = root / "instrumented"
@@ -266,22 +269,31 @@ class PipelinePaths:
         ir_cache = cache / "ir"
         global_cache = cache / "global"
         logs = root / "logs"
-        for directory in (
-            control_prefix,
-            ir_prefix,
-            ir_prefix / "pgso",
-            instrumented,
-            compiler_runtime,
-            raw_profiles,
-            candidate,
-            candidate_profiles,
-            runtime_home,
-            control_cache,
-            ir_cache,
-            global_cache,
-            logs,
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
+        try:
+            if require_empty and root.exists() and any(root.iterdir()):
+                raise PgsoError(f"pipeline output directory is not empty: {root}")
+            for directory in (
+                root,
+                control_prefix,
+                ir_prefix,
+                ir_prefix / "pgso",
+                instrumented,
+                compiler_runtime,
+                raw_profiles,
+                candidate,
+                candidate_profiles,
+                runtime_home,
+                control_cache,
+                ir_cache,
+                global_cache,
+                logs,
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            # A folder of the caller's output that cannot be listed or made,
+            # such as a seed's candidate folder without write permission, is
+            # an error that names the output and the folder that failed.
+            raise PgsoError(f"could not prepare pipeline output directory: {path_error(root, error)}") from error
 
         return cls(
             selector=selector,
@@ -418,11 +430,10 @@ def parse_llvm_function_name(line: str) -> str:
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
-    # Before Python 3.14, is_file() raises PermissionError for a file in a
-    # folder without search permission, and stat() can fail too: an error
-    # that names the file, not a traceback.
+    # A file in a folder without search permission, or one stat() fails on,
+    # is an error that names it, not a traceback or a missing file.
     try:
-        missing = not path.is_file() or path.stat().st_size == 0
+        missing = not checked_is_file(path) or path.stat().st_size == 0
     except OSError as error:
         raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
     if missing:
@@ -902,14 +913,13 @@ def rewrite_sparse_constants(
         exclude_path: pathlib.Path | None = None
         if no_merge_functions is not None:
             try:
-                if not no_merge_functions.is_file():
+                if not checked_is_file(no_merge_functions):
                     raise PgsoError(f"no-merge function list is missing: {display(str(no_merge_functions))}")
                 listed = no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape")
             except OSError as error:
                 # The same rule as the opt-size list in apply_profile: a list
-                # that cannot be read is an error that names it. is_file() is
-                # inside too: before Python 3.14 it raises PermissionError for
-                # a list in a folder without search permission.
+                # that cannot be read, or one in a folder without search
+                # permission (`checked_is_file`), is an error that names it.
                 raise PgsoError(
                     f"could not read no-merge function list: {display(str(no_merge_functions))}: {error.strerror or error}"
                 ) from error
@@ -1507,7 +1517,7 @@ def apply_profile(
     staged_opt_size: pathlib.Path | None = None
     if opt_size_functions is not None:
         try:
-            if not opt_size_functions.is_file():
+            if not checked_is_file(opt_size_functions):
                 raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
             listed = opt_size_functions.read_text(encoding="utf-8")
         except UnicodeDecodeError as error:
@@ -1519,8 +1529,8 @@ def apply_profile(
             ) from error
         except OSError as error:
             # A list that cannot be read, such as one without read permission
-            # or in a folder without search permission (is_file() raises
-            # there before Python 3.14), is an error that names the file too.
+            # or in a folder without search permission (`checked_is_file`),
+            # is an error that names the file too.
             raise PgsoError(
                 f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
             ) from error

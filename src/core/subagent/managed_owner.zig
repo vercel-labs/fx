@@ -40,6 +40,13 @@ const Slot = struct {
     metrics: live_metrics.LiveMetrics = .{},
     cancel: std.atomic.Value(bool) = .init(false),
     shutdown: std.atomic.Value(bool) = .init(false),
+    /// Set by a stop, a cancel, or a close of the slot's work, never by a
+    /// shutdown, and cleared only when the host chooses the next work
+    /// (`markNext`). Each turn of the work keeps it, also one that begins
+    /// after it, while the worker's own flag clears as each turn begins; the
+    /// child's log keeps the cancel by it (D108). The slot outlives every
+    /// session and turn of its works, which read it (`TurnContext.durable_cancel`).
+    durable_cancel: std.atomic.Value(bool) = .init(false),
     /// Set by the parent's `stop`, so the end owes no report.
     stopped_by_parent: bool = false,
     /// Set when the user stops the turn on the child's screen, so its
@@ -627,6 +634,7 @@ pub const Owner = struct {
             if (!std.mem.eql(u8, slot.child_id, child_id) or slot.completion != .running) continue;
             self.dropSettledFeedbackLocked(slot.child_id);
             slot.cancel.store(false, .seq_cst);
+            slot.durable_cancel.store(false, .seq_cst);
             slot.stopped_by_parent = false;
             slot.stopped_by_user = false;
             slot.closed_by_user = false;
@@ -997,7 +1005,10 @@ pub const Owner = struct {
                 if (!std.mem.eql(u8, candidate.child_id, child_id)) continue;
                 if (candidate.completion == .running) {
                     candidate.cancel.store(true, .seq_cst);
-                    if (end == .interrupted) candidate.shutdown.store(true, .seq_cst);
+                    switch (end) {
+                        .cancelled => noteDurableCancel(candidate),
+                        .interrupted => candidate.shutdown.store(true, .seq_cst),
+                    }
                     // Stop approval waits without changing explicit cancellation to interruption.
                     stopTurn(candidate, .shutdown);
                 }
@@ -1366,6 +1377,39 @@ test "a stop or cancel of a child's work keeps its cancel in the child's log, an
         try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
         try std.testing.expect(shut.isCancelRequested());
     }
+}
+
+test "a stop of a child's work that lands before its turn begins is kept for that turn, until the next work (D108)" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
+    try owner.slots.append(alloc, slot);
+
+    // The worker attached, and the parent's stop came before the turn began.
+    try std.testing.expect(owner.stop("child") != null);
+    try std.testing.expect(worker.beginDirectProcessing(1));
+    // The turn's start clears the worker's own flag; the work's, which the
+    // child's session marks by (`TurnContext.durable_cancel`), stays.
+    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(slot.durable_cancel.load(.seq_cst));
+    worker.finishProcessing();
+
+    // The work ended, and the host chose the slot's next work.
+    slot.ended = true;
+    owner.markNext("child", 1);
+    try std.testing.expect(!slot.durable_cancel.load(.seq_cst));
+
+    // A shutdown is not the work's cancel.
+    slot.shutdown.store(true, .seq_cst);
+    slot.cancel.store(true, .seq_cst);
+    owner.mutex.lockUncancelable(io_mod.getIo());
+    stopTurn(slot, .shutdown);
+    owner.mutex.unlock(io_mod.getIo());
+    try std.testing.expect(!slot.durable_cancel.load(.seq_cst));
 }
 
 test "child feedback deduplicates operations and bounds queued receipts" {
@@ -1822,6 +1866,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         }
     }
     turn.live_metrics = &slot.metrics;
+    turn.durable_cancel = &slot.durable_cancel;
     // The interactive app runs the turn on the child's own agent. Bound before
     // `slot.worker` is read, so cancel, steering, and approvals reach it.
     owner.services.bind(&turn, &slot.cancel) catch |err| return if (err == error.Cancelled) .{
@@ -2229,15 +2274,23 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }) void {
     // Every stop changes what a message waiting for this work's start reads,
     // a work with no worker yet too.
     slot.owner.noteStartChange();
+    if (how == .cancel) noteDurableCancel(slot);
     const worker = slot.worker orelse return;
-    // A stop or a cancel of the child's work is one the child's own log
-    // keeps, so no later start continues the turn; a shutdown is not (D108).
-    if (how == .cancel) worker.noteDurableCancel();
     if (slot.hosted) return worker.requestTurnCancel();
     switch (how) {
         .cancel => worker.requestCancel(),
         .shutdown => worker.requestShutdown(),
     }
+}
+
+/// The slot's work was stopped, cancelled, or closed, not shut down: the
+/// child's own log keeps the cancel, so no later start continues its turn
+/// (D108). Also a turn that begins after this keeps it, since its session
+/// reads the slot's flag, not only the worker's. Call with the owner's lock
+/// held.
+fn noteDurableCancel(slot: *Slot) void {
+    slot.durable_cancel.store(true, .seq_cst);
+    if (slot.worker) |worker| worker.noteDurableCancel();
 }
 
 const RunSnapshot = struct {
