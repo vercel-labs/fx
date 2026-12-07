@@ -9962,6 +9962,13 @@ test "forChild gives a child its own lists and its own effort, fast mode and ult
     var allowed = try AgentTurnSettings.forChild(alloc, parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
     defer allowed.deinit(alloc);
     try std.testing.expect(allowed.ultrafast_mode and allowed.fast_mode);
+
+    // A parent without ultrafast caps a child that allows it.
+    var slow_parent = parent;
+    slow_parent.ultrafast_mode = false;
+    var capped = try AgentTurnSettings.forChild(alloc, slow_parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
+    defer capped.deinit(alloc);
+    try std.testing.expect(!capped.ultrafast_mode);
 }
 
 test "a clone that runs out of memory frees what it copied" {

@@ -1274,8 +1274,7 @@ const AskContext = struct {
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = self.turn_settings.max_tool_result_bytes,
-            .auto_compact_percent = self.turn_settings.auto_compact_percent,
+            .agent_settings = self.turn_settings,
             .api_key = self.api_key,
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
@@ -1286,17 +1285,10 @@ const AskContext = struct {
             .oauth_transport = self.cfg.gateway_provider.oauth_transport,
             .secret_store = self.cfg.secret_store,
             .model = self.model,
-            .reviewer_model = self.turn_settings.review_model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
             .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
-            .fast_mode = self.turn_settings.fast_mode,
-            .ultrafast_mode = self.turn_settings.ultrafast_mode,
-            .effort = self.turn_settings.effort,
-            .provider_order = self.turn_settings.provider_order,
-            .provider_strict = self.turn_settings.provider_strict,
-            .first_call_tool_choice = self.turn_settings.first_call_tool_choice,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
@@ -3558,7 +3550,7 @@ fn executeToolCallAuthorized(
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     tool_ctx.session_grants = request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-    tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    tool_ctx.agent_settings = request.agent_settings;
     const result = tool_runtime.executeToolCallAuthorized(
         tool_ctx,
         request,
@@ -6587,7 +6579,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes },
     });
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -9194,9 +9186,9 @@ fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *con
     // same value.
     const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
     const tools = ctx.toolContext();
-    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.reviewer_model);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.provider_order);
-    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.max_tool_result_bytes);
+    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.agent_settings.review_model);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.agent_settings.provider_order);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.agent_settings.max_tool_result_bytes);
     try testPushAssistantText(deps, "assistant text");
 }
 
@@ -10207,7 +10199,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 4096,
+        .agent_settings = .{ .max_tool_result_bytes = 4096 },
     }, error.ExecutionNotFound);
 
     const records = try takeToolCallRecords(&ctx, alloc);
@@ -10254,7 +10246,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 4096,
+        .agent_settings = .{ .max_tool_result_bytes = 4096 },
     }, error.ExecutionNotFound);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10454,7 +10446,7 @@ test "fx ask JSON captures parallel tool results without corrupting records" {
                     .authority = .ordinary,
                     .session_grants = &.{},
                     .advertised_dynamic_tool_names = &.{},
-                    .max_tool_result_bytes = 4096,
+                    .agent_settings = .{ .max_tool_result_bytes = 4096 },
                 }) catch {
                     self.failed.store(true, .seq_cst);
                     arena_state.deinit();
@@ -11131,7 +11123,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
                 .authority = .ordinary,
                 .session_grants = &.{},
                 .advertised_dynamic_tool_names = &.{},
-                .max_tool_result_bytes = 4096,
+                .agent_settings = .{ .max_tool_result_bytes = 4096 },
             });
             try deps.push_text(deps.ctx, .{ .assistant_source = "Done after the question." });
 
