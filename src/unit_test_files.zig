@@ -5,6 +5,7 @@
 test {
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
+    _ = @import("acp/history_pages.zig");
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
@@ -178,6 +179,7 @@ test {
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
     _ = @import("core/cli/completion.zig");
+    _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/cli/doctor_probes.zig");
     _ = @import("core/cli/doctor_runtime.zig");
@@ -651,6 +653,7 @@ test {
     _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/upgrade/upgrade_runtime.zig");
+    _ = @import("core/wait/wait.zig");
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/capture_store.zig");

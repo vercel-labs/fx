@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -7091,6 +7090,18 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       context_window: 1_000_000,
     },
     { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
+    // No levels: one model offers Fast mode, the other only Ultrafast mode.
+    { id: "provider/fast-only", type: "language", released: 200, tags: ["tool-use"], fast_options: [{ type: "toggle" }], context_window: 128_000 },
+    // Ultrafast goes only to OpenAI models with a priced Ultrafast tier.
+    {
+      id: "openai/ultra-only",
+      type: "language",
+      owned_by: "openai",
+      released: 190,
+      tags: ["tool-use"],
+      pricing: { service_tiers: { ultrafast: { input: "0.00006", output: "0.0003" } } },
+      context_window: 128_000,
+    },
   ];
 
   const hasRow = (pane: string, label: string) => pane.split("\n").some((line) => line.trim() === label);
@@ -7299,6 +7310,43 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
     },
     TEST_TIMEOUT,
   );
+
+  for (const speedModel of [
+    { id: "provider/fast-only", speed: "fast" },
+    { id: "openai/ultra-only", speed: "ultrafast" },
+  ]) {
+    test(
+      `Space and Enter on default or auto take ${speedModel.id}, which has no levels, to its speed column`,
+      async () => {
+        const { fixture, session: open } = await startColumns();
+        const speedColumn = (pane: string) =>
+          composerContains(pane, `/model ${speedModel.id} default`) && hasRow(pane, "normal") && hasRow(pane, speedModel.speed);
+        // Picking the model writes its only level, `default`, and opens the speed column.
+        await open.sendLiteralText(`/model ${speedModel.id}`);
+        await open.waitForPane((pane) => hasRow(pane, speedModel.id), 5_000);
+        await open.sendKeys("Enter");
+        await open.waitForPane(speedColumn, 5_000);
+
+        // Backspace into `default` shows the effort column, and Space goes back.
+        await open.sendKeys("BSpace");
+        await open.waitForPane((pane) => hasRow(pane, "default") && !hasRow(pane, "normal"), 5_000);
+        await open.sendKeys("Space");
+        await open.waitForPane(speedColumn, 5_000);
+
+        // Enter goes back too, on `default` and on `auto`, which also names it.
+        for (const word of ["default", "auto"]) {
+          for (let erased = 0; erased < "default ".length; erased += 1) await open.sendKeys("BSpace");
+          await open.waitForPane((pane) => composerContains(pane, `/model ${speedModel.id}`) && !composerContains(pane, "default"), 5_000);
+          await open.sendLiteralText(word);
+          await open.waitForPane((pane) => composerContains(pane, `/model ${speedModel.id} ${word}`) && !hasRow(pane, "normal"), 5_000);
+          await open.sendKeys("Enter");
+          await open.waitForPane(speedColumn, 5_000);
+        }
+        await quit(open, fixture);
+      },
+      TEST_TIMEOUT,
+    );
+  }
 
   test(
     "a typed /effort starts on the session's level, as Tab on /effort does",

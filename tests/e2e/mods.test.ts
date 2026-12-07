@@ -1139,7 +1139,7 @@ describe("mod providers", () => {
       expect(ask.stderr).toBe(`fx ask: ${help}\n`);
       expect(f.requests).toHaveLength(0);
 
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain(help);
       expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in mod glm");
 
@@ -1248,7 +1248,7 @@ describe("mod providers", () => {
       expect((await fxMod(f, ["add", "--yes", b])).code).toBe(0);
 
       expect((await askGlm(f, "hello")).code).not.toBe(0);
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain("provider glm is defined by both mod alpha and mod beta; neither loaded.");
     } finally { f.close(); }
   }, 60000);
@@ -1614,8 +1614,8 @@ function spawnAsk(f: Fixture) {
   return runFx(["ask", "--json", "--provider", "local", "--model", "local-model", "run helper"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
-function doctorJson(f: Fixture) {
-  return runFx(["doctor", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+function doctorJson(f: Fixture, areas: string[]) {
+  return runFx(["doctor", ...areas, "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
 /** The theme escapes of a one-line `fx ask` run in a terminal that accepts colors. */
@@ -1680,7 +1680,7 @@ describe("mod clashes and order", () => {
       expect(sentSince(f, 0)).toContain("is defined by multiple mods (alpha, beta)");
       expect(sentSince(f, 0)).not.toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("BETA_HELPER_MARKER");
-      const doctor = await doctorJson(f);
+      const doctor = await doctorJson(f, ["config"]);
       expect(doctor.stdout).toContain("profile 'helper' is defined by multiple mods (alpha, beta), so neither loads");
 
       expect((await fxMod(f, ["off", "beta"])).code).toBe(0);
@@ -1689,7 +1689,7 @@ describe("mod clashes and order", () => {
       expect(loaded.code, loaded.stderr).toBe(0);
       expect(sentSince(f, before)).toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, before)).not.toContain("BETA_HELPER_MARKER");
-      expect((await doctorJson(f)).stdout).not.toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).not.toContain("is defined by multiple mods");
     } finally {
       f.close();
     }
@@ -1710,7 +1710,7 @@ describe("mod clashes and order", () => {
       expect(sentSince(f, 0)).toContain("HOME_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("PROJECT_HELPER_MARKER");
-      expect((await doctorJson(f)).stdout).not.toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).not.toContain("is defined by multiple mods");
 
       rmSync(join(f.home, ".fx", "agents", "helper"), { recursive: true });
       const before = f.requests.length;
@@ -1735,7 +1735,7 @@ describe("mod clashes and order", () => {
       expect(escapes).toContain("themed");
       expect(escapes).not.toContain("38;2;255;0;0");
       expect(escapes).not.toContain("38;2;0;255;0");
-      const doctor = await doctorJson(f);
+      const doctor = await doctorJson(f, ["themes"]);
       expect(doctor.stdout).toContain("theme 'clash' is defined by multiple mods (alpha, beta), so neither loads");
     } finally {
       f.close();
@@ -1755,7 +1755,7 @@ describe("mod clashes and order", () => {
       expect(escapes).toContain("38;2;0;0;255");
       expect(escapes).not.toContain("38;2;255;0;0");
       expect(escapes).not.toContain("38;2;0;255;0");
-      expect((await doctorJson(f)).stdout).not.toContain("theme 'clash' is defined by multiple mods");
+      expect((await doctorJson(f, ["themes"])).stdout).not.toContain("theme 'clash' is defined by multiple mods");
     } finally {
       f.close();
     }
@@ -2012,6 +2012,81 @@ describe("mods change a running fx", () => {
       const sent = sentSince(f, first);
       expect(sent).toContain("second in the new session");
       expect(sent).not.toContain("first under locked pins");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Starting until its turn sends a request, and Thinking only once the model runs", async () => {
+    // The activity row names the wait after its grace (`src/core/wait/wait.zig`
+    // wait_grace_ms); no model runs yet, so it never says Thinking.
+    let release: () => void = () => {};
+    const held_reply = new Promise<void>(resolve => { release = resolve; });
+    const f = fixture(async body => {
+      await held_reply;
+      return completion(body.model, "locked reply 1");
+    });
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      const waiting = await waitForPane(held.session, p => /Loading skills \(\d+s\)/.test(p));
+      expect(waiting).toMatch(/Loading skills \(\d+s\)/);
+      expect(waiting).not.toContain("Thinking");
+      // Its seconds go on while it waits.
+      const later = await waitForPane(held.session, p => /Loading skills \([2-9]s\)/.test(p));
+      expect(later).toMatch(/Loading skills \([2-9]s\)/);
+      expect(later).not.toContain("Thinking");
+      expect(f.requests.length).toBe(first);
+
+      // Past the refresh limit the prompt goes and its turn starts. The turn lists the profiles, which the same
+      // locks hold, so no request goes out yet: the row says Starting, never Thinking.
+      const starting = await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      expect(starting).toMatch(/Starting \(\d+s\)/);
+      expect(starting).not.toContain("Thinking");
+      expect(chatMessagesSince(f, first).length).toBe(0);
+
+      // Once the request goes out, the model runs and the row says Thinking.
+      expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
+      const running = await waitForPane(held.session, p => p.includes("Thinking"));
+      expect(running).toContain("Thinking");
+      expect(running).not.toMatch(/Loading skills|Starting/);
+      release();
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+    } finally {
+      release();
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
+    // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
+    // worker's profile listing, which the same locks hold, still runs.
+    const f = fixture(body => completion(body.model, "never sent"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
+      await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      await held.session.sendInterruptEscapePair();
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
+      // The bullet blinks, so a row without it counts too.
+      const busyRow = /^[• ] ?(Starting|Thinking|Loading skills|Loading models)\b/m;
+      expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
+      // Until the turn ends, no frame says the turn starts or thinks.
+      const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");
+      expect(await waitForPane(held.session, p => busyRow.test(p) || ended())).not.toMatch(busyRow);
+      expect(ended()).toBe(true);
+      expect(await held.session.capturePane()).not.toMatch(busyRow);
+      expect(chatMessagesSince(f, first).length).toBe(0);
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
@@ -2629,8 +2704,8 @@ describe("mod MCP servers", () => {
       expect(servers.find(s => s.name === "prof_wins")).toMatchObject({ source: "profile" });
       expect(servers.find(s => s.name === "clash_srv")).toBeUndefined();
 
-      // `fx doctor` warns on the cross-mod clash under `mcp`.
-      const doc = await doctorJson(f);
+      // `fx doctor mcp` warns on the cross-mod clash under `mcp`.
+      const doc = await doctorJson(f, ["mcp"]);
       const docParsed = JSON.parse(doc.stdout);
       expect(docParsed.checks.some((c: any) => c.name === "mcp" && c.status === "warn" && String(c.detail).includes("clash_srv"))).toBe(true);
 
@@ -3552,7 +3627,7 @@ describe("with experimental.mods off", () => {
       expect((await run(["mcp", "list"])).stdout).toContain("modsrv");
       const modConnections = async () => (JSON.parse((await run(["models", "ls", "--json"])).stdout).connections ?? []).filter((c: any) => c.source === "mod");
       expect((await modConnections()).map((c: any) => c.mod)).toEqual(["glm"]);
-      expect((await doctorJson(f)).stdout).toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).toContain("is defined by multiple mods");
       const themed = await run(["config", "set", "theme", "pack-accent"]);
       expect(themed.code, themed.stderr).toBe(0);
       expect((await run(["config", "unset", "theme"])).code).toBe(0);
@@ -3574,7 +3649,8 @@ describe("with experimental.mods off", () => {
       const servers = await run(["mcp", "list"]);
       expect(servers.stdout + servers.stderr).not.toContain("modsrv");
       expect(await modConnections()).toEqual([]);
-      const doctor = await doctorJson(f);
+      // Every area, so no part of the report names a mod's content.
+      const doctor = await doctorJson(f, ["--all"]);
       expect(doctor.stdout).not.toContain("multiple mods");
       for (const name of ["glm", "twin", "helper", "modsrv", "pack-accent", "pack-review"]) expect(doctor.stdout).not.toContain(name);
       const theme = await run(["config", "set", "theme", "pack-accent"]);
