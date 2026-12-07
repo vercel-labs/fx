@@ -320,12 +320,15 @@ pub const Grid = struct {
     cursor_col: u16 = 1,
     autowrap: bool = true,
     /// What a feed does with a string control (OSC, DCS) longer than
-    /// `max_string_bytes`, or with a cell's marks past the combining limits.
-    /// `.fail` fails the feed, as a hosted terminal's and a replay's must, so
-    /// they never keep a screen the engine did not read whole. `.drop` leaves
-    /// them out and draws on, as a terminal does: fx's own frames
-    /// (`frame_surface.feedAnsiBand`) drop them, so a row of outside text,
-    /// such as a long link, never ends fx.
+    /// `max_string_bytes`, with a cell's marks past the combining limits, or
+    /// with a link the hyperlink pool cannot hold (`hyperlinkOverLimit`).
+    /// `.fail` fails the feed, as a hosted terminal's must, so it never keeps
+    /// a screen the engine did not read whole. `.drop` leaves them out and
+    /// draws on, as a terminal does: fx's own frames
+    /// (`frame_surface.feedAnsiBand`), the grids that read the transcript's
+    /// bytes (`transcript_io`, `painter.zig`), and `fx replay` drop them, so a
+    /// row of outside text, such as a long link, never ends fx, and a tape
+    /// that holds one still replays.
     over_limit: enum { fail, drop } = .fail,
     /// Lazy-wrap flag: set when the cursor fills the last column. The
     /// next printable write will consume the flag and wrap before
@@ -375,7 +378,8 @@ pub const Grid = struct {
     dcs_saw_esc: bool = false,
     dcs_buffer: std.ArrayList(u8) = .empty,
     /// The string control being read passed `max_string_bytes` under
-    /// `over_limit = .drop`, so its end applies nothing.
+    /// `over_limit = .drop`, so its end applies nothing but, for an OSC 8,
+    /// the end of the open link (`dispatchOscAndFinish`).
     string_dropped: bool = false,
     utf8_buffer: [4]u8 = @splat(0),
     utf8_len: u8 = 0,
@@ -959,11 +963,12 @@ pub const Grid = struct {
     fn dispatchOscAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
         if (self.string_dropped) {
-            // A link opener too long to keep still starts its link: the
-            // text after it is that link's, not the one open before it, so
-            // it draws unlinked, as after a link the pool cannot hold
-            // (`hyperlinkOverLimit`). The start of the string stays read,
-            // and a close is never this long.
+            // An OSC 8 too long to keep, an opener or a close with long
+            // parameters, ends the link open before it: after an opener the
+            // text is that link's, not the one before, so it draws unlinked,
+            // as after a link the pool cannot hold (`hyperlinkOverLimit`),
+            // and after a close it is unlinked anyway. The start of the
+            // string stays read, so its `8;` shows what it was.
             if (std.mem.startsWith(u8, self.osc_buffer.items, "8;")) self.clearActiveHyperlink();
             return;
         }
@@ -972,7 +977,8 @@ pub const Grid = struct {
 
     /// Adds `byte` to the string control being read. Past
     /// `max_string_bytes`, the feed fails, or under `over_limit = .drop` the
-    /// rest of the string is left out and its end applies nothing.
+    /// rest of the string is left out, and its end applies nothing but, for
+    /// an OSC 8, the end of the open link (`dispatchOscAndFinish`).
     fn appendStringByte(self: *Grid, list: *std.ArrayList(u8), byte: u8) !void {
         if (self.string_dropped) return;
         if (self.over_limit == .drop and list.items.len >= max_string_bytes) {

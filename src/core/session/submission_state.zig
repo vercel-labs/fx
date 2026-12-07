@@ -22,6 +22,9 @@ pub const PendingPhase = enum {
 
 pub const PendingPhaseError = error{InvalidPendingPhase};
 
+/// Where the agent of a waiting prompt is: on screen, or hidden behind another agent.
+pub const PromptView = enum { on_screen, off_screen };
+
 pub const PendingPromptDraft = struct {
     turn_id: u64,
     prompt: []u8,

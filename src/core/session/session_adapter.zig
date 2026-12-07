@@ -251,14 +251,8 @@ pub const Store = struct {
 
     /// Touches no disk: a session's folder appears with its first turn.
     pub fn open(alloc: Allocator, home: []const u8) !Store {
-        // Resolved as v1 resolves its sessions root, so a home reached
-        // through a symlink (macOS `/var`) passes the no-follow opens below.
-        const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
-            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
-            break :blk try alloc.dupe(u8, home);
-        };
+        const owned_home = try checkedHome(alloc, home);
         errdefer alloc.free(owned_home);
-        try checkSessionsPath(owned_home);
         const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
         defer alloc.free(root);
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
@@ -270,6 +264,20 @@ pub const Store = struct {
         const pid = processId();
         traceWiring("StoreOpen", "-", "", pid);
         return .{ .manager = manager, .home = owned_home, .pid = pid };
+    }
+
+    /// `home` as every read of its sessions takes it: resolved as v1
+    /// resolves its sessions root, so a home reached through a symlink
+    /// (macOS `/var`) passes the no-follow opens, and refused when its
+    /// sessions folders are not real folders (D67). Caller owns the result.
+    fn checkedHome(alloc: Allocator, home: []const u8) ![]u8 {
+        const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
+            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
+            break :blk try alloc.dupe(u8, home);
+        };
+        errdefer alloc.free(owned_home);
+        try checkSessionsPath(owned_home);
+        return owned_home;
     }
 
     /// Refuses, before any session is asked for, a `~/.fx`, `~/.fx/sessions`
@@ -662,8 +670,12 @@ pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
 /// so a resume can go back there (`resume_folder.zig`). It reads without the
 /// session's lock (D37), writes nothing, and traces no store of its own, for
 /// a launch that opens no store yet. Null when no v2 root session has that
-/// id, such as one only v1 holds. Caller owns the result.
+/// id, such as one only v1 holds; `error.SessionPathUnsafe` for a profile a
+/// store refuses (D67). Caller owns the result.
 pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8) !?[]u8 {
+    // The same checks a store makes, so a linked `~/.fx`, `FX_HOME`, or
+    // sessions folder names no session's folder (D67).
+    alloc.free(try Store.checkedHome(alloc, home));
     const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
     defer alloc.free(root);
     const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
@@ -709,7 +721,8 @@ fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) 
     var restored = try settingsFrom(alloc, scratch.allocator(), peeked.state);
     defer restored.deinit(alloc);
     restored.history = try detailHistory(.{ .store = store, .id = id }, alloc);
-    return resumedOf(alloc, &restored, id, peeked.workspace);
+    const workspace = try resolveSessionWorkspace(scratch.allocator(), peeked.workspace, peeked.state.workspace);
+    return resumedOf(alloc, &restored, id, peeked.workspace, workspace);
 }
 
 /// A v1 root v2 does not hold yet, read by v1's reader without converting
@@ -1458,8 +1471,9 @@ test "the latest fork turn reads counts at the top of the range without crashing
     try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
 }
 
-/// The fork's workspace: the source's own when it saved a non-empty one,
-/// else the one its first line names. Borrows from its arguments and `arena`.
+/// A session's workspace in effect: the one it saved when that is non-empty
+/// text, else the one its first line names. Borrows from its arguments and
+/// `arena`.
 fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_workspace: ?[]const u8) ![]const u8 {
     const raw = state_workspace orelse return line1_workspace;
     const saved = decodeSavedText(arena, raw) catch |err| switch (err) {
@@ -5561,7 +5575,7 @@ pub const Session = struct {
     pub fn durableState(self: *Session, alloc: Allocator, workspace: []const u8) !Resumed {
         var restored = try self.restore(alloc);
         defer restored.deinit(alloc);
-        return resumedOf(alloc, &restored, self.id(), workspace);
+        return resumedOf(alloc, &restored, self.id(), self.handle.createdIn(), workspace);
     }
 
     pub const Info = struct {
@@ -7545,11 +7559,13 @@ const DetailSink = struct {
 };
 
 /// Moves `restored` into v1's `DurableSessionState` with its stored title;
-/// `restored` keeps only what it still owns. Caller owns the result.
-fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, workspace: []const u8) !Resumed {
+/// `restored` keeps only what it still owns. `origin_workspace` is the
+/// workspace line 1 names, and `workspace` the one in effect (D113). Caller
+/// owns the result.
+fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, origin_workspace: []const u8, workspace: []const u8) !Resumed {
     const id_copy = try alloc.dupe(u8, id);
     errdefer alloc.free(id_copy);
-    const origin = try alloc.dupe(u8, workspace);
+    const origin = try alloc.dupe(u8, origin_workspace);
     errdefer alloc.free(origin);
     const workspace_copy = try alloc.dupe(u8, workspace);
     errdefer alloc.free(workspace_copy);
@@ -8656,8 +8672,9 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
     errdefer alloc.free(id);
     const workspace = try alloc.dupe(u8, item.workspace);
     errdefer alloc.free(workspace);
-    const origin = try alloc.dupe(u8, item.workspace);
-    errdefer alloc.free(origin);
+    // Null only for an entry whose log could not be read again (D113).
+    const origin: ?[]u8 = if (item.origin) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (origin) |value| alloc.free(value);
     const title: ?[]u8 = if (item.title) |raw|
         try alloc.dupe(u8, try decodeSavedText(scratch, raw))
     else
@@ -10313,6 +10330,51 @@ test "a session's folder is the one it last worked in" {
     try testing.expectEqualStrings("/x", moved);
 
     try testing.expect((try sessionFolderInProfile(testing.allocator, t.home, "no-such-session")) == null);
+}
+
+test "a session's folder is read only from a profile whose folders are real, as a store is (D67)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    // A real profile elsewhere holds a session.
+    try tmp.dir.createDirPath(io, "other");
+    const other = try std.Io.Dir.path.join(testing.allocator, &.{ root, "other" });
+    defer testing.allocator.free(other);
+    var store = try Store.open(testing.allocator, other);
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    store.deinit(testing.allocator);
+    const direct = (try sessionFolderInProfile(testing.allocator, other, id)).?;
+    defer testing.allocator.free(direct);
+    try testing.expectEqualStrings("/w", direct);
+
+    // `~/.fx` is a link to that profile's folder.
+    try tmp.dir.createDirPath(io, "linked-fx");
+    try tmp.dir.symLink(io, "../other/.fx", "linked-fx/.fx", .{ .is_directory = true });
+    const linked_fx = try std.Io.Dir.path.join(testing.allocator, &.{ root, "linked-fx" });
+    defer testing.allocator.free(linked_fx);
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, linked_fx, id));
+
+    // `~/.fx/sessions` is a link.
+    try tmp.dir.createDirPath(io, "linked-sessions/.fx");
+    try tmp.dir.symLink(io, "../../other/.fx/sessions", "linked-sessions/.fx/sessions", .{ .is_directory = true });
+    const linked_sessions = try std.Io.Dir.path.join(testing.allocator, &.{ root, "linked-sessions" });
+    defer testing.allocator.free(linked_sessions);
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, linked_sessions, id));
+
+    // `FX_HOME` is a link.
+    try tmp.dir.symLink(io, "other/.fx", "fx-home-link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "fx-home-link" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, root, id));
 }
 
 test "the store refuses a sessions folder that is a file or a symlink, and opens a missing one (D67)" {
@@ -18964,6 +19026,58 @@ test "a resumed session gives v1's state and the title the user chose" {
     try testing.expect(resumed.state.updated_at_ms >= resumed.state.created_at_ms);
     // A generated title does not replace the one the user chose.
     try testing.expect(!try r.installGeneratedTitle(resumed.state.history, "Generated"));
+}
+
+/// A root session made in /w with one turn. The caller frees the id.
+fn sessionMadeInW(t: *TestHome) ![]u8 {
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("q", "a"), types.ConversationLanguage.default());
+    return testing.allocator.dupe(u8, s.id());
+}
+
+test "a listing names the folder a moved session was made in as its origin (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app)).close();
+
+    var page = try listPage(&t.store, testing.allocator, null, null, 10);
+    defer page.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), page.summaries.items.len);
+    try testing.expectEqualStrings(id, page.summaries.items[0].id);
+    try testing.expectEqualStrings("/x", page.summaries.items[0].workspace_root.?);
+    try testing.expectEqualStrings("/w", page.summaries.items[0].origin_workspace_root.?);
+}
+
+test "a moved session's restored state names the folder it was made in and the one it works in (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app);
+    defer r.close();
+    var resumed = try r.durableState(testing.allocator, "/x");
+    defer resumed.deinit(testing.allocator);
+    try testing.expectEqualStrings("/x", resumed.state.workspace_root);
+    try testing.expectEqualStrings("/w", resumed.state.origin_workspace_root);
+}
+
+test "fx session reads a moved session's two folders from its log, without the lock (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app)).close();
+    var shown = try readSession(&t.store, testing.allocator, id);
+    defer shown.deinit(testing.allocator);
+    try testing.expectEqualStrings("/x", shown.state.workspace_root);
+    try testing.expectEqualStrings("/w", shown.state.origin_workspace_root);
 }
 
 test "the picker lists saved root sessions newest first, without the open one" {

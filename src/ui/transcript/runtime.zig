@@ -38,6 +38,7 @@ const transcript_viewport_runtime = @import("viewport_runtime.zig");
 const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
+const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -857,13 +858,15 @@ fn recoveryAppendPrefixMatches(
 }
 
 pub const TranscriptScrollFacts = struct {
-    publication_hold: enum { none, restore, finality } = .none,
+    // The hold and the row counts have no default: every plan states them,
+    // so none can drop a hold or rows it owes.
+    publication_hold: enum { none, restore, finality },
     source_visual_offset: u32 = 0,
     target_visual_offset: u32 = 0,
-    resize_reflow_rows: u16 = 0,
-    semantic_rows: u32 = 0,
-    semantic_progress_rows: u32 = 0,
-    planned_rows: u16 = 0,
+    resize_reflow_rows: u16,
+    semantic_rows: u32,
+    semantic_progress_rows: u32,
+    planned_rows: u16,
     source_compatible: bool = false,
     geometry_rebase: bool = false,
     recovery_rebase: bool = false,
@@ -912,9 +915,11 @@ pub const TranscriptTransition = struct {
     history_settle_pending: bool,
     /// Owns `document_append.bytes` when append preparation allocates wire bytes.
     document_append_bytes: []u8 = &.{},
-    resize_reflow_rows: u16 = 0,
-    semantic_rows: u32 = 0,
-    semantic_progress_rows: u32 = 0,
+    // The row counts the receipt's remaining rows are derived from have no
+    // default: every transition states them.
+    resize_reflow_rows: u16,
+    semantic_rows: u32,
+    semantic_progress_rows: u32,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
     recovery_tracks_semantic_progress: bool,
@@ -1044,6 +1049,15 @@ fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
 ) ![]u8 {
+    // An MCP tool's call names it in words until core's own line arrives,
+    // which can wait on an approval.
+    if (tool_name) |name| if (types.isMcpToolName(name)) {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
+            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
+        }
+    };
     var label_buf: [512]u8 = undefined;
     const label = std.mem.print(
         &label_buf,
@@ -1054,6 +1068,16 @@ fn lifecycleStartLine(
         "{s}{s}\n",
         .{ label, ui_render.reset_style },
     );
+}
+
+test "an MCP call's line names its tool in words before core's line arrives" {
+    const alloc = std.testing.allocator;
+    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
+    defer alloc.free(mcp);
+    try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
+    const builtin_line = try lifecycleStartLine(alloc, "read_file");
+    defer alloc.free(builtin_line);
+    try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -5576,6 +5600,7 @@ test "render diagnostic commit skips unchanged same-row paints" {
         .bytes_written = 12,
         .changed_cells = 1,
         .full_repaint = false,
+        .terminal_scroll_rows_committed = 0,
         .committed_cursor_row = 3,
         .committed_cursor_col = 1,
         .shadow_state = .committed,
@@ -10620,6 +10645,11 @@ pub const TranscriptRuntime = struct {
                 .recovery_projection_deferred = false,
                 .history_behind_live_view = false,
                 .finality_hold = false,
+                .publication_hold = .none,
+                .resize_reflow_rows = 0,
+                .semantic_rows = 0,
+                .semantic_progress_rows = 0,
+                .planned_rows = 0,
             };
         }
         const anchor = switch (self.transcript_commit_state) {
@@ -10845,6 +10875,7 @@ pub const TranscriptRuntime = struct {
                         receipt.attempt_cols == self.layout.cols and
                         self.resize_history_row_delta == null,
                     .finality_hold = false,
+                    .publication_hold = .none,
                 };
             },
             .invalid => {
@@ -10855,6 +10886,11 @@ pub const TranscriptRuntime = struct {
                     .recovery_tracks_semantic_progress = false,
                     .history_behind_live_view = false,
                     .finality_hold = false,
+                    .publication_hold = .none,
+                    .resize_reflow_rows = 0,
+                    .semantic_rows = 0,
+                    .semantic_progress_rows = 0,
+                    .planned_rows = 0,
                 };
             },
         };
@@ -11070,6 +11106,7 @@ pub const TranscriptRuntime = struct {
             .geometry_rebase = geometry_rebase,
             .recovery_rebase = recovery_rebase,
             .finality_hold = finality_hold,
+            .publication_hold = .none,
             .recovery_progress_compatible = !recovery_rebase,
             // Only a frame whose view moves tracks view progress. Rows written
             // behind the live view move no view (`semantic_progress_rows` is
@@ -15972,6 +16009,7 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     };
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
@@ -16086,6 +16124,7 @@ test "a partial publication keeps its flow and debt and requests the next frame"
     defer runtime.deinit(alloc);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
@@ -16159,6 +16198,9 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     runtime.installed_flow_unwritten = true;
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -16251,6 +16293,9 @@ fn commitResumeHandoff(
 ) !void {
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -16633,6 +16678,7 @@ test "transition commit keeps unplanned physical scroll as recovery debt" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -17874,6 +17920,11 @@ test "a target between the on-screen history offset and the logical offset is no
     };
     const facts: TranscriptScrollFacts = .{
         .finality_hold = false,
+        .publication_hold = .none,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
+        .planned_rows = 0,
         .source_compatible = true,
         .geometry_rebase = false,
         .target_visual_offset = 28,
@@ -17932,6 +17983,7 @@ test "frame scroll commit consumption releases rows before transition advancemen
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 4, 3, 1);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
