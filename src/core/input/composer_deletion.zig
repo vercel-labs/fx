@@ -225,12 +225,13 @@ test "character and word deletion use terminal-independent ranges" {
     try std.testing.expectEqualStrings("bar  ", fixture.history.peekUndo().?.removed.items);
 }
 
-test "selection deletion wins and resets the picker highlight only when text changes" {
+test "selection deletion wins and forgets the model picker highlights only when the text changes" {
     const alloc = std.testing.allocator;
     var fixture: Fixture = .{};
     defer fixture.deinit(alloc);
     try fixture.edit.setText(alloc, "alpha beta");
-    fixture.picker.beginModelPickerColumns(2, false, false);
+    fixture.picker.effort_highlight = .auto;
+    fixture.picker.speed_highlight = "fast";
     _ = fixture.edit.beginSelection(2);
     _ = fixture.edit.extendSelection(7);
     fixture.vertical.preferred_column = 4;
@@ -244,21 +245,22 @@ test "selection deletion wins and resets the picker highlight only when text cha
     try std.testing.expect(fixture.edit.selectionRange() == null);
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical.preferredColumn());
     try std.testing.expect(fixture.rejection.owner == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_picker_effort_index);
+    try std.testing.expect(fixture.picker.effort_highlight == null);
 
-    fixture.picker.beginModelPickerColumns(2, false, false);
+    fixture.picker.effort_highlight = .auto;
+    fixture.picker.speed_highlight = "fast";
     _ = fixture.edit.setCursor(0);
     try std.testing.expect(!fixture.deletion(null).delete(
         alloc,
         .character_left,
     ));
-    try std.testing.expectEqual(@as(usize, 2), fixture.picker.model_picker_effort_index);
+    try std.testing.expect(fixture.picker.effort_highlight != null);
 
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .character_right,
     ));
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_picker_effort_index);
+    try std.testing.expect(fixture.picker.effort_highlight == null);
 }
 
 test "registered image deletion is atomic and releases its attachment" {
