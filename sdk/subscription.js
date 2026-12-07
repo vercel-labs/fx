@@ -10,6 +10,8 @@
 //
 // TLA+ model: `tests/tla/sdk/ProviderAuth.tla`.
 
+import { redirectStatus } from "./oauth.js";
+
 const refreshSkewMs = 5 * 60 * 1000;
 const maxRememberedCredentials = 256;
 const maxTokenBytes = 64 * 1024;
@@ -247,6 +249,10 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const sessionId = spec.sessionId(new Headers(init.headers)) || undefined;
       const { used } = await current(spec, sessionId, init.signal);
       const response = await hostFetch(input, withCredentials(spec, endpoint, init, used));
+      // An answer the host's fetch reached by a redirect is not the
+      // provider's, so it goes back as it is, for the engine to fail. It never
+      // spends a refresh token or sends new credentials through that fetch.
+      if (redirectStatus(response) === 0) return response;
       if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used);
       await response.body?.cancel().catch(() => {});
       // Another request may have replaced these credentials while this one was
@@ -255,7 +261,9 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const next = latest.used.accessToken !== used.accessToken
         ? latest.used
         : await refresh(spec, latest.supplied, used, sessionId, init.signal);
-      return withoutCredentials(await hostFetch(input, withCredentials(spec, endpoint, init, next)), next);
+      const resent = await hostFetch(input, withCredentials(spec, endpoint, init, next));
+      if (redirectStatus(resent) === 0) return resent;
+      return withoutCredentials(resent, next);
     },
   };
 }
