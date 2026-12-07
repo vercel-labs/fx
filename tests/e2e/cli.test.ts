@@ -6245,6 +6245,26 @@ describe("cli: fx ask --resume works in the session's folder", () => {
   );
 
   test(
+    "a resume reads no session folder through a profile whose .fx is a link (D67)",
+    () =>
+      withProject(
+        async ({ first, other, ask, raw }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          // Another home whose .fx is a link to the profile that holds the session.
+          const linkedHome = join(other, "linked-home");
+          mkdirSync(linkedHome);
+          symlinkSync(join(first, "..", ".fx"), join(linkedHome, ".fx"));
+          const resumed = await raw(other, ["ask", "--json", "--full-access", "--resume", created.session_id, "Where are you?"], { HOME: linkedHome });
+          expect(resumed.code).toBe(1);
+          expect(resumed.stderr).not.toContain("fx ask: working in");
+          expect(resumed.stderr).not.toContain(first);
+        },
+        [replyText("started")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
     "a resume whose folder is gone opens in this folder and warns with both folders",
     () =>
       withProject(
