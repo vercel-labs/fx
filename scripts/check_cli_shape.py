@@ -49,6 +49,9 @@ SETTINGS_KEYS = "src/core/config/settings_keys.zig"
 ACP_SESSIONS = "src/acp/sessions.zig"
 ACP_SERVER = "src/acp/server.zig"
 LIBFX_TYPES = "sdk/types/libfx.d.cts"
+DOCTOR_AREAS = "src/core/cli/doctor_areas.zig"
+DOCTOR_AREA_ENUM = re.compile(r"pub const Area = enum \{(?P<body>[^}]*)\}")
+DOCTOR_MENTION = re.compile(r"fx doctor(?P<after>.?)(?P<word>[a-z]*)")
 
 JOBS = {
     "setting-override",
@@ -252,6 +255,7 @@ class Checker:
         self.check_settings()
         self.check_run_options()
         self.check_removal()
+        self.check_doctor_pointers()
         for kind, entries in self.exceptions.items():
             for value in entries:
                 if (kind, value) not in self.used_exceptions:
@@ -261,6 +265,36 @@ class Checker:
                         f'exception {kind} "{value}" no longer matches anything; remove it',
                     )
         return self.problems
+
+    def check_doctor_pointers(self) -> None:
+        """A text that sends the person to fx doctor names the area that
+        finds the problem, because a bare fx doctor checks nothing. Only the
+        report's title, "fx doctor", and its error prefix, "fx doctor:", stand
+        alone."""
+        found = DOCTOR_AREA_ENUM.search(zig_text.read(self.root / DOCTOR_AREAS))
+        if found is None:
+            raise ShapeSourceError(f"{DOCTOR_AREAS} no longer declares pub const Area = enum {{...}}")
+        areas = {name.strip() for name in found.group("body").split(",") if name.strip()}
+        for source in sorted((self.root / "src").rglob("*.zig")):
+            path = source.relative_to(self.root).as_posix()
+            if path == DOCTOR_AREAS:
+                continue
+            for line in self.lines(path):
+                for literal in LITERAL_OR_COMMENT.finditer(line.text):
+                    text = literal.group(0)
+                    if text.startswith("//") or text == '"fx doctor"':
+                        continue
+                    for mention in DOCTOR_MENTION.finditer(text):
+                        if mention.group("after") == ":":
+                            continue
+                        if mention.group("after") == " " and mention.group("word") in areas:
+                            continue
+                        self.report(
+                            line,
+                            "doctor",
+                            "a text that sends the person to fx doctor must name an area, such as "
+                            "fx doctor sessions: write it with doctor_areas.Area.command or Area.again",
+                        )
 
     def check_env(self) -> None:
         registered = self.registry.get("env", {})

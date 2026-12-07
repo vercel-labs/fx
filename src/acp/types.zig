@@ -305,6 +305,16 @@ pub fn writeToolCallUpdateWithCommandResult(
     try w.writeAll("}");
 }
 
+/// Title only: renames the call's row, as a history page does once it finds
+/// the call that saved the output a read row reads.
+pub fn writeToolCallTitleUpdate(w: *std.Io.Writer, tool_call_id: []const u8, title: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"title\":");
+    try writeJsonStr(title, w);
+    try w.writeAll("}");
+}
+
 /// Content only: the client keeps the status it already has for the call.
 pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, content_text: []const u8) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
@@ -326,6 +336,9 @@ pub const AgentCapabilities = struct {
     mcp_over_acp: bool = false,
     /// Speaks MCP's HTTP+SSE transport (2024-11-05), which fx's MCP engine doesn't.
     mcp_sse: bool = true,
+    /// Sends a load's history in pages when the client asks
+    /// (`src/acp/history_pages.zig`).
+    history_pages: bool = false,
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
@@ -343,7 +356,9 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     try w.writeByte('}');
-    try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}}}}}", .{if (capabilities.steering) "true" else "false"});
+    try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
+    if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
+    try w.writeAll("}}");
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(build_options.app_version, w);
     try w.writeAll("},");

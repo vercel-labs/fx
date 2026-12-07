@@ -840,7 +840,7 @@ pub const ParseOptions = struct {
 };
 
 /// The keys a theme file in fx's own format takes at its top level.
-pub const top_level_keys = [_][]const u8{ "type", "name", "colors", "syntax" };
+pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "colors", "syntax" };
 
 /// The keys `syntax` takes, in the order the docs list them.
 pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "comment", "function", "variable", "operator", "constant", "type", "punctuation" };
@@ -1470,12 +1470,16 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
     const declared_bg = vscodeColor(colors, &.{"editor.background"}, .{ .r = 0, .g = 0, .b = 0 });
     var light = false;
     if (root.get("type")) |type_value| {
-        const type_string = jsonString(type_value) orelse return error.InvalidTheme;
+        const type_string = jsonString(type_value) orelse {
+            try note(options, Where.at(.{}, "type"), .bad_type, null);
+            return error.InvalidTheme;
+        };
         if (std.ascii.eqlIgnoreCase(type_string, "light") or std.ascii.eqlIgnoreCase(type_string, "hc-light")) {
             light = true;
         } else if (std.ascii.eqlIgnoreCase(type_string, "dark") or std.ascii.eqlIgnoreCase(type_string, "hc")) {
             light = false;
         } else {
+            try note(options, Where.at(.{}, "type"), .bad_type, type_string);
             return error.InvalidTheme;
         }
     } else if (declared_bg) |bg| {
@@ -2523,6 +2527,7 @@ test "a theme file loads the same with and without a report on fuzzed bytes" {
         "{\"type\":\"light\",\"syntax\":{\"comment\":{\"fg\":\"#888\",\"italic\":true},\"nope\":1}}",
         "{\"type\":\"dark\",\"syntax\":false,\"colors\":{\"agent_1\":{\"fg\":\"#123\",\"bold\":\"yes\"}}}",
         "{\"colors\":{\"editor.background\":\"#000000\"},\"tokenColors\":[]}",
+        "{\"type\":\"bogus\",\"tokenColors\":[]}",
         "[1,2]",
         "{",
     });
@@ -2556,6 +2561,21 @@ fn fuzzThemeParse(_: void, smith: *std.testing.Smith) !void {
         error.OutOfMemory => return err,
     };
     try std.testing.expectEqual(loads_plain, loads_reported);
-    if (report.errorCount() > 0) try std.testing.expect(!loads_reported);
+    // A file loads exactly when its report holds no error, so every
+    // failure says where.
+    try std.testing.expectEqual(report.errorCount() == 0, loads_reported);
     try std.testing.expect(report.findings.items.len <= Report.max_findings);
+}
+
+test "a VS Code theme with a type fx can't read reports it on its key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "{\"type\":\"bogus\",\"tokenColors\":[]}", "{\"type\":123,\"colors\":{\"editor.background\":\"#000\"}}" }) |bytes| {
+        var report: Report = .{ .arena = arena };
+        try std.testing.expectError(error.InvalidTheme, parse(arena, bytes, .{ .report = &report }));
+        try std.testing.expectEqual(@as(usize, 1), report.errorCount());
+        try std.testing.expectEqualStrings("type", report.findings.items[0].path);
+        try std.testing.expectEqual(Issue.bad_type, report.findings.items[0].issue);
+    }
 }

@@ -248,6 +248,17 @@ pub const Runtime = struct {
         }
     }
 
+    /// Marks where the turn ended, as the TUI's turn summary line does, so
+    /// the row of a failure the turn ended on says why (R1.4). `fx ask`
+    /// shows no turn summary, so the mark paints nothing.
+    fn markTurnEnd(self: *Runtime) !void {
+        const bytes = try self.alloc.dupe(u8, "\n");
+        errdefer self.alloc.free(bytes);
+        _ = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
+        const entries = self.shell.notebook.entries.items;
+        entries[entries.len - 1].hideInline();
+    }
+
     pub fn pushDiffBlock(self: *Runtime, payload: diff_mod.DiffEntryPayload) !void {
         defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
         self.lock();
@@ -276,12 +287,9 @@ pub const Runtime = struct {
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
-        if (self.thinking) {
-            self.thinking = false;
-            try self.render();
-        } else {
-            try self.renderPending();
-        }
+        self.thinking = false;
+        self.markTurnEnd() catch |err| return self.failWith(err);
+        try self.render();
         try self.restoreTerminal();
         self.finished = true;
     }

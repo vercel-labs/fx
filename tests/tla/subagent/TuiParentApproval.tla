@@ -79,7 +79,8 @@ ASSUME Design \in {"trial", "a", "a2", "b", "c"}
 ASSUME FailedNote \in {"refuse", "person"}
 ASSUME RegistryFull \in BOOLEAN
 ASSUME Mutant \in {"none", "lend_routed", "no_withdraw", "note_typed",
-                   "free_anyway", "b_note_keeps_prompt", "screen_worker"}
+                   "free_anyway", "b_note_keeps_prompt", "screen_worker",
+                   "flag_left_behind"}
 
 VARIABLES
   kid,        \* each: "working", "waiting", "ran", "refused", "stopped", "cancelled"
@@ -137,6 +138,18 @@ Withdraws == Design \in {"a", "a2", "b", "c"} /\ Mutant # "no_withdraw"
 \* parentRoutedApproval), and `lend_routed` plants the defect of lending a
 \* parent-routed one.
 Lendable(k) == Design = "trial" \/ Mutant = "lend_routed" \/ k \in typed
+
+\* Whether the app reads k's request as one that stays with the person
+\* (app_agents_runtime.zig parentRoutedApproval). A command's `fx mcp call`
+\* is marked on its prompt (ApprovalPrompt.any_time), and a lend moves the
+\* prompt, so the app reads the mark where the prompt is now
+\* (subagentApproval). `flag_left_behind` plants the defect of reading it
+\* from the kid's own prompt, which a lend empties.
+StaysWithPerson(k) == k \in typed /\ (lent # k \/ Mutant # "flag_left_behind")
+
+\* What `reportSubagentStatus` says of k: blocked on the person while a screen
+\* shows its request and the request stays with the person.
+ReportsBlocked(k) == (shown[k] = "prompt" \/ lent = k) /\ StaysWithPerson(k)
 
 \* Whether the worker may free the review memory before the loop has synced the
 \* prompt. The trial and a free it as soon as the call goes on; a2 and b wait
@@ -595,6 +608,12 @@ NoLostApprove == lost = {}
 \* turn the person typed may be lent. The trial lent any waiting request.
 NoPersonPromptForParentRouted ==
   Design = "trial" \/ (\A k \in Kids : lent = k => k \in typed)
+
+\* While a screen shows a request, its own or main's lent copy, the subagent's
+\* status says it is blocked on the person exactly when the request stays with
+\* the person: one main answers never is, and a lent one still is.
+BlockedWhileShown ==
+  \A k \in Kids : (shown[k] = "prompt" \/ lent = k) => (ReportsBlocked(k) <=> k \in typed)
 
 \* A screen that cannot open denies its request on the worker that owns it. The
 \* screen's own worker may hold a different request, or none, so an answer

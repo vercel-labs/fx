@@ -120,7 +120,7 @@ test "line continuation records one edit and reconciles transient state" {
     fixture.picker.slash_completion_index = 3;
     fixture.picker.file_completion_index = 4;
     fixture.picker.file_completion_window_start = 2;
-    fixture.picker.dismissInlinePicker(.file);
+    fixture.picker.dismissInlinePicker(&fixture.edit, .file);
     fixture.entities.markFileCompletionSeparator(
         fixture.edit.input.items,
         2,
@@ -143,7 +143,7 @@ test "line continuation records one edit and reconciles transient state" {
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_window_start);
-    try std.testing.expect(!fixture.picker.isInlinePickerDismissed(.file));
+    try std.testing.expect(!fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.entities.pending_auto_separator == null);
 
     const entry = fixture.history.peekUndo().?;

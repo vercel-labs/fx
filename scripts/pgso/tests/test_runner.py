@@ -295,29 +295,76 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertFalse(worker.is_alive())
             self.assertEqual([], errors)
 
-    def test_a_heartbeat_that_takes_long_leaves_a_look_not_a_wait_of_less_than_none(self) -> None:
-        # A heartbeat that waited for room on a full stdout could leave the
-        # next one due, and the wait for it below zero, which `wait`
-        # refuses. A clock that moves only when the test moves it.
+    def test_after_a_heartbeat_that_takes_long_the_command_waits_a_whole_period(self) -> None:
+        # The deep review of #4595 (B1): a heartbeat that waited for room on
+        # a full stdout left the next one due at once, so each later wait was
+        # a look of none, the command's output was read one chunk a heartbeat,
+        # and it ran past its limit. A clock that moves only when the test
+        # moves it.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        for heartbeat_seconds in (period * 0.99, period, period * 2.5):
+            with self.subTest(heartbeat_seconds=heartbeat_seconds):
+                clock = [0.0]
+                waits: list[float] = []
+
+                class Child:
+                    def wait(self, seconds: float) -> bool:
+                        waits.append(seconds)
+                        if seconds < 0:
+                            raise ValueError(seconds)
+                        clock[0] += seconds
+                        return len(waits) >= 4
+
+                def slow_heartbeat(_seconds: float) -> None:
+                    clock[0] += heartbeat_seconds
+
+                with mock.patch.object(runner.time, "monotonic", lambda: clock[0]):
+                    self.assertFalse(runner._wait_for_command(Child(), 0.0, 10_000, slow_heartbeat))
+                self.assertEqual([period] * 4, waits)
+
+    def test_a_heartbeat_waits_no_longer_than_the_command_has_left(self) -> None:
         clock = [0.0]
         waits: list[float] = []
+        period = runner.COMMAND_HEARTBEAT_SECONDS
 
         class Child:
             def wait(self, seconds: float) -> bool:
                 waits.append(seconds)
-                if seconds < 0:
-                    raise ValueError(seconds)
                 clock[0] += seconds
-                return len(waits) >= 4
+                return False
 
         def slow_heartbeat(_seconds: float) -> None:
-            clock[0] += runner.COMMAND_HEARTBEAT_SECONDS * 2.5
+            clock[0] += period / 2
 
         with mock.patch.object(runner.time, "monotonic", lambda: clock[0]):
-            self.assertFalse(runner._wait_for_command(Child(), 0.0, 10_000, slow_heartbeat))
-        self.assertEqual(4, len(waits))
-        self.assertEqual([], [seconds for seconds in waits if seconds < 0])
-        self.assertIn(0.0, waits, "the heartbeat left the next one due, so a look")
+            self.assertTrue(runner._wait_for_command(Child(), 0.0, period * 2, slow_heartbeat))
+        self.assertEqual([period, period / 2], waits)
+
+    def test_a_command_that_writes_much_ends_in_time_while_heartbeats_wait_on_a_full_stdout(self) -> None:
+        # The deep review of #4595 (B1): with each heartbeat waiting
+        # SINK_WAIT_SECONDS on a full stdout, every wait after the first was a
+        # look that read one chunk, so a healthy command timed out.
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        written_chars = 4 * 1024 * 1024
+        # The command waits past its first heartbeat before it writes, so the
+        # heartbeats, not the first wait, have to leave it time to be read.
+        child_code = f"import sys, time; time.sleep(0.5); sys.stderr.write('e' * {written_chars}); sys.stderr.flush()"
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            with (
+                mock.patch.object(runner, "SINK_WAIT_SECONDS", 0.1),
+                mock.patch.object(runner, "COMMAND_HEARTBEAT_SECONDS", 0.1),
+                contextlib.redirect_stdout(sink),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                result = run_checked(
+                    [sys.executable, "-c", child_code],
+                    cwd=root, env=os.environ.copy(), timeout_s=10, log_path=root / "much.json",
+                )
+        self.assertEqual(written_chars, result.stderr_total_chars)
 
     def test_silent_command_emits_periodic_heartbeats(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:

@@ -18,6 +18,7 @@ const terminal_contracts = @import("../terminal/contracts.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
 const types = @import("../shared/types.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
@@ -34,7 +35,6 @@ pub const ToolActionInput = struct {
     call: ToolCall,
     workspace_root: []const u8 = "",
     display_target: ?[]const u8 = null,
-    is_available_dynamic_mcp_tool: bool = false,
     command_placement: ?types.CommandPlacement = null,
 };
 
@@ -1570,14 +1570,6 @@ pub fn formatRunCommandPermissionLabel(
     return alloc.print("shell.run {s}{s}", .{ encoded.bytes, suffix });
 }
 
-pub fn isAdvertisedDynamicMcpName(registry: tool_dispatch.Registry, name: []const u8, advertised: []const []const u8) bool {
-    if (registry.lookup(name) != null) return false;
-    for (advertised) |advertised_name| {
-        if (std.mem.eql(u8, advertised_name, name)) return true;
-    }
-    return false;
-}
-
 /// What a started call's transcript row says of its command. Every view
 /// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
@@ -1937,9 +1929,54 @@ fn formatTerminalDisplayTarget(
     return encoded.bytes;
 }
 
-/// The action label of an MCP tool's row while it runs, and once it ran.
-pub const mcp_running_label = "Running MCP";
-pub const mcp_ran_label = "Ran MCP";
+/// The verb of an MCP tool call's line while it runs, and once it ran.
+pub const mcp_using_label = "Using";
+pub const mcp_used_label = "Used";
+/// The verbs of an MCP tool call that ended another way.
+pub const mcp_failed_label = "Couldn't use";
+pub const mcp_cancelled_label = "Cancelled using";
+pub const mcp_unrun_label = "Didn't use";
+/// What splits an unrun MCP call's words from why it did not run.
+pub const mcp_unrun_note_separator = " · ";
+
+/// Where an MCP tool call's line stands: running, done, or ended with the
+/// label a call that did not complete gets, such as "Failed" or "Denied".
+pub const McpCallState = union(enum) {
+    active,
+    completed,
+    ended: []const u8,
+};
+
+/// An MCP tool call's line as a verb and the value after it.
+pub const McpCallLine = struct { label: []const u8, value: []const u8 };
+
+/// The line of a call of the MCP tool that `words` names, as every surface
+/// shows it: "Using Fixture to echo", "Used ...", "Couldn't use ...",
+/// "Cancelled using ...", and for a call that never ran "Didn't use
+/// Fixture to echo · denied", with why after the words. The value lives in
+/// `alloc` or is `words`.
+pub fn mcpCallLine(alloc: Allocator, state: McpCallState, words: []const u8) Allocator.Error!McpCallLine {
+    const label = switch (state) {
+        .active => return .{ .label = mcp_using_label, .value = words },
+        .completed => return .{ .label = mcp_used_label, .value = words },
+        .ended => |label| label,
+    };
+    if (std.mem.eql(u8, label, "Failed")) return .{ .label = mcp_failed_label, .value = words };
+    if (std.mem.eql(u8, label, "Cancelled")) return .{ .label = mcp_cancelled_label, .value = words };
+    // A label that leads into what follows, such as the deferred one, keeps its place.
+    if (std.mem.endsWith(u8, label, ":")) return .{ .label = label, .value = words };
+    const why = try alloc.dupe(u8, label);
+    if (why.len > 0) why[0] = std.ascii.toLower(why[0]);
+    return .{ .label = mcp_unrun_label, .value = try std.mem.concat(alloc, u8, &.{ words, mcp_unrun_note_separator, why }) };
+}
+
+/// The words of the MCP tool `call` runs, directly or through a toolbox run
+/// (`src/core/mcp/tool_words.zig`), from `call.mcp_tool` when a host named
+/// it. Null for any other call, a toolbox open included. Lives in `alloc`.
+pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
+    const alias = try toolbox.mcpToolAlias(alloc, call.name, call.arguments_json) orelse return null;
+    return mcp_tool_words.words(alloc, alias, call.mcp_tool, "");
+}
 
 /// A tool row's status line: a bold label, then the value in tool text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
@@ -1949,16 +1986,16 @@ pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const
 /// The label of the row a call made through `fx mcp call` ends with.
 pub fn bridgeCallRowLabel(outcome: types.BridgeCallOutcome) []const u8 {
     return switch (outcome) {
-        .completed => mcp_ran_label,
-        .cancelled => "Cancelled",
-        .failed => "Failed",
+        .completed => mcp_used_label,
+        .cancelled => mcp_cancelled_label,
+        .failed => mcp_failed_label,
     };
 }
 
-/// The status line of a call made through `fx mcp call` once it ended, the
-/// same live and when a resume shows the row again.
-pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
-    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), tool);
+/// The status line of a call made through `fx mcp call` of the tool `words`
+/// names, once it ended, the same live and when a resume shows the row again.
+pub fn bridgeCallRowSummary(alloc: Allocator, words: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
+    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), words);
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -1981,6 +2018,19 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
     }
     const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
     return try shownLabelValue(alloc, presentation.label_arg_kind, value);
+}
+
+/// `statusLabelValue` as a person's lines show it: a toolbox run or open of
+/// an MCP tool names the tool in words, from `mcp_tool` when a host named
+/// it, never by its alias, which `--json` targets keep. Lives in `alloc`.
+pub fn shownStatusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap, mcp_tool: ?types.McpToolName) Allocator.Error!?[]const u8 {
+    switch (presentation.label_arg_kind) {
+        .run, .open => if (tool_dispatch.presentationLabelValue(presentation, args)) |value| {
+            if (try mcp_tool_words.words(alloc, value, mcp_tool, "")) |words| return words;
+        },
+        else => {},
+    }
+    return statusLabelValue(alloc, presentation, args);
 }
 
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
@@ -2024,7 +2074,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
             };
             return alloc.print("Searching {f}", .{text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args))});
         }
-        if (input.is_available_dynamic_mcp_tool) return alloc.print("MCP: {f}", .{text_utils.terminalSafe(call.name)});
+        if (try mcpRunWords(scratch, call)) |words| return formatMcpPlainAction(alloc, .active, words);
         return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
     };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
@@ -2037,11 +2087,31 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        try statusLabelValue(scratch, presentation, args) orelse
+        try shownStatusLabelValue(scratch, presentation, args, call.mcp_tool) orelse
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
     return alloc.print("{s} {f}", .{ presentation.action_label, text_utils.terminalSafe(value) });
+}
+
+/// The plain line of a call of the MCP tool `words` names (`mcpCallLine`).
+/// The caller owns the result.
+pub fn formatMcpPlainAction(alloc: Allocator, state: McpCallState, words: []const u8) Allocator.Error![]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch_state.deinit();
+    const line = try mcpCallLine(scratch_state.allocator(), state, words);
+    return alloc.print("{s} {s}", .{ line.label, line.value });
+}
+
+/// The plain line of `call` in `state` when it calls an MCP tool, directly
+/// or through a toolbox run (`formatMcpPlainAction`). Null for any other
+/// call. The caller owns the result.
+pub fn formatMcpCallPlainAction(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall, state: McpCallState) Allocator.Error!?[]const u8 {
+    if (registry.lookup(call.name) != null and !toolbox.isCall(call.name)) return null;
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch_state.deinit();
+    const words = try mcpRunWords(scratch_state.allocator(), call) orelse return null;
+    return try formatMcpPlainAction(alloc, state, words);
 }
 
 /// Returns the short, terminal-safe target string shown in a tool call's header
@@ -2168,6 +2238,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
         return alloc.print("{s} {s}", .{ source.tool.name, source.command });
     }
+    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return alloc.dupe(u8, words);
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
         return try alloc.dupe(u8, call.name);
     };
@@ -2379,25 +2450,63 @@ const custom_presentation_tool = blk: {
 };
 const custom_presentation_registry = tool_dispatch.Registry{ .tools = &.{custom_presentation_tool} };
 
-test "tool presentation formats dynamic MCP availability distinctly" {
+test "an MCP tool's line names it by its server and name, never its alias" {
     const alloc = std.testing.allocator;
-    const call: ToolCall = .{
-        .id = "dynamic",
-        .name = "mcp_lookup",
-        .arguments_json = "{}",
+    const Case = struct { call: ToolCall, line: []const u8 };
+    const named: types.McpToolName = .{ .server = "ünï", .tool = "echo" };
+    const cases = [_]Case{
+        .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}", .mcp_tool = named }, .line = "Using ünï to echo" },
+        .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .mcp_tool = named }, .line = "Using ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}", .mcp_tool = named }, .line = "Opening ünï to echo" },
+        // With no names, the alias names the tool only when it can be no
+        // other one.
+        .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
+        .{ .call = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" }, .line = "Using an MCP tool" },
+        // A name that is no alias fx gives keeps it.
+        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Working: mcp_lookup" },
     };
+    for (cases) |case| {
+        const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.advertisement_set.registry, .call = case.call });
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(case.line, line);
+    }
+}
 
-    const available = try formatPlainAction(alloc, .{
-        .tool_registry = test_tool_registry,
-        .call = call,
-        .is_available_dynamic_mcp_tool = true,
-    });
-    defer alloc.free(available);
-    try std.testing.expectEqualStrings("MCP: mcp_lookup", available);
+test "an MCP tool's approval names it in words" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const call: ToolCall = .{ .id = "direct", .name = "mcp_fixture_echo", .arguments_json = "{\"text\":\"hello\"}", .mcp_tool = .{ .server = "fixture", .tool = "echo" } };
+    const label = try formatPermissionLabel(alloc, registry, call);
+    defer alloc.free(label);
+    try std.testing.expectEqualStrings("Fixture to echo", label);
+    var guessed = call;
+    guessed.mcp_tool = null;
+    guessed.name = "mcp_my_srv_echo";
+    const unsure = try formatPermissionLabel(alloc, registry, guessed);
+    defer alloc.free(unsure);
+    try std.testing.expectEqualStrings("an MCP tool", unsure);
+}
 
-    const unavailable = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = call });
-    defer alloc.free(unavailable);
-    try std.testing.expectEqualStrings("Working: mcp_lookup", unavailable);
+test "an MCP call's line says what happened to it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Case = struct { state: McpCallState, label: []const u8, value: []const u8 };
+    const cases = [_]Case{
+        .{ .state = .active, .label = "Using", .value = "Fixture to echo" },
+        .{ .state = .completed, .label = "Used", .value = "Fixture to echo" },
+        .{ .state = .{ .ended = "Failed" }, .label = "Couldn't use", .value = "Fixture to echo" },
+        .{ .state = .{ .ended = "Cancelled" }, .label = "Cancelled using", .value = "Fixture to echo" },
+        .{ .state = .{ .ended = "Denied" }, .label = "Didn't use", .value = "Fixture to echo · denied" },
+        .{ .state = .{ .ended = "Denied by auto agent" }, .label = "Didn't use", .value = "Fixture to echo · denied by auto agent" },
+        .{ .state = .{ .ended = "Safety caution" }, .label = "Didn't use", .value = "Fixture to echo · safety caution" },
+        .{ .state = .{ .ended = types.context_deferred_tool_status_label }, .label = types.context_deferred_tool_status_label, .value = "Fixture to echo" },
+    };
+    for (cases) |case| {
+        const line = try mcpCallLine(a, case.state, "Fixture to echo");
+        try std.testing.expectEqualStrings(case.label, line.label);
+        try std.testing.expectEqualStrings(case.value, line.value);
+    }
 }
 
 test "tool presentation reads labels from the supplied registry" {
@@ -2761,7 +2870,7 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
         .{ .arguments_json = "{\"run\":\"web_search\",\"arguments\":{\"query\":\"zig release notes\"}}", .expected = "Searching zig release notes" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\"}}", .expected = "Reading notes.txt" },
         // An MCP tool's run, and a name fx doesn't hold, keep toolbox's row.
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .expected = "Running MCP mcp_fixture_echo" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .expected = "Using Fixture to echo" },
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}", .expected = "Running no_such_tool" },
     };
     for (cases) |case| {
