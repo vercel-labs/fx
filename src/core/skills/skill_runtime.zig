@@ -4872,10 +4872,7 @@ const RefreshTraceFixture = struct {
         defer alloc.free(trace);
         const want = try alloc.print(fmt, args);
         defer alloc.free(want);
-        if (std.mem.find(u8, trace, want) == null) {
-            std.debug.print("missing trace line: {s}\ntrace:\n{s}\n", .{ want, trace });
-            return error.TestExpectedTraceLine;
-        }
+        try std.testing.expect(std.mem.find(u8, trace, want) != null);
     }
 };
 
