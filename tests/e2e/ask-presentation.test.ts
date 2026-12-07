@@ -11,13 +11,13 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import {
   FAKE_GATEWAY_MODEL,
@@ -71,7 +71,6 @@ const sessions: TmuxSession[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) await session.kill();
   for (const gateway of gateways.splice(0)) gateway.stop();
-  for (const watcher of openOutputWatchers.splice(0)) watcher.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -152,27 +151,16 @@ function directCommand(args: string[]): string {
   return [FX_BIN, ...args].map(shellQuote).join(" ");
 }
 
-const openOutputWatchers: Array<ReturnType<typeof watch>> = [];
-
 /**
- * Resolves with the raw pane output once it holds `needle`. The pipe copies the
- * output to the file asynchronously, so each write to the folder checks the file
- * again. The test's own timeout ends a wait that never sees `needle`; afterEach
- * closes any watcher still open.
+ * The raw pane output once it holds `needle`. The pipe copies the output to
+ * the file on its own time, and a watcher of the folder does not see every
+ * write to it, so the file is read again until it holds `needle`, up to
+ * TIMEOUT.
  */
-function readOutputUntil(path: string, needle: string): Promise<string> {
-  return new Promise((resolve) => {
-    let watcher: ReturnType<typeof watch> | undefined;
-    const check = (): void => {
-      const text = existsSync(path) ? readFileSync(path, "utf8") : "";
-      if (!text.includes(needle)) return;
-      watcher?.close();
-      resolve(text);
-    };
-    watcher = watch(dirname(path), check);
-    openOutputWatchers.push(watcher);
-    check();
-  });
+async function readOutputUntil(path: string, needle: string): Promise<string> {
+  const found = await waitForCondition(() => existsSync(path) && readFileSync(path, "utf8").includes(needle), TIMEOUT);
+  if (!found) throw new Error(`the pane output in ${path} never held ${JSON.stringify(needle)}`);
+  return readFileSync(path, "utf8");
 }
 
 function fakeGatewayStreamingText(lines: string[], delayMs: number) {
