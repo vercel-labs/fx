@@ -2071,6 +2071,51 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         for raw in ("\x1b", "\x07", "\u202e"):
             self.assertNotIn(raw, result.stderr)
 
+    def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
+        # The gate of #4681: display_text kept the line break, so a path could
+        # print a second line that looks like the pipeline's own.
+        script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            library = f"{tmp}/a\n[pgso] fake line"
+            result = subprocess.run(
+                [sys.executable, str(script), "--libllvm", library, f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
+        self.assertIn("a\\x0a[pgso] fake line", result.stderr)
+
+    def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
+        # The gate of #4681: str(path).encode() raised UnicodeEncodeError, a
+        # traceback, for a path that is not UTF-8.
+        from unittest import mock
+
+        from scripts.pgso import ir_merge_similar
+
+        seen: list[bytes] = []
+
+        class FakeApi:
+            def __init__(self, _path: object) -> None:
+                pass
+
+            def ContextCreate(self) -> object:
+                return object()
+
+            def CreateMemoryBufferWithContentsOfFile(self, path: bytes, _buf: object, _err: object) -> int:
+                seen.append(path)
+                return 1
+
+            def ContextDispose(self, _ctx: object) -> None:
+                pass
+
+        source = pathlib.Path("/tmp/in\udcff.bc")
+        with mock.patch.object(ir_merge_similar, "_LlvmApi", FakeApi):
+            with self.assertRaises(RuntimeError) as raised:
+                ir_merge_similar.merge_similar_cold(pathlib.Path("/lib.so"), source, pathlib.Path("/tmp/out.bc"))
+        self.assertEqual([b"/tmp/in\xff.bc"], seen)
+        self.assertIn("cannot read", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

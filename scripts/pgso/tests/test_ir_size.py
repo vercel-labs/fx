@@ -781,6 +781,19 @@ class IrSizeErrorTests(unittest.TestCase):
         for raw in ("\x1b", "\x07", "\u202e"):
             self.assertNotIn(raw, result.stderr)
 
+    def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
+        # The gate of #4681: display_text kept the line break, so a path could
+        # print a second line that looks like the pipeline's own.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/a\n[pgso] fake line", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
+        self.assertIn("a\\x0a[pgso] fake line", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

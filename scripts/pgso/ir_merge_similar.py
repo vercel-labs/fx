@@ -19,6 +19,7 @@ import collections
 import ctypes as C
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
@@ -937,7 +938,7 @@ def merge_similar_cold(
     try:
         buf = C.c_void_p()
         err = C.c_char_p()
-        if api.CreateMemoryBufferWithContentsOfFile(str(input_bc).encode(), C.byref(buf), C.byref(err)) != 0:
+        if api.CreateMemoryBufferWithContentsOfFile(os.fsencode(input_bc), C.byref(buf), C.byref(err)) != 0:
             msg = err.value.decode("utf-8", "replace") if err.value else "failed to read bitcode"
             if err.value:
                 api.DisposeMessage(err)
@@ -1889,7 +1890,7 @@ def merge_similar_cold(
             api.DeleteFunction(mf)
         api.DisposeBuilder(builder)
 
-        if api.WriteBitcodeToFile(mod, str(output_bc).encode()) != 0:
+        if api.WriteBitcodeToFile(mod, os.fsencode(output_bc)) != 0:
             raise RuntimeError(f"failed to write bitcode: {output_bc}")
 
         return {
@@ -1920,18 +1921,18 @@ def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
 
 
 def _display_rule() -> Callable[[str], str]:
-    """The pgso rule for showing outside text, `runner.display_text`, as in
-    ir_size.py. The error names outside text, such as the --libllvm path, and
-    the pipeline copies this script's stderr to the terminal as it comes. The
-    script runs by its path, so it finds the `scripts` package from its own
-    place, and only on the error path, which keeps a normal run's imports as
-    they are."""
+    """The rule for showing outside text on one line, `zig_imports.display`, as
+    in ir_size.py. The error names outside text, such as the --libllvm path,
+    and the pipeline copies this script's stderr to the terminal as it comes,
+    so a line break in it must not start a line of its own. The script runs by
+    its path, so it finds the `scripts` package from its own place, and only
+    on the error path, which keeps a normal run's imports as they are."""
     root = str(pathlib.Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from scripts.pgso.runner import display_text
+    from scripts.zig_imports import display
 
-    return display_text
+    return display
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1953,8 +1954,8 @@ def main(argv: list[str] | None = None) -> int:
             exclude_functions=_read_exclude_functions(args.exclude_functions),
         )
     except (OSError, RuntimeError) as error:
-        display_text = _display_rule()
-        sys.stderr.write(f"ir_merge_similar: {display_text(str(error))}\n")
+        display = _display_rule()
+        sys.stderr.write(f"ir_merge_similar: {display(str(error))}\n")
         return 1
     print(json.dumps(summary, sort_keys=True))
     return 0
