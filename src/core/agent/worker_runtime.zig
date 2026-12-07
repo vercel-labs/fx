@@ -9444,6 +9444,52 @@ test "a permission request's observer runs without the worker's lock, so a close
     try std.testing.expect(runtime.pending_permission_request_shared == null);
 }
 
+// The observer runs with the worker's lock free, so an answer can land while
+// it posts the note. When the note then fails, the request is refused with the
+// observer's error, the answer is dropped and freed, and nothing waits.
+test "an answer that lands while the observer runs is dropped when the observer fails" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    const AnswerThenFail = struct {
+        result: ?PermissionSubmissionResult = null,
+
+        fn observe(
+            raw: *anyopaque,
+            worker: *WorkerRuntime,
+            request: permission_request.PermissionRequest,
+        ) error{
+            OutOfMemory,
+            PermissionRegistrationFailed,
+            PermissionCapacityExceeded,
+        }!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const feedback = try std.testing.allocator.dupe(u8, "allowed while the note was posted");
+            self.result = worker.submitPermissionResponse(
+                request.id,
+                permission_request.OwnedPermissionResponse.init(std.testing.allocator, .once, feedback),
+            );
+            return error.PermissionRegistrationFailed;
+        }
+    };
+    var observer = AnswerThenFail{};
+    try std.testing.expectError(
+        error.PermissionRegistrationFailed,
+        runtime.requestPermissionBlockingObserved(
+            alloc,
+            .{ .id = 13, .label = "action whose note fails" },
+            null,
+            .{ .context = &observer, .observe_fn = AnswerThenFail.observe },
+        ),
+    );
+    try std.testing.expectEqual(@as(?PermissionSubmissionResult, .accepted), observer.result);
+    try std.testing.expect(runtime.pending_permission_response == null);
+    try std.testing.expect(!runtime.pending_permission_waiting);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
+}
+
 test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt has bindings" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
