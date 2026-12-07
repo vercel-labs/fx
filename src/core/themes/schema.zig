@@ -69,18 +69,41 @@ const syntax_slot_docs = [_]SlotDoc{
 };
 
 comptime {
-    checkDocs(shared_theme.color_slot_names, &color_slot_docs);
-    checkDocs(&shared_theme.syntax_slot_names, &syntax_slot_docs);
+    if (docsProblem(shared_theme.color_slot_names, &color_slot_docs)) |problem| @compileError(problem);
+    if (docsProblem(&shared_theme.syntax_slot_names, &syntax_slot_docs)) |problem| @compileError(problem);
 }
 
-fn checkDocs(comptime names: []const []const u8, comptime docs: []const SlotDoc) void {
+/// Why `docs` do not describe `names` one line each, naming the slot, or
+/// null when they do.
+fn docsProblem(comptime names: []const []const u8, comptime docs: []const SlotDoc) ?[]const u8 {
     @setEvalBranchQuota(100_000);
-    if (names.len != docs.len) @compileError("each theme slot needs one line in schema.zig");
     for (names) |name| {
+        var found: usize = 0;
         for (docs) |doc| {
-            if (std.mem.eql(u8, doc.name, name)) break;
-        } else @compileError("theme slot " ++ name ++ " has no line in schema.zig");
+            if (!std.mem.eql(u8, doc.name, name)) continue;
+            found += 1;
+            if (doc.about.len == 0) return "theme slot " ++ name ++ " has an empty line in schema.zig";
+        }
+        if (found == 0) return "theme slot " ++ name ++ " has no line in schema.zig";
+        if (found > 1) return "theme slot " ++ name ++ " has more than one line in schema.zig";
     }
+    for (docs) |doc| {
+        for (names) |name| {
+            if (std.mem.eql(u8, doc.name, name)) break;
+        } else return "schema.zig has a line for " ++ doc.name ++ ", which is not a theme slot";
+    }
+    return null;
+}
+
+test "the build names the theme slot whose schema line is missing, empty, doubled, or stray" {
+    const names = [_][]const u8{ "hint", "dim" };
+    comptime {
+        if (docsProblem(&names, &.{ .{ .name = "hint", .about = "Hints." }, .{ .name = "dim", .about = "Dim." } }) != null) unreachable;
+    }
+    try std.testing.expectEqualStrings("theme slot dim has no line in schema.zig", comptime docsProblem(&names, &.{.{ .name = "hint", .about = "Hints." }}).?);
+    try std.testing.expectEqualStrings("theme slot dim has an empty line in schema.zig", comptime docsProblem(&names, &.{ .{ .name = "hint", .about = "Hints." }, .{ .name = "dim", .about = "" } }).?);
+    try std.testing.expectEqualStrings("theme slot hint has more than one line in schema.zig", comptime docsProblem(&names, &.{ .{ .name = "hint", .about = "A." }, .{ .name = "hint", .about = "B." }, .{ .name = "dim", .about = "Dim." } }).?);
+    try std.testing.expectEqualStrings("schema.zig has a line for gone, which is not a theme slot", comptime docsProblem(&names, &.{ .{ .name = "hint", .about = "A." }, .{ .name = "dim", .about = "B." }, .{ .name = "gone", .about = "C." } }).?);
 }
 
 fn isSingleColor(name: []const u8) bool {
@@ -101,13 +124,16 @@ pub fn write(writer: *std.Io.Writer) !void {
     try field(&jw, "type", "object");
     try jw.objectField("properties");
     try jw.beginObject();
+    // fx never reads the value, so any value loads.
     try jw.objectField("$schema");
-    try describedType(&jw, "string", "The schema this file follows: " ++ url ++ ".");
+    try jw.beginObject();
+    try field(&jw, "description", "The schema this file follows: " ++ url ++ ". fx does not read it.");
+    try jw.endObject();
     try jw.objectField("type");
     try jw.beginObject();
-    try field(&jw, "description", "The mode the theme is for, and the built-in theme that gives the slots the file leaves out. Default: dark.");
-    try jw.objectField("enum");
-    try jw.write(&[_][]const u8{ "dark", "light" });
+    try field(&jw, "description", "The mode the theme is for, dark or light in any case, and the built-in theme that gives the slots the file leaves out. Default: dark.");
+    try field(&jw, "type", "string");
+    try field(&jw, "pattern", "^([Dd][Aa][Rr][Kk]|[Ll][Ii][Gg][Hh][Tt])$");
     try jw.endObject();
     try jw.objectField("name");
     try jw.beginObject();
@@ -120,12 +146,12 @@ pub fn write(writer: *std.Io.Writer) !void {
     try slotObject(&jw, "Colors for fx's own text, by slot.", &color_slot_docs);
     try jw.objectField("syntax");
     try jw.beginObject();
-    try field(&jw, "description", "Colors for code blocks in replies and shell commands in tool calls, or false to turn syntax highlighting off.");
+    try field(&jw, "description", "Colors for code blocks in replies and shell commands in tool calls, or false to turn syntax highlighting off (true keeps it on).");
     try jw.objectField("oneOf");
     try jw.beginArray();
     try slotObject(&jw, "Colors for code, by slot.", &syntax_slot_docs);
     try jw.beginObject();
-    try field(&jw, "const", false);
+    try field(&jw, "type", "boolean");
     try jw.endObject();
     try jw.endArray();
     try jw.endObject();
@@ -147,7 +173,7 @@ fn slotObject(jw: *std.json.Stringify, description: []const u8, docs: []const Sl
         try jw.objectField(doc.name);
         try jw.beginObject();
         try field(jw, "description", doc.about);
-        try field(jw, "$ref", if (isSingleColor(doc.name)) "#/$defs/color" else "#/$defs/style");
+        try field(jw, "$ref", if (isSingleColor(doc.name)) "#/$defs/single" else "#/$defs/style");
         try jw.endObject();
     }
     try jw.endObject();
@@ -159,9 +185,36 @@ fn writeDefs(jw: *std.json.Stringify) !void {
     try jw.beginObject();
     try jw.objectField("color");
     try jw.beginObject();
-    try field(jw, "description", "A hex color: #RGB or #RRGGBB, with no alpha.");
+    try field(jw, "description", "A hex color: #RGB or #RRGGBB. #RRGGBBFF, fully opaque, is the same color; fx takes no other alpha.");
     try field(jw, "type", "string");
-    try field(jw, "pattern", "^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$");
+    try field(jw, "pattern", "^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{6}[Ff]{2})$");
+    try jw.endObject();
+    try jw.objectField("single");
+    try jw.beginObject();
+    try field(jw, "description", "One hex color, or an object with fg alone. No bg, bold, or italic.");
+    try jw.objectField("oneOf");
+    try jw.beginArray();
+    try jw.beginObject();
+    try field(jw, "$ref", "#/$defs/color");
+    try jw.endObject();
+    try jw.beginObject();
+    try field(jw, "type", "object");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try jw.objectField("fg");
+    try describedRef(jw, "The color.");
+    for ([_][]const u8{ "bold", "italic" }) |name| {
+        try jw.objectField(name);
+        try jw.beginObject();
+        try field(jw, "const", false);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.write(&[_][]const u8{"fg"});
+    try additionalProperties(jw);
+    try jw.endObject();
+    try jw.endArray();
     try jw.endObject();
     try jw.objectField("style");
     try jw.beginObject();
@@ -237,7 +290,7 @@ test "the theme schema names every slot the parser reads, and no other" {
     const colors = properties.get("colors").?.object.get("properties").?.object;
     try std.testing.expectEqual(shared_theme.color_slot_names.len, colors.count());
     for (shared_theme.color_slot_names) |name| try std.testing.expect(colors.get(name) != null);
-    try std.testing.expectEqualStrings("#/$defs/color", colors.get("foreground").?.object.get("$ref").?.string);
+    try std.testing.expectEqualStrings("#/$defs/single", colors.get("foreground").?.object.get("$ref").?.string);
     try std.testing.expectEqualStrings("#/$defs/style", colors.get("statusline").?.object.get("$ref").?.string);
     const syntax = properties.get("syntax").?.object.get("oneOf").?.array.items[0].object.get("properties").?.object;
     try std.testing.expectEqual(shared_theme.syntax_slot_names.len, syntax.count());

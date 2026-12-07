@@ -64,8 +64,6 @@ const max_value_bytes = 256;
 pub const Output = struct {
     text: []u8,
     failed: bool = false,
-    /// The text is the schema, which is JSON whatever the format.
-    schema: bool = false,
 };
 
 /// The output of `options.verb` for a run whose `theme` setting is
@@ -75,7 +73,7 @@ pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_
     if (options.verb == .schema) {
         var text: std.Io.Writer.Allocating = .init(arena);
         try themes.writeSchema(&text.writer);
-        return .{ .text = try text.toOwnedSlice(), .schema = true };
+        return .{ .text = try text.toOwnedSlice() };
     }
     if (options.verb == .check) {
         const snapshot = try checkSnapshot(arena, options.target);

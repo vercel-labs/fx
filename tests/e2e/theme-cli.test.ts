@@ -339,6 +339,61 @@ describe("fx theme schema", () => {
     }
   });
 
+  test("a file fits the schema exactly when fx theme check finds nothing in it", () => {
+    const r = makeRoot();
+    const schema = JSON.parse(fx(r, ["theme", "schema"]).stdout);
+    // fx's own format only: a VS Code theme is read another way.
+    const samples: unknown[] = [
+      {},
+      { type: "dark", colors: { hint: "#fff" } },
+      { colors: { hint: "#ffffffff" } },
+      { colors: { hint: "#FFFFFFFF" } },
+      { colors: { hint: "#ffffff80" } },
+      { colors: { hint: "#ffff" } },
+      { colors: { hint: { fg: "#ffffffff", bg: "#000", bold: true, italic: false } } },
+      { colors: { divider: { bold: true } } },
+      { colors: { divider: { fg: "#fff", bold: "yes" } } },
+      { colors: { foreground: "#fff" } },
+      { colors: { foreground: { fg: "#fff" } } },
+      { colors: { foreground: { fg: "#fff", bold: false, italic: false } } },
+      { colors: { foreground: { fg: "#fff", bold: true } } },
+      { colors: { diff_added_marker: { bg: "#000" } } },
+      { colors: { diff_removed_marker: { fg: "#fff", bg: "#000" } } },
+      { type: "Dark" },
+      { type: "LIGHT" },
+      { type: "solarized" },
+      { type: 5 },
+      { syntax: true },
+      { syntax: false },
+      { syntax: 3 },
+      { syntax: { comment: { fg: "#888", italic: true } } },
+      { syntax: { nope: "#fff" } },
+      { $schema: 5 },
+      { $schema: null },
+      { $schema: "https://fx.sh/schemas/theme.json" },
+      { name: "" },
+      { name: "mine" },
+      { colors: { statusLine: "#f00" } },
+      { colors: [] },
+      { background: "#0b3d0b" },
+    ];
+    for (const [i, sample] of samples.entries()) {
+      const file = join(r.workspace, `s${i}.json`);
+      writeFileSync(file, JSON.stringify(sample));
+      const check = JSON.parse(fx(r, ["theme", "check", `./s${i}.json`, "--json"]).stdout);
+      const clean = check.errors === 0 && check.warnings === 0;
+      expect({ sample, fits: fits(schema, schema, sample) }).toEqual({ sample, fits: clean });
+    }
+  });
+
+  test("prints even when the profile does not load, as fx config schema does", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ theme: 5 }));
+    const result = fx(r, ["theme", "schema"]);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).$id).toBe("https://fx.sh/schemas/theme.json");
+  });
+
   test("a theme that names the schema loads with no warning", () => {
     const r = makeRoot();
     writeFileSync(join(r.themes, "named.json"), JSON.stringify({ $schema: "https://fx.sh/schemas/theme.json", type: "dark", colors: { hint: "#00ff00" } }));
@@ -346,3 +401,29 @@ describe("fx theme schema", () => {
     expect([result.status, result.stdout]).toEqual([0, "~/.fx/themes/named.json, dark\nnamed loads\n"]);
   });
 });
+
+/** Whether `value` fits `node`, for the JSON Schema keywords fx theme schema uses. */
+function fits(root: any, node: any, value: unknown): boolean {
+  if (node.$ref) return fits(root, root.$defs[node.$ref.replace("#/$defs/", "")], value);
+  if (node.oneOf && node.oneOf.filter((n: unknown) => fits(root, n, value)).length !== 1) return false;
+  if (node.anyOf && !node.anyOf.some((n: unknown) => fits(root, n, value))) return false;
+  if ("const" in node && value !== node.const) return false;
+  if (node.enum && !node.enum.includes(value)) return false;
+  const kind = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  if (node.type && node.type !== kind) return false;
+  if (typeof value === "string") {
+    if (node.pattern && !new RegExp(node.pattern).test(value)) return false;
+    if (node.minLength && value.length < node.minLength) return false;
+  }
+  if (kind === "object") {
+    const object = value as Record<string, unknown>;
+    for (const key of node.required ?? []) if (!(key in object)) return false;
+    for (const [key, item] of Object.entries(object)) {
+      const child = node.properties?.[key];
+      if (child) {
+        if (!fits(root, child, item)) return false;
+      } else if (node.additionalProperties === false) return false;
+    }
+  }
+  return true;
+}

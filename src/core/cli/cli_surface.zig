@@ -6146,6 +6146,15 @@ fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !R
 }
 
 fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Options) !RunResult {
+    if (opts.verb == .schema) {
+        // The schema reads no setting, so a profile fx can't read does not
+        // stop it, as fx config schema does not.
+        var schema_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer schema_arena.deinit();
+        const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
+        try writeStdout(deps, schema.text);
+        return .handled_success;
+    }
     var startup = deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit) catch |err| {
         try writeCommandFailure(alloc, deps, "theme", err, opts.format);
         return .handled_failure;
@@ -6155,10 +6164,6 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, themeSettingOrigin(alloc));
-    if (output.schema) {
-        try writeStdout(deps, output.text);
-        return .handled_success;
-    }
     try writeFormattedOutput(deps, output.text, opts.format);
     return if (output.failed) .handled_failure else .handled_success;
 }
