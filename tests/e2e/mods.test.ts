@@ -2065,7 +2065,7 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
-    // A cancel closes the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
+    // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
     const f = fixture(body => completion(body.model, "never sent"));
     const tracePath = join(f.home, "fx-trace.log");
@@ -2082,11 +2082,7 @@ describe("mods change a running fx", () => {
       expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
       // Until the turn ends, no frame says the turn starts or thinks.
       const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");
-      const deadline = Date.now() + TIMEOUT_MS;
-      while (!ended() && Date.now() < deadline) {
-        expect(await held.session.capturePane()).not.toMatch(busyRow);
-        await Bun.sleep(50);
-      }
+      expect(await waitForPane(held.session, p => busyRow.test(p) || ended())).not.toMatch(busyRow);
       expect(ended()).toBe(true);
       expect(await held.session.capturePane()).not.toMatch(busyRow);
       expect(chatMessagesSince(f, first).length).toBe(0);
