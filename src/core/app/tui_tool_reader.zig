@@ -808,11 +808,18 @@ const Recorder = struct {
     }
 
     fn describeActive(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) anyerror![]const u8 {
-        return arena.print("Starting {s} {s} on {?s}", .{ call.name, call.arguments_json, display_target });
+        return arena.print("Starting {s} {s} on {?s}{s}", .{ call.name, call.arguments_json, display_target, try resolved(arena, call) });
     }
 
     fn describeCompleted(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) anyerror![]const u8 {
-        return arena.print("Done {s} on {?s}", .{ call.name, display_target });
+        return arena.print("Done {s} on {?s}{s}", .{ call.name, display_target, try resolved(arena, call) });
+    }
+
+    /// The facts fx resolved for a call that core words rows from, when it has any.
+    fn resolved(arena: Allocator, call: types.ToolCall) ![]const u8 {
+        const placement = if (call.command_placement) |value| try arena.print(" placement={s}", .{@tagName(value)}) else "";
+        const target = if (call.resolved_display_target) |value| try arena.print(" resolved={s}", .{value}) else "";
+        return std.mem.concat(arena, u8, &.{ placement, target });
     }
 
     fn describeDenied(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, label: []const u8, _: bool) anyerror![]const u8 {
@@ -888,6 +895,30 @@ test "a card's outcome draws its end with the row core words, and its state goes
     try std.testing.expectEqual(@as(usize, 3), recorder.lines.items.len);
     try std.testing.expectEqualStrings("terminal internal_1 completed row=Done read_file on notes.md result=hello notice=one notice path=/w/notes.md", recorder.lines.items[2]);
     try std.testing.expectEqual(@as(usize, 0), reader.openCards());
+}
+
+test "a call's rows are worded from its placement and its resolved target, as core's are" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    const run: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "run" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = run, .local_arguments_json = "{\"action\":\"run\",\"command\":\"make\"}" }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"run","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","placement":"remote"}}}
+    ));
+    const read: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "read" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = read, .local_arguments_json = "{\"path\":\"notes.md\"}", .local_display_target = "notes.md" }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"read","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"notes.md"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","target":"notes.md","path":"saved notes"}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = read }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"read","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","resultText":"hello"}}}}
+    ));
+    try std.testing.expectEqual(@as(usize, 5), recorder.lines.items.len);
+    try std.testing.expectEqualStrings("progress run Starting shell {\"action\":\"run\",\"command\":\"make\"} on null placement=remote", recorder.lines.items[1]);
+    try std.testing.expectEqualStrings("progress read Starting read_file {\"path\":\"notes.md\"} on notes.md resolved=saved notes", recorder.lines.items[3]);
+    try std.testing.expectEqualStrings("terminal read completed row=Done read_file on notes.md resolved=saved notes result=hello notice=null path=null", recorder.lines.items[4]);
 }
 
 test "a command's output updates draw its bytes and its end" {
