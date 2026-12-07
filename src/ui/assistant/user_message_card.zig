@@ -723,6 +723,11 @@ fn collectLogicalLinesWithFirstPrefix(
 ) !void {
     var tabs: TabExpandedRow = .{};
     defer tabs.deinit(alloc);
+    // The link a row leaves open, which the next row opens again. It is a
+    // copy: a row's fragment can be the tab expansion's text, which the next
+    // row's expansion writes over.
+    var opener_copy: std.ArrayList(u8) = .empty;
+    defer opener_copy.deinit(alloc);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         try build_checkpoint.tick(checkpoint);
@@ -749,7 +754,14 @@ fn collectLogicalLinesWithFirstPrefix(
             try writeRowPrefix(&row_buf.writer, styles);
             if (active_hyperlink) |opener| try row_buf.writer.writeAll(opener);
             try row_buf.writer.writeAll(fragment);
-            active_hyperlink = hyperlinkStateAfter(fragment, active_hyperlink);
+            active_hyperlink = if (hyperlinkStateAfter(fragment, active_hyperlink)) |opener| copied: {
+                // An opener the fragment did not change is the copy already.
+                if (opener.ptr != opener_copy.items.ptr) {
+                    opener_copy.clearRetainingCapacity();
+                    try opener_copy.appendSlice(alloc, opener);
+                }
+                break :copied opener_copy.items;
+            } else null;
             if (active_hyperlink != null) try row_buf.writer.writeAll(osc8_close);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
             line_rows += 1;
@@ -1126,6 +1138,45 @@ test "buildUserPromptCard wraps when badge + text overflows" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(first_content) <= @as(usize, cols));
 
     try std.testing.expect(std.mem.count(u8, card, user_turn_rail) > 1);
+}
+
+test "a badge's link that crosses rows in a filled line with a tab opens again from its own bytes" {
+    // From #4732's ship gate (FXC-3440): the link a row carried to the next
+    // was a slice of the row's text, which in a filled line with a tab is the
+    // tab expansion's buffer. The next row's expansion wrote over it, so the
+    // card drew stale memory where the link should open again.
+    const alloc = std.testing.allocator;
+    useFill(false, dark_terminal, true);
+    defer resetCardStyles();
+    const images = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/tmp/x.png"),
+        .media_type = @constCast("image/png"),
+    }};
+    const opener = osc8_prefix ++ "file:///tmp/x.png" ++ osc8_terminator;
+    const texts = [_][]const u8{
+        "\u{6f22}\u{5b57}[Image #1]\u{1f600} \t ",
+        "ab\t[Image #1] cd\tef",
+        "\t\t[Image #1][Image #1]\tx",
+    };
+    for (texts) |text| {
+        var cols: u16 = 4;
+        while (cols <= 40) : (cols += 1) {
+            const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &images, cols, &.{});
+            defer alloc.free(card);
+            // Undefined memory in a test build; no UTF-8 text has four
+            // continuation bytes in a row.
+            try std.testing.expect(std.mem.find(u8, card, "\xaa\xaa\xaa\xaa") == null);
+            var at: usize = 0;
+            while (std.mem.findPos(u8, card, at, osc8_prefix)) |start| {
+                const rest = card[start..];
+                try std.testing.expect(std.mem.startsWith(u8, rest, osc8_close) or std.mem.startsWith(u8, rest, opener));
+                at = start + osc8_prefix.len;
+            }
+            var rows = std.mem.splitScalar(u8, card, '\n');
+            while (rows.next()) |row| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= cols);
+        }
+    }
 }
 
 test "terminal image badges balance hyperlinks across narrow card rows" {
