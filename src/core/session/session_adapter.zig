@@ -709,7 +709,8 @@ fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) 
     var restored = try settingsFrom(alloc, scratch.allocator(), peeked.state);
     defer restored.deinit(alloc);
     restored.history = try detailHistory(.{ .store = store, .id = id }, alloc);
-    return resumedOf(alloc, &restored, id, peeked.workspace);
+    const workspace = try resolveSessionWorkspace(scratch.allocator(), peeked.workspace, peeked.state.workspace);
+    return resumedOf(alloc, &restored, id, peeked.workspace, workspace);
 }
 
 /// A v1 root v2 does not hold yet, read by v1's reader without converting
@@ -1458,8 +1459,9 @@ test "the latest fork turn reads counts at the top of the range without crashing
     try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
 }
 
-/// The fork's workspace: the source's own when it saved a non-empty one,
-/// else the one its first line names. Borrows from its arguments and `arena`.
+/// A session's workspace in effect: the one it saved when that is non-empty
+/// text, else the one its first line names. Borrows from its arguments and
+/// `arena`.
 fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_workspace: ?[]const u8) ![]const u8 {
     const raw = state_workspace orelse return line1_workspace;
     const saved = decodeSavedText(arena, raw) catch |err| switch (err) {
@@ -5561,7 +5563,7 @@ pub const Session = struct {
     pub fn durableState(self: *Session, alloc: Allocator, workspace: []const u8) !Resumed {
         var restored = try self.restore(alloc);
         defer restored.deinit(alloc);
-        return resumedOf(alloc, &restored, self.id(), workspace);
+        return resumedOf(alloc, &restored, self.id(), self.handle.createdIn(), workspace);
     }
 
     pub const Info = struct {
@@ -7545,11 +7547,13 @@ const DetailSink = struct {
 };
 
 /// Moves `restored` into v1's `DurableSessionState` with its stored title;
-/// `restored` keeps only what it still owns. Caller owns the result.
-fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, workspace: []const u8) !Resumed {
+/// `restored` keeps only what it still owns. `origin_workspace` is the
+/// workspace line 1 names, and `workspace` the one in effect (D113). Caller
+/// owns the result.
+fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, origin_workspace: []const u8, workspace: []const u8) !Resumed {
     const id_copy = try alloc.dupe(u8, id);
     errdefer alloc.free(id_copy);
-    const origin = try alloc.dupe(u8, workspace);
+    const origin = try alloc.dupe(u8, origin_workspace);
     errdefer alloc.free(origin);
     const workspace_copy = try alloc.dupe(u8, workspace);
     errdefer alloc.free(workspace_copy);
@@ -8656,8 +8660,9 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
     errdefer alloc.free(id);
     const workspace = try alloc.dupe(u8, item.workspace);
     errdefer alloc.free(workspace);
-    const origin = try alloc.dupe(u8, item.workspace);
-    errdefer alloc.free(origin);
+    // Null only for an entry whose log could not be read again (D113).
+    const origin: ?[]u8 = if (item.origin) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (origin) |value| alloc.free(value);
     const title: ?[]u8 = if (item.title) |raw|
         try alloc.dupe(u8, try decodeSavedText(scratch, raw))
     else
@@ -18964,6 +18969,58 @@ test "a resumed session gives v1's state and the title the user chose" {
     try testing.expect(resumed.state.updated_at_ms >= resumed.state.created_at_ms);
     // A generated title does not replace the one the user chose.
     try testing.expect(!try r.installGeneratedTitle(resumed.state.history, "Generated"));
+}
+
+/// A root session made in /w with one turn. The caller frees the id.
+fn sessionMadeInW(t: *TestHome) ![]u8 {
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("q", "a"), types.ConversationLanguage.default());
+    return testing.allocator.dupe(u8, s.id());
+}
+
+test "a listing names the folder a moved session was made in as its origin (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app)).close();
+
+    var page = try listPage(&t.store, testing.allocator, null, null, 10);
+    defer page.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), page.summaries.items.len);
+    try testing.expectEqualStrings(id, page.summaries.items[0].id);
+    try testing.expectEqualStrings("/x", page.summaries.items[0].workspace_root.?);
+    try testing.expectEqualStrings("/w", page.summaries.items[0].origin_workspace_root.?);
+}
+
+test "a moved session's restored state names the folder it was made in and the one it works in (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app);
+    defer r.close();
+    var resumed = try r.durableState(testing.allocator, "/x");
+    defer resumed.deinit(testing.allocator);
+    try testing.expectEqualStrings("/x", resumed.state.workspace_root);
+    try testing.expectEqualStrings("/w", resumed.state.origin_workspace_root);
+}
+
+test "fx session reads a moved session's two folders from its log, without the lock (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app)).close();
+    var shown = try readSession(&t.store, testing.allocator, id);
+    defer shown.deinit(testing.allocator);
+    try testing.expectEqualStrings("/x", shown.state.workspace_root);
+    try testing.expectEqualStrings("/w", shown.state.origin_workspace_root);
 }
 
 test "the picker lists saved root sessions newest first, without the open one" {
