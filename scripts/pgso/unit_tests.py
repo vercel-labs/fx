@@ -35,9 +35,8 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     rewrite_sparse_constants,
 )
-from scripts.pgso.runner import run_checked, show
+from scripts.pgso.runner import display_line, run_checked, show
 from scripts.pgso.toolchain import Toolchain
-from scripts.zig_imports import display
 
 SELECTOR = "unit_tests"
 TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET)
@@ -333,9 +332,10 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
             f"logs: {log_path} and {retry_log}"
         ) from error
     # The test names come from the run's stderr and the error from a child,
-    # so both are outside text; display() also keeps the annotation one line.
+    # so both are outside text; display_line() keeps the annotation one line
+    # and starts no "##[" command in it.
     detail = ", ".join(first["failed_tests"]) or first["error"]
-    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display(detail)}\n")
+    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display_line(detail)}\n")
     return {**summary, "retried": True, "first_attempt": first}
 
 

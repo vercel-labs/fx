@@ -1570,6 +1570,112 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
     }
 }
 
+test "gemini interactions usage counts thought tokens once in the output, across step.stop and the final count" {
+    const alloc = std.testing.allocator;
+    const Case = struct { stop: []const u8, completed: []const u8, output: ?u64, reasoning: ?u64 };
+    const cases = [_]Case{
+        .{ .stop = test_stop_0, .completed = test_completed, .output = 27, .reasoning = 20 },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5,"total_thought_tokens":20}}}
+            ,
+            .output = 20,
+            .reasoning = 20,
+        },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5,"total_output_tokens":7}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5}}}
+            ,
+            .output = null,
+            .reasoning = null,
+        },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":-3}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":"many"}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+        .{
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":5}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_output_tokens":3,"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":null}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+    };
+    for (cases) |case| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        for ([_][]const u8{ test_created, test_text_start, test_text_delta, case.stop, case.completed, test_done }) |event| {
+            try wire.appendSlice(alloc, "data: ");
+            try wire.appendSlice(alloc, event);
+            try wire.appendSlice(alloc, "\n\n");
+        }
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire.items);
+        var source = fixed.limited(.unlimited, &buffer);
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        const cancelled = std.atomic.Value(bool).init(false);
+        var result = try consume_stream(alloc, &source.interface, test_request(), .{}, recorder.sink(), &cancelled, null);
+        defer result.deinit(alloc);
+        const usage = result.completed.completion.usage;
+        try std.testing.expectEqual(case.output, usage.output_tokens);
+        try std.testing.expectEqual(case.reasoning, usage.reasoning_tokens);
+    }
+}
+
 test "gemini interactions consume_stream accepts the empty id of an interaction Google does not store" {
     const alloc = std.testing.allocator;
     // The first event Google sent for a store:false request on the plan route.
@@ -1944,6 +2050,7 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
         .completed => |completed| {
             const completion = completed.completion;
             if (completion.content) |text| try std.testing.expect(text.len <= limits.content_bytes);
+            if (completion.usage.reasoning_tokens) |reasoning| try std.testing.expect(completion.usage.output_tokens.? >= reasoning);
             if (completion.provider_state_json) |state| {
                 var parsed = try parse_replay(alloc, state);
                 parsed.deinit();

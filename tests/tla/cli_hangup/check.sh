@@ -1,6 +1,6 @@
 #!/bin/sh
 # Model-check CliHangup: CLI read/write hang-up classification vs open-terminal
-# and file errors (`src/core/cli/`, `src/core/auth/`, `src/ui/ask_presentation.zig`,
+# and file errors, and CliHangupEffects: no effect after a hang-up (`src/core/cli/`, `src/core/auth/`, `src/ui/ask_presentation.zig`,
 # `src/core/app/app_entry_runtime.zig`).
 set -eu
 
@@ -19,4 +19,16 @@ CliHangup mutant-blind-eio OpenErrorIsReported
 CliHangup mutant-ignore-hup-eof GoneIsQuiet
 CliHangup simulate-ideal simulate $sim
 CliHangup simulate-nonideal simulate $sim
+CliHangupEffects effects-current NoEffectAfterGone
+CliHangupEffects effects-design-a -
+CliHangupEffects effects-design-b NoEffectAfterGone
+# design-b fails even with both streams on the terminal: a hang-up after its
+# status line is written and before the check is one no failed write can show.
+CliHangupEffects effects-design-b-ideal NoEffectAfterGone
+CliHangupEffects effects-mutant-skip-plain NoEffectAfterGone
+CliHangupEffects effects-mutant-stdout-only NoEffectAfterGone
+CliHangupEffects effects-mutant-stderr-only NoEffectAfterGone
+CliHangupEffects effects-mutant-closed-counts ClosedIsNotGone
+CliHangupEffects effects-simulate-ideal simulate $sim
+CliHangupEffects effects-simulate-nonideal simulate $sim
 EOF

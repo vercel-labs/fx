@@ -246,6 +246,7 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
+        const tracked = self.tracked.items[index];
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -253,6 +254,7 @@ pub const ProvisionalToolStatuses = struct {
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
+                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked.tool_name, tracked.label_value),
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -572,14 +574,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
+            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.tool_name, status.label_value);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -1273,6 +1268,14 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
+    const cancelled_summary = try hooks.describe_tool_action_denied(
+        hooks.ctx,
+        arena,
+        call,
+        display_target,
+        try cancelledLabel(call),
+        advertised_dynamic_tool_names,
+    );
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .authoritative_started = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .presentation_group_id = presentation_group_id,
@@ -1284,6 +1287,7 @@ pub noinline fn startToolVisibleLifecycle(
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
+        .cancelled_summary = cancelled_summary,
     } });
     if (activity_line) |line| {
         try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
@@ -1404,16 +1408,12 @@ pub fn finishCancelledToolStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const label = if (try isShellWaitCall(call))
-        "Stopped waiting for"
-    else
-        "Cancelled";
     const line = try hooks.describe_tool_action_denied(
         hooks.ctx,
         arena,
         call,
         display_target,
-        label,
+        try cancelledLabel(call),
         advertised_dynamic_tool_names,
     );
     const command_activity = activityKindForCall(hooks.tool_registry, call) == .command;
@@ -1439,6 +1439,26 @@ pub fn finishCancelledToolStatus(
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } });
+}
+
+/// What a streaming call's row reads once a cancel stops it before it
+/// starts: the start sends these words and `finishTrackedCancelled` writes
+/// them. Lives in `arena`.
+fn trackedCancelledSummary(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+) Allocator.Error![]u8 {
+    const detail = label_value orelse fallbackToolDisplay(registry, tool_name);
+    const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
+    return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
+}
+
+/// The verb a cancelled call's row starts with: the start sends the words
+/// and the cancelled end writes them, so both read the same.
+fn cancelledLabel(call: ToolCall) Allocator.Error![]const u8 {
+    return if (try isShellWaitCall(call)) "Stopped waiting for" else "Cancelled";
 }
 
 fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
@@ -1721,6 +1741,29 @@ test "shell lifecycle start and end carry command placement" {
         &.{},
     );
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
+}
+
+test "a started call carries the words its cancelled end writes" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const calls = [_]ToolCall{
+        .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"./hold.sh\"}" },
+        .{ .id = "wait", .name = "shell", .arguments_json = "{\"action\":\"wait\",\"session_id\":\"shell-1\"}" },
+        .{ .id = "search", .name = "grep_files", .arguments_json = "{\"pattern\":\"NEEDLE\"}" },
+    };
+    for (calls) |call| {
+        const first = capture.events.items.len;
+        try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+        const started = capture.events.items[first].authoritative_started;
+        try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &.{});
+        const ended = capture.events.items[capture.events.items.len - 1].terminal;
+        try std.testing.expectEqualStrings(ended.outcome.summary, started.cancelled_summary.?);
+    }
 }
 
 test "a started call's masked arguments stay JSON, and its own come along only when the mask changed them" {
@@ -3304,6 +3347,12 @@ test "tracked provisional cancellation retains labels without exposing registere
         if (event != .terminal) continue;
         terminal_count += 1;
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, event.terminal.outcome.kind);
+        // The last start of the call sent the words its cancelled end writes.
+        var started_summary: ?[]const u8 = null;
+        for (capture.events.items) |start| {
+            if (start == .provisional and std.mem.eql(u8, start.provisional.id.call_id, event.terminal.id.call_id)) started_summary = start.provisional.cancelled_summary;
+        }
+        try std.testing.expectEqualStrings(event.terminal.outcome.summary, started_summary.?);
         if (std.mem.eql(u8, event.terminal.id.call_id, "read_1")) {
             try std.testing.expectEqualStrings("Cancelled src/main.zig", event.terminal.outcome.summary);
         } else if (std.mem.eql(u8, event.terminal.id.call_id, "command_1")) {

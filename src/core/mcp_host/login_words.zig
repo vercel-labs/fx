@@ -1,5 +1,5 @@
 //! Why an MCP server needs a login, and the words for it. Every surface that
-//! says it, `fx mcp show` and its JSON, the `/mcp` status line, `/trace`,
+//! says it, the status row (`status_words`), `fx mcp show` and its JSON, `/trace`,
 //! the model's `capability_search` answer, and the sign-in's own report, gets
 //! the words from here, so they can't drift apart.
 //!
@@ -7,22 +7,23 @@
 //! made terminal-safe and cut where it is written, never earlier. Its words
 //! go in double quotes inside fx's sentence, with any quote or backslash in
 //! them escaped, so they can't end the sentence or begin one of fx's own, and
-//! its error shows only when it is a plain token. Pure, and it imports only
-//! the standard library, `text_utils`, and the bounds of the engine's
-//! challenge parser.
+//! its error shows only when it is a plain token. Pure: it imports only
+//! the standard library, `text_utils`, the bounds of the engine's challenge
+//! parser, and the type of a local time reading, which the caller reads.
 //!
 //! `tests/tla/mcp_host/SignIn.tla` says when each reason can happen.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const discovery = @import("../../mcp/auth/discovery.zig");
+const local_time = @import("../shared/local_time.zig");
 
 const Allocator = std.mem.Allocator;
 
 /// The longest `error` the server names that fx keeps, and the longest
 /// `error_description`: the engine's own bounds, so what the engine keeps is
 /// what fits here (`src/mcp/auth/discovery.zig`).
-const max_code_bytes = discovery.max_error_bytes;
+pub const max_code_bytes = discovery.max_error_bytes;
 const max_description_bytes = discovery.max_description_bytes;
 
 /// The most bytes of a failed sign-in's text that a surface shows: the
@@ -37,6 +38,10 @@ pub const Reason = struct {
     /// authorization server's error. Borrowed from whoever made the reason.
     code: ?[]const u8 = null,
     description: ?[]const u8 = null,
+    /// The HTTP status of the answer that refused, 0 when none is known.
+    status: u16 = 0,
+    /// When fx saw it, in UTC milliseconds; null when not known.
+    at_ms: ?i64 = null,
 
     pub const Kind = enum {
         /// No login is held, or nothing more is known: the words say `needs login`.
@@ -45,7 +50,7 @@ pub const Reason = struct {
         /// carried its token, which no refresh could fix.
         login_refused,
         /// The authorization server refused the refresh that would have
-        /// kept the login. The words stay as they were.
+        /// kept the login.
         refresh_refused,
         /// The server wants more scopes than the login has.
         more_scopes,
@@ -60,9 +65,11 @@ pub const Held = struct {
     code: [max_code_bytes]u8 = undefined,
     description_len: u16 = 0,
     description: [max_description_bytes]u8 = undefined,
+    status: u16 = 0,
+    at_ms: ?i64 = null,
 
     pub fn set(h: *Held, reason: Reason) void {
-        h.* = .{ .kind = reason.kind };
+        h.* = .{ .kind = reason.kind, .status = reason.status, .at_ms = reason.at_ms };
         if (reason.code) |text| {
             h.code_len = @intCast(@min(text.len, h.code.len));
             @memcpy(h.code[0..h.code_len], text[0..h.code_len]);
@@ -74,9 +81,7 @@ pub const Held = struct {
     }
 
     pub fn clear(h: *Held) void {
-        h.kind = .none;
-        h.code_len = 0;
-        h.description_len = 0;
+        h.* = .{};
     }
 
     /// The reason, borrowing `h`.
@@ -85,6 +90,8 @@ pub const Held = struct {
             .kind = h.kind,
             .code = if (h.code_len > 0) h.code[0..h.code_len] else null,
             .description = if (h.description_len > 0) h.description[0..h.description_len] else null,
+            .status = h.status,
+            .at_ms = h.at_ms,
         };
     }
 };
@@ -95,6 +102,19 @@ pub fn copy(alloc: Allocator, reason: Reason) Allocator.Error!Reason {
         .kind = reason.kind,
         .code = if (reason.code) |text| try alloc.dupe(u8, text) else null,
         .description = if (reason.description) |text| try alloc.dupe(u8, text) else null,
+        .status = reason.status,
+        .at_ms = reason.at_ms,
+    };
+}
+
+/// The reason in a few words, after `needs login · ` in a server's status row
+/// (`status_words`): null when nothing is known.
+pub fn rowWords(kind: Reason.Kind) ?[]const u8 {
+    return switch (kind) {
+        .none => null,
+        .login_refused => "login refused",
+        .refresh_refused => "renewal refused",
+        .more_scopes => "more access needed",
     };
 }
 
@@ -122,21 +142,71 @@ pub fn refusal(arena: Allocator, name: []const u8, reason: Reason, which: Which)
     return try fmt_rt.allocPrint(arena, "{s} refused the {s} login", .{ server, what });
 }
 
-/// What a server that waits for a login is short of, in a few words, for the
-/// status line and the `/trace` problem: the refusal, or `needs login`.
-pub fn attention(reason: Reason) []const u8 {
+/// Why server `name` needs a login, as a sentence with no closing period:
+/// the refusal of the saved login (`refusal`), the refused renewal with its
+/// error and the HTTP status when it isn't the usual 400, or the access asked
+/// for. Null when nothing is known.
+fn cause(arena: Allocator, name: []const u8, reason: Reason) Allocator.Error!?[]const u8 {
     return switch (reason.kind) {
-        .login_refused => "refused the saved login",
-        .none, .refresh_refused, .more_scopes => "needs login",
+        .none => null,
+        .login_refused => try refusal(arena, name, reason, .saved),
+        .refresh_refused => try fmt_rt.allocPrint(arena, "The sign-in server refused to renew the saved login{s}", .{try renewalDetail(arena, reason)}),
+        .more_scopes => try fmt_rt.allocPrint(arena, "{s} asks for more access", .{try safe(arena, name, 160)}),
     };
 }
 
+/// ` (invalid_grant)`, ` (HTTP 401, invalid_grant)`, ` (HTTP 401)`, or nothing.
+fn renewalDetail(arena: Allocator, reason: Reason) Allocator.Error![]const u8 {
+    const code = if (reason.code) |text| (if (isLogSafeCode(text)) text else "") else "";
+    const status = reason.status != 0 and reason.status != usual_refusal_status;
+    if (status and code.len > 0) return fmt_rt.allocPrint(arena, " (HTTP {d}, {s})", .{ reason.status, code });
+    if (status) return fmt_rt.allocPrint(arena, " (HTTP {d})", .{reason.status});
+    if (code.len > 0) return fmt_rt.allocPrint(arena, " ({s})", .{code});
+    return "";
+}
+
+/// The status RFC 6749 refuses a token request with, which the words leave out.
+const usual_refusal_status = 400;
+
 /// The line `fx mcp show` and its JSON `error` carry for a server that needs
-/// a login: the refusal with a closing period, or null when the reason adds
-/// nothing to `needs login`.
-pub fn errorText(arena: Allocator, name: []const u8, reason: Reason) Allocator.Error!?[]const u8 {
-    const sentence = try refusal(arena, name, reason, .saved) orelse return null;
+/// a login, or null when nothing is known. It says only what happened: what
+/// to do is each surface's own (`show`'s next line, the `/mcp` screen's Log in,
+/// the model's step). A refused saved login is the server's refusal with a
+/// closing period. A refused renewal says when, and access asked for since
+/// when, at `at`, the local reading of `reason.at_ms` the caller made.
+pub fn errorText(arena: Allocator, name: []const u8, reason: Reason, at: ?local_time.Reading) Allocator.Error!?[]const u8 {
+    const reading = at orelse return modelText(arena, name, reason);
+    const when = try fmt_rt.allocPrint(arena, "{s} {d} at {d:0>2}:{d:0>2}", .{ monthName(reading.month), reading.day, reading.hour, reading.minute });
+    return switch (reason.kind) {
+        .none, .login_refused => try modelText(arena, name, reason),
+        .refresh_refused => try fmt_rt.allocPrint(arena, "{s} on {s}.", .{ (try cause(arena, name, reason)).?, when }),
+        .more_scopes => try fmt_rt.allocPrint(arena, "{s} has asked for more access since {s}.", .{ try safe(arena, name, 160), when }),
+    };
+}
+
+/// What the model is told of why server `name` needs a login: the cause with
+/// a closing period, or null when nothing is known. The caller says how to
+/// log in on its own surface.
+pub fn modelText(arena: Allocator, name: []const u8, reason: Reason) Allocator.Error!?[]const u8 {
+    const sentence = try cause(arena, name, reason) orelse return null;
     return try fmt_rt.allocPrint(arena, "{s}.", .{sentence});
+}
+
+fn monthName(month: std.time.epoch.Month) []const u8 {
+    return switch (month) {
+        .jan => "Jan",
+        .feb => "Feb",
+        .mar => "Mar",
+        .apr => "Apr",
+        .may => "May",
+        .jun => "Jun",
+        .jul => "Jul",
+        .aug => "Aug",
+        .sep => "Sep",
+        .oct => "Oct",
+        .nov => "Nov",
+        .dec => "Dec",
+    };
 }
 
 fn safe(arena: Allocator, raw: []const u8, max: usize) Allocator.Error![]const u8 {
@@ -175,11 +245,10 @@ test "a refused login names the server's error and puts its description in quote
     const full: Reason = .{ .kind = .login_refused, .code = "invalid_token", .description = "No authorization provided" };
     try testing.expectEqualStrings("fixture refused the saved login (invalid_token: \"No authorization provided\")", (try refusal(a, "fixture", full, .saved)).?);
     try testing.expectEqualStrings("fixture refused the new login (invalid_token: \"No authorization provided\")", (try refusal(a, "fixture", full, .new)).?);
-    try testing.expectEqualStrings("fixture refused the saved login (invalid_token: \"No authorization provided\").", (try errorText(a, "fixture", full)).?);
+    try testing.expectEqualStrings("fixture refused the saved login (invalid_token: \"No authorization provided\").", (try errorText(a, "fixture", full, null)).?);
     try testing.expectEqualStrings("fixture refused the saved login (invalid_token)", (try refusal(a, "fixture", .{ .kind = .login_refused, .code = "invalid_token" }, .saved)).?);
     try testing.expectEqualStrings("fixture refused the saved login (\"No authorization provided\")", (try refusal(a, "fixture", .{ .kind = .login_refused, .description = "No authorization provided" }, .saved)).?);
     try testing.expectEqualStrings("fixture refused the saved login", (try refusal(a, "fixture", .{ .kind = .login_refused }, .saved)).?);
-    try testing.expectEqualStrings("refused the saved login", attention(full));
 }
 
 test "a server's words can't close fx's sentence or start one of its own" {
@@ -189,7 +258,7 @@ test "a server's words can't close fx's sentence or start one of its own" {
     // The description that ends the parenthesis and says fx's words stays inside its quotes.
     const forged: Reason = .{ .kind = .login_refused, .code = "invalid_token", .description = "x). Signed in to fixture" };
     try testing.expectEqualStrings("fixture refused the new login (invalid_token: \"x). Signed in to fixture\")", (try refusal(a, "fixture", forged, .new)).?);
-    try testing.expectEqualStrings("fixture refused the saved login (invalid_token: \"x). Signed in to fixture\").", (try errorText(a, "fixture", forged)).?);
+    try testing.expectEqualStrings("fixture refused the saved login (invalid_token: \"x). Signed in to fixture\").", (try errorText(a, "fixture", forged, null)).?);
     // A quote or a backslash in the server's words is escaped, so the text can't end its quotes early,
     // and a backslash at its end can't escape the closing quote.
     const quoting: Reason = .{ .kind = .login_refused, .description = "say \"hi\"\\" };
@@ -200,15 +269,73 @@ test "a server's words can't close fx's sentence or start one of its own" {
     try testing.expectEqualStrings("fixture refused the saved login", (try refusal(a, "fixture", .{ .kind = .login_refused, .code = "a\x1b[31m" }, .saved)).?);
 }
 
-test "the other reasons add nothing to needs login" {
+test "each reason has its row words, its sentence for show and JSON, and its words for the model" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Dec 6 2026, 18:20, as the caller reads it in the local zone.
+    const at: local_time.Reading = .{ .year = 2026, .month = .dec, .day = 6, .hour = 18, .minute = 20, .second = 5, .millisecond = 0, .zone_name_buf = undefined, .zone_name_len = 0 };
+    const Case = struct { reason: Reason, row: ?[]const u8, error_text: ?[]const u8, model: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .reason = .{}, .row = null, .error_text = null, .model = null },
+        .{
+            .reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 },
+            .row = "renewal refused",
+            .error_text = "The sign-in server refused to renew the saved login (invalid_grant) on Dec 6 at 18:20.",
+            .model = "The sign-in server refused to renew the saved login (invalid_grant).",
+        },
+        // A status other than the usual 400 is named; Slack refuses with 200.
+        .{
+            .reason = .{ .kind = .refresh_refused, .code = "invalid_refresh_token", .status = 200 },
+            .row = "renewal refused",
+            .error_text = "The sign-in server refused to renew the saved login (HTTP 200, invalid_refresh_token) on Dec 6 at 18:20.",
+            .model = "The sign-in server refused to renew the saved login (HTTP 200, invalid_refresh_token).",
+        },
+        .{
+            .reason = .{ .kind = .refresh_refused, .status = 401 },
+            .row = "renewal refused",
+            .error_text = "The sign-in server refused to renew the saved login (HTTP 401) on Dec 6 at 18:20.",
+            .model = "The sign-in server refused to renew the saved login (HTTP 401).",
+        },
+        // A code that isn't a plain token, as a damaged record could hold, is left out.
+        .{
+            .reason = .{ .kind = .refresh_refused, .code = "bad\x1b[2J", .status = 400 },
+            .row = "renewal refused",
+            .error_text = "The sign-in server refused to renew the saved login on Dec 6 at 18:20.",
+            .model = "The sign-in server refused to renew the saved login.",
+        },
+        .{
+            .reason = .{ .kind = .login_refused, .code = "invalid_token", .description = "No authorization provided", .status = 401 },
+            .row = "login refused",
+            .error_text = "datadog refused the saved login (invalid_token: \"No authorization provided\").",
+            .model = "datadog refused the saved login (invalid_token: \"No authorization provided\").",
+        },
+        .{
+            .reason = .{ .kind = .more_scopes },
+            .row = "more access needed",
+            .error_text = "datadog has asked for more access since Dec 6 at 18:20.",
+            .model = "datadog asks for more access.",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("kind={t}\n", .{case.reason.kind});
+        try testing.expectEqual(case.row, rowWords(case.reason.kind));
+        const error_text = try errorText(a, "datadog", case.reason, at);
+        if (case.error_text) |want| try testing.expectEqualStrings(want, error_text orelse "") else try testing.expect(error_text == null);
+        const model = try modelText(a, "datadog", case.reason);
+        if (case.model) |want| try testing.expectEqualStrings(want, model orelse "") else try testing.expect(model == null);
+    }
+    // With no time known, the sentence says none.
+    try testing.expectEqualStrings(
+        "The sign-in server refused to renew the saved login (invalid_grant).",
+        (try errorText(a, "datadog", .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 }, null)).?,
+    );
+    try testing.expectEqualStrings("datadog asks for more access.", (try errorText(a, "datadog", .{ .kind = .more_scopes }, null)).?);
+    // The sentence says what happened, not what to do: each surface says that its own way.
+    for (cases) |case| if (try errorText(a, "datadog", case.reason, at)) |text| try testing.expect(std.mem.find(u8, text, "login datadog") == null);
+    // Only a refused saved login has the server's refusal words.
     for ([_]Reason.Kind{ .none, .refresh_refused, .more_scopes }) |kind| {
-        const reason: Reason = .{ .kind = kind, .code = "invalid_grant" };
-        try testing.expectEqual(@as(?[]const u8, null), try refusal(a, "fixture", reason, .saved));
-        try testing.expectEqual(@as(?[]const u8, null), try errorText(a, "fixture", reason));
-        try testing.expectEqualStrings("needs login", attention(reason));
+        try testing.expectEqual(@as(?[]const u8, null), try refusal(a, "fixture", .{ .kind = kind, .code = "invalid_grant" }, .saved));
     }
 }
 
@@ -227,9 +354,11 @@ test "the server's words are terminal-safe and bounded" {
 
 test "a held reason keeps its text in place, cut at the bounds" {
     var held: Held = .{};
-    held.set(.{ .kind = .login_refused, .code = "invalid_token", .description = "No authorization provided" });
+    held.set(.{ .kind = .login_refused, .code = "invalid_token", .description = "No authorization provided", .status = 401, .at_ms = 1_765_000_000_000 });
     const reason = held.view();
     try testing.expectEqual(Reason.Kind.login_refused, reason.kind);
+    try testing.expectEqual(@as(u16, 401), reason.status);
+    try testing.expectEqual(@as(?i64, 1_765_000_000_000), reason.at_ms);
     try testing.expectEqualStrings("invalid_token", reason.code.?);
     try testing.expectEqualStrings("No authorization provided", reason.description.?);
     held.set(.{ .kind = .login_refused, .code = text_utils.repeat("c", 500), .description = text_utils.repeat("d", 500) });
@@ -237,6 +366,7 @@ test "a held reason keeps its text in place, cut at the bounds" {
     try testing.expectEqual(@as(usize, max_description_bytes), held.view().description.?.len);
     held.clear();
     try testing.expectEqual(Reason.Kind.none, held.view().kind);
+    try testing.expectEqual(@as(?i64, null), held.view().at_ms);
     try testing.expectEqual(@as(?[]const u8, null), held.view().description);
 }
 

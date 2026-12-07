@@ -914,7 +914,8 @@ describe("version-scoped legacy MCP remote transports", () => {
     expect(result.code).toBe(0);
     expect(streamable.toolCallCalls).toBe(1);
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toContain(
-      "MCP server 'fixture' needs a login. Ask the user to run fx mcp login fixture in a terminal, then try again.",
+      // The server asked for scopes, so the model hears why it needs a login.
+      "MCP server 'fixture' needs a login: fixture asks for more access. Ask the user to run fx mcp login fixture in a terminal, then try again.",
     );
   }, 30_000);
 
