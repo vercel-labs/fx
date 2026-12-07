@@ -10,7 +10,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
-const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -1036,7 +1036,7 @@ fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_ex
 /// Registers the command this `run` is about to start, captured or in a
 /// terminal: while it runs, it can reach the session's MCP tools with
 /// `fx mcp call`, as this agent at the moment of each call
-/// (`mcp_call_bridge.zig`), whether or not a shell call follows it. While
+/// (`src/core/tool_bridge/bridge.zig`), whether or not a shell call follows it. While
 /// this call or a later `interact` follows it, their rows show here. Null
 /// where the bridge does not exist, for an agent with none, or when the
 /// bridge refuses; the command then runs without it. The caller must

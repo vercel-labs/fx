@@ -28,12 +28,19 @@
 \*   CutDrop    where fx drops the kept paint besides a requested reset:
 \*              "never" (#4694, the review's B2), "observe" (when fx reads a
 \*              size other than the one the paint was cut at, or an
-\*              unreadable one), "signal" (when a resize signal arrives).
+\*              unreadable one), "signal" (when a resize signal arrives,
+\*              #4746), "signal_read" (when a resize signal arrives and when
+\*              any read of the size finds one other than fx's layout, or an
+\*              unreadable one: readTerminalLayout), "signal_observe" (as
+\*              "signal_read", but the settle's read does not drop it).
 \*   Coalesce   two signals can reach fx as one read of the size, as when a
 \*              terminal goes to another size and back before fx reads it.
+\*   Drift      the terminal can change size, or stop reporting one, with no
+\*              signal while a read of the size is due, so fx sees it only
+\*              when it reads the size.
 EXTENDS Naturals
 
-CONSTANTS Geo, Bad, Init, MaxSignals, StaleCopy, TwoFlags, NoRebase, CutDrop, Coalesce
+CONSTANTS Geo, Bad, Init, MaxSignals, StaleCopy, TwoFlags, NoRebase, CutDrop, Coalesce, Drift
 
 VARIABLES
     term,          \* the terminal's size now (Bad: unreadable)
@@ -51,10 +58,11 @@ VARIABLES
     requests,      \* resets requested since the last reset commit
     lightOverReset,\* a light frame was painted while a reset waited
     badResume,     \* a paint resumed past bytes the terminal no longer shows
-    painted        \* the approval screen is whole on the terminal
+    painted,       \* the approval screen is whole on the terminal
+    unread         \* a size change no signal announced is not read yet
 
 vars == <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-          cut, cutStale, signals, requests, lightOverReset, badResume, painted>>
+          cut, cutStale, signals, requests, lightOverReset, badResume, painted, unread>>
 
 Phases == {"none", "live", "settle_pending", "reset_queued"}
 
@@ -63,7 +71,7 @@ TypeOK ==
     /\ layout \in Geo /\ obsGeo \in Geo
     /\ obs \in Phases
     /\ cut \in Geo \cup {"none"}
-    /\ {dirty, fresh, owed, resetPending, invalid, cutStale, lightOverReset, badResume, painted} \subseteq BOOLEAN
+    /\ {dirty, fresh, owed, resetPending, invalid, cutStale, lightOverReset, badResume, painted, unread} \subseteq BOOLEAN
     /\ requests \in Nat /\ signals \in Nat
 
 \* The one fact "a settled reset is queued" (settledResetQueued).
@@ -74,10 +82,20 @@ Outstanding == IF TwoFlags THEN owed ELSE owed \/ Queued
 
 Idle == ~dirty /\ ~owed /\ obs = "none" /\ ~invalid
 
-\* The kept paint after fx reads size g: "observe" drops it when g is not
-\* the size it was cut at.
-CutAfterRead(g) == IF CutDrop = "observe" /\ cut # "none" /\ cut # g THEN "none" ELSE cut
-StaleAfterRead(g) == IF CutAfterRead(g) = "none" THEN FALSE ELSE cutStale
+DropsOnSignal == CutDrop \in {"signal", "signal_read", "signal_observe"}
+\* Whether the read on `path` ("observe" or "settle") drops the kept paint
+\* when it finds a size other than fx's layout, or an unreadable one.
+DropsOnRead(path) == CutDrop = "signal_read" \/ (CutDrop = "signal_observe" /\ path = "observe")
+
+\* The kept paint after fx reads size g on `path`: "observe" drops it when g
+\* is not the size it was cut at; a read that drops drops it when g is not
+\* fx's layout.
+CutAfterRead(g, path) ==
+    IF cut # "none" /\ ((CutDrop = "observe" /\ cut # g) \/ (DropsOnRead(path) /\ g # layout))
+    THEN "none" ELSE cut
+StaleAfterRead(g, path) == IF CutAfterRead(g, path) = "none" THEN FALSE ELSE cutStale
+\* The kept paint after a read that finds no readable size.
+CutAfterBad(path) == IF CutDrop = "observe" \/ DropsOnRead(path) THEN "none" ELSE cut
 
 Init_ ==
     /\ term = Init /\ layout = Init /\ obsGeo = Init
@@ -87,6 +105,7 @@ Init_ ==
     /\ signals = 0 /\ requests = 0
     /\ lightOverReset = FALSE /\ badResume = FALSE
     /\ painted = FALSE
+    /\ unread = FALSE
 
 \* The terminal changes size (or keeps it, for a duplicate signal) and fx's
 \* signal handler marks the lifecycle dirty. Without Coalesce a signal waits
@@ -97,12 +116,26 @@ Signal ==
     /\ \E g \in Geo \cup {Bad}:
         /\ term' = g
         /\ dirty' = TRUE /\ fresh' = FALSE
-        /\ IF CutDrop = "signal"
+        /\ IF DropsOnSignal
            THEN cut' = "none" /\ cutStale' = FALSE
            ELSE cut' = cut /\ cutStale' = (cutStale \/ (cut # "none" /\ g # term))
     /\ signals' = signals + 1
     /\ painted' = FALSE
-    /\ UNCHANGED <<layout, owed, obs, obsGeo, resetPending, invalid, requests, lightOverReset, badResume>>
+    /\ UNCHANGED <<layout, owed, obs, obsGeo, resetPending, invalid, requests, lightOverReset, badResume, unread>>
+
+\* The terminal changes size, or stops reporting one, with no signal while
+\* a read of the size is due (settlePendingResize or observeDirtyResize).
+\* fx sees it only at that read, so no paint resumes before it: fx cannot
+\* know of a change that nothing announced.
+DriftStep ==
+    /\ Drift /\ signals < MaxSignals /\ (dirty \/ owed)
+    /\ \E g \in (Geo \cup {Bad}) \ {term}:
+        /\ term' = g
+        /\ cutStale' = (cutStale \/ cut # "none")
+    /\ unread' = TRUE /\ painted' = FALSE
+    /\ signals' = signals + 1
+    /\ UNCHANGED <<layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid, cut,
+                   requests, lightOverReset, badResume>>
 
 \* applyResizeWithLayoutResolved(settled = true) at size g, as a record of
 \* the fields it sets. `rec`: fx recovers from invalid dimensions. `ph`: the
@@ -133,8 +166,8 @@ Observe ==
        THEN /\ invalid' = TRUE
             /\ obs' = IF Outstanding THEN obs ELSE "none"
             /\ dirty' = FALSE
-            /\ cut' = IF CutDrop = "observe" THEN "none" ELSE cut
-            /\ cutStale' = IF CutDrop = "observe" THEN FALSE ELSE cutStale
+            /\ cut' = CutAfterBad("observe")
+            /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
             /\ UNCHANGED <<layout, owed, obsGeo, resetPending, requests, lightOverReset, fresh>>
        ELSE LET g == term
                 early == QueuedRead
@@ -144,7 +177,7 @@ Observe ==
                     /\ layout' = s.layout /\ invalid' = s.invalid /\ owed' = s.owed
                     /\ resetPending' = s.resetPending /\ requests' = s.requests
                     /\ obs' = s.obs /\ dirty' = FALSE
-                    /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(g)
+                    /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(g, "observe")
                     /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                     /\ UNCHANGED <<obsGeo, fresh, lightOverReset>>
                ELSE IF g = layout
@@ -163,12 +196,12 @@ Observe ==
                        /\ obsGeo' = IF out THEN g ELSE obsGeo
                        /\ dirty' = (out /\ q)
                        /\ fresh' = (out /\ q)
-                       /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(g)
+                       /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(g, "observe")
                        /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                        /\ UNCHANGED lightOverReset
                ELSE /\ obs' = IF early THEN "reset_queued" ELSE "live"
                     /\ obsGeo' = g
-                    /\ cut' = CutAfterRead(g) /\ cutStale' = StaleAfterRead(g)
+                    /\ cut' = CutAfterRead(g, "observe") /\ cutStale' = StaleAfterRead(g, "observe")
                     /\ IF early
                        THEN /\ dirty' = TRUE /\ fresh' = TRUE
                             /\ UNCHANGED <<layout, owed, invalid, resetPending, requests, lightOverReset>>
@@ -177,6 +210,7 @@ Observe ==
                             /\ dirty' = FALSE /\ fresh' = TRUE
                             /\ lightOverReset' = (lightOverReset \/ resetPending)
                             /\ UNCHANGED <<resetPending, requests>>
+    /\ unread' = FALSE
     /\ UNCHANGED <<term, signals, badResume, painted>>
 
 \* settlePendingResize: once the debounce ends, for a queued observation
@@ -188,14 +222,14 @@ Settle ==
            og == IF obs = "none" THEN layout ELSE obsGeo
        IN IF term = Bad
           THEN /\ invalid' = TRUE /\ dirty' = FALSE
-               /\ cut' = IF CutDrop = "observe" THEN "none" ELSE cut
-               /\ cutStale' = IF CutDrop = "observe" THEN FALSE ELSE cutStale
+               /\ cut' = CutAfterBad("settle")
+               /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                /\ UNCHANGED <<layout, owed, obs, obsGeo, resetPending, requests, lightOverReset, fresh>>
           ELSE IF term # og
           THEN LET q == QueuedRead IN
                /\ obs' = IF q THEN "reset_queued" ELSE "live"
                /\ obsGeo' = term
-               /\ cut' = CutAfterRead(term) /\ cutStale' = StaleAfterRead(term)
+               /\ cut' = CutAfterRead(term, "settle") /\ cutStale' = StaleAfterRead(term, "settle")
                /\ IF q
                   THEN /\ dirty' = TRUE /\ fresh' = TRUE
                        /\ UNCHANGED <<layout, owed, invalid, resetPending, requests, lightOverReset>>
@@ -206,10 +240,11 @@ Settle ==
           ELSE LET s == Settled(term, FALSE, ph) IN
                /\ layout' = s.layout /\ invalid' = s.invalid /\ obs' = s.obs /\ owed' = s.owed
                /\ resetPending' = s.resetPending /\ requests' = s.requests
-               /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(term)
+               /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(term, "settle")
                /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                /\ dirty' = FALSE
                /\ UNCHANGED <<obsGeo, lightOverReset, fresh>>
+    /\ unread' = FALSE
     /\ UNCHANGED <<term, signals, badResume, painted>>
 
 \* The light frame commits (pendingFrameCommit .light).
@@ -217,7 +252,7 @@ LightCommit ==
     /\ ~dirty /\ obs = "live" /\ owed /\ ~resetPending
     /\ obs' = "settle_pending"
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obsGeo, resetPending, invalid, cut, cutStale,
-                   signals, requests, lightOverReset, badResume, painted>>
+                   signals, requests, lightOverReset, badResume, painted, unread>>
 
 \* A frame that carries the pending reset commits. A queued reset is
 \* acknowledged (acknowledgeFrameCommit(.reset)); any committed frame clears
@@ -227,34 +262,34 @@ FrameCommit ==
     /\ resetPending' = FALSE /\ requests' = 0
     /\ obs' = IF obs = "reset_queued" THEN "none" ELSE obs
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obsGeo, invalid, cut, cutStale,
-                   signals, lightOverReset, badResume, painted>>
+                   signals, lightOverReset, badResume, painted, unread>>
 
 \* The busy terminal cuts the approval paint: fx keeps what it took.
 PaintCut ==
-    /\ ~painted /\ cut = "none" /\ ~dirty /\ term \in Geo /\ term = layout
+    /\ ~painted /\ cut = "none" /\ ~dirty /\ ~unread /\ term \in Geo /\ term = layout
     /\ cut' = term /\ cutStale' = FALSE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-                   signals, requests, lightOverReset, badResume, painted>>
+                   signals, requests, lightOverReset, badResume, painted, unread>>
 
 \* The terminal takes the whole approval paint.
 PaintWhole ==
-    /\ ~painted /\ cut = "none" /\ ~dirty /\ term \in Geo /\ term = layout
+    /\ ~painted /\ cut = "none" /\ ~dirty /\ ~unread /\ term \in Geo /\ term = layout
     /\ painted' = TRUE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-                   cut, cutStale, signals, requests, lightOverReset, badResume>>
+                   cut, cutStale, signals, requests, lightOverReset, badResume, unread>>
 
 \* The terminal reads again and fx resumes the paint past the kept bytes.
 PaintResume ==
-    /\ cut # "none" /\ ~dirty
+    /\ cut # "none" /\ ~dirty /\ ~unread
     /\ badResume' = (badResume \/ cutStale)
     /\ cut' = "none" /\ cutStale' = FALSE
     /\ painted' = TRUE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-                   signals, requests, lightOverReset>>
+                   signals, requests, lightOverReset, unread>>
 
 Progress == Observe \/ Settle \/ LightCommit \/ FrameCommit
 
-Next == Signal \/ Progress \/ PaintCut \/ PaintResume \/ PaintWhole
+Next == Signal \/ DriftStep \/ Progress \/ PaintCut \/ PaintResume \/ PaintWhole
 
 Spec == Init_ /\ [][Next]_vars
 

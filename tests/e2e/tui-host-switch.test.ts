@@ -1084,6 +1084,43 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a session command after an image is refused on a subagent's screen, and the image stays in its composer",
+    async () => {
+      let mainCalls = 0;
+      await withFx((body) => {
+        if (!isMainRequest(body)) return text("child_answer", "SWITCH_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
+          });
+        }
+        return text("main_final", "SWITCH_MAIN_FINAL");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_ANSWER") && pane.includes("reviewer \u00b7 "), 15_000);
+
+        // On the subagent's screen, /clear typed after an image would replace its saved conversation.
+        const image = join(workspace, "refused-draft.png");
+        copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+        await session.sendText(`/image ${image}`);
+        await session.waitForText("attached image: refused-draft.png", 15_000);
+        await session.sendLiteralText("/clear");
+        await session.waitForPane((pane) => pane.includes("Image 1") && pane.includes("/clear"), 15_000);
+        await session.sendKeys("Enter");
+
+        // It does not run there: the subagent's conversation stays, and its image stays in the composer.
+        const refused = await session.waitForText("/clear works on main's screen", 15_000);
+        expect(refused).toContain("SWITCH_CHILD_ANSWER");
+        expect(refused).toContain("Image 1");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "drafts and images stay with each agent across switches, and no switch enters the alternate screen",
     async () => {
       let mainCalls = 0;

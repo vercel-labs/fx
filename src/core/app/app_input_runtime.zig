@@ -17753,6 +17753,10 @@ const FakeSubmitApp = struct {
         return self.on_subagent_screen;
     }
 
+    pub fn subagentOnScreen(self: *const FakeSubmitApp) bool {
+        return self.on_subagent_screen;
+    }
+
     pub fn openSubagentTurnWork(self: *FakeSubmitApp) void {
         self.opened_turn_works += 1;
     }
@@ -18546,6 +18550,39 @@ test "app_input_runtime a credential command after images or in a paste keeps wa
         try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
         try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
     }
+}
+
+test "app_input_runtime a session command after an image is refused on a subagent's screen, and the image stays in the composer" {
+    const alloc = std.testing.allocator;
+    const refused = "/clear works on main's screen. Press \u{2193} and pick main to go back.";
+
+    // Typed alone, the command does not run there, and the composer clears.
+    var plain = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer plain.deinit();
+    try plain.input_runtime.edit_state.input.appendSlice(alloc, "/clear");
+    plain.input_runtime.edit_state.cursor = "/clear".len;
+    try Runtime(FakeSubmitApp).submit(&plain, 100);
+    try std.testing.expect(plain.last_command == null);
+    try std.testing.expectEqualStrings(refused, plain.notice_body.items);
+    try std.testing.expectEqualStrings("", plain.input_runtime.edit_state.input.items);
+
+    // After an image, it does not run either. The command leaves the composer, and the image before it stays
+    // there with its placeholder, as it does when a command after an image runs.
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "[Image #1] /clear";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings(refused, app.notice_body.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
 }
 
 test "app_input_runtime a prompt sent with the full transcript open while another waits is held, not sent ahead of it" {
