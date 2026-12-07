@@ -53,7 +53,13 @@ def llvm_profile_runtime(clang: pathlib.Path, relative: str) -> pathlib.Path:
         _capture((str(clang), "--print-resource-dir"), "clang resource directory")
     ).expanduser().resolve()
     runtime = resource_dir / "lib" / relative
-    if not runtime.is_file() or runtime.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(runtime) or runtime.stat().st_size == 0
+    except OSError as error:
+        # A runtime that is there and cannot be checked is not a missing one,
+        # as in Toolchain.discover.
+        raise PgsoError(f"could not read LLVM profile runtime: {path_error(runtime, error)}") from error
+    if missing:
         raise PgsoError(f"missing LLVM profile runtime: {runtime}")
     return runtime
 

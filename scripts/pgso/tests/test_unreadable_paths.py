@@ -377,6 +377,80 @@ class UnreadablePathTests(unittest.TestCase):
                 toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
             self.assertEqual("missing executable: llc", str(raised.exception))
 
+    # The gate of #4879: two checks of the same kind still called a path they
+    # could not read missing on Python 3.14.
+
+    def test_an_llvm_profile_runtime_that_cannot_be_read(self) -> None:
+        from scripts.pgso import toolchain
+
+        resource = self.root / "resource"
+        relative = "triple/libclang_rt.profile.a"
+        runtime = resource / "lib" / relative
+        runtime.parent.mkdir(parents=True)
+        runtime.write_bytes(b"archive")
+        clang = self.root / "clang"
+        with mock.patch.object(toolchain, "_capture", return_value=str(resource)):
+            for name, patch in (("is_file", denied("is_file", runtime)), ("stat", denied("stat", runtime)), ("3.14", unsearchable_on_3_14(runtime))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        toolchain.llvm_profile_runtime(clang, relative)
+                    self.assert_could_not_read(raised.exception, "could not read LLVM profile runtime: ", runtime)
+            self.assertEqual(runtime, toolchain.llvm_profile_runtime(clang, relative))
+            runtime.unlink()
+            with self.assertRaises(PgsoError) as raised:
+                toolchain.llvm_profile_runtime(clang, relative)
+            self.assertEqual(f"missing LLVM profile runtime: {runtime}", str(raised.exception))
+
+    def test_a_linux_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
+        from scripts.pgso import linux
+
+        llvm_bin = self.root / "llvm" / "bin"
+        llvm_bin.mkdir(parents=True)
+        for name in ("clang", "ld.lld", "llvm-readelf"):
+            (llvm_bin / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (llvm_bin / name).chmod(0o755)
+        tool = llvm_bin / "ld.lld"
+
+        def discover() -> object:
+            return linux.discover_tools(self.root / "zig", llvm_bin / "clang", "triple")
+
+        for name, patch in (("is_file", denied("is_file", tool)), ("3.14", unsearchable_on_3_14(tool))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    discover()
+                self.assert_could_not_read(raised.exception, "could not read LLVM tool: ", tool)
+        tool.chmod(0o644)
+        with self.assertRaises(PgsoError) as raised:
+            discover()
+        self.assertEqual("missing executable: ld.lld", str(raised.exception))
+        tool.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            discover()
+        self.assertEqual("missing executable: ld.lld", str(raised.exception))
+
+    def test_a_control_link_input_that_cannot_be_hashed_when_recorded(self) -> None:
+        # The deep review of #4825: record_control_build hashed each input
+        # outside any OSError handler, so only the command's net caught it.
+        import shlex
+
+        from scripts.pgso import linux
+        from scripts.pgso.runner import CommandResult
+
+        paths = pipeline.PipelinePaths.create(self.root / "run")
+        crt1 = self.root / "crt1.o"
+        crt1.write_bytes(b"crt1")
+        libc = self.root / "libc\x1b[2J\u202e.a"
+        libc.write_bytes(b"libc")
+        link = shlex.join(["ld.lld", str(crt1), "/cache/fx_zcu.o", str(libc), "-o", "/cache/fx"])
+        result = CommandResult(argv=("zig", "build"), returncode=0, stdout="", stderr=link + "\n", elapsed_seconds=1.0)
+        with denied("open", libc), self.assertRaises(PgsoError) as raised:
+            linux.record_control_build(None, result, paths)
+        self.assertEqual(f"could not read control link input: {display(str(libc))}: Permission denied", str(raised.exception))
+        self.assertFalse((paths.logs / "control-link.json").exists())
+        linux.record_control_build(None, result, paths)
+        recorded = json.loads((paths.logs / "control-link.json").read_text(encoding="utf-8"))
+        self.assertEqual({str(crt1), str(libc)}, set(recorded["inputs"]))
+
     def test_an_addon_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
         import sys
 
