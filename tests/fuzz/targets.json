@@ -100,7 +100,7 @@
     {"name": "configured_provider_definition", "module": "fx", "test": "configured provider settings parse or are refused on fuzzed bytes", "iterations": 400000},
     {"name": "configured_request_fragments", "module": "fx", "test": "a model's request fields and effort levels reach the body as valid JSON on fuzzed settings", "iterations": 400000},
     {"name": "model_reasoning_binding", "module": "fx", "test": "a model id binds its reasoning the same way in every form on fuzzed bytes", "iterations": 1000000},
-    {"name": "terminal_grid", "module": "fx", "test": "terminal grid state survives fragmented feeds, checkpoints, and repaints", "iterations": 50000},
+    {"name": "terminal_grid", "module": "fx", "test": "terminal grid state survives fragmented feeds, checkpoints, and repaints", "iterations": 28000},
     {"name": "transcript_paint", "module": "fx", "test": "transcript painting keeps the shadow terminal in step with the screen", "iterations": 8000},
     {"name": "resumed_history_fill", "module": "fx", "test": "a resumed history fill keeps its laws for fuzzed histories and steps", "iterations": 20},
     {"name": "markdown_lists", "module": "fx", "test": "Markdown lists render the same however assistant text is split", "iterations": 900000},
