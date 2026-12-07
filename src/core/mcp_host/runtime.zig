@@ -1064,14 +1064,14 @@ pub const Runtime = struct {
         return was_retired;
     }
 
-    /// Every configured server's status, copied into `alloc`. Waits for the
-    /// owner to restore saved credentials, so `signed_in` is settled.
     /// The profile folder of the shared owner this session joins, or null
     /// when every server runs here. Any thread may call it.
     pub fn shareHome(r: *const Runtime) ?[]const u8 {
         return r.share_home;
     }
 
+    /// Every configured server's status, copied into `alloc`. Waits for the
+    /// owner to restore saved credentials, so `signed_in` is settled.
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
