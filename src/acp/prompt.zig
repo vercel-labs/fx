@@ -4778,9 +4778,7 @@ fn childCaptureTarget(state: *server.ServerState) ?turn_capture.Target {
 /// capture early; a steer that cuts the reply short does not
 /// (`ActiveSessionState.turn_cancel`).
 fn workspaceCaptureContext(session: *server.ActiveSessionState) ?turn_capture.Context {
-    const log = session.sink.captureLog() orelse return null;
-    const home = session.capture_home orelse return null;
-    return .{ .session = log, .home = home, .path = session.workspace_root, .alloc = std.heap.c_allocator, .cancel = &session.turn_cancel };
+    return turn_capture.contextFor(session.sink, session.capture_home, session.workspace_root, std.heap.c_allocator, &session.turn_cancel);
 }
 
 test "an ACP session's workspace captures watch its turn cancel, not the flag a steer sets" {

@@ -1191,18 +1191,18 @@ pub fn enableSubagentHost(state: *ServerState) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
-    const log = active.sink.childLog() orelse return;
-    enableSubagentHostV2(state, active, log);
+    const children = subagent_child_state.V2Children.forSink(state.alloc, active.sink, active.workspace_root) orelse return;
+    enableSubagentHostV2(state, active, children);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *session_adapter.Session) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
     };
-    children.* = subagent_child_state.V2Children.init(state.alloc, log, active.workspace_root);
+    children.* = children_value;
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
@@ -1222,10 +1222,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *
     // notice of a subagent the host left out is held until the open sends
     // it after the history it replays (`prompt.sendHeldStoreNotices`).
     state.clearStoreNotices();
-    const kept = log.store.notice;
-    if (kept == null) log.store.notice = .{ .context = state, .emit = holdStoreNotice };
-    defer log.store.notice = kept;
-    state.subagent_host.?.resumeReports(log);
+    state.subagent_host.?.resumeReportsWithNotice(children, .{ .context = state, .emit = holdStoreNotice });
 }
 
 /// Keeps a store notice in `ServerState.store_notices` until the open sends
