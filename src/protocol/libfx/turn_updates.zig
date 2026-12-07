@@ -829,6 +829,17 @@ pub const TurnUpdates = struct {
         }
     }
 
+    /// Sends a published card's new facts to each member that lists `sh.fx/toolPresentation`,
+    /// such as the query a provider's search names once the provider sent it. A call without a
+    /// card sends nothing.
+    pub fn sendToolFacts(self: *TurnUpdates, tool_call_id: []const u8, presentation: acp_types.ToolPresentation) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolPresentationUpdate(&update.writer, tool_call_id, presentation);
+        try self.deliverPresented(update.written());
+    }
+
     /// Gives a published card how its call ended, as facts, and the path fx resolved for it,
     /// for each member that lists `sh.fx/toolPresentation`. A result text that would make the
     /// update pass `diff.max_review_wire_bytes` goes on in later updates of their own, in

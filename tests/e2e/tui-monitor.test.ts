@@ -2,7 +2,7 @@
 // output reaches it as messages from the command, with no model call while the
 // command is quiet. The fake gateway scripts the model; the commands are real.
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
@@ -13,6 +13,17 @@ import { fakeGatewayFinalText, fakeGatewayToolCall, startUpgradeServer, tmuxAvai
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
 const POLLER = "echo $$ > pid.txt; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 1; done";
+// A command that starts with this prints nothing until the test opens the gate.
+// The scripted answers go out in order, one for each request. A first line that
+// came while the start turn still ran would ride in that turn's next request
+// and use up one answer early, so a test opens the gate only after the start
+// turn has answered and ended, and the first line then starts a turn of its own.
+const GATE = "while [ ! -e go ]; do sleep 0.1; done";
+const GATED_POLLER = `echo $$ > pid.txt; ${GATE}; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 1; done`;
+
+function openGate(profile: Profile) {
+  writeFileSync(join(profile.workspace, "go"), "");
+}
 
 function scenario(name: string, body: (profile: Profile) => Promise<void>, bin: string = FX_BIN) {
   test.skipIf(!tmuxAvailable())(name, async () => {
@@ -92,6 +103,23 @@ function monitorRequests(profile: Profile): string[] {
   return profile.gateway.requests.map((request) => request.body).filter((body) => body.includes('\\"source\\":\\"monitor\\"'));
 }
 
+/// The words of each monitor event the model got, oldest first, from the last
+/// request that carries one: each event's frame holds them in the `message` of
+/// its JSON line.
+function monitorEvents(profile: Profile): string[] {
+  const body = monitorRequests(profile).at(-1);
+  if (body === undefined) return [];
+  const strings = (value: unknown): string[] =>
+    typeof value === "string" ? [value]
+      : Array.isArray(value) ? value.flatMap(strings)
+      : value !== null && typeof value === "object" ? Object.values(value).flatMap(strings)
+      : [];
+  return strings(JSON.parse(body).prompt)
+    .flatMap((text) => text.split("\n"))
+    .filter((line) => line.startsWith("{") && line.includes('"source":"monitor"'))
+    .map((line) => JSON.parse(line).message as string);
+}
+
 for (const enabled of [false, true]) {
   test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "offered with" : "absent without"} experimental.monitor`, async () => {
     const profile = new Profile(`flag-${enabled ? "on" : "off"}`, FX_BIN);
@@ -120,19 +148,20 @@ for (const enabled of [false, true]) {
 
 scenario("a monitor's output wakes an idle agent, at most once every ten seconds, and stop ends it", async (profile) => {
   profile.script("Watch the poller.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: POLLER, label: "poll" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: GATED_POLLER, label: "poll" }),
     () => fakeGatewayFinalText("WATCHING_STARTED"),
     () => fakeGatewayFinalText("SAW_FIRST_EVENT"),
     () => fakeGatewayFinalText("SAW_SECOND_EVENT"),
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the poller.");
-  await shell.session.waitForText("WATCHING_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("WATCHING_STARTED", 30_000);
   // The footer counts the running monitor, and its start row reads as a
   // monitor's, not a shell run's.
   const started = await shell.session.waitForText(/\b1 monitor\b/, 10_000);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
+  openGate(profile);
   const firstAt = Date.now();
   await shell.session.waitForText("SAW_FIRST_EVENT", 30_000);
   expect(monitorTrace(profile, "event=event")).toHaveLength(1);
@@ -190,13 +219,15 @@ scenario("a command that ends at once starts no monitor, and the agent hears why
 
 scenario("a quiet monitor costs no model request, and a command that ends sends one last event", async (profile) => {
   profile.script("Wait for the job.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo started; sleep 5; echo done; exit 3", label: "job" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo started; sleep 5; echo done; exit 3`, label: "job" }),
     () => fakeGatewayFinalText("JOB_STARTED"),
     () => fakeGatewayFinalText("SAW_STARTED"),
     () => fakeGatewayFinalText("SAW_END"),
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Wait for the job.");
+  await shell.session.waitForReplyAndTurnEnd("JOB_STARTED", 30_000);
+  openGate(profile);
   await shell.session.waitForText("SAW_STARTED", 30_000);
   const quietFrom = profile.gateway.requests.length;
   await shell.session.waitForText("SAW_END", 30_000);
@@ -208,21 +239,33 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
   expect(monitorTrace(profile, "event=stop id=shell-1 reason=command_ended")).toHaveLength(1);
 });
 
-scenario("a monitor that repeats its last words wakes no one", async (profile) => {
-  profile.script("Watch the heartbeat.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo alive; sleep 12; echo alive; sleep 12; echo alive; sleep 1; echo finished", label: "beat" }),
-    () => fakeGatewayFinalText("BEAT_STARTED"),
-    () => fakeGatewayFinalText("SAW_ALIVE"),
-    () => fakeGatewayFinalText("SAW_FINISHED"),
-  ]);
-  const shell = await profile.launch({ env: TRACED });
-  await shell.session.sendText("Watch the heartbeat.");
-  await shell.session.waitForText("SAW_FINISHED", 60_000);
-  // The second and third "alive" were the same as the first: two events in all.
-  expect(monitorTrace(profile, "event=event")).toHaveLength(2);
-  expect(monitorTrace(profile, "reason=repeat")).toHaveLength(2);
-  expect(monitorRequests(profile).at(-1)).toContain("finished");
-});
+// The last "alive" comes a second before "finished", so the monitor most often
+// reads it alone, or, with no wait, in one read with "finished" and the end.
+for (const [when, last] of [["", "sleep 1; "], [", when its last repeat and its end come in one read", ""]]) {
+  scenario(`a monitor that repeats its last words wakes no one${when}`, async (profile) => {
+    profile.script("Watch the heartbeat.", [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; ${last}echo finished`, label: "beat" }),
+      () => fakeGatewayFinalText("BEAT_STARTED"),
+      () => fakeGatewayFinalText("SAW_ALIVE"),
+      () => fakeGatewayFinalText("SAW_FINISHED"),
+    ]);
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("Watch the heartbeat.");
+    await shell.session.waitForReplyAndTurnEnd("BEAT_STARTED", 30_000);
+    openGate(profile);
+    await shell.session.waitForText("SAW_FINISHED", 60_000);
+    // The second and third "alive" were the same as the first: two events in all.
+    expect(monitorTrace(profile, "event=event")).toHaveLength(2);
+    const events = monitorEvents(profile);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toBe("alive");
+    expect(events[1]).toContain("finished");
+    // Each repeat woke no one: a read of it alone was dropped, and one in the
+    // end's read went with the end. So its lines count, not the reads.
+    const repeats = monitorTrace(profile, "reason=repeat").length + events[1]!.split("\n").filter((line) => line === "alive").length;
+    expect(repeats).toBe(2);
+  });
+}
 
 /// Waits until `done` holds.
 async function waitFor(done: () => boolean, what: string, timeoutMs = 20_000) {
@@ -473,7 +516,7 @@ scenario("monitors started with no saved session stop when a saved session is re
 });
 
 scenario("a blocked agent gets the newest twenty events, a count of the rest, and a file with everything", async (profile) => {
-  const fast = "echo $$ > pid.txt; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 0.1; done";
+  const fast = `echo $$ > pid.txt; ${GATE}; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 0.1; done`;
   profile.script("Watch the fast poller.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: fast, label: "fast" }),
     () => fakeGatewayFinalText("FAST_STARTED"),
@@ -488,14 +531,18 @@ scenario("a blocked agent gets the newest twenty events, a count of the rest, an
   await shell.session.sendText("Watch the fast poller.");
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   await shell.session.sendKeys("1");
+  await shell.session.waitForReplyAndTurnEnd("FAST_STARTED", 30_000);
+  openGate(profile);
   await shell.session.waitForText("SAW_FIRST_FAST", 30_000);
   const pid = pidOf(profile);
 
   // The agent blocks on an approval, and the monitor keeps printing.
   await shell.session.sendText("Now block on a prompt.");
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
-  await waitFor(() => monitorTrace(profile, "event=held").length >= 30, "thirty events to be made while the agent is blocked", 40_000);
-  const dropped = monitorTrace(profile, "event=held").map((line) => Number(/dropped_before=(\d+)/.exec(line)![1]));
+  // Only events held from here on were made while the agent is blocked.
+  const heldBefore = monitorTrace(profile, "event=held").length;
+  await waitFor(() => monitorTrace(profile, "event=held").length >= heldBefore + 30, "thirty events to be made while the agent is blocked", 40_000);
+  const dropped = monitorTrace(profile, "event=held").slice(heldBefore).map((line) => Number(/dropped_before=(\d+)/.exec(line)![1]));
   // Only the newest twenty wait, and the older ones are counted.
   expect(Math.max(...dropped)).toBeGreaterThanOrEqual(5);
 

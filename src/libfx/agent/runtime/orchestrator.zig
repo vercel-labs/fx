@@ -13607,10 +13607,25 @@ fn processQueuedPromptLoop(
                     admitted_parallel_calls,
                     admitted_precomputed_results,
                     admitted_prepared,
-                ) |parallel_call, precomputed, prepared_slot| {
+                    admitted_status_started,
+                ) |parallel_call, precomputed, prepared_slot, *status_started| {
                     const execution = precomputed orelse continue;
                     const prepared = prepared_slot orelse continue;
                     if (parallel_call.argument_integrity != .valid) continue;
+                    // A call that never ran starts before the report of its end, as on the
+                    // sequential path, so a client's card for it carries what its start says.
+                    // A call that streamed a card ends that card instead (`ensureTerminalTarget`).
+                    if (!status_started.* and stream_ctx.provisional_statuses.visibleId(parallel_call) == null) {
+                        status_started.* = try runtime_tool_presentation.startToolVisibleLifecycle(
+                            deps,
+                            arena,
+                            turn_id,
+                            stream_ctx.provisional_statuses.presentation_group_id,
+                            parallel_call,
+                            null,
+                            advertised_dynamic_tool_names,
+                        );
+                    }
                     // Results that failed the tool's own preflight/content
                     // checks are tool failures, not permission rejections.
                     switch (execution.failure_kind) {
