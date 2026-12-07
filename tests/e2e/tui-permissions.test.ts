@@ -2768,6 +2768,13 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       // The question is the paint's last row: once it shows, the paint is
       // whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
+      // Key 1 is refused while a resize still settles
+      // (`file_approval_confirmation_blocked`), so wait for the last one's
+      // reset to commit.
+      await waitForTrace(tracePath, (trace) => {
+        const sinceResize = trace.slice(resizedAt);
+        return sinceResize.lastIndexOf("settled_reset_committed") > sinceResize.lastIndexOf("resize_block begin");
+      }, "the last resize's reset to commit");
       const markers = (await session.capturePaneGrid()).flatMap((row) => [...row.matchAll(/RIGHT_HALF_MARKER_(\d{3})/g)].map((m) => Number(m[1])));
       expect(markers.length).toBeGreaterThan(10);
       expect(markers).toEqual(Array.from({ length: markers.length }, (_, i) => markers[0]! + i));
@@ -2836,11 +2843,19 @@ try:
     wait_trace(at, r"screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]", "the first cut")
     at = len(trace()); resize(master, proc, 236, 70)
     wait_trace(at, r"\[resize\] apply .*new=236x70 .*settled=true", "the settled resize that queues the reset")
-    # Read a little at a time until the paint is cut again and keeps bytes.
-    at = len(trace()); deadline = time.monotonic() + 10
-    while not re.search(r"screen paint cut bytes=\d+ resumed_at=\d+ accepted_bytes=\d+ held=[1-9]", trace()[at:]):
-        if time.monotonic() > deadline: raise TimeoutError("no second cut")
-        drain(master, 0.03, 1024)
+    # fx writes no frame to the still full terminal. Free room with one read
+    # and wait for the paint fx writes into it; repeat until the terminal
+    # cuts that paint with its start kept.
+    cut = r"screen paint cut bytes=\d+ resumed_at=\d+ accepted_bytes=\d+ held=(\d+)"
+    stream = bytearray()
+    for _ in range(20):
+        at = len(trace())
+        select.select([master], [], [], 15.0)
+        stream += os.read(master, 4096)
+        wait_trace(at, cut, "a paint into the room one read made")
+        if re.search(cut, trace()[at:]).group(1) != "0": break
+    else:
+        raise TimeoutError("no cut that kept bytes")
     at = len(trace()); resize(master, proc, int(cols), int(rows))
     wait_trace(at, r"resize_block begin", "the bounce signal")
     at = len(trace()); resize(master, proc, 236, 70)
@@ -2848,7 +2863,18 @@ try:
     after = bytearray(); deadline = time.monotonic() + 15
     while time.monotonic() < deadline and "Apply this change?" not in after.decode("utf-8", "replace"):
         after += drain(master, 0.1)
-    print(json.dumps({"full_paint_after_bounce": b"\x1b[H\x1b[2J" in after, "approval_shown": "Apply this change?" in after.decode("utf-8", "replace")}))
+    # The stream holds the first cut paint, the kept one, and what fx wrote
+    # after the bounce. A paint that starts again clears the screen and
+    # writes the kept paint's first row again; a resume past the kept start
+    # writes only the rows after it.
+    stream += after
+    end = stream.find(b"Apply this change?")
+    whole = []
+    for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", stream[:end]):
+        row = re.compile(rb"_MARKER_(\d{3})_").search(stream, m.end(), end)
+        if row and stream.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
+    print(json.dumps({"whole_paint_first_rows": whole}), file=sys.stderr)
+    print(json.dumps({"repainted_from_kept_start": len(whole) >= 3 and whole[-1] == whole[1], "approval_shown": end >= 0}))
 finally:
     proc.kill(); proc.wait(timeout=5)
 `;
@@ -2882,7 +2908,7 @@ finally:
         env.FX_GATEWAY_BASE_URL!, env.FX_GATEWAY_CHAT_URL!, env.FX_MODEL!, String(cols), String(rows)], { stdout: "pipe", stderr: "pipe", timeout: TIMEOUT * 4 });
       const [out, err, code] = await Promise.all([new Response(driver.stdout).text(), new Response(driver.stderr).text(), driver.exited]);
       expect({ code, err: code === 0 ? "" : err.slice(-2000) }).toEqual({ code: 0, err: "" });
-      expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual({ full_paint_after_bounce: true, approval_shown: true });
+      expect({ result: JSON.parse(out.trim().split("\n").at(-1)!), err: err.slice(-300) }).toEqual({ result: { repainted_from_kept_start: true, approval_shown: true }, err: expect.any(String) });
       expect(readFileSync(stderrPath, "utf8")).not.toContain("panic");
     }, TIMEOUT * 6);
   }
