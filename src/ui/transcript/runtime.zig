@@ -10095,6 +10095,27 @@ pub const TranscriptRuntime = struct {
                             return;
                         }
                     }
+                    if (force_rebase and historyOwedBehindView(anchor.*)) {
+                        if (self.owedRowsRewriteBlocker(anchor.*, rendered_flow)) |blocker| {
+                            debug_trace.logf(
+                                "scroll",
+                                "transcript_anchor_rewrite_cannot_keep_owed_rows owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
+                                .{ anchor.visual_offset - anchor.history_visual_offset, anchor.history_visual_offset, blocker, reason },
+                            );
+                        } else {
+                            debug_trace.logf(
+                                "scroll",
+                                "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} reason={s}",
+                                .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, reason },
+                            );
+                            // The rewritten entry's bytes on screen are no
+                            // longer the flow's, even when the new flow
+                            // starts with the old one, so no frame appends to
+                            // them; the next painted frame sets this again.
+                            anchor.flow_materialized = false;
+                            return;
+                        }
+                    }
                     self.invalidateTranscriptAnchor(reason);
                 }
             },
@@ -10136,6 +10157,28 @@ pub const TranscriptRuntime = struct {
                 receipt.document_append_committed = false;
             },
         }
+    }
+
+    /// Why an entry rewritten in place cannot keep the rows `anchor` owes
+    /// behind its view, or null when it can, as when Esc's "Cancelled"
+    /// replaces "Cancelling…" during a resumed fill. Written rows are final
+    /// (the finality floor), so the rewrite changes the owed rows or the live
+    /// view only. The owed rows are on no screen, and a frame writes them
+    /// only after it finds every byte up to them as the anchor committed
+    /// (`compatibleCommittedHistoryReplayRange`), so the anchor keeps its
+    /// debt and the frame repaints the live view
+    /// (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace). A reset would
+    /// count every row above the view as written.
+    fn owedRowsRewriteBlocker(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+        rendered_flow: []const u8,
+    ) ?[]const u8 {
+        // A published projection or the full transcript defers the
+        // invalidation instead (`invalidateTranscriptAnchor`).
+        if (self.fullTranscriptActive()) return "full_transcript";
+        if (anchor.retention_identity.publication_entries.len > 0) return "publication";
+        return self.structuredRewritePreserveBlocker(anchor, rendered_flow);
     }
 
     fn structuredRewritePreserveBlocker(
