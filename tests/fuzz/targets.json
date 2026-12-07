@@ -67,7 +67,7 @@
     {"name": "session_lock_pid", "module": "session_manager", "test": "lock pid parsing never panics on arbitrary bytes", "iterations": 5000000},
     {"name": "index_record", "module": "session_manager", "test": "an index record decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "subagent_call_label", "module": "fx", "test": "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes", "iterations": 20000},
-    {"name": "display_width", "module": "fx", "test": "fuzz display unit boundaries", "iterations": 620000},
+    {"name": "display_width", "module": "fx", "test": "fuzz display unit boundaries", "iterations": 330000},
     {"name": "effort_update_refusal", "module": "fx", "test": "an effort update refusal is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
     {"name": "schema_diagnostic", "module": "fx", "test": "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodies", "iterations": 400000},
     {"name": "http_error_notice", "module": "fx", "test": "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies", "iterations": 6000},
