@@ -1199,6 +1199,8 @@ test "a fetch that sends a credential gives back wiped every block that held it,
     var server = try address.listen(testing.io, .{ .reuse_address = true });
     defer server.deinit(testing.io);
     var serving = try testing.io.concurrent(serveRead, .{ &server, "400 Bad Request", answer });
+    // The test checks the answer the client read; an error the server task
+    // returns once it is cancelled after that changes nothing it checks.
     defer serving.cancel(testing.io) catch {};
     var url: [64]u8 = undefined;
     const token_url = try std.mem.print(&url, "http://127.0.0.1:{d}/token", .{server.socket.address.getPort()});
