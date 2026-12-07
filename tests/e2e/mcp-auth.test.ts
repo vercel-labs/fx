@@ -4178,6 +4178,54 @@ describe("MCP login", () => {
 
   // A login that drops while the shell runs: one notice in the transcript, a status line hint that
   // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
+  // A login that asked for more access still works for what it had, so when it drops later, that is news:
+  // the transcript says so once, as for any other drop.
+  test.skipIf(!tmuxAvailable())("a login that asked for more access and then drops says so once", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    rmSync(root.openLog, { force: true });
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("first", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "first" } }),
+      fakeGatewayFinalText("First call done."),
+      fakeGatewayToolCall("select2", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("second", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "second" } }),
+      fakeGatewayFinalText("Second call done."),
+      fakeGatewayToolCall("select3", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("third", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "third" } }),
+      fakeGatewayFinalText("Third call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 200, height: 50,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("First call done.", 20_000);
+    // The server asks for more access: the login stays, and no drop is said.
+    auth.askForMoreScopes("tools.write");
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it again.");
+    await tui.waitForReplyAndTurnEnd("Second call done.", 20_000);
+    await tui.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+    const notice = /fixture needs login: The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\. To log in again, run \/mcp login fixture\./;
+    expect(await tui.captureFullScrollback()).not.toMatch(notice);
+    // Then its token stops working and the refresh is refused: the login drops.
+    auth.validTokens.clear();
+    options.rejectRefresh = true;
+    await tui.waitForComposer(5_000);
+    await tui.sendText("Call it a third time.");
+    await tui.waitForReplyAndTurnEnd("Third call done.", 20_000);
+    await tui.waitForText(notice, 10_000);
+    await tui.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+    expect((await tui.captureFullScrollback()).match(new RegExp(notice.source, "g"))?.length).toBe(1);
+    expect(existsSync(root.openLog)).toBe(false);
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a login dropped mid-session says so once, keeps its hint, and is first in /mcp", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rejectRefresh?: boolean } = {};
