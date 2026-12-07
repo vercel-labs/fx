@@ -18,6 +18,7 @@ const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const cli_config = @import("cli_config.zig");
+const cli_theme = @import("cli_theme.zig");
 const settings_messages = @import("settings_messages.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
@@ -123,6 +124,7 @@ pub const Command = union(enum) {
     replay: []const [:0]const u8,
     workspace: []const [:0]const u8,
     config: []const [:0]const u8,
+    theme: []const [:0]const u8,
     completion: []const [:0]const u8,
     unknown: []const u8,
 };
@@ -954,6 +956,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         't' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .teams)) return .{ .teams = args[1..] };
+            if (command_specs.matchesTopLevel(command_catalog, command, .theme)) return .{ .theme = args[1..] };
         },
         'u' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .usage)) return .{ .usage = args[1..] };
@@ -3290,6 +3293,13 @@ fn runNonInteractiveWithDeps(
                 .schema => runConfigSchema(alloc, deps, opts),
             };
         },
+        .theme => |rest| {
+            const opts = cli_theme.parseArgs(rest) catch |err| {
+                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
+                return usage_failure;
+            };
+            return runTheme(alloc, cfg, deps, opts);
+        },
         .replay => |rest| {
             const exit_code = try cli_replay.run(alloc, rest);
             return if (exit_code == 0) .handled_success else .{ .handled_exit = exit_code };
@@ -4724,7 +4734,7 @@ fn writeUsageOrJsonError(
 /// absent.
 fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
     return switch (kind) {
-        .status, .models, .permissions, .credits => builtin_commands.json_only_options,
+        .status, .models, .permissions, .credits, .theme => builtin_commands.json_only_options,
         .doctor => builtin_commands.doctor_options,
         .slack => command_specs.packed_slack_options,
         .sessions => builtin_commands.sessions_options,
@@ -5692,6 +5702,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
+        error.InvalidThemeArgs,
         error.InvalidSlackArguments,
         => "invalid arguments",
         error.UnknownConfigSetting => "unknown setting",
@@ -6059,6 +6070,39 @@ fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !R
     try settings_schema.write(&out.writer, if (opts.project) .project else .profile);
     try writeStdout(deps, out.written());
     return .handled_success;
+}
+
+fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Options) !RunResult {
+    var startup = deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit) catch |err| {
+        try writeCommandFailure(alloc, deps, "theme", err, opts.format);
+        return .handled_failure;
+    };
+    defer startup.deinit(alloc);
+    try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const text = try cli_theme.render(arena_state.allocator(), opts, startup.theme, themeSettingOrigin(alloc));
+    try writeFormattedOutput(deps, text, opts.format);
+    return .handled_success;
+}
+
+/// Where settings.json sets `theme`, as `fx config get theme` reads it: the
+/// workspace's override when it has one, or else the top level.
+fn themeSettingOrigin(alloc: Allocator) cli_theme.SettingOrigin {
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return .global;
+    defer alloc.free(workspace_root);
+    var paths = config_runtime.discoverPaths(alloc, workspace_root) catch return .global;
+    defer paths.deinit(alloc);
+    var failed_file: ?[]const u8 = null;
+    var loaded = cli_config.load(alloc, paths, workspace_root, .all, &failed_file) catch return .global;
+    defer loaded.deinit(alloc);
+    var origin: cli_theme.SettingOrigin = .global;
+    for (loaded.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.key, "theme")) continue;
+        if (entry.origin == .workspace) origin = .workspace;
+        if (entry.origin == .global) origin = .global;
+    }
+    return origin;
 }
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {
