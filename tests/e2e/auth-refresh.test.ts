@@ -886,7 +886,7 @@ test(
       expect(statusJson.auth_expired).toBe(true);
       expect(statusJson.auth_refreshable).toBe(true);
 
-      const doctor = await runFx(["doctor", "--json"], { env, timeoutMs: TIMEOUT });
+      const doctor = await runFx(["doctor", "auth", "--json"], { env, timeoutMs: TIMEOUT });
       expect(doctor.code).toBe(0);
       const doctorJson = JSON.parse(doctor.stdout);
       expect(doctorJson.auth).toBe("fx login");

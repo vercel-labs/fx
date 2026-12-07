@@ -3982,6 +3982,8 @@ pub const DoctorSnapshot = struct {
     agent_step_limit: usize,
     checks: []const doctor_runtime.Check,
     mcp: ?McpLocalSnapshot = null,
+    /// The areas this run checked.
+    areas: doctor_runtime.Selection = .full,
 
     pub fn render(self: DoctorSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -4141,7 +4143,15 @@ pub const DoctorSnapshot = struct {
         }
         try writer.writeAll(",\"permission_mode\":");
         try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
-        try writer.print(",\"agent_step_limit\":{d},\"checks\":[", .{self.agent_step_limit});
+        try writer.print(",\"agent_step_limit\":{d},\"areas\":[", .{self.agent_step_limit});
+        var first_area = true;
+        for (std.enums.values(doctor_runtime.Area)) |area| {
+            if (!self.areas.contains(area)) continue;
+            if (!first_area) try writer.writeByte(',');
+            first_area = false;
+            try text_utils.writeJsonCompact(@tagName(area), writer);
+        }
+        try writer.writeAll("],\"checks\":[");
 
         for (self.checks, 0..) |entry, i| {
             if (i > 0) try writer.writeByte(',');
@@ -4168,6 +4178,110 @@ pub const DoctorSnapshot = struct {
         try writer.writeByte('}');
     }
 };
+
+/// The usage error of a `fx doctor` that names nothing to check: the problem,
+/// then every area with what it checks and what it reaches, so a person or a
+/// model can pick. It exits 2 and checks nothing.
+pub const DoctorAreaUsageSnapshot = struct {
+    /// The word that names no area, from the command line; null when no area
+    /// was named at all.
+    unknown: ?[]const u8 = null,
+    /// The area closest to `unknown`, if one is close.
+    suggestion: ?doctor_runtime.Area = null,
+
+    const Area = doctor_runtime.Area;
+    const example = "fx doctor mcp sessions";
+    const name_width = blk: {
+        var widest: usize = 0;
+        for (std.enums.values(Area)) |area| widest = @max(widest, @tagName(area).len);
+        break :blk widest + 3;
+    };
+    const summary_width = blk: {
+        var widest: usize = 0;
+        for (std.enums.values(Area)) |area| widest = @max(widest, area.summary().len);
+        break :blk widest + 3;
+    };
+
+    pub fn code(self: DoctorAreaUsageSnapshot) []const u8 {
+        return if (self.unknown == null) "DoctorAreaMissing" else "DoctorAreaUnknown";
+    }
+
+    fn writeProblem(self: DoctorAreaUsageSnapshot, w: *std.Io.Writer, alloc: Allocator, terminal_safe: bool) !void {
+        const word = self.unknown orelse return w.writeAll("name what to check, or use --all");
+        try w.writeAll("unknown area ");
+        if (terminal_safe) try writeTerminalSafe(w, alloc, word) else try w.writeAll(word);
+        if (self.suggestion) |area| try w.print(" (did you mean {s}?)", .{@tagName(area)});
+    }
+
+    /// The lines for stderr.
+    pub fn renderText(self: DoctorAreaUsageSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("fx doctor: ");
+        try self.writeProblem(w, alloc, true);
+        try w.writeAll("\n\n");
+        for (std.enums.values(Area)) |area| {
+            try w.writeAll("  ");
+            try w.writeAll(@tagName(area));
+            try w.splatByteAll(' ', name_width - @tagName(area).len);
+            try w.writeAll(area.summary());
+            try w.splatByteAll(' ', summary_width - area.summary().len);
+            try w.writeAll(area.reach().label());
+            try w.writeByte('\n');
+        }
+        try w.writeAll("\nExample: " ++ example ++ "\n");
+        return try out.toOwnedSlice();
+    }
+
+    /// The usage error shape every command shares, with the areas added.
+    pub fn renderJson(self: DoctorAreaUsageSnapshot, alloc: Allocator) ![]u8 {
+        var problem: std.Io.Writer.Allocating = .init(alloc);
+        defer problem.deinit();
+        try self.writeProblem(&problem.writer, alloc, false);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer };
+        try j.beginObj();
+        const Failure = struct { kind: []const u8, @"error": []const u8, code: []const u8 };
+        try j.fields(Failure{ .kind = "doctor", .@"error" = problem.written(), .code = self.code() });
+        try j.beginArrayField("areas");
+        const Entry = struct { name: []const u8, summary: []const u8, reaches: []const u8 };
+        for (std.enums.values(Area), 0..) |area, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try j.obj(Entry{ .name = @tagName(area), .summary = area.summary(), .reaches = @tagName(area.reach()) });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+test "doctor's area usage error lists every area in text and JSON" {
+    const alloc = std.testing.allocator;
+    const missing: DoctorAreaUsageSnapshot = .{};
+    const text = try missing.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "fx doctor: name what to check, or use --all\n\n  install    this fx and any other fx on PATH"));
+    try std.testing.expect(std.mem.find(u8, text, "  mcp        MCP config, and each approved server's tools     starts servers\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\nExample: fx doctor mcp sessions\n"));
+
+    const unknown: DoctorAreaUsageSnapshot = .{ .unknown = "m\x1b[31mpc", .suggestion = .mcp };
+    const unknown_text = try unknown.renderText(alloc);
+    defer alloc.free(unknown_text);
+    try std.testing.expect(std.mem.findScalar(u8, unknown_text, 0x1b) == null);
+    const json = try unknown.renderJson(alloc);
+    defer alloc.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("DoctorAreaUnknown", root.get("code").?.string);
+    try std.testing.expectEqualStrings("unknown area m\x1b[31mpc (did you mean mcp?)", root.get("error").?.string);
+    const areas = root.get("areas").?.array.items;
+    try std.testing.expectEqual(std.enums.values(doctor_runtime.Area).len, areas.len);
+    try std.testing.expectEqualStrings("mcp", areas[3].object.get("name").?.string);
+    try std.testing.expectEqualStrings("servers", areas[3].object.get("reaches").?.string);
+}
 
 pub const CreditsSnapshot = struct {
     balance: ?[]const u8 = null,
@@ -5774,7 +5888,7 @@ test "core session list snapshot text and json stay stable" {
         .skipped_invalid = 2,
     }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(warning_text);
-    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor` for recovery guidance\n"));
+    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor sessions` for recovery guidance\n"));
 
     const warning_json = try (SessionListSnapshot{
         .sessions = &.{},
@@ -6353,7 +6467,7 @@ test "core doctor snapshot text and json stay stable" {
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"areas\":[\"install\",\"config\",\"auth\",\"mcp\",\"sessions\",\"git\",\"skills\",\"themes\"],\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
         json,
     );
 }
