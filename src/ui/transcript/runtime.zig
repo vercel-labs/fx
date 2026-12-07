@@ -6468,7 +6468,10 @@ pub const TranscriptRuntime = struct {
         };
         switch (event) {
             .provisional => |provisional| try self.nameMcpTool(alloc, provisional.id, provisional.mcp_tool),
-            .authoritative_started => |started| try self.nameMcpTool(alloc, started.id, started.mcp_tool),
+            .authoritative_started => |started| {
+                try self.nameMcpTool(alloc, started.id, started.mcp_tool);
+                try self.keepCancelledSummary(alloc, started.id, started.cancelled_summary);
+            },
             else => {},
         }
         debug_trace.eventf(
@@ -6567,8 +6570,10 @@ pub const TranscriptRuntime = struct {
         return self.notebook.lifecycle_state.activeCount();
     }
 
-    /// Publishes the terminal cancellation presentation immediately while the
-    /// worker retains lifecycle ownership until each tool actually settles.
+    /// Shows each running tool's final cancelled row at once, with the words
+    /// its start sent, while the worker keeps the lifecycle until each tool
+    /// settles. Nothing writes these rows again: a late end leaves them as
+    /// they are (`applyTerminalLifecycle`, `applyTurnFinishedLifecycle`).
     pub fn presentActiveToolCancellation(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -6581,8 +6586,15 @@ pub const TranscriptRuntime = struct {
         defer alloc.free(active);
         if (active.len == 0) return false;
 
-        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
-        defer alloc.free(line);
+        var lines: std.ArrayList([]u8) = .empty;
+        defer {
+            for (lines.items) |line| alloc.free(line);
+            lines.deinit(alloc);
+        }
+        try lines.ensureTotalCapacity(alloc, active.len);
+        for (active) |entry| {
+            lines.appendAssumeCapacity(try self.cancelledToolLine(alloc, entry.record.entry_id));
+        }
         const updates = try alloc.alloc(transcript_store.LifecycleEntryUpdate, active.len);
         defer alloc.free(updates);
         var detail_starts: std.ArrayList(PendingToolDetailStart) = .empty;
@@ -6606,7 +6618,7 @@ pub const TranscriptRuntime = struct {
             ));
             updates[index] = .{
                 .entry_id = entry.record.entry_id,
-                .bytes = line,
+                .bytes = lines.items[index],
             };
         }
         try transcript_store.replacePinnedToolStatusesAtomic(
@@ -7152,9 +7164,29 @@ pub const TranscriptRuntime = struct {
             );
             return error.UnknownToolLifecycleIdentity;
         };
-        const line = try lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
+        // A row that already shows its cancelled end, from the cancel key or
+        // the turn's end, keeps it: a shown end never changes. The call's
+        // own end still gives Ctrl+O its output, and the session keeps it.
+        const keeps_cancelled_row = record.cancellation_presentation == .tool_status;
+        if (keeps_cancelled_row) {
+            debug_trace.logf(
+                "ui_activity",
+                "late terminal kept cancelled row turn_id={d} outcome={s}",
+                .{ id.turn_id, @tagName(outcome.kind) },
+            );
+        }
+        const shown_kind: types.ToolOutcomeKind = if (keeps_cancelled_row) .cancelled else outcome.kind;
+        const line = if (keeps_cancelled_row)
+            try self.shownToolLine(alloc, record.entry_id)
+        else
+            try lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
         defer alloc.free(line);
-        const append_turn_cancellation = outcome.kind != .cancelled and
+        // An exit status would add a row under the kept one.
+        var kept_memory = result_memory;
+        if (keeps_cancelled_row) {
+            if (kept_memory) |*memory| memory.command_process_presentation = null;
+        }
+        const append_turn_cancellation = shown_kind != .cancelled and
             self.notebook.lifecycle_state.needsTurnCancellationNoticeAfterTerminal(id);
         const turn_cancellation_line = if (append_turn_cancellation)
             try lifecycleTerminalLine(alloc, .cancelled, "Cancelled")
@@ -7177,14 +7209,15 @@ pub const TranscriptRuntime = struct {
             alloc,
             id,
             record.activity_kind,
-            result,
-            result_memory,
+            if (keeps_cancelled_row) null else result,
+            kept_memory,
             command_artifact_handle,
             null,
             @as(u32, @intFromBool(append_turn_cancellation)),
         );
         defer detail_update.deinit(alloc);
-        var owned_resolved_path = if (resolved_path) |path| try resolvedPathIn(alloc, path, self.file_link_root) else null;
+        const shown_path = if (keeps_cancelled_row) null else resolved_path;
+        var owned_resolved_path = if (shown_path) |path| try resolvedPathIn(alloc, path, self.file_link_root) else null;
         defer if (owned_resolved_path) |path| alloc.free(path);
         if (!try transcript_store.replacePinnedToolStatusForTerminalAtomic(
             self,
@@ -7196,9 +7229,9 @@ pub const TranscriptRuntime = struct {
             turn_cancellation_line,
         )) return error.MissingLifecycleTranscriptEntry;
         record.phase = .terminal;
-        record.cancellation_presentation = if (outcome.kind == .cancelled)
+        record.cancellation_presentation = if (shown_kind == .cancelled)
             .tool_status
-        else if (record.cancellation_presentation != .none)
+        else if (record.cancellation_presentation == .pending)
             .replaced
         else
             .none;
@@ -7217,7 +7250,7 @@ pub const TranscriptRuntime = struct {
             alloc,
             record.entry_id,
             record.activity_kind,
-            outcome.kind,
+            shown_kind,
             &detail_update,
         );
         if (self.toolDetailPtr(record.entry_id)) |detail| {
@@ -7273,11 +7306,20 @@ pub const TranscriptRuntime = struct {
         if (finished.turn_id == 0) return error.InvalidTurnId;
         if (!self.notebook.lifecycle_state.shouldApplyTurnFinished(finished.turn_id)) return null;
 
-        const fallbacks = try self.notebook.lifecycle_state.collectFallbackRecords(
+        const unsettled = try self.notebook.lifecycle_state.collectFallbackRecords(
             alloc,
             finished.turn_id,
         );
-        defer alloc.free(fallbacks);
+        defer alloc.free(unsettled);
+        // A row the cancel key already showed cancelled keeps what it shows;
+        // the turn's end only closes it (`commitTurnFinished`).
+        var fallback_count: usize = 0;
+        for (unsettled, 0..) |fallback, index| {
+            if (fallback.record.cancellation_presentation == .tool_status) continue;
+            std.mem.swap(activity_runtime.FallbackRecord, &unsettled[fallback_count], &unsettled[index]);
+            fallback_count += 1;
+        }
+        const fallbacks = unsettled[0..fallback_count];
         const updates = try alloc.alloc(
             transcript_store.LifecycleEntryUpdate,
             fallbacks.len,
@@ -7389,7 +7431,7 @@ pub const TranscriptRuntime = struct {
             self.notebook.lifecycle_state.releasePausedTurn(alloc, finished.turn_id);
             try self.syncTranscriptWindow(alloc);
         } else {
-            self.notebook.lifecycle_state.commitTurnFinished(finished.turn_id, fallbacks);
+            self.notebook.lifecycle_state.commitTurnFinished(finished.turn_id, unsettled);
         }
         return null;
     }
@@ -7712,6 +7754,32 @@ pub const TranscriptRuntime = struct {
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
         try setMcpToolName(alloc, detail, value);
+    }
+
+    /// Keeps the words a starting call's row reads if a cancel stops it,
+    /// for `presentActiveToolCancellation`.
+    fn keepCancelledSummary(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, summary: ?[]const u8) !void {
+        const value = summary orelse return;
+        const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
+        const detail = self.toolDetailPtr(record.entry_id) orelse return;
+        const owned = try alloc.dupe(u8, value);
+        if (detail.cancelled_summary) |old| alloc.free(old);
+        detail.cancelled_summary = owned;
+    }
+
+    /// The row a cancelled call shows: its own words when its start sent
+    /// them, else the plain label. The caller owns the line.
+    fn cancelledToolLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) ![]u8 {
+        const summary = if (self.toolDetailPtr(entry_id)) |detail| detail.cancelled_summary else null;
+        return lifecycleTerminalLine(alloc, .cancelled, summary orelse "Cancelled");
+    }
+
+    /// A copy of the row a tool's entry shows now. The caller owns it.
+    fn shownToolLine(self: *const TranscriptRuntime, alloc: Allocator, entry_id: u32) ![]u8 {
+        for (self.notebook.entries.items) |entry| {
+            if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return alloc.dupe(u8, entry.raw_bytes.bytes);
+        }
+        return error.MissingLifecycleTranscriptEntry;
     }
 
     /// Gives a resumed MCP call's detail the server and tool its session

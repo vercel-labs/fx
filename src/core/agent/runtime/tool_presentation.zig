@@ -1273,6 +1273,14 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
+    const cancelled_summary = try hooks.describe_tool_action_denied(
+        hooks.ctx,
+        arena,
+        call,
+        display_target,
+        try cancelledLabel(call),
+        advertised_dynamic_tool_names,
+    );
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .authoritative_started = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .presentation_group_id = presentation_group_id,
@@ -1284,6 +1292,7 @@ pub noinline fn startToolVisibleLifecycle(
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
+        .cancelled_summary = cancelled_summary,
     } });
     if (activity_line) |line| {
         try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
@@ -1404,16 +1413,12 @@ pub fn finishCancelledToolStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const label = if (try isShellWaitCall(call))
-        "Stopped waiting for"
-    else
-        "Cancelled";
     const line = try hooks.describe_tool_action_denied(
         hooks.ctx,
         arena,
         call,
         display_target,
-        label,
+        try cancelledLabel(call),
         advertised_dynamic_tool_names,
     );
     const command_activity = activityKindForCall(hooks.tool_registry, call) == .command;
@@ -1439,6 +1444,12 @@ pub fn finishCancelledToolStatus(
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } });
+}
+
+/// The verb a cancelled call's row starts with: the start sends the words
+/// and the cancelled end writes them, so both read the same.
+fn cancelledLabel(call: ToolCall) Allocator.Error![]const u8 {
+    return if (try isShellWaitCall(call)) "Stopped waiting for" else "Cancelled";
 }
 
 fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
@@ -1721,6 +1732,29 @@ test "shell lifecycle start and end carry command placement" {
         &.{},
     );
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
+}
+
+test "a started call carries the words its cancelled end writes" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const calls = [_]ToolCall{
+        .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"./hold.sh\"}" },
+        .{ .id = "wait", .name = "shell", .arguments_json = "{\"action\":\"wait\",\"session_id\":\"shell-1\"}" },
+        .{ .id = "search", .name = "grep_files", .arguments_json = "{\"pattern\":\"NEEDLE\"}" },
+    };
+    for (calls) |call| {
+        const first = capture.events.items.len;
+        try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+        const started = capture.events.items[first].authoritative_started;
+        try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &.{});
+        const ended = capture.events.items[capture.events.items.len - 1].terminal;
+        try std.testing.expectEqualStrings(ended.outcome.summary, started.cancelled_summary.?);
+    }
 }
 
 test "a started call's masked arguments stay JSON, and its own come along only when the mask changed them" {
