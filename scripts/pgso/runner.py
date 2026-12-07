@@ -103,18 +103,33 @@ def display_text(text: str) -> str:
 
 PROGRESS_PREFIX = "[pgso] "
 
+# Every line after the first of one entry starts with this gutter, as wide as
+# PROGRESS_PREFIX. It is not only spaces: GitHub Actions strips the white space
+# at the start of a line before it looks for a "::command::", so a gutter of
+# spaces alone would let outside text such as "\n::error::" start one.
+CONTINUATION_GUTTER = " " * (len(PROGRESS_PREFIX) - 2) + "| "
 
-def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    """Writes one progress entry. Its message often names outside text, such
-    as a command's arguments, a log path under TMPDIR, or a tool's error, so
-    it goes through display_text here, once for every caller. Text a caller
-    already escaped stays the same, because display() leaves a backslash.
 
-    A message of several lines, such as git's advice, keeps its lines, and
-    each line after the first is indented under the prefix, so a line break
-    in outside text cannot start a line that looks like a progress entry."""
-    shown = display_text(message).replace("\n", "\n" + " " * len(PROGRESS_PREFIX))
-    show(sys.stdout, f"{PROGRESS_PREFIX}{shown}\n", give_up)
+def entry_text(text: str) -> str:
+    """`text` made safe as display_text makes it, with each line after the
+    first behind CONTINUATION_GUTTER, so a line break in outside text cannot
+    start a line that looks like a progress entry, an error, or a workflow
+    command. Text a caller already escaped stays the same, because display()
+    leaves a backslash."""
+    return display_text(text).replace("\n", "\n" + CONTINUATION_GUTTER)
+
+
+def emit_progress(
+    message: str,
+    give_up: Callable[[], bool] | None = None,
+    sink: TextIO | None = None,
+) -> None:
+    """Writes one progress entry to `sink`, stdout unless a caller names
+    another. Its message often names outside text, such as a command's
+    arguments, a log path under TMPDIR, or a tool's error, so it goes through
+    entry_text here, once for every caller. A message of several lines, such
+    as git's advice, keeps its lines."""
+    show(sys.stdout if sink is None else sink, f"{PROGRESS_PREFIX}{entry_text(message)}\n", give_up)
 
 
 def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:

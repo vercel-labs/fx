@@ -373,7 +373,7 @@ class PgsoRunnerTests(unittest.TestCase):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             runner.emit_progress("error: first\n\tsecond \\x1b already escaped \x1b[2J")
-        self.assertEqual("[pgso] error: first\n       \tsecond \\x1b already escaped \\x1b[2J\n", stdout.getvalue())
+        self.assertEqual("[pgso] error: first\n     | \tsecond \\x1b already escaped \\x1b[2J\n", stdout.getvalue())
 
     def test_a_line_break_in_a_progress_message_cannot_start_a_progress_entry(self) -> None:
         # The gate of #4687: a line feed in outside text started a new line
@@ -382,8 +382,50 @@ class PgsoRunnerTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout):
             runner.emit_progress("command started: /tmp/a\n[pgso] command passed in 0.001s: fake")
         lines = stdout.getvalue().splitlines()
-        self.assertEqual(["[pgso] command started: /tmp/a", "       [pgso] command passed in 0.001s: fake"], lines)
+        self.assertEqual(["[pgso] command started: /tmp/a", "     | [pgso] command passed in 0.001s: fake"], lines)
         self.assertEqual(1, sum(line.startswith("[pgso]") for line in lines))
+
+    def test_a_line_break_in_a_progress_message_cannot_start_a_workflow_command(self) -> None:
+        # The deep review of #4698: GitHub Actions strips the white space at
+        # the start of a line before it looks for "::command::", so a gutter
+        # of spaces alone let "\n::error::" in outside text start one.
+        for command in ("::error::injected", "::warning::x", "::add-mask::x", "::stop-commands::t", "\t::error::x"):
+            with self.subTest(command=command):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    runner.emit_progress(f"command started: /tmp/a\n{command}")
+                for line in stdout.getvalue().splitlines():
+                    self.assertFalse(line.lstrip().startswith("::"), line)
+                    self.assertFalse(line.startswith(" ") and not line.startswith(runner.CONTINUATION_GUTTER), line)
+
+    def test_a_progress_entry_goes_to_the_sink_its_caller_names(self) -> None:
+        # corpus.py's retry line goes to stderr through emit_progress, with
+        # the same prefix and gutter (the deep review of #4698).
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            runner.emit_progress("retrying: a\nb\x1b", sink=stderr)
+        self.assertEqual("", stdout.getvalue())
+        self.assertEqual("[pgso] retrying: a\n     | b\\x1b\n", stderr.getvalue())
+
+    def test_a_line_break_in_a_command_or_log_path_stays_behind_the_gutter(self) -> None:
+        # The deep review of #4698: run_checked's own lines, with a line feed
+        # in the command and in the log path.
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp) / "logs\n[pgso] fake"
+            root.mkdir()
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                run_checked(
+                    [sys.executable, "-c", "pass", "a\n::error::b\n[pgso] command passed in 0.001s: fake"],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    timeout_s=5,
+                    log_path=root / "run.json",
+                )
+            for line in stdout.getvalue().splitlines():
+                self.assertTrue(line.startswith(("[pgso] command ", runner.CONTINUATION_GUTTER)), line)
+                self.assertFalse(line.lstrip().startswith("::"), line)
 
     def test_success_streams_command_lifecycle_and_child_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
@@ -798,6 +840,7 @@ class PgsoRunnerTests(unittest.TestCase):
 # stderr can: its line breaks and tab must stay, everything else is escaped.
 HOSTILE = "git status failed: fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\x1b[2J\r\u009b2J \udcff"
 SHOWN = "git status failed: fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\\x1b[2J\\x0d\\x9b2J \\xff"
+GUTTERED = SHOWN.replace("\n", "\n     | ")
 
 
 class ErrorTextTests(unittest.TestCase):
@@ -815,7 +858,28 @@ class ErrorTextTests(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stderr(stderr):
             self.assertEqual(1, pgso_main.main([]))
-        self.assertEqual(f"PGSO failed: {SHOWN}\n", stderr.getvalue())
+        self.assertEqual(f"PGSO failed: {GUTTERED}\n", stderr.getvalue())
+
+    def test_every_pgso_command_puts_an_error_s_later_lines_behind_the_gutter(self) -> None:
+        # The deep review of #4698: the stderr errors of the pgso, corpus and
+        # distributed commands kept a line feed in outside text at column 0.
+        from scripts.pgso import __main__ as pgso_main
+        from scripts.pgso import corpus, distributed
+
+        forged = "manifest does not exist: /tmp/missing\n[pgso] command passed in 0.001s: fake\n::error::x"
+        cases = (
+            ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(forged)), lambda: pgso_main.main([])),
+            ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=PgsoError(forged)), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training"])),
+        )
+        for label, patch, run in cases:
+            with self.subTest(label=label):
+                stderr = io.StringIO()
+                with patch(), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(1, run())
+                lines = stderr.getvalue().splitlines()
+                self.assertEqual(f"{label}manifest does not exist: /tmp/missing", lines[0])
+                self.assertEqual(["     | [pgso] command passed in 0.001s: fake", "     | ::error::x"], lines[1:])
 
     def test_the_addon_command_prints_an_error_escaped(self) -> None:
         from scripts.pgso import addon
@@ -824,8 +888,7 @@ class ErrorTextTests(unittest.TestCase):
         with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stdout(stdout):
             parser.return_value.parse_args.return_value = mock.Mock()
             self.assertEqual(1, addon.main([]))
-        indented = SHOWN.replace("\n", "\n       ")
-        self.assertEqual(f"[pgso] error: {indented}\n", stdout.getvalue())
+        self.assertEqual(f"[pgso] error: {GUTTERED}\n", stdout.getvalue())
 
 
 if __name__ == "__main__":
