@@ -17654,6 +17654,30 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try std.testing.expect(app.agent().cancel_notice == null);
 }
 
+test "a cancelled turn's end that the session saves keeps its cancel, and another turn's end does not (D108)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    // An earlier turn's finish saves nothing about turn 41's cancel.
+    try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });
+    try std.testing.expect(app.agent().cancel_notice.?.end == .waiting);
+    try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 41 });
+    try std.testing.expect(app.agent().cancel_notice.?.end == .saved);
+}
+
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {
     const alloc = std.testing.allocator;
     const app_callbacks = @import("app_callbacks.zig");
