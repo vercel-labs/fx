@@ -464,9 +464,10 @@ fn composeOnboardingPickerRow(
 }
 
 /// The device page as a link, the way Codex and Grok open theirs; null when
-/// the address can't be a link target or the row is too narrow for it.
+/// the address can't be a link target, its link is longer than a terminal
+/// grid reads, or the row is too narrow for it.
 fn vercelOpenLabel(buf: []u8, url: []const u8, width: u16) ?[]const u8 {
-    if (!text_utils.isLinkTarget(url)) return null;
+    if (!text_utils.isLinkTarget(url) or !vt_emulator.linkFits("id=fx-vercel-auth", url)) return null;
     const label = std.mem.print(
         buf,
         "   Open   \x1b]8;id=fx-vercel-auth;{s}\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\",
@@ -537,17 +538,24 @@ fn composeSignInPickerRow(
         const used: u16 = @intCast(@min(display_width.visibleWidth(prefix), width));
         const remaining = width -| used;
         if (remaining > 0) {
-            try row.appendSlice(
-                alloc,
-                switch (source) {
-                    .chatgpt_subscription => "\x1b]8;id=fx-codex-auth;",
-                    .grok_subscription => "\x1b]8;id=fx-grok-auth;",
-                    .google_subscription => "\x1b]8;id=fx-google-auth;",
-                    else => unreachable,
-                },
-            );
-            try row.appendSlice(alloc, snapshot.verification_uri);
-            try row.appendSlice(alloc, "\x1b\\\x1b[4m");
+            const params: []const u8 = switch (source) {
+                .chatgpt_subscription => "id=fx-codex-auth",
+                .grok_subscription => "id=fx-grok-auth",
+                .google_subscription => "id=fx-google-auth",
+                else => unreachable,
+            };
+            // The provider's address is a link only when it can be a link
+            // target and its link fits what a terminal grid reads; otherwise
+            // the label is drawn as text.
+            const uri = snapshot.verification_uri;
+            const linked = text_utils.isLinkTarget(uri) and vt_emulator.linkFits(params, uri);
+            if (linked) {
+                try row.appendSlice(alloc, "\x1b]8;");
+                try row.appendSlice(alloc, params);
+                try row.append(alloc, ';');
+                try row.appendSlice(alloc, uri);
+                try row.appendSlice(alloc, "\x1b\\\x1b[4m");
+            }
             try row_text.appendClipped(
                 alloc,
                 &row,
@@ -559,7 +567,7 @@ fn composeSignInPickerRow(
                 },
                 remaining,
             );
-            try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
+            if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
         }
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
@@ -2821,6 +2829,33 @@ test "Codex sign-in stage renders a bounded clickable authorization action" {
     try std.testing.expect(std.mem.find(u8, row.items, url) != null);
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b]8;;\x1b\\") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 40);
+}
+
+test "a sign-in address too long for a terminal grid's link draws the action unlinked" {
+    const alloc = std.testing.allocator;
+    const url = "https://auth.openai.test/oauth/authorize?state=" ++ text_utils.repeat("x", vt_emulator.max_string_bytes);
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .sign_in,
+        .sign_in_source = .chatgpt_subscription,
+        .sign_in = .{
+            .state = .polling,
+            .verification_uri = url,
+        },
+    };
+    var row = try composeAuthPickerRow(alloc, view, 2, authPickerRowCount(view), 40);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "Authorize with Codex") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b]8;") == null);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+    var buf: [256]u8 = undefined;
+    try std.testing.expect(vercelOpenLabel(&buf, url, 200) == null);
 }
 
 fn composeAuthPickerTestGrid(

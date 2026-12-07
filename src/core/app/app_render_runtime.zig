@@ -4933,8 +4933,9 @@ test "core.app_render_runtime requested-frame flush restores terminal recovery o
 }
 
 test "core.app_render_runtime failed resize reset accepts only the superseding reset commit" {
+    // A settled resize queued this reset: the reflow it owed is handed to
+    // the reset, which stays queued until its frame commits.
     var app = CoordinatorFaultTestApp{ .fault = .terminal_partial_write };
-    app.shell.render_requests.completeResizeGeometry(true);
     app.shell.pending_resize_observation = .{
         .layout = .{
             .rows = 24,
@@ -4959,7 +4960,7 @@ test "core.app_render_runtime failed resize reset accepts only the superseding r
     try std.testing.expect(app.shell.terminal_reset_pending);
     try std.testing.expectEqual(@as(?i32, 7), app.shell.resize_history_row_delta);
     try std.testing.expect(app.shell.pending_resize_observation != null);
-    try std.testing.expect(app.shell.render_requests.resizeLifecyclePending());
+    try std.testing.expect(!shell_runtime.resizeLifecycleIdle(&app.shell));
     try std.testing.expect(app.shell.render_requests.hasReason(.resize));
 
     app.shell.render_requests.observeResizeSignal(200, 80);

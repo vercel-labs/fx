@@ -3,6 +3,8 @@ const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
 const provider_order = @import("provider_order.zig");
+const agent_steps = @import("../config/agent_steps.zig");
+const auto_compact_percent = @import("../config/auto_compact_percent.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -552,8 +554,9 @@ test "parseEnvBool reads every word env_bool_words lists, in any case, and nothi
 /// The `FX_*` variables whose value startup refuses when fx cannot use it, so
 /// that such a value never falls back to a saved setting or a default without
 /// the person knowing: a routing list must not turn into no restriction, and
-/// a mistyped permission mode must not turn into a saved full access. The
-/// settings loader records each refusal as a configuration diagnostic
+/// a mistyped permission mode must not turn into a saved full access, and a
+/// step limit or compaction percent fx cannot read must not turn into the
+/// saved one. The settings loader records each refusal as a configuration diagnostic
 /// (`config_runtime.ConfigDiagnostic.refusedEnvOverride`), and fx shows its
 /// rule for the startup error, in `fx doctor`, and in `fx status`.
 pub const RefusedEnvOverride = enum {
@@ -562,6 +565,8 @@ pub const RefusedEnvOverride = enum {
     review_model,
     ultrafast_mode,
     permission_mode,
+    max_agent_steps,
+    auto_compact_percent,
 
     pub const Error = error{
         InvalidProviderOrderOverride,
@@ -569,6 +574,8 @@ pub const RefusedEnvOverride = enum {
         InvalidReviewModelOverride,
         InvalidUltrafastOverride,
         InvalidPermissionModeOverride,
+        InvalidMaxAgentStepsOverride,
+        InvalidAutoCompactPercentOverride,
     };
 
     pub fn variable(self: RefusedEnvOverride) []const u8 {
@@ -578,6 +585,8 @@ pub const RefusedEnvOverride = enum {
             .review_model => "FX_REVIEW_MODEL",
             .ultrafast_mode => "FX_ULTRAFAST",
             .permission_mode => "FX_PERMISSION_MODE",
+            .max_agent_steps => "FX_MAX_AGENT_STEPS",
+            .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
         };
     }
 
@@ -595,6 +604,8 @@ pub const RefusedEnvOverride = enum {
             .provider_strict, .ultrafast_mode => env_bool_words,
             .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
             .permission_mode => PermissionMode.names,
+            .max_agent_steps => agent_steps.rule,
+            .auto_compact_percent => auto_compact_percent.rule,
         };
     }
 
@@ -606,6 +617,8 @@ pub const RefusedEnvOverride = enum {
             .review_model => error.InvalidReviewModelOverride,
             .ultrafast_mode => error.InvalidUltrafastOverride,
             .permission_mode => error.InvalidPermissionModeOverride,
+            .max_agent_steps => error.InvalidMaxAgentStepsOverride,
+            .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
         };
     }
 
@@ -632,6 +645,8 @@ test "each refused FX_ override's startup error reads as its rule, which names i
     );
     try std.testing.expectEqualStrings("FX_PERMISSION_MODE accepts ask, auto, or full-access", RefusedEnvOverride.permission_mode.rule());
     try std.testing.expectEqualStrings("FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no", RefusedEnvOverride.ultrafast_mode.rule());
+    try std.testing.expectEqualStrings("FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit", RefusedEnvOverride.max_agent_steps.rule());
+    try std.testing.expectEqualStrings("FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80", RefusedEnvOverride.auto_compact_percent.rule());
     try std.testing.expect(RefusedEnvOverride.fromErrorName("InvalidProfileConfiguration") == null);
 }
 

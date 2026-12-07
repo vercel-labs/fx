@@ -93,6 +93,16 @@ fn appendStaticActivityLine(
     try out.appendSlice(alloc, chunk);
 }
 
+/// Ends the rows above a last row that draws no text of the label before
+/// its marker. The sequences at the end of the row above are for the text
+/// after its break, which the cut leaves out, so they stay out, and a link
+/// that the row above leaves open closes at its end, so the indent and the
+/// marker stay out of it.
+fn endRowsAboveMarker(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    out.shrinkRetainingCapacity(display_width.withoutTrailingSequences(out.items).len);
+    if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
+}
+
 fn wrappedStaticActivityLabel(
     alloc: std.mem.Allocator,
     label: []const u8,
@@ -129,13 +139,8 @@ fn wrappedStaticActivityLabel(
             const drawn = row[0 .. row.len - remaining.len];
             if (preserve_trailing_context) {
                 const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
-                // This row draws only the marker and the kept end. The
-                // sequences at the end of the row above are for the text
-                // after its break, which the cut leaves out, so they stay
-                // out, and a link that the row above leaves open closes at
-                // its end, so the indent and the marker stay out of it.
-                out.shrinkRetainingCapacity(display_width.withoutTrailingSequences(out.items).len);
-                if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
+                // This row draws only the marker and the kept end.
+                try endRowsAboveMarker(alloc, &out);
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
                 try out.appendSlice(alloc, marker);
                 // The kept end starts where `row` still has a link open, which
@@ -154,9 +159,16 @@ fn wrappedStaticActivityLabel(
                 // for the text the cut leaves out, so they stay out too, as
                 // in a one-row cut.
                 const chunk = display_width.withoutTrailingSequences(display_width.wrapCutIgnoringAnsi(remaining, content_width));
-                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first);
-                if (transcript_blocks.linkOpenAfter(row[0 .. drawn.len + chunk.len])) {
-                    try out.appendSlice(alloc, transcript_blocks.link_close);
+                if (display_width.visibleWidthIgnoringAnsi(chunk) == 0) {
+                    // No character fits before the marker, so this row
+                    // draws only the marker, as on the other branch.
+                    try endRowsAboveMarker(alloc, &out);
+                    try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
+                } else {
+                    try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first);
+                    if (transcript_blocks.linkOpenAfter(row[0 .. drawn.len + chunk.len])) {
+                        try out.appendSlice(alloc, transcript_blocks.link_close);
+                    }
                 }
                 try out.appendSlice(alloc, marker);
             }
@@ -730,6 +742,30 @@ test "a cut activity label draws no character wider than the room before its mar
     const narrow = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa bcdefghij", 6, 2, false);
     defer narrow.deinit(alloc);
     try std.testing.expectEqualStrings("\u{2713} aaaa\n  b...", narrow.bytes);
+}
+
+test "a last activity row that draws only its marker keeps the row above's style and link out of it" {
+    // From #4670's deep review: for a label that keeps its start, the row
+    // above wrote a style that opens for the text after its break, and left a
+    // link open, so the indent and the marker took them.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const Case = struct { label: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // At 5 columns the last row has room for the marker alone.
+        .{ .label = "\u{2713} aaa\x1b[1m bbbb cccc", .cols = 5, .want = "\u{2713} aaa\n  ..." },
+        .{ .label = "\u{2713} aaa" ++ link ++ " bbbb cccc", .cols = 5, .want = "\u{2713} aaa\n  ..." },
+        .{ .label = "\u{2713} " ++ link ++ "aaa bbbb cccc", .cols = 5, .want = "\u{2713} " ++ link ++ "aaa" ++ close ++ "\n  ..." },
+        // At 6 columns a 2-column character does not fit before the marker.
+        .{ .label = "\u{2713} aaaa\x1b[1m \u{6f22}\u{5b57}\u{6f22}", .cols = 6, .want = "\u{2713} aaaa\n  ..." },
+        .{ .label = "\u{2713} " ++ link ++ "aaaa \u{6f22}\u{5b57}\u{6f22}", .cols = 6, .want = "\u{2713} " ++ link ++ "aaaa" ++ close ++ "\n  ..." },
+    };
+    for (cases) |case| {
+        const preview = try wrappedStaticActivityLabel(alloc, case.label, case.cols, 2, false);
+        defer preview.deinit(alloc);
+        try std.testing.expectEqualStrings(case.want, preview.bytes);
+    }
 }
 
 test "static status truncation preserves leading context for non-error statuses" {

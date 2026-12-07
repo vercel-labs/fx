@@ -21,6 +21,17 @@ export async function pkceChallenge(verifier) {
 }
 
 /**
+ * Whether a redirect produced `response`, and so libfx must not take it: null
+ * when none did, else the status to report. That is the 3xx itself, or 0 for
+ * a browser's opaque redirect and for the answer of a redirect that a host
+ * `fetch` followed because it dropped `redirect: "manual"`.
+ */
+export function redirectStatus(response) {
+  if (response.redirected === true || response.type === "opaqueredirect") return 0;
+  return response.status >= 300 && response.status <= 399 ? response.status : null;
+}
+
+/**
  * The host's `fetch`, or the global one, for a request that carries a
  * credential or a sign-in secret: an access token, a refresh token, a code or
  * its verifier, or an API key. Such a request never follows a redirect, since
@@ -32,12 +43,13 @@ export const hostFetch = (fetch) => {
   const send = fetch ?? globalThis.fetch?.bind(globalThis);
   return async (input, init = {}) => {
     const response = await send(input, { ...init, redirect: "manual" });
-    if (response.type !== "opaqueredirect" && (response.status < 300 || response.status > 399)) return response;
+    const status = redirectStatus(response);
+    if (status === null) return response;
     await response.body?.cancel().catch(() => {});
     throw signInError(
       "LIBFX_REDIRECT_REFUSED",
-      `The server redirected a request that carries a credential or a sign-in secret (HTTP ${response.status}). libfx does not follow such redirects.`,
-      { status: response.status },
+      `The server redirected a request that carries a credential or a sign-in secret (HTTP ${status}). libfx does not follow such redirects.`,
+      { status },
     );
   };
 };

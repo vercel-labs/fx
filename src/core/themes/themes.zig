@@ -99,6 +99,32 @@ pub const Value = union(enum) {
 /// The values that are not theme names, so a theme file cannot take one.
 pub const reserved_values = [_][]const u8{ "off", "fx", "light", "dark" };
 
+/// `FX_THEME`, which beats the `theme` setting: its text trimmed, or null
+/// when it is unset or blank (`io_mod.envOverrideText`). Every reader of the
+/// variable goes through it, so a padded or blank value reads the same in
+/// `fx config`, the screen, and its notice.
+pub fn envOverride() ?[]const u8 {
+    return io_mod.envOverrideText("FX_THEME");
+}
+
+test "FX_THEME reads trimmed, and a blank value is unset" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expect(envOverride() == null);
+    for ([_][]const u8{ "", " ", " \t\r\n" }) |blank| {
+        try env.put("FX_THEME", blank);
+        try std.testing.expect(envOverride() == null);
+    }
+    for ([_][2][]const u8{ .{ "dark", "dark" }, .{ " dark ", "dark" }, .{ "\tsolarized light\n", "solarized light" } }) |case| {
+        try env.put("FX_THEME", case[0]);
+        try std.testing.expectEqualStrings(case[1], envOverride().?);
+    }
+    try env.put("FX_THEME", " Dark ");
+    try std.testing.expectEqual(Value.dark, parseValue(envOverride().?).?);
+}
+
 /// Reads a `theme` value. Null for an empty one, which leaves the theme
 /// unset. Reserved words match in any case.
 pub fn parseValue(text: []const u8) ?Value {

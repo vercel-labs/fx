@@ -2185,6 +2185,83 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  // From #4644's deep review: a reply with a letter that carries more marks
+  // than the terminal engine keeps for one cell ended a TTY `fx ask` with
+  // "combining pool capacity exceeded", and the TUI after it on a resize. The
+  // grids that read the transcript's own bytes drop such marks now, as a
+  // terminal does.
+  test.skipIf(!tmuxAvailable())(
+    "a TTY reply with more marks on a letter than the engine keeps answers",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood scroll it off the 14-row screen, which reads it
+      // again (the failure needed that scroll).
+      const tail = Array.from({ length: 30 }, (_, i) => `ask line ${i + 1}`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n${tail}\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer with the mark flood."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 14,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("MARKS_START");
+      expect(scrollback).toContain("MARKS_END");
+      expect(scrollback).toContain("ask line 30");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "the TUI keeps a reply with more marks on a letter than the engine keeps through resizes",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood push it into the terminal's scrollback.
+      const tail = Array.from({ length: 40 }, (_, i) => `line ${i + 1} after the flood`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n\n${tail}\nFLOOD_REPLY_DONE\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Answer with the mark flood.");
+      await session.waitForText("FLOOD_REPLY_DONE", TIMEOUT);
+      await session.resizeWindow(60, 20);
+      await session.resizeWindow(100, 24);
+      await session.waitForComposer(TIMEOUT);
+      // The pane stays after fx exits (remainOnExit), so its state says whether fx runs.
+      expect(session.paneStatus().dead).toBe(false);
+      expect(await session.captureFullScrollback()).toContain("MARKS_END");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      await session.waitForPane(() => session.paneStatus().dead, 15_000);
+      expect(session.paneStatus().status).toBe(0);
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a gateway error in terminal mode prints on its own row",
     async () => {

@@ -65,10 +65,16 @@ pub fn appendHeader(
     });
 }
 
+/// The largest seq a line may hold, and the largest turn number. One below
+/// the top of `u64`, so the next value always exists. Readers refuse a larger
+/// one, and writers never write one, so what fx writes it can read (R3.1).
+pub const max_seq: u64 = std.math.maxInt(u64) - 1;
+pub const max_turn: u64 = std.math.maxInt(u64) - 1;
+
 /// Parses the header at the start of `line`. Strict: the exact field order,
 /// decimal numbers without leading zeros, `v` and `seq` at least 1, `seq`
-/// below the largest `u64` so the next line's exists (R3.1), and a kind
-/// name of 1 to 32 lowercase letters or underscores.
+/// at most `max_seq`, and a kind name of 1 to 32 lowercase letters or
+/// underscores.
 pub fn parseHeader(line: []const u8) HeaderError!Header {
     var p: Cursor = .{ .bytes = line };
     try p.literal("{\"v\":");
@@ -82,7 +88,7 @@ pub fn parseHeader(line: []const u8) HeaderError!Header {
     while (p.at < line.len and isKindChar(line[p.at])) p.at += 1;
     const name = line[name_start..p.at];
     try p.literal("\"");
-    if (v == 0 or seq == 0 or seq == std.math.maxInt(u64)) return error.BadHeader;
+    if (v == 0 or seq == 0 or seq > max_seq) return error.BadHeader;
     if (name.len == 0 or name.len > max_kind_name_bytes) return error.BadHeader;
     return .{
         .v = v,
@@ -316,9 +322,8 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
             .forked_from = try f.opt(ForkOrigin, "forked_from"),
         } },
         .turn_started => blk: {
-            // The next turn's number must exist (R3.1).
             const turn = try f.req(u64, "turn");
-            if (turn == std.math.maxInt(u64)) return error.BadBody;
+            if (turn > max_turn) return error.BadBody;
             break :blk .{ .turn_started = .{ .turn = turn } };
         },
         .turn_committed => .{ .turn_committed = .{ .turn = try f.req(u64, "turn") } },

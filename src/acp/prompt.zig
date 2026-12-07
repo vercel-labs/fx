@@ -65,8 +65,6 @@ const session_callbacks = @import("../core/agent/runtime/session_callbacks.zig")
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
-const libfx_journal = @import("../core/session/libfx_journal.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
 const result_store = @import("../core/session/result_store.zig");
@@ -1905,7 +1903,7 @@ pub fn isManualCompactParams(
     params_raw: ?[]const u8,
 ) Allocator.Error!bool {
     if (comptime host_target.is_wasm) return false;
-    if (state.cfg.minimalKernel() or session.sink.libfxJournal() != null) return false;
+    if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) return false;
     const raw = params_raw orelse return false;
     if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
@@ -2279,13 +2277,11 @@ pub fn handlePromptWithInputId(
 
     var prior_image_catalog_opt: ?[]types.ImageAttachment = try session.session_rt.snapshotImageCatalog(alloc, &.{});
     scope.prior_image_catalog = &prior_image_catalog_opt;
-    // A journaled session's open turn carries the images it was given.
-    if (session.sink.libfxJournal()) |journal| {
-        if (journal.pending_resume) |pending| {
-            const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog_opt.?, pending.interruptedTurn());
-            types.freeImageAttachmentSlice(alloc, prior_image_catalog_opt.?);
-            prior_image_catalog_opt = merged;
-        }
+    // The turn a stop left open carries the images it was given.
+    if (session.sink.leftTurn()) |left| {
+        const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog_opt.?, left);
+        types.freeImageAttachmentSlice(alloc, prior_image_catalog_opt.?);
+        prior_image_catalog_opt = merged;
     }
     const prior_image_catalog = prior_image_catalog_opt.?;
     const next_image_id = (try image_attachments.calculate_next_image_id(prior_image_catalog)).next_id;
@@ -2299,7 +2295,7 @@ pub fn handlePromptWithInputId(
     };
     scope.prompt_input = &prompt_input;
     if (prompt_input.pending_images.len > 0) {
-        if (session.wasm_state == null and !session.sink.keeps(.prompt_images)) {
+        if (!session.sink.keeps(.whole_session) and !session.sink.keeps(.prompt_images)) {
             // libfx kernel session: images stay in memory and ride the kernel
             // checkpoint, so no filesystem snapshot backend is needed.
             if (!fitsLibfxPrompt(prompt_input.pending_images)) {
@@ -2308,7 +2304,7 @@ pub fn handlePromptWithInputId(
             prompt_input.captureImagesInline(alloc) catch |err| {
                 return promptInputFailure(err);
             };
-            if (session.sink.libfxJournal()) |journal| try prompt_input.noteStoredImages(state.alloc, journal);
+            try prompt_input.noteStoredImages(session.sink);
         } else {
             if (comptime host_target.is_wasm) {
                 return promptInputFailure(error.UnsupportedPromptImage);
@@ -2380,7 +2376,7 @@ pub fn handlePromptWithInputId(
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
-        const turn_id = prompt_input.turn_id orelse if (session.sink.libfxJournal()) |journal| journal.open_turn_id.slice() else null;
+        const turn_id = prompt_input.turn_id orelse session.sink.openTurnId();
         hook_bridge.init(alloc, &state.writer, session.session_id, turn_id, hook_config);
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
@@ -2404,39 +2400,36 @@ pub fn handlePromptWithInputId(
     // reload all still read the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
     scope.native_taken = &native_taken;
-    if (session.sink.libfxJournal()) |journal| {
+    if (session.sink.keeps(.input_placement)) {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        try journal.endUnplaced(alloc, state.alloc, session.session_id);
+        try session.sink.unplacedInputsEnd(alloc);
     }
-    if (prompt_input.continue_recovery and session.sink.libfxJournal() != null) {
-        // A journaled libfx session resumes the turn its journal left open.
-        const journal = session.sink.libfxJournal().?;
-        const pending = journal.pending_resume orelse return noInterruptedTurn();
+    if (prompt_input.continue_recovery and session.sink.keeps(.checkpoints)) {
+        // A session whose host keeps checkpoints resumes the turn a stop left.
+        if (session.sink.leftTurn() == null) return noInterruptedTurn();
         // A turn its host cancelled ends as cancelled, with no rerun and no
-        // model request, whether the journal holds the cancel or the host
+        // model request, whether the store holds the cancel or the host
         // does (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
-        if (journal.cancel_marked or prompt_input.resume_cancelled) {
-            try endCancelledResume(alloc, state.alloc, session);
+        if (session.sink.leftTurnCancelled() or prompt_input.resume_cancelled) {
+            try endCancelledResume(alloc, session);
             return .{ .stop_reason = .cancelled };
         }
-        // Inputs the crashed turn accepted and never placed go to the model
-        // with the resume, and its first progress places them.
-        const inputs = journal.takePendingInputs();
-        defer journal_events.freePendingInputs(state.alloc, inputs);
-        recovery_checkpoint = try libfx_journal.resumeCheckpoint(alloc, pending, inputs, journal.pending_resume_yielded);
-        const answered_step = journal.pending_resume_answered;
-        const yielded_turn = journal.pending_resume_yielded;
-        // A host that stopped the turn itself closed it, so that stop is not a death.
-        const stop: recovery_rules.Stop = if (yielded_turn) .yield else if (prompt_input.host_stopped) .close else .crash;
-        const crashes = recovery_rules.crashesAfter(journal.pending_resume_crashes, stop);
+        var answered_step: ?usize = null;
+        var yielded_turn = false;
+        var crashes: u8 = 0;
         const resumed_mark = resumed: {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            const ids = try alloc.alloc([]const u8, inputs.len);
-            defer alloc.free(ids);
-            for (inputs, ids) |input, *id| id.* = input.id;
-            try journal.notePlaced(state.alloc, ids);
+            // Inputs the stopped turn accepted and never placed go to the
+            // model with the resume, and its first progress places them.
+            const left = (try session.sink.takeLeftTurn(alloc)) orelse return noInterruptedTurn();
+            recovery_checkpoint = left.checkpoint;
+            answered_step = left.answered_step;
+            yielded_turn = left.yielded;
+            // A host that stopped the turn itself closed it, so that stop is not a death.
+            const stop: recovery_rules.Stop = if (yielded_turn) .yield else if (prompt_input.host_stopped) .close else .crash;
+            crashes = recovery_rules.crashesAfter(left.crashes, stop);
             break :resumed try session.sink.continueTurn(null, crashes);
         };
         // Stored before a rerun or a send, so a death after it still counts.
@@ -2448,10 +2441,10 @@ pub fn handlePromptWithInputId(
             debug_trace.logf("session", "event=libfx_journal_resume_store_cancelled session={s} next=progress_barrier", .{session.session_id});
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            journal.storeResumedWithNextProgress();
+            session.sink.resumeStoreRefused();
             break :stored false;
         };
-        journal.dropPendingResume(state.alloc);
+        session.sink.dropLeftTurn();
         recovery_resume = .{ .crashes = crashes };
         continued_turn = if (yielded_turn) .yielded else .interrupted;
         // At the crash-loop guard the turn ends with no rerun and no send.
@@ -2461,7 +2454,7 @@ pub fn handlePromptWithInputId(
         // that they may have partly run.
         if (rerun_step) |step| if (prompt_input.rerun_call_ids.len > 0) {
             if (ctx.observer) |observer| observer.beginTurn(recovery_checkpoint.?.user.text, true);
-            _ = try libfx_journal.rerunCalls(alloc, &recovery_checkpoint.?, step, ResumeRerun{
+            _ = try session_sink.rerunCalls(alloc, &recovery_checkpoint.?, step, ResumeRerun{
                 .ctx = &ctx,
                 .cancel_flag = &session.cancel_flag,
                 .max_result_bytes = session.turn_settings.max_tool_result_bytes,
@@ -2498,29 +2491,24 @@ pub fn handlePromptWithInputId(
                 .message = "This session does not support durable recovery",
             },
         };
-    } else if (session.sink.libfxJournal()) |journal| {
-        // A new prompt instead of a resume ends the open turn as interrupted,
-        // and a turn its host cancelled as cancelled.
-        if (journal.pending_resume) |pending| {
-            var turn = pending.interruptedTurn();
-            if (journal.cancel_marked) turn.interrupted.terminal_reason = .cancelled;
-            try persistAcpHistoryTurn(alloc, session, turn, null, null);
-            journal.dropPendingResume(state.alloc);
-        }
+    } else if (session.sink.leftTurnEnded()) |turn| {
+        // A new prompt instead of a resume ends the turn a stop left as
+        // interrupted, and one its host cancelled as cancelled.
+        try persistAcpHistoryTurn(alloc, session, turn, null, null);
+        session.sink.dropLeftTurn();
     }
 
-    if (session.sink.libfxJournal()) |journal| {
+    if (session.sink.keeps(.checkpoints)) {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        journal.startYieldClock(prompt_input.yield_at_ms);
         // A new turn's first progress records the host's id for it; a
         // resumed turn keeps the id it started with.
-        journal.nameNextTurn(prompt_input.turn_id);
+        session.sink.turnStarting(prompt_input.turn_id, prompt_input.yield_at_ms);
         // A follow-up's turn places it in its first progress, a barrier. The
         // web core records its acceptance only now.
         if (prompt_input.input_id) |input_id| {
             if (!prompt_input.input_accepted) _ = try session.sink.inputAccepted(prompt_input.text, input_id, .follow_up);
-            try journal.placeFollowUp(state.alloc, input_id);
+            try session.sink.followUpPlaced(input_id);
         }
     }
 
@@ -3175,13 +3163,14 @@ const ParsedPromptInput = struct {
         self.images = images;
     }
 
-    /// Tells `journal` which captured images the host stored before it sent
-    /// them, so its events name them. `captureImagesInline` keeps the order.
-    fn noteStoredImages(self: *const ParsedPromptInput, session_alloc: Allocator, journal: *libfx_journal.Journal) Allocator.Error!void {
+    /// Tells the session's store which captured images the host stored
+    /// before it sent them, so its events name them. `captureImagesInline`
+    /// keeps the order.
+    fn noteStoredImages(self: *const ParsedPromptInput, sink: session_sink.SessionSink) Allocator.Error!void {
         std.debug.assert(self.images.len == self.pending_images.len);
         for (self.images, self.pending_images) |image, pending| {
             const name = pending.stored_name orelse continue;
-            try journal.noteStoredImage(session_alloc, image, name);
+            try sink.promptImageStored(image, name);
         }
     }
 
@@ -3742,30 +3731,31 @@ fn pulseHostSteering(raw_ctx: *anyopaque) anyerror!void {
     }
 }
 
-/// A journaled session's next progress places the inputs a boundary took.
+/// The next progress of a session whose store keeps where inputs go places
+/// the inputs a boundary took.
 fn noteJournalPlacement(ctx: *AcpContext, input_ids: []const ?[]u8) !void {
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return;
+    if (!session.sink.keeps(.input_placement)) return;
     for (input_ids) |maybe_id| {
         const id = maybe_id orelse continue;
-        try journal.notePlaced(ctx.state.alloc, &.{id});
+        try session.sink.inputsPlaced(&.{id});
     }
 }
 
-/// The web core takes steering from the host at a boundary, so a journaled
-/// session records each input as accepted when it arrives, and the next
-/// progress places it in the same barrier.
+/// The web core takes steering from the host at a boundary, so a session
+/// whose store keeps where inputs go records each input as accepted when it
+/// arrives, and the next progress places it in the same barrier.
 fn acceptHostSteering(ctx: *AcpContext, taken: []const js_host_steering.Taken) !void {
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return;
+    if (!session.sink.keeps(.input_placement)) return;
     for (taken) |entry| {
         const id = entry.id orelse continue;
         _ = try session.sink.inputAccepted(entry.text, id, .steer);
-        try journal.notePlaced(ctx.state.alloc, &.{id});
+        try session.sink.inputsPlaced(&.{id});
     }
 }
 
@@ -4741,18 +4731,22 @@ const SessionCallbacks = session_callbacks.SessionCallbacks(AcpContext, struct {
         return session.sink;
     }
 
-    /// A call the provider runs has no effect here to guard. A call to an
-    /// idempotent tool that does not write runs ahead of its intent: a crash
-    /// before the intent lands only makes the model ask again, and running a
-    /// lookup twice under a new execution id is harmless. Every other call
-    /// waits, so a call with effects is never unrecorded, and an idempotent
-    /// writer keeps the execution id its effect is keyed on: only a stored
-    /// intent reruns a call under the same id.
+    /// A call to an idempotent tool that does not write runs ahead of its
+    /// intent: a crash before the intent lands only makes the model ask
+    /// again, and running a lookup twice under a new execution id is
+    /// harmless. Every other call waits, so a call with effects is never
+    /// unrecorded, and an idempotent writer keeps the execution id its effect
+    /// is keyed on: only a stored intent reruns a call under the same id. A
+    /// call fx's registry does not hold runs nothing here, so it does not
+    /// wait. That is every call the provider ran: it is named for the
+    /// provider's search backend, such as `exa_search`, and a libfx session
+    /// registers its provider tool as `web_search` (`server.zig`
+    /// `libfx_provider_tools`).
     pub fn intentWaits(ctx: *AcpContext, calls: []const ToolCall) bool {
         const registry = ctx.toolRegistry();
         for (calls) |call| {
             const tool = registry.lookup(call.name) orelse continue;
-            if (tool.provider_executed or (tool.host_idempotent and tool.host_concurrent)) continue;
+            if (tool.host_idempotent and tool.host_concurrent) continue;
             return true;
         }
         return false;
@@ -4842,7 +4836,7 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
 /// event as a `libfx/journal_append` notification, and a wait for the host's
 /// store as a `libfx/journal_flush` request, which the web core asks its
 /// host's import for instead.
-pub fn journalWire(state: *server.ServerState) libfx_journal.Wire {
+pub fn journalWire(state: *server.ServerState) session_sink.JournalWire {
     return .{ .context = state, .append_fn = appendJournalEvents, .flush_fn = flushJournalWire };
 }
 
@@ -5115,40 +5109,37 @@ test "a failed ACP prompt drops its open turn only on native fx acp, never over 
 /// settled. `session_alloc` owns the journal's state. With no journal, this
 /// ends nothing: native `fx acp` drops a refused turn in `dropRefusedV2Turn`
 /// and a failed one in `dropFailedV2Turn`.
+///
+/// The steers the turn never placed go back to the host here for a turn that
+/// ended with no commit and no clear, as a failed or refused one does. A
+/// committed turn handed them back with its commit (`persistAcpHistoryTurn`),
+/// and a cancelled one whose checkpoint the runtime cleared handed them back
+/// before the clear (`SessionCallbacks.checkpointCleared`), so a crash between
+/// the two never leaves an accepted steer on an ended turn; here none are
+/// left.
 fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return;
+    if (!session.sink.keeps(.input_placement)) return;
     try handBackUnplacedSteersLocked(alloc, session_alloc, session);
-    if (journal.progress_open) {
-        debug_trace.logf("session", "event=libfx_journal_turn_closed reason=ended_without_commit", .{});
-        try session.sink.dropOpenTurn("ended_without_commit");
-    }
-    try journal.endUnplaced(alloc, session_alloc, session.session_id);
-    if (journal.takeCancelledProgress()) |checkpoint| {
-        var unused = checkpoint;
-        unused.deinit(session_alloc);
-    }
+    try session.sink.turnEndedUncommitted(alloc);
 }
 
-/// Ends the turn a journal left open that its host cancelled, as a cancel
-/// ends a running turn: the steers it accepted and never placed go back to
-/// the host as withdrawn, and it commits as interrupted. Nothing reruns and
-/// no model request goes out. `session_alloc` owns the journal's state.
-fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
-    const journal = session.sink.libfxJournal().?;
+/// Ends the turn a stop left that its host cancelled, as a cancel ends a
+/// running turn: the steers it accepted and never placed go back to the host
+/// as withdrawn, and it commits as interrupted. Nothing reruns and no model
+/// request goes out.
+fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !void {
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const inputs = journal.takePendingInputs();
-        defer journal_events.freePendingInputs(session_alloc, inputs);
-        for (inputs) |input| try session.sink.inputWithdrawn(.{ .named = input.id });
-        if (inputs.len > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d} reason=cancelled_resume", .{inputs.len});
+        const withdrawn = try session.sink.withdrawLeftInputs();
+        if (withdrawn > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d} reason=cancelled_resume", .{withdrawn});
     }
-    var turn = journal.pending_resume.?.interruptedTurn();
+    var turn = session.sink.leftTurn().?;
     turn.interrupted.terminal_reason = .cancelled;
     try persistAcpHistoryTurn(alloc, session, turn, null, null);
-    journal.dropPendingResume(session_alloc);
+    session.sink.dropLeftTurn();
     debug_trace.logf("session", "event=libfx_journal_cancelled_turn_ended session={s} sent=none", .{session.session_id});
 }
 
@@ -5159,13 +5150,7 @@ fn commitCancelledJournalTurn(alloc: Allocator, session_alloc: Allocator, sessio
     var cancelled = cancelled: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return;
-        var checkpoint = journal.takeCancelledProgress() orelse return;
-        if (!journal.progress_open) {
-            checkpoint.deinit(session_alloc);
-            return;
-        }
-        break :cancelled checkpoint;
+        break :cancelled session.sink.takeCancelledCheckpoint() orelse return;
     };
     defer cancelled.deinit(session_alloc);
     try persistAcpHistoryTurn(alloc, session, cancelled.interruptedTurn(), prompt_input, session_alloc);
@@ -5241,7 +5226,7 @@ fn persistAcpHistoryTurn(
     defer if (prepared_owned) types.freeHistoryTurn(alloc, prepared);
     // The running turn's own end hands back its unplaced libfx steers;
     // ending an earlier turn for a new prompt does not.
-    if (session.sink.libfxJournal() != null) {
+    if (session.sink.keeps(.input_placement)) {
         if (hand_back_alloc) |backing| try handBackUnplacedSteersLocked(alloc, backing, session);
     }
     var capture_token: ?session_adapter.Session.CaptureTurn = null;
@@ -5264,7 +5249,7 @@ fn persistAcpHistoryTurn(
         prepared_owned = false;
         if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
         try keepImageWindow(alloc, session);
-        if (session.wasm_state != null) try sessions.commitWasmSessionLocked(alloc, session);
+        if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
         return;
     }
     session.turn_capture.committed(capture_token);
@@ -5280,8 +5265,7 @@ fn persistAcpHistoryTurn(
 /// the window give up their bytes. A turn that fails before it is recorded
 /// drops nothing, so a reopen keeps the same images.
 fn keepImageWindow(alloc: Allocator, session: *server.ActiveSessionState) Allocator.Error!void {
-    const journal = if (session.sink.libfxJournal()) |value| value else return;
-    try journal.dropOutsideWindow(alloc, alloc, session.session_rt.agent.history.items);
+    try session.sink.historyWindowMoved(alloc, session.session_rt.agent.history.items);
 }
 
 fn commitContextCompaction(
@@ -5310,33 +5294,11 @@ fn commitContextCompaction(
             if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
         }
     }
+    // A wasm host's snapshot store saves the whole session again, with the
+    // history the compaction leaves.
     if (comptime host_target.is_wasm) {
-        if (session.wasm_state) |*base| {
-            var next = try base.dupe(ctx.alloc);
-            var next_owned = true;
-            defer if (next_owned) next.deinit(ctx.alloc);
-            const history = try session_runtime.snapshotOwnedContextHistory(ctx.alloc, prepared, 0, 0);
-            types.freeHistoryTurnSlice(ctx.alloc, next.history);
-            next.history = history;
-            const permission_state = try session.session_rt.snapshotPermissionState(ctx.alloc);
-            next.permission_state.deinit(ctx.alloc);
-            next.permission_state = permission_state;
-            next.context_history_start = 0;
-            next.conversation_language = session.session_rt.languageSnapshot();
-            next.updated_at_ms = io_mod.milliTimestamp();
-            const model = try ctx.alloc.dupe(u8, session.model);
-            ctx.alloc.free(next.preferences.model);
-            next.preferences.model = model;
-            next.preferences.provider = session.provider;
-            next.preferences.effort = session.turn_settings.effort;
-            next.preferences.fast_mode = session.turn_settings.fast_mode;
-            next.preferences.ultrafast_mode = session.turn_settings.ultrafast_mode;
-            const revision = try @import("../core/session/js_host_session_store.zig").commit(ctx.alloc, next, session.wasm_revision);
-            if (session.wasm_revision) |old| ctx.alloc.free(old);
-            base.deinit(ctx.alloc);
-            session.wasm_state = next;
-            session.wasm_revision = revision;
-            next_owned = false;
+        if (session.sink.keeps(.whole_session)) {
+            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session), session.turn_settings.ultrafast_mode);
             if (active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
             }
@@ -8673,6 +8635,8 @@ const AcpRoutedChildCase = struct {
     libfx_host: bool = true,
     /// The live session holds a ready Grok login of its own.
     live_grok_login: bool = false,
+    /// When that login is due for a refresh; null when never.
+    live_refresh_after_ms: ?i64 = null,
     /// Runs the adapter with ACP's route rule on this copy of the parent's
     /// sign-in, the copy `runSubagentChild` holds when the client switched
     /// the session after it was taken.
@@ -8739,8 +8703,10 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
         secret.zeroAndFree(alloc, state.api_key);
         state.api_key = try alloc.dupe(u8, "live-grok-token");
         state.credential_source = .grok_subscription;
+        state.credential_refresh_after_ms = case.live_refresh_after_ms;
         active.api_key = state.api_key;
         active.credential_source = .grok_subscription;
+        active.credential_refresh_after_ms = case.live_refresh_after_ms;
     } else if (parent_provider != .gateway) {
         // The parent's turn on a route the host manages left the host marker.
         secret.zeroAndFree(alloc, state.api_key);
@@ -8848,6 +8814,36 @@ test "a subagent never sends its copy of the Gateway key on a Grok route that th
     try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
     try std.testing.expect(!std.mem.eql(u8, grok.secret(), "gateway-key"));
     try std.testing.expectEqualStrings("stored-access", grok.secret());
+}
+
+test "a subagent signs in again when its copy of the Grok login is due for a refresh, and keeps the copy before then" {
+    // A refresh time long past: the copy is due, so the child reads the stored login.
+    const refreshed = try runAcpRoutedChildForTest(.{
+        .parent_provider = .grok,
+        .child_provider = .grok,
+        .child_model = "grok-4.5",
+        .libfx_host = false,
+        .live_grok_login = true,
+        .live_refresh_after_ms = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 1), refreshed.requests);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, refreshed.source.?);
+    try std.testing.expectEqualStrings("stored-access", refreshed.secret());
+
+    // A refresh time in 2100: the copy is not due, so the child sends it and reads nothing.
+    const kept = try runAcpRoutedChildForTest(.{
+        .parent_provider = .grok,
+        .child_provider = .grok,
+        .child_model = "grok-4.5",
+        .libfx_host = false,
+        .live_grok_login = true,
+        .live_refresh_after_ms = 4102444800000,
+    });
+    try std.testing.expectEqual(@as(usize, 1), kept.requests);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, kept.source.?);
+    try std.testing.expectEqualStrings("live-grok-token", kept.secret());
+    try std.testing.expectEqual(@as(usize, 0), kept.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), kept.store_calls);
 }
 
 test "ACP refreshes typed registry context and propagates enabled gathering errors" {

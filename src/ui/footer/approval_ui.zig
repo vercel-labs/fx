@@ -7,6 +7,7 @@ const permission_request = @import("../../core/permissions/permission_request.zi
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const approval_readiness = @import("approval_readiness.zig");
@@ -1377,6 +1378,8 @@ fn appendApprovalPlaceholder(
     placeholder: []const u8,
 ) !void {
     var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
+    // The writer holds the row's bytes, so a write that fails gives them back.
+    errdefer out.* = writer.toArrayList();
     try writeApprovalPlaceholder(&writer.writer, placeholder);
     out.* = writer.toArrayList();
 }
@@ -1733,15 +1736,24 @@ fn approvalDraftWindow(
     else
         safe_cursor;
 
+    // The units before the cursor are read in the text before it, as its
+    // width is: the cursor can sit inside one character, such as after a
+    // paste before a joiner, and that character's unit in the whole draft
+    // would end past the cursor.
+    const before_cursor = draft[0..safe_cursor];
     var before_start: usize = 0;
-    var before_width = display_width.visibleWidth(draft[0..safe_cursor]);
+    var before_width = display_width.visibleWidth(before_cursor);
     while (before_start < safe_cursor and
         before_width + cursor_width > max_width)
     {
-        const leading_unit = display_width.displayUnitAt(draft, before_start);
+        const leading_unit = display_width.displayUnitAt(before_cursor, before_start);
         before_width -|= leading_unit.cell_width;
         before_start += leading_unit.byte_len;
     }
+    // A mark is a unit of its own, so a cut that leaves out a character
+    // leaves out its marks too: they would join the choice's prefix drawn
+    // before the draft.
+    if (before_start > 0) before_start = display_width.zeroWidthMarksEnd(before_cursor, before_start);
 
     const after_width = max_width -| (before_width + cursor_width);
     const after = display_width.prefixByWidth(
@@ -2935,6 +2947,116 @@ test "approval panel keeps the amendment tail and cursor visible" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 32);
 }
 
+test "approval panel draws an amendment whose cursor sits inside one joined character" {
+    // FXC-3400: a paste at the start of a draft that starts with a joiner
+    // leaves the cursor inside one joined character, and the panel row
+    // panicked at the widths where the draft has 1 or 2 columns.
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .label = "shell.run printf done" }));
+    _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+    _ = try prompt.decision.insertAmendmentSlice(alloc, "\u{200D}\u{1F469}\u{200D}\u{1F467}", 4096);
+    _ = try prompt.decision.apply(alloc, .{ .edit_draft = .cursor_home }, prompt.request.?.amendment_allowed, null);
+    _ = try prompt.decision.insertAmendmentSlice(alloc, "\u{1F468}", 4096);
+    for (8..40) |width| {
+        var row = try composeApprovalPanelRow(alloc, prompt.projection().?, @intCast(width), 6, interaction_state.approval_panel_rows_spacious);
+        defer row.deinit(alloc);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+    }
+}
+
+test "an approval draft cut at its start leaves out the marks of the character it cuts" {
+    // From #4651's deep review: the window kept the accent of the character
+    // it left out, which joined the choice's prefix drawn before the draft.
+    const draft = "\u{6f22}\u{0301}x";
+    const cut = approvalDraftWindow(draft, draft.len, 2);
+    try std.testing.expectEqualStrings("x", cut.before);
+    // A mark of a kept character stays with it.
+    const kept_draft = "ae\u{0301}x";
+    const kept = approvalDraftWindow(kept_draft, kept_draft.len, 3);
+    try std.testing.expectEqualStrings("e\u{0301}x", kept.before);
+    // From #4684's deep review: a window that cuts nothing keeps a mark at
+    // the draft's start, which belongs to no character it leaves out.
+    const leading = approvalDraftWindow("\u{0301}x", "\u{0301}x".len, 3);
+    try std.testing.expectEqualStrings("\u{0301}x", leading.before);
+    // The marks are skipped only in the text before the cursor: a cursor
+    // right before a mark keeps the window's start at the cursor.
+    const before_mark = approvalDraftWindow("\u{6f22}\u{0301}x", "\u{6f22}".len, 1);
+    try std.testing.expectEqualStrings("", before_mark.before);
+    try std.testing.expect(before_mark.cursor_visible);
+    // A cut that leaves only stacked marks before the cursor leaves them out.
+    const stacked = "\u{6f22}\u{0301}\u{0302}";
+    const marks_only = approvalDraftWindow(stacked, stacked.len, 2);
+    try std.testing.expectEqualStrings("", marks_only.before);
+}
+
+test "approval panel row draws no mark of a cut character on the choice before the draft" {
+    // From #4684's deep review: the cut draft's accent landed on the last
+    // cell of the choice drawn before the draft. Every width that cuts the
+    // wide character must leave its mark out of the row.
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .label = "shell.run printf done" }));
+    _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+    _ = try prompt.decision.insertAmendmentSlice(alloc, "\u{6f22}\u{0301}QZW", 4096);
+    var cut_widths: usize = 0;
+    for (12..60) |width| {
+        var row = try composeApprovalPanelRow(alloc, prompt.projection().?, @intCast(width), 6, interaction_state.approval_panel_rows_spacious);
+        defer row.deinit(alloc);
+        var grid = try vt_emulator.Grid.init(alloc, @intCast(width), 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var wide_drawn = false;
+        var q_drawn = false;
+        for (1..width + 1) |col| {
+            const cell = grid.cellAt(1, @intCast(col)).?;
+            if (cell.codepoint == 0x6f22) wide_drawn = true;
+            if (cell.codepoint == 'Q') q_drawn = true;
+            // Only the wide character carries the mark.
+            if (cell.combining_suffix_id != 0) try std.testing.expectEqual(@as(u21, 0x6f22), cell.codepoint);
+        }
+        // The draft is cut right after the wide character and its mark.
+        if (q_drawn and !wide_drawn) cut_widths += 1;
+    }
+    try std.testing.expect(cut_widths > 0);
+}
+
+test "an approval draft window with its cursor inside one character never cuts past the cursor" {
+    // FXC-3400: after a paste before a joiner, the cursor sits inside one
+    // joined character. The cut measured that character in the whole draft,
+    // where it ends past the cursor, so the window's start passed its end and
+    // fx panicked.
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    const inside = approvalDraftWindow(family, "\u{1F468}".len, 2);
+    try std.testing.expectEqualStrings("", inside.before);
+    try std.testing.expect(inside.cursor_visible);
+    // Every cursor position, at a character's start or inside one, at every
+    // width: the first part ends at the cursor, and the window fits.
+    const drafts = [_][]const u8{
+        family,
+        "a" ++ family ++ "b",
+        "\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "e\u{0301}\u{0302}x\u{6f22}y",
+        "\u{1F1FA}\u{1F1F8}\u{1F1EF}\u{1F1F5}",
+        "#\u{FE0F}\u{20E3}z\u{1F44D}\u{1F3FD}",
+    };
+    for (drafts) |draft| {
+        var cursor: usize = 0;
+        while (cursor <= draft.len) : (cursor += 1) {
+            if (cursor < draft.len and (draft[cursor] & 0xC0) == 0x80) continue;
+            for (0..9) |width| {
+                const window = approvalDraftWindow(draft, cursor, width);
+                if (!window.cursor_visible) continue;
+                try std.testing.expectEqual(cursor, @intFromPtr(window.before.ptr) - @intFromPtr(draft.ptr) + window.before.len);
+                const cursor_cells = if (window.cursor_unit.len > 0) display_width.visibleWidth(window.cursor_unit) else 1;
+                try std.testing.expect(display_width.visibleWidth(window.before) + cursor_cells + display_width.visibleWidth(window.after) <= width);
+            }
+        }
+    }
+}
+
 test "approval amendment window follows the cursor by display units" {
     const exact = approvalDraftWindow("abc", 1, 3);
     try std.testing.expectEqualStrings("a", exact.before);
@@ -3437,32 +3559,61 @@ test "file approval preview rows fill the row when the diff style has a backgrou
     try std.testing.expectEqual(@as(usize, 20), display_width.visibleWidthIgnoringAnsi(plain.items));
 }
 
-fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, row_count: u16) !void {
+fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, width: u16, row_count: u16) !void {
     var row_index: u16 = 0;
     while (row_index < row_count) : (row_index += 1) {
-        var row = try composeInlineApprovalPanelRow(alloc, approval, 160, 24, row_index);
+        var row = try composeInlineApprovalPanelRow(alloc, approval, width, 24, row_index);
         row.deinit(alloc);
     }
+}
+
+test "an approval placeholder that runs out of memory while it grows gives the row back" {
+    // From #4679's deep review: the placeholder hands the row to a writer,
+    // and a write that failed left the writer holding the row's bytes.
+    const placeholder = "and tell fx what to do " ++ text_utils.repeat("x", 300);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        out.appendSlice(alloc, "> ") catch continue;
+        appendApprovalPlaceholder(alloc, &out, placeholder) catch |err| {
+            const any: anyerror = err;
+            if (any != error.OutOfMemory and any != error.WriteFailed) return err;
+            continue;
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    // The row's own allocation, and at least one that the writer makes after
+    // it holds the row.
+    try std.testing.expect(fail_index > 1);
 }
 
 test "inline approval rows that run out of memory while they grow are freed" {
     const alloc = std.testing.allocator;
     // Rows long enough to grow more than once, so a later growth can fail
     // after an earlier one. The action row draws an MCP tool's arguments
-    // with its own cut.
-    const requests = [_]permission_request.PermissionRequest{
-        .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" },
-        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" },
+    // with its own cut. From #4679's deep review: a request with no preview
+    // grows the action row, and a long explanation grows the row below it,
+    // more than once each at 200 columns.
+    const Case = struct { request: permission_request.PermissionRequest, width: u16 };
+    const cases = [_]Case{
+        .{ .request = .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" }, .width = 160 },
+        .{ .request = .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" }, .width = 160 },
+        .{ .request = .{ .label = "web.fetch https://example.com/" ++ text_utils.repeat("x", 220) }, .width = 200 },
+        .{ .request = .{ .label = "web.fetch https://example.com/", .explanation = text_utils.repeat("detailed permission explanation ", 7) }, .width = 200 },
     };
-    for (requests) |request| {
+    for (cases) |case| {
+        const request = case.request;
         var prompt = ApprovalPrompt{};
         defer prompt.deinit(alloc);
         try std.testing.expect(try prompt.syncRequest(alloc, request));
-        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, 160, 24);
+        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, case.width, 24);
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
-            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, row_count) catch |err| {
+            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, case.width, row_count) catch |err| {
                 const any: anyerror = err;
                 if (any != error.OutOfMemory and any != error.WriteFailed) return err;
             };
