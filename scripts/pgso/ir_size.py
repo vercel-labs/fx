@@ -145,6 +145,7 @@ import argparse
 import bisect
 import ctypes as C
 import json
+import os
 import pathlib
 import re
 import sys
@@ -245,6 +246,7 @@ class _Skip(Exception):
 
 class Llvm:
     def __init__(self, library: pathlib.Path) -> None:
+        self.library = library
         self.lib = C.CDLL(str(library))
         f = self._fn
         self.ContextCreate = f("LLVMContextCreate", P)
@@ -422,7 +424,12 @@ class Llvm:
         self.DeleteFunction = f("LLVMDeleteFunction", None, P)
 
     def _fn(self, name, res, *args):
-        fn = getattr(self.lib, name)
+        # A library that is not libLLVM, or an LLVM without this function,
+        # has no such symbol; say so, not with a traceback.
+        try:
+            fn = getattr(self.lib, name)
+        except AttributeError as error:
+            raise PassError(f"{self.library} has no {name}; it is not the libLLVM this pass needs") from error
         fn.restype = res
         fn.argtypes = list(args)
         return fn
@@ -430,14 +437,14 @@ class Llvm:
     def load(self, path: pathlib.Path):
         ctx = self.ContextCreate()
         buf, msg, mod = P(), C.c_char_p(), P()
-        if self.CreateMemBuf(str(path).encode(), C.byref(buf), C.byref(msg)):
+        if self.CreateMemBuf(os.fsencode(path), C.byref(buf), C.byref(msg)):
             raise PassError(f"cannot read {path}")
         if self.ParseBC(ctx, buf, C.byref(mod)):
             raise PassError(f"cannot parse bitcode {path}")
         return ctx, mod
 
     def save(self, mod, path: pathlib.Path) -> None:
-        if self.WriteBC(mod, str(path).encode()):
+        if self.WriteBC(mod, os.fsencode(path)):
             raise PassError(f"cannot write bitcode {path}")
 
     def name(self, value) -> str:
