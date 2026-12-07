@@ -1258,18 +1258,22 @@ test("ACP keeps no FX_MODEL in a new session's log or after an effort change, an
     expect(created.error).toBeUndefined();
     const sessionId = created.result.sessionId as string;
     const savedPrefs = () => (logLines(root.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any)?.value;
-    expect(savedPrefs()?.model).toBe("openai/settings-model");
+    // An effort change before the first prompt, while the session is only in memory.
     const effort = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }, 3) as any;
     expect(effort.error).toBeUndefined();
+    // The first prompt writes the session's log (D24).
+    const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }, 4) as any;
+    expect(prompted.error).toBeUndefined();
     expect(savedPrefs()?.model).toBe("openai/settings-model");
     expect(JSON.stringify(savedPrefs()?.effort)).toContain("high");
     // A model the client picks is the session's own choice.
-    const picked = await client.request("session/set_config_option", { sessionId, configId: "model", value: "openai/picked-model" }, 4) as any;
+    const picked = await client.request("session/set_config_option", { sessionId, configId: "model", value: "openai/picked-model" }, 5) as any;
     expect(picked.error).toBeUndefined();
     expect(savedPrefs()?.model).toBe("openai/picked-model");
-    const low = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }, 5) as any;
+    const low = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }, 6) as any;
     expect(low.error).toBeUndefined();
     expect(savedPrefs()?.model).toBe("openai/picked-model");
+    expect(JSON.stringify(savedPrefs()?.effort)).toContain("low");
     expect(client.stderr).toBe("");
   } finally {
     await client?.close();
@@ -1291,11 +1295,12 @@ test("ACP keeps no FX_PROVIDER in a new session's log or after an effort change,
         const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
         return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
       };
-      // FX_PROVIDER is this run's: the session keeps the settings' pair.
-      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
       const sent = fixture.requests.length;
+      // The first prompt writes the session's log (D24).
       const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
       if (prompted.error) throw new Error(JSON.stringify(prompted));
+      // FX_PROVIDER is this run's: the session keeps the settings' pair.
+      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
       const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
       expect(turn.length).toBeGreaterThan(0);
       for (const request of turn) {
