@@ -2661,6 +2661,16 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
+    /// Whether a turn's finish the worker pushed is still waiting for the
+    /// main loop to commit or drop it, so that turn's end is not in its
+    /// session's log yet. Always false without the commit gate, which alone
+    /// counts finishes.
+    pub fn hasUnsavedFinish(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.commit_gate and self.unacknowledged_finishes > 0;
+    }
+
     fn noteFinishPushedLocked(self: *WorkerRuntime) void {
         self.unacknowledged_finishes +|= 1;
     }
