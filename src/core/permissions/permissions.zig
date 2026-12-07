@@ -2609,6 +2609,35 @@ test "a write to the hooks trust file is refused when home is a symlink and its 
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "real/.fx", .{}));
 }
 
+test "out of memory while resolving a hooks trust folder that does not exist yet is returned, never read as another file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    try tmp.dir.createDirPath(io_mod.getIo(), "real");
+    const real = try std.Io.Dir.path.join(alloc, &.{ base, "real" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "link", .{ .is_directory = true });
+    const home = try std.Io.Dir.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // With no .fx folder the folder resolves through its nearest existing
+    // parent, the symlinked home, which the test with real/.fx never reaches.
+    const through_real = try std.Io.Dir.path.join(alloc, &.{ real, ".fx", "hooks-trust.json" });
+    defer alloc.free(through_real);
+    try testing_allocator.expectEachAllocationFailureReturned(expectHooksTrustFileRefused, .{ real, through_real });
+    const through_link = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "hooks-trust.json" });
+    defer alloc.free(through_link);
+    try testing_allocator.expectEachAllocationFailureReturned(expectHooksTrustFileRefused, .{ real, through_link });
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "real/.fx", .{}));
+}
+
 fn checkCommandTargetAllocationFailures(alloc: std.mem.Allocator) !void {
     const shown = try displayTargetForPolicy(alloc, "/tmp/workspace", "/tmp/workspace/sub::npm test", .command_cwd);
     defer alloc.free(shown);
