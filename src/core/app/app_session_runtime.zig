@@ -1664,6 +1664,9 @@ pub fn Runtime(comptime App: type) type {
             diagnostics.resetSession();
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
+            // The closed session's close keeps the cancel (`Session.close`),
+            // and its "Cancelling…" line went with its transcript.
+            if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -17611,6 +17614,30 @@ test "a painted save-failure notice is not written again after Ctrl+L and /new" 
     try std.testing.expectEqual(@as(usize, 0), countVisibleSaveFailureNotices(&app.shell));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
     try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+}
+
+test "a /new after Esc leaves the closed session's Cancelling for it, and the new session never says Cancelled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
+    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    // The closed session's close keeps its cancel; the new session's
+    // transcript has no line to change (`tests/tla/recovery/Resume.tla`
+    // ShownCancelKept).
+    try std.testing.expect(app.agent().cancel_notice == null);
 }
 
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {
