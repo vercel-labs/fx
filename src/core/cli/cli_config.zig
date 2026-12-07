@@ -502,6 +502,12 @@ pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !
         .files => |files| files,
         .missing, .shipped, .in_two_mods => return null,
     };
+    // A sibling for the other mode that does not load leaves that mode
+    // with fx's own colors.
+    for (files) |*file| {
+        if (file.loads()) continue;
+        return try alloc.print("{s} is saved, but {f} does not load, so a terminal in its mode shows fx's own colors · fx theme check {s} says where", .{ value.named, text_utils.terminalSafe(file.file), value.named });
+    }
     var ignored: usize = 0;
     for (files) |file| ignored += file.report.warningCount();
     if (ignored == 0) return null;

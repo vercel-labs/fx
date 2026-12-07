@@ -2009,6 +2009,8 @@ pub const ThemeShowSnapshot = struct {
     /// `pin`, `colorfgbg`, or `unknown`.
     terminal_mode_from: []const u8,
     problems: []const ThemeProblemSnapshot = &.{},
+    /// Problems past the report's limit, counted and not listed.
+    left_out: usize = 0,
 
     pub fn render(self: ThemeShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -2060,6 +2062,7 @@ pub const ThemeShowSnapshot = struct {
             try problem.writeSentence(w, arena);
             try w.writeByte('\n');
         }
+        if (self.left_out > 0) try w.print("note      and {d} more\n", .{self.left_out});
         return try out.toOwnedSlice();
     }
 
@@ -2080,6 +2083,7 @@ pub const ThemeShowSnapshot = struct {
             .mode = self.mode,
             .terminal_mode = self.terminal_mode,
             .terminal_mode_from = self.terminal_mode_from,
+            .left_out = self.left_out,
         });
         try j.beginArrayField("problems");
         for (self.problems, 0..) |problem, i| {

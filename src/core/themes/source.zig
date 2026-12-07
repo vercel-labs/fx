@@ -88,11 +88,11 @@ pub const Detail = struct {
         return if (self.len == 0) null else self.buf[0..self.len];
     }
 
-    /// `text` cut to fit.
+    /// `text` cut to fit, at a character's start.
     pub fn fromText(text_in: ?[]const u8) Detail {
         var detail: Detail = .{};
         const found = text_in orelse return detail;
-        detail.len = @min(found.len, detail.buf.len);
+        detail.len = text_utils.utf8BackwardBoundary(found, @min(found.len, detail.buf.len));
         @memcpy(detail.buf[0..detail.len], found[0..detail.len]);
         return detail;
     }
@@ -105,7 +105,7 @@ pub const Detail = struct {
             var w: std.Io.Writer = .fixed(&detail.buf);
             // A full buffer only cuts the detail short, which is its limit.
             writeFinding(&w, finding) catch {};
-            detail.len = w.end;
+            detail.len = text_utils.utf8BackwardBoundary(detail.buf[0..w.end], w.end);
             break;
         }
         return detail;
@@ -751,27 +751,19 @@ fn readThemeFileNamed(alloc: std.mem.Allocator, dir_path: []const u8, file_name:
         if (options.report != null) _ = parseNamed(alloc, bytes, name, options) catch {};
         return FileRead.failed(.not_json);
     }
-    const theme = parseNamed(alloc, bytes, name, options) catch |err| switch (err) {
+    // One parse, always with a report, so a file that fails says where
+    // without a second parse. A caller with no report gets one of its own
+    // that lasts only for this read.
+    var own_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer own_arena.deinit();
+    var own_report: shared_theme.Report = .{ .arena = own_arena.allocator() };
+    var reported = options;
+    if (reported.report == null) reported.report = &own_report;
+    const theme = parseNamed(alloc, bytes, name, reported) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .broken = .{ .problem = .not_a_theme, .detail = try firstErrorOf(alloc, bytes, name, options) } },
+        else => return .{ .broken = .{ .problem = .not_a_theme, .detail = .firstError(reported.report.?) } },
     };
     return .{ .theme = theme };
-}
-
-/// The parser's first error in `bytes`: from the caller's report when it has
-/// one, or else from a second parse with a report of its own.
-fn firstErrorOf(alloc: std.mem.Allocator, bytes: []const u8, name: []const u8, options: shared_theme.ParseOptions) error{OutOfMemory}!Detail {
-    if (options.report) |report| return .firstError(report);
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    var report: shared_theme.Report = .{ .arena = arena_state.allocator() };
-    var reported = options;
-    reported.report = &report;
-    _ = parseNamed(arena_state.allocator(), bytes, name, reported) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {},
-    };
-    return .firstError(&report);
 }
 
 /// Parses a theme loaded as `name`. A theme without "name", such as a named

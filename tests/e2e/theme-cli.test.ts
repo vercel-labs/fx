@@ -261,6 +261,28 @@ describe("fx theme check", () => {
     const set = fx(r, ["config", "set", "theme", "pz-light"]);
     expect(set.status).toBe(2);
     expect(set.stderr).toContain('~/.fx/themes/pz-light.json is not a theme fx can read (colors.divider "red" is not a color');
+    // The dark one saves, with a word about its sibling.
+    const dark = fx(r, ["config", "set", "theme", "pz-dark"]);
+    expect(dark.status).toBe(0);
+    expect(dark.stderr).toBe("fx config: pz-dark is saved, but ~/.fx/themes/pz-light.json does not load, so a terminal in its mode shows fx's own colors · fx theme check pz-dark says where\n");
+  });
+
+  test("fx theme show says how many problems it left out, and a long detail stays short", () => {
+    const r = makeRoot({ theme: "w300" });
+    const many: Record<string, string> = {};
+    for (let i = 0; i < 300; i++) many[`slot_${i}`] = "#fff";
+    writeFileSync(join(r.themes, "w300.json"), JSON.stringify({ type: "dark", colors: many }));
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
+    expect(shown.problems).toHaveLength(200);
+    expect(shown.left_out).toBe(100);
+    expect(fx(r, ["theme", "show"]).stdout).toEndWith("note      and 100 more\n");
+
+    writeFileSync(join(r.themes, "esc.json"), JSON.stringify({ type: "dark", colors: { divider: "\u001b".repeat(300) } }));
+    const esc = JSON.parse(fx(r, ["theme", "show", "--json"], { FX_THEME: "esc" }).stdout);
+    const why: string = esc.problems[0].why;
+    expect(why).toContain("is not a theme fx can read (colors.divider");
+    expect(why).toContain("\u2026)");
+    expect(why.length).toBeLessThan(512);
   });
 
   test("fx theme show lists the keys the theme that shows has and fx ignores", () => {

@@ -293,6 +293,7 @@ fn showSnapshot(
             // The loader reads the file whose colors show last.
             if (report.file.len > 0) snapshot.file = try safeValue(arena, report.file);
             snapshot.problems = try reportProblems(arena, &report);
+            snapshot.left_out = report.left_out;
         },
         .other_mode => {
             snapshot.shown = "fx";
