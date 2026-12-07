@@ -34,8 +34,9 @@
 //! after the save is stopped at once. A child that must outlive fx, the
 //! shared MCP owner and the MCP stop helper, starts through
 //! `spawnOutliving`: it holds and is refused the same way, and is not
-//! listed. Its pid is kept only so that `reapOutliving` waits for it if it
-//! exits while fx lives. scripts/check-process-door-boundary.sh refuses a
+//! listed. An owner's pid is kept only so that `reapOutliving` waits for it
+//! if it exits while fx lives; the stop helper's is not kept, because its
+//! owner may still signal that pid. scripts/check-process-door-boundary.sh refuses a
 //! start anywhere else.
 //!
 //! `run` runs a child the way `std.process.run` does, but in a process group

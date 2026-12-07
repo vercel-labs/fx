@@ -1399,8 +1399,8 @@ pub const Runtime = struct {
                     };
                 }
             }
-            // A shared owner or a stop helper that exited is reaped here, at
-            // least once a second, so none stays a zombie while fx runs.
+            // A shared owner that exited is reaped here, at least once a
+            // second, so none stays a zombie while fx runs.
             process_group.reapOutliving();
             r.expireLogins();
             r.endLogouts();
