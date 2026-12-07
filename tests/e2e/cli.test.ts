@@ -4109,7 +4109,7 @@ describe("cli: closed terminal", () => {
         },
       });
       try {
-        const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+        const fx = bunSpawnFx(["login", "vercel"], {
           cwd: home,
           env: {
             HOME: home,
