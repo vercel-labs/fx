@@ -73,6 +73,7 @@ import {
   startLegacyHttpSseFixture,
   startLegacyStreamableHttpFixture,
 } from "./fixtures/mcp-legacy-remote";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const LIVE_TIMEOUT = 120_000;
@@ -813,7 +814,7 @@ class AcpClient {
         inheritedEnv[key] = value;
       }
     }
-    const proc = nodeSpawn(FX_BIN, args, {
+    const proc = spawnFx(args, {
       env: localCreditsEnv({
         ...inheritedEnv,
         NO_COLOR: "1",
@@ -1235,6 +1236,106 @@ test("configured provider ACP shows the served-model notice once per session, ac
       expect(await resumed.waitForExit()).toBe(0);
       expect(resumed.stderr).toBe("");
     } finally { await resumed.close(); }
+  } finally { fixture.close(); }
+}, 45000);
+
+test("ACP keeps no FX_MODEL in a new session's log or after an effort change, and keeps a model the client picks", async () => {
+  const root = createIsolatedRoot("fx-acp-env-model-");
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ model: "openai/settings-model" }) + "\n");
+  const models = [FAKE_GATEWAY_MODEL, "openai/settings-model", "openai/picked-model"].map((id) => ({
+    id,
+    type: "language",
+    owned_by: "openai",
+    tags: ["tool-use"],
+    reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+  }));
+  const gateway = startFakeGateway([finalText("ACP_ENV_MODEL_OK")], { models } as any);
+  let client: AcpClient | null = null;
+  try {
+    // fakeGatewayEnv sets FX_MODEL, the environment's model for every run of the process.
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+    expect(created.error).toBeUndefined();
+    const sessionId = created.result.sessionId as string;
+    const savedPrefs = () => (logLines(root.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any)?.value;
+    // An effort change before the first prompt, while the session is only in memory.
+    const effort = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }, 3) as any;
+    expect(effort.error).toBeUndefined();
+    // The first prompt writes the session's log (D24).
+    const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }, 4) as any;
+    expect(prompted.error).toBeUndefined();
+    expect(savedPrefs()?.model).toBe("openai/settings-model");
+    expect(JSON.stringify(savedPrefs()?.effort)).toContain("high");
+    // A model the client picks is the session's own choice.
+    const picked = await client.request("session/set_config_option", { sessionId, configId: "model", value: "openai/picked-model" }, 5) as any;
+    expect(picked.error).toBeUndefined();
+    expect(savedPrefs()?.model).toBe("openai/picked-model");
+    const low = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }, 6) as any;
+    expect(low.error).toBeUndefined();
+    expect(savedPrefs()?.model).toBe("openai/picked-model");
+    expect(JSON.stringify(savedPrefs()?.effort)).toContain("low");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP keeps no FX_PROVIDER in a new session's log or with a model the client picks on it, and the session runs on it", async () => {
+  const fixture = createConfiguredProviderFixture();
+  (fixture.settings.providers.remote.model_metadata as Record<string, any>)["remote-other"] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+  fixture.save();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sessionId = created.result.sessionId as string;
+      const savedPrefs = () => {
+        const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+        return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+      };
+      const turnModels = async (on: AcpClient, text: string) => {
+        const sent = fixture.requests.length;
+        const prompted = await on.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }) as any;
+        if (prompted.error) throw new Error(JSON.stringify(prompted));
+        const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
+        expect(turn.length).toBeGreaterThan(0);
+        return [...new Set(turn.map((request) => `${request.body?.model} ${request.authorization}`))];
+      };
+      const pick = async (on: AcpClient, model: string) => {
+        const picked = await on.request("session/set_config_option", { sessionId, configId: "model", value: model }) as any;
+        if (picked.error) throw new Error(JSON.stringify(picked));
+      };
+      // The first prompt writes the session's log (D24), and runs on remote.
+      expect(await turnModels(client, "first")).toEqual(["remote-model Bearer own-provider-token"]);
+      // FX_PROVIDER is this run's: the session keeps the settings' pair.
+      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+      // A model the client picks runs on FX_PROVIDER's provider, which the
+      // session does not keep, so neither is kept.
+      await pick(client, "remote-other");
+      expect(await turnModels(client, "second")).toEqual(["remote-other Bearer own-provider-token"]);
+      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+
+      // The same after a load under FX_PROVIDER.
+      const loader = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote" } });
+      try {
+        await loader.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const loaded = await loader.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+        if (loaded.error) throw new Error(JSON.stringify(loaded));
+        expect(await turnModels(loader, "third")).toEqual(["remote-model Bearer own-provider-token"]);
+        await pick(loader, "remote-other");
+        expect(await turnModels(loader, "fourth")).toEqual(["remote-other Bearer own-provider-token"]);
+        expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+        loader.endStdin();
+        expect(await loader.waitForExit()).toBe(0);
+      } finally { await loader.close(); }
+    } finally { await client.close(); }
   } finally { fixture.close(); }
 }, 45000);
 
@@ -1669,6 +1770,58 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90000);
+
+test("ACP rebound folder: the first prompt sees its skills, and the launch folder's finished scan is never adopted", async () => {
+  const root = createIsolatedRoot("fx-acp-skill-rebind-");
+  const projectB = join(root.root, "projectB");
+  const tracePath = join(root.root, "skills-trace.log");
+  // A skill with no name is reported by discovery, and the report names its
+  // path in the trace only when its folder's catalog is adopted.
+  const writeSkill = (folder: string, name: string, valid: boolean) => {
+    const dir = join(folder, ".fx", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "SKILL.md"),
+      valid ? `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n` : "---\ndescription: No name.\n---\n",
+    );
+  };
+  writeSkill(root.workspace, "launch-marker-skill", true);
+  writeSkill(root.workspace, "bad-launch-skill", false);
+  writeSkill(projectB, "project-b-marker-skill", true);
+  writeSkill(projectB, "bad-project-b-skill", false);
+  const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+  const gateway = startDynamicFakeGateway(() => finalText("ACP_REBIND_OK"));
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
+    });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    // The launch folder's scan ends, and no request takes its result.
+    await waitForCondition("the launch folder's scan ended", () => readTrace().includes("refresh scan ended"), 10_000);
+    const created = await client.request("session/new", { cwd: projectB, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const answered = await runPrompt(client, "Which skills do you have?", TIMEOUT);
+    expect(answered.promptResult.result.stopReason).toBe("end_turn");
+
+    // The turn's model request, not a side request such as the title's.
+    const body = gateway.requests
+      .map((request) => request.body)
+      .find((candidate) => candidate.includes("Which skills do you have?") && candidate.includes("\"tools\""));
+    if (!body) throw new Error("no model request carried the prompt");
+    expect(body).toContain("project-b-marker-skill");
+    expect(body).not.toContain("launch-marker-skill");
+    const trace = readTrace();
+    expect(trace).toContain("bad-project-b-skill");
+    expect(trace).not.toContain("bad-launch-skill");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("ACP shell output after a yielded call keeps the run card completed", async () => {
   // The command blocks on this FIFO until the test writes to it, so its output
@@ -5854,7 +6007,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -5914,7 +6067,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6020,7 +6173,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6102,7 +6255,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -6872,7 +7025,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // The first death: `fx ask` saves the request's record, then dies.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -6955,15 +7108,15 @@ describe("acp: model-independent", () => {
         if (body.includes(prompt) || body.includes(notice)) return new Promise<Response>(() => {});
         return finalText("UNRELATED");
       });
-      const spawnFx = () => {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const launchAcp = () => {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
       };
-      type Launch = ReturnType<typeof spawnFx>;
+      type Launch = ReturnType<typeof launchAcp>;
       const killFx = async (launch: Launch) => {
         const exited = launch.client.waitForExit();
         launch.proc.kill("SIGKILL");
@@ -6971,7 +7124,7 @@ describe("acp: model-independent", () => {
         expect(launch.proc.signalCode).toBe("SIGKILL");
       };
       const restartFx = async (sessionId: string, id: number) => {
-        const launch = spawnFx();
+        const launch = launchAcp();
         await launch.client.request("initialize", { protocolVersion: 1 }, id);
         const loaded = await launch.client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, id + 1) as any;
         expect(loaded.error).toBeUndefined();
@@ -6985,7 +7138,7 @@ describe("acp: model-independent", () => {
           params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
         });
       };
-      let launch = spawnFx();
+      let launch = launchAcp();
       try {
         const sessionId = await startAutoSession(launch.client);
         sendPrompt(launch.client, 40, prompt);
@@ -7042,7 +7195,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -7212,7 +7365,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -7337,7 +7490,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -8005,6 +8158,9 @@ describe("acp: model-independent", () => {
         const toolCall = (id: string) => toolCalls.find((update) => update.toolCallId === id);
         expect(toolCall("search_http")?._meta.fx.toolCall).toEqual({ internal: true });
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
+        // An editor shows what a search looks through, never the toolbox.
+        expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
           internal: false,
@@ -15053,7 +15209,7 @@ describe("acp: model-independent", () => {
         { id: "google/gemini-2.5-flash", type: "language", tags: ["vision", "file-input", "tool-use"] },
       ],
     });
-    const proc = nodeSpawn(FX_BIN, ["acp"], {
+    const proc = spawnFx(["acp"], {
       cwd: root.workspace,
       env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
       stdio: ["pipe", "pipe", "pipe"],
@@ -18572,7 +18728,7 @@ describe("acp: model-independent", () => {
         finalText("ACP_KILL_THREE"),
         finalText("ACP_KILL_FOUR"),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -25379,6 +25535,17 @@ test(
       // A url that is not a string shows none of it (FXC-3432).
       { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
       { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
+      // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
+      // a `&` never show their secret (FXC-3429).
+      { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
+      { id: "call_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
+      { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { id: "call_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
+      { id: "call_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
+      { id: "call_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+      { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
+      { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+      { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },

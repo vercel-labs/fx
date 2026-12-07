@@ -828,10 +828,10 @@ test "full projection matches file details to full diffs by marker and lifecycle
     const source = try renderProjectionViewportSource(alloc, &projection, null, 48, @intCast(measurement.total_rows), 0);
     defer alloc.free(source);
 
-    try std.testing.expect(std.mem.find(u8, source, "  │     FULL_FIRST_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, source, "  │     \x1b[0m\x1b[38;5;252m\x1b[38;5;203m\x1b[38;5;252mFULL_FIRST_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, source, "COMPACT_FIRST_TAIL") == null);
     try std.testing.expect(std.mem.find(u8, source, "RAW_FIRST") == null);
-    try std.testing.expect(std.mem.find(u8, source, "  │     COMPACT_SECOND_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, source, "  │     \x1b[0m\x1b[38;5;252m\x1b[38;5;77m\x1b[38;5;252mCOMPACT_SECOND_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, source, "RAW_SECOND") != null);
 
     var wide_projection = try buildProjectionWithResolver(

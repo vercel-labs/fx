@@ -24,7 +24,10 @@ const ChoiceView = struct {
     selected: bool,
 };
 
+/// Rows the menu asks for. A menu with no columns draws nothing
+/// (`composeCompactCommandMenuRow`), so it needs no rows.
 pub fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16 {
+    if (width == 0) return 0;
     const count: usize = switch (projection) {
         .statusline => settings_row_offset + settings_catalog.statuslineChoiceCount(),
         .info_panel => |panel| info_panel_presentation.desiredRowCount(panel, width),
@@ -633,4 +636,17 @@ test "compact command menu rows stay single-line and width safe" {
         try std.testing.expect(std.mem.findScalar(u8, row.items, '\n') == null);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
     }
+}
+
+test "a compact command menu with no columns needs no rows" {
+    // From #4683's review: the menu reserved its rows at 0 columns, though it
+    // draws none.
+    const projection: CompactCommandMenuProjection = .{ .statusline = .{
+        .active = true,
+        .selected_index = 0,
+        .snapshot = .{ .statusline_context = false, .statusline_session = true, .statusline_workspace = false },
+    } };
+    try std.testing.expect(desiredRowCount(projection, 40) > 0);
+    try std.testing.expectEqual(@as(u16, 0), desiredRowCount(projection, 0));
+    try std.testing.expectEqual(@as(u16, 0), footerRowCount(projection, 0, 40));
 }

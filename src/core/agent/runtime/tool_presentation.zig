@@ -246,6 +246,7 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
+        const tracked = self.tracked.items[index];
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -253,6 +254,7 @@ pub const ProvisionalToolStatuses = struct {
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
+                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked.tool_name, tracked.label_value),
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -288,8 +290,7 @@ pub const ProvisionalToolStatuses = struct {
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
         } else if (toolbox.isCall(status.tool_name)) {
-            const action = try tooling_presentation.toolboxStreamedAction(alloc, arguments) orelse return;
-            alloc.free(action);
+            if (!try toolboxArgumentsNameAction(alloc, arguments)) return;
         } else {
             const spec = hooks.tool_registry.lookup(status.tool_name) orelse return;
             if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments) == null) return;
@@ -299,6 +300,23 @@ pub const ProvisionalToolStatuses = struct {
             .eligible => |metadata| metadata,
         };
         try self.publish(hooks, alloc, turn_id, status.id, status.tool_name, metadata.activity_kind, metadata.action_label, null, arguments);
+    }
+
+    /// Whether a toolbox call's arguments so far say what it does: a run or
+    /// an open whose whole value streamed in, or the whole call, which a
+    /// search waits for.
+    fn toolboxArgumentsNameAction(alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
+        if (try tooling_presentation.toolboxStreamedAction(alloc, arguments)) |action| {
+            alloc.free(action);
+            return true;
+        }
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        _ = tool_args.parseToolArgsObject(scratch.allocator(), arguments) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        return true;
     }
 
     fn trackedLabel(self: *const ProvisionalToolStatuses, id: []const u8) ?[]const u8 {
@@ -572,14 +590,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
+            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.tool_name, status.label_value);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -1273,6 +1284,14 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
+    const cancelled_summary = try hooks.describe_tool_action_denied(
+        hooks.ctx,
+        arena,
+        call,
+        display_target,
+        try cancelledLabel(call),
+        advertised_dynamic_tool_names,
+    );
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .authoritative_started = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .presentation_group_id = presentation_group_id,
@@ -1284,6 +1303,7 @@ pub noinline fn startToolVisibleLifecycle(
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
+        .cancelled_summary = cancelled_summary,
     } });
     if (activity_line) |line| {
         try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
@@ -1404,16 +1424,12 @@ pub fn finishCancelledToolStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const label = if (try isShellWaitCall(call))
-        "Stopped waiting for"
-    else
-        "Cancelled";
     const line = try hooks.describe_tool_action_denied(
         hooks.ctx,
         arena,
         call,
         display_target,
-        label,
+        try cancelledLabel(call),
         advertised_dynamic_tool_names,
     );
     const command_activity = activityKindForCall(hooks.tool_registry, call) == .command;
@@ -1439,6 +1455,26 @@ pub fn finishCancelledToolStatus(
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } });
+}
+
+/// What a streaming call's row reads once a cancel stops it before it
+/// starts: the start sends these words and `finishTrackedCancelled` writes
+/// them. Lives in `arena`.
+fn trackedCancelledSummary(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+) Allocator.Error![]u8 {
+    const detail = label_value orelse fallbackToolDisplay(registry, tool_name);
+    const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
+    return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
+}
+
+/// The verb a cancelled call's row starts with: the start sends the words
+/// and the cancelled end writes them, so both read the same.
+fn cancelledLabel(call: ToolCall) Allocator.Error![]const u8 {
+    return if (try isShellWaitCall(call)) "Stopped waiting for" else "Cancelled";
 }
 
 fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
@@ -1721,6 +1757,29 @@ test "shell lifecycle start and end carry command placement" {
         &.{},
     );
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
+}
+
+test "a started call carries the words its cancelled end writes" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const calls = [_]ToolCall{
+        .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"./hold.sh\"}" },
+        .{ .id = "wait", .name = "shell", .arguments_json = "{\"action\":\"wait\",\"session_id\":\"shell-1\"}" },
+        .{ .id = "search", .name = "grep_files", .arguments_json = "{\"pattern\":\"NEEDLE\"}" },
+    };
+    for (calls) |call| {
+        const first = capture.events.items.len;
+        try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+        const started = capture.events.items[first].authoritative_started;
+        try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &.{});
+        const ended = capture.events.items[capture.events.items.len - 1].terminal;
+        try std.testing.expectEqualStrings(ended.outcome.summary, started.cancelled_summary.?);
+    }
 }
 
 test "a started call's masked arguments stay JSON, and its own come along only when the mask changed them" {
@@ -2902,7 +2961,11 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
         // A name fx doesn't hold keeps toolbox's own row, which names it.
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Running", .value = "no_such_tool" },
-        .{ .arguments_json = "{\"search\":\"list files\"", .label = "Searching toolbox", .value = "list files" },
+        // A server may follow a search's words, so a search shows no row
+        // until its whole call is in.
+        .{ .arguments_json = "{\"search\":\"list files\"", .label = "Searching", .hidden = true },
+        .{ .arguments_json = "{\"server\":\"fixture\",\"search\":\"echo\"", .label = "Searching", .hidden = true },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Listing", .value = "fixture's tools" },
         .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Opening", .value = "fixture" },
         // A streamed skill location reads as the skill's name, never the
         // opaque location.
@@ -2910,7 +2973,8 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Matching", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
-        .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching toolbox", .value = "list files" },
+        .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching", .value = "skills and tools for list files" },
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Searching", .value = "fixture's tools for echo" },
         .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Opening", .value = "fixture" },
         // A skill's file reads as that file.
         .{ .arguments_json = "{\"open\":\"skill:opaque/location\",\"resource\":\"references/types.md\"}", .label = "Reading skill resource", .value = "references/types.md" },
@@ -3304,6 +3368,12 @@ test "tracked provisional cancellation retains labels without exposing registere
         if (event != .terminal) continue;
         terminal_count += 1;
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, event.terminal.outcome.kind);
+        // The last start of the call sent the words its cancelled end writes.
+        var started_summary: ?[]const u8 = null;
+        for (capture.events.items) |start| {
+            if (start == .provisional and std.mem.eql(u8, start.provisional.id.call_id, event.terminal.id.call_id)) started_summary = start.provisional.cancelled_summary;
+        }
+        try std.testing.expectEqualStrings(event.terminal.outcome.summary, started_summary.?);
         if (std.mem.eql(u8, event.terminal.id.call_id, "read_1")) {
             try std.testing.expectEqualStrings("Cancelled src/main.zig", event.terminal.outcome.summary);
         } else if (std.mem.eql(u8, event.terminal.id.call_id, "command_1")) {

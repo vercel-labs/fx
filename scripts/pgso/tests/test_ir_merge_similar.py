@@ -2071,6 +2071,20 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         for raw in ("\x1b", "\x07", "\u202e"):
             self.assertNotIn(raw, result.stderr)
 
+    def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # anywhere in a line.
+        script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(script), "--libllvm", f"{tmp}/x ##[error title=forged]lib.so", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("##[", result.stderr)
+        self.assertIn("x ##\\x5berror title=forged]lib.so", result.stderr)
+
     def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
         # The gate of #4681: display_text kept the line break, so a path could
         # print a second line that looks like the pipeline's own.
@@ -2115,6 +2129,28 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
                 ir_merge_similar.merge_similar_cold(pathlib.Path("/lib.so"), source, pathlib.Path("/tmp/out.bc"))
         self.assertEqual([b"/tmp/in\xff.bc"], seen)
         self.assertIn("cannot read", str(raised.exception))
+
+
+class IrMergeSimilarJsonOutputTests(unittest.TestCase):
+    def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4753, as for ir_size.py: the pipeline copies this
+        # script's stdout to the CI log, and the summary can hold function
+        # names from the bitcode.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from scripts.pgso import ir_merge_similar
+
+        summary = {"merged": ["f ##[add-mask]secret", "g\n::error::forged ##[error]x"], "count": 2}
+        stdout = io.StringIO()
+        with mock.patch.object(ir_merge_similar, "merge_similar_cold", lambda *args, **kwargs: summary):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(0, ir_merge_similar.main(["--libllvm", "lib.so", "in.bc", "out.bc"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertEqual(1, len(shown.splitlines()), shown)
+        self.assertEqual(summary, json.loads(shown))
 
 
 if __name__ == "__main__":

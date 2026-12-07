@@ -3356,6 +3356,12 @@ test.skipIf(!tmuxAvailable())(
     const unreadableUrl = "https://user:pw@host:tok_test_T3/x";
     // A URL inside a query value shows by the same rule (FXC-3349).
     const nestedUrl = "https://example.com/n?next=https://user:tok_test_N1@other.com/x";
+    // A host that holds a `;` or `,`, and nested user info that holds a `&` (FXC-3429).
+    const semicolonUrl = "https://example.com/s?a=https://a.com;token=tok_test_REG1";
+    const ampersandUrl = "https://example.com/q?next=https://user:1234&tok_test_ADV4@other.com/x";
+    const pathCommaUrl = "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x";
+    // Read with `a.com;b=https` as its host, its path would be `//user:...@b.com` and name the row.
+    const topSemicolonUrl = "https://a.com;b=https://user:tok_test_ADV7@b.com";
     const finalText = "FXC3024_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
@@ -3368,6 +3374,10 @@ test.skipIf(!tmuxAvailable())(
         // A url that is not a string shows none of it (FXC-3432).
         { type: "tool-call", toolCallId: "fetch_nonstr_array", toolName: "web_fetch", input: { url: ["https://user:pw@host:tok_test_NONSTR1/x"] } },
         { type: "tool-call", toolCallId: "fetch_nonstr_object", toolName: "web_fetch", input: { url: { u: "https://user:pw@host:tok_test_NONSTR2/x" } } },
+        { type: "tool-call", toolCallId: "fetch_semicolon", toolName: "web_fetch", input: { url: semicolonUrl } },
+        { type: "tool-call", toolCallId: "fetch_ampersand", toolName: "web_fetch", input: { url: ampersandUrl } },
+        { type: "tool-call", toolCallId: "fetch_path_comma", toolName: "web_fetch", input: { url: pathCommaUrl } },
+        { type: "tool-call", toolCallId: "fetch_top_semicolon", toolName: "web_fetch", input: { url: topSemicolonUrl } },
         TOOL_CALLS_FINISH,
       ]),
       fakeGatewayFinalText(finalText),
@@ -3392,6 +3402,8 @@ test.skipIf(!tmuxAvailable())(
       "Couldn't fetch p · docs.example.org",
       "Couldn't fetch [redacted URL]",
       "Denied n · example.com",
+      "Denied s · example.com",
+      "Denied q · example.com",
     ];
     // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
     const fullLines = [
@@ -3401,6 +3413,9 @@ test.skipIf(!tmuxAvailable())(
       "Failed https://[redacted]@docs.example.org/p",
       "Failed [redacted URL]",
       "Denied https://example.com/n?next=https://[redacted]@other.com/x",
+      "Denied https://example.com/s?a=[redacted]",
+      "Denied https://example.com/q?next=https://[redacted]@other.com/x",
+      "Denied https://example.com/r/[redacted]",
     ];
     const expectNoToken = (screen: string, lines: string[]) => {
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
