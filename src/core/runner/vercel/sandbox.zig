@@ -2635,7 +2635,7 @@ test "the real create, resume and size answers arrive whole through the buffered
             .path = "/v2/sandboxes/fx-0123456789abcdef?projectId=prj_1&teamId=team_1",
             .body = .none,
         });
-        defer alloc.free(response.body);
+        defer response.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), response.status);
         try std.testing.expectEqualSlices(u8, case.bytes, response.body);
         var arena_state = std.heap.ArenaAllocator.init(alloc);
