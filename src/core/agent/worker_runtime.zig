@@ -6471,6 +6471,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (tool_name) |name| alloc.free(name);
             const arguments_json = if (started.arguments_json) |value| try alloc.dupe(u8, value) else null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (cancelled_summary) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -6478,6 +6480,7 @@ pub fn dupeToolLifecycleEvent(
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
+                .cancelled_summary = cancelled_summary,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -6500,6 +6503,11 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (own_arguments_json) |value| alloc.free(value);
+            const cancelled_summary = if (started.cancelled_summary) |value|
+                try alloc.dupe(u8, value)
+            else
+                null;
+            errdefer if (cancelled_summary) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -6511,6 +6519,7 @@ pub fn dupeToolLifecycleEvent(
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
+                .cancelled_summary = cancelled_summary,
             } };
         },
         .progress => |progress| blk: {
@@ -6567,6 +6576,7 @@ pub fn freeToolLifecycleEvent(
             alloc.free(@constCast(started.id.call_id));
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
+            if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .authoritative_started => |started| {
@@ -6579,6 +6589,7 @@ pub fn freeToolLifecycleEvent(
                 alloc.free(@constCast(arguments_json));
             }
             if (started.own_arguments_json) |own| alloc.free(@constCast(own));
+            if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .progress => |progress| {
@@ -10298,6 +10309,7 @@ test "typed lifecycle worker events duplicate and free every payload variant" {
             .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 3 },
             .tool_name = "read_file",
             .activity_kind = .read,
+            .cancelled_summary = "Cancelled a.txt",
         } },
         .{ .provisional = .{
             .id = .{ .turn_id = 1, .call_id = "provisional" },
@@ -10346,12 +10358,17 @@ fn checkToolLifecycleDupAllocationFailure(alloc: std.mem.Allocator) !void {
         .reconciles_provisional_call_id = "provisional",
         .tool_name = "read_file",
         .activity_kind = .read,
+        .cancelled_summary = "Cancelled reading a.txt",
     } });
     defer freeToolLifecycleEvent(alloc, owned);
 
     try std.testing.expectEqualStrings(
         "final",
         owned.authoritative_started.id.call_id,
+    );
+    try std.testing.expectEqualStrings(
+        "Cancelled reading a.txt",
+        owned.authoritative_started.cancelled_summary.?,
     );
     try std.testing.expectEqualStrings(
         "provisional",
