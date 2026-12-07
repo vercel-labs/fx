@@ -586,13 +586,33 @@ fn pushSteeringRows(
 
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
-    var visible_start = ctx.steering_messages.len;
-    var remaining_rows = steering_row_budget;
+    const banner = render_input.bannerMessages(ctx.steering_messages);
+    var painted: u16 = 0;
+    // The count row shows only with room for a message row under it.
+    if (banner.hidden > 0 and steering_row_budget > 1) {
+        var count_buf: [render_input.hidden_count_buf_len]u8 = undefined;
+        var count_rows = try input_presentation.composeSteeringMessageRows(
+            alloc,
+            render_input.hiddenCountText(&count_buf, banner.hidden),
+            width,
+            1,
+            ctx.steering_waits_for_boundary,
+        );
+        defer count_rows.deinit(alloc);
+        for (count_rows.rows.items) |*row| {
+            try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+            painted +|= 1;
+        }
+    }
+
+    const messages = banner.shown;
+    var visible_start = messages.len;
+    var remaining_rows = steering_row_budget -| painted;
     var oldest_row_limit: u16 = 0;
     while (visible_start > 0 and remaining_rows > 0) {
         const candidate = visible_start - 1;
         const candidate_rows = render_input.steering_message_layout(
-            ctx.steering_messages[candidate],
+            messages[candidate],
             width,
             ctx.steering_waits_for_boundary,
             render_input.max_steering_message_rows,
@@ -603,8 +623,7 @@ fn pushSteeringRows(
         remaining_rows -= candidate_rows;
     }
 
-    var painted: u16 = 0;
-    for (ctx.steering_messages[visible_start..], visible_start..) |message, index| {
+    for (messages[visible_start..], visible_start..) |message, index| {
         if (painted >= steering_row_budget) break;
         const row_limit = if (index == visible_start)
             oldest_row_limit
