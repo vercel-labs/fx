@@ -73,6 +73,7 @@ import {
   startLegacyHttpSseFixture,
   startLegacyStreamableHttpFixture,
 } from "./fixtures/mcp-legacy-remote";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const LIVE_TIMEOUT = 120_000;
@@ -813,7 +814,7 @@ class AcpClient {
         inheritedEnv[key] = value;
       }
     }
-    const proc = nodeSpawn(FX_BIN, args, {
+    const proc = spawnFx(args, {
       env: localCreditsEnv({
         ...inheritedEnv,
         NO_COLOR: "1",
@@ -5954,7 +5955,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6014,7 +6015,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6120,7 +6121,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6202,7 +6203,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -6972,7 +6973,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // The first death: `fx ask` saves the request's record, then dies.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -7055,15 +7056,15 @@ describe("acp: model-independent", () => {
         if (body.includes(prompt) || body.includes(notice)) return new Promise<Response>(() => {});
         return finalText("UNRELATED");
       });
-      const spawnFx = () => {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const launchAcp = () => {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
       };
-      type Launch = ReturnType<typeof spawnFx>;
+      type Launch = ReturnType<typeof launchAcp>;
       const killFx = async (launch: Launch) => {
         const exited = launch.client.waitForExit();
         launch.proc.kill("SIGKILL");
@@ -7071,7 +7072,7 @@ describe("acp: model-independent", () => {
         expect(launch.proc.signalCode).toBe("SIGKILL");
       };
       const restartFx = async (sessionId: string, id: number) => {
-        const launch = spawnFx();
+        const launch = launchAcp();
         await launch.client.request("initialize", { protocolVersion: 1 }, id);
         const loaded = await launch.client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, id + 1) as any;
         expect(loaded.error).toBeUndefined();
@@ -7085,7 +7086,7 @@ describe("acp: model-independent", () => {
           params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
         });
       };
-      let launch = spawnFx();
+      let launch = launchAcp();
       try {
         const sessionId = await startAutoSession(launch.client);
         sendPrompt(launch.client, 40, prompt);
@@ -7142,7 +7143,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -7312,7 +7313,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -7437,7 +7438,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -15156,7 +15157,7 @@ describe("acp: model-independent", () => {
         { id: "google/gemini-2.5-flash", type: "language", tags: ["vision", "file-input", "tool-use"] },
       ],
     });
-    const proc = nodeSpawn(FX_BIN, ["acp"], {
+    const proc = spawnFx(["acp"], {
       cwd: root.workspace,
       env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
       stdio: ["pipe", "pipe", "pipe"],
@@ -18675,7 +18676,7 @@ describe("acp: model-independent", () => {
         finalText("ACP_KILL_THREE"),
         finalText("ACP_KILL_FOUR"),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
