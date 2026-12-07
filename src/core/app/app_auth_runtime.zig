@@ -1601,7 +1601,7 @@ pub fn Runtime(comptime App: type) type {
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
                         "Saved the API key to {s} and made it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1634,7 +1634,7 @@ pub fn Runtime(comptime App: type) type {
                 .store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the API key to {s}. Nothing was stored.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1646,7 +1646,7 @@ pub fn Runtime(comptime App: type) type {
                 .reload_failed => {
                     const body = try app.alloc.print(
                         "Saved the API key to {s}, but could not make it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{

@@ -8568,12 +8568,6 @@ const AcpRoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
         const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -8656,7 +8650,6 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
     state.cfg.secret_store = .{
         .context = &observed,
         .backend_label = "counting store",
-        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
         .presence_fn = AcpRoutedChildForTest.storePresence,
         .load_fn = AcpRoutedChildForTest.storeLoad,
         .store_fn = AcpRoutedChildForTest.storeWrite,

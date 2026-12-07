@@ -6265,6 +6265,50 @@ profileStoredKeyTmuxTest(
 );
 
 tmuxTest(
+  "stored-key setup saves to profile file and persists when FX_DISABLE_KEYCHAIN=1",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stored-key-disable-kc-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const sentinel = "fxsentinel-k1-tui-e2e-key";
+    gateway = startFakeGateway([fakeGatewayFinalText(STORED_RESPONSE)]);
+
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      FX_DISABLE_KEYCHAIN: "1",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText(sentinel);
+    await session.sendKeys("Enter");
+    await session.waitForText("Saved the API key to profile file and made it active", TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "stored API key (profile file)");
+    expect(savedCredentialSource(home)).toBe("stored_key");
+
+    const keyPath = join(home, ".fx", "api-key");
+    expect(readFileSync(keyPath, "utf8")).toBe(sentinel);
+    expect(statSync(keyPath).mode & 0o777).toBe(0o600);
+
+    await session.kill();
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      FX_DISABLE_KEYCHAIN: "1",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "stored API key (profile file)");
+    await session.sendText("use the stored key with keychain disabled");
+    await session.waitForText(STORED_RESPONSE, TIMEOUT);
+    expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${sentinel}`);
+
+    const output = await session.captureFullScrollback();
+    expect(output).not.toContain(sentinel);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "direct login persists ahead of the environment until the env key is selected",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-direct-login-preference-"));
