@@ -2834,7 +2834,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "Escape closes slash picker until the slash trigger restarts",
+    "Escape closes the slash picker until the next edit",
     async () => {
       const workDir = mkdtempSync(join(tmpdir(), "fx-slash-escape-e2e-"));
       workDirs.push(workDir);
@@ -2868,9 +2868,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
+      // The next edit shows the list again.
       await session.sendLiteralText("d");
       await session.waitForPane(
-        (pane) => composerContains(pane, "/mod") && !pane.includes(description),
+        (pane) => composerContains(pane, "/mod") && pane.includes(description),
         5_000,
       );
 
@@ -7355,6 +7356,88 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       await open.sendLiteralText("/effort ");
       await open.waitForPane((pane) => hasRow(pane, "xhigh"), 5_000);
       await waitForHighlight(open, levelRows, "medium");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => {
+  const listRow = (pane: string, text: string) =>
+    pane.split("\n").some((line) => !isComposerLine(line) && line.includes(text));
+  const escModels = [
+    { id: "anthropic/claude-opus-4.8", type: "language", released: 400, tags: ["tool-use"], context_window: 1_000_000 },
+    { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
+  ];
+
+  async function start(withGateway: boolean) {
+    const fixture = createSkillRankingFixture();
+    writeFileSync(join(fixture.workspace, "notes-alpha.md"), "alpha\n");
+    const env: Record<string, string | undefined> = {
+      HOME: fixture.home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_AUTO_UPGRADE: "0",
+    };
+    if (withGateway) {
+      gateway = startFakeGateway([], { models: escModels });
+      Object.assign(env, {
+        AI_GATEWAY_API_KEY: "fake-esc-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: "anthropic/claude-opus-4.8",
+      });
+    }
+    session = await TmuxSession.create({ cwd: fixture.workspace, env, width: 120, height: 32, stderrPath: fixture.stderrPath });
+    await session.waitForComposer(10_000);
+    return { fixture, open: session };
+  }
+
+  async function quit(open: TmuxSession, fixture: ReturnType<typeof createSkillRankingFixture>) {
+    expect(open.isAlive()).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    await open.sendKeys("C-u");
+    await open.waitForPane(hasEmptyComposer, 5_000);
+    await open.sendText("/quit");
+    expect(await open.waitForSessionEnd(TIMEOUT)).toBe(true);
+    session = null;
+  }
+
+  const cases = [
+    { name: "slash", gateway: false, typed: "/mo", row: "/model", edit: "d" },
+    { name: "/model", gateway: true, typed: "/model gp", row: "openai/gpt-5.4", edit: "BSpace" },
+    { name: "@ file", gateway: false, typed: "@notes", row: "notes-alpha.md", edit: "BSpace" },
+    { name: "$ skill", gateway: false, typed: "$zig", row: "zig-best-practices", edit: "BSpace" },
+  ];
+  for (const c of cases) {
+    test(
+      `the ${c.name} list comes back on the next edit after Esc`,
+      async () => {
+        const { fixture, open } = await start(c.gateway);
+        await open.sendLiteralText(c.typed);
+        await open.waitForPane((pane) => listRow(pane, c.row), 5_000);
+        await open.sendKeys("Escape");
+        await open.waitForPane((pane) => !listRow(pane, c.row), 5_000);
+        if (c.edit === "BSpace") await open.sendKeys("BSpace");
+        else await open.sendLiteralText(c.edit);
+        await open.waitForPane((pane) => listRow(pane, c.row), 5_000);
+        await quit(open, fixture);
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "the $ skill list comes back when Backspace returns into its word",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendLiteralText(" ");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("BSpace");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
       await quit(open, fixture);
     },
     TEST_TIMEOUT,
