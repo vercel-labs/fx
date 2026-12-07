@@ -1098,6 +1098,21 @@ pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialRe
     };
 }
 
+/// The fact of a permission denial for `reason`, which a front end words
+/// itself: a user's and a policy's denial are different facts, though the
+/// terminal reads "Denied" for both.
+pub fn deniedOutcomeReason(reason: types.ToolPermissionDenialReason) types.ToolOutcomeReason {
+    return switch (reason) {
+        .user_denied => .user_denied,
+        .policy_denied => .policy_denied,
+        .auto_denied => .auto_denied,
+        .review_caution => .review_caution,
+        .review_evidence_incomplete => .review_evidence_incomplete,
+        .review_unavailable => .review_unavailable,
+        .permission_required => .permission_required,
+    };
+}
+
 fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }

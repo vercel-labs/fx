@@ -62,6 +62,9 @@ pub const Extension = enum {
     /// `sh.fx/rawText` on a reply's `agent_message_chunk` whose text lost escape sequences, with
     /// the chunk's raw text as the model sent it.
     raw_text,
+    /// `sh.fx/toolPresentation`: with `sh.fx/toolCall`, the fields a front end needs to draw fx's
+    /// tool cards as fx's terminal does, and the cards of calls that have not started yet.
+    tool_presentation,
 
     pub fn capabilityName(self: Extension) []const u8 {
         return switch (self) {
@@ -84,6 +87,7 @@ pub const Extension = enum {
             .context_notice => "sh.fx/contextNotice",
             .fx_text => "sh.fx/fxText",
             .raw_text => "sh.fx/rawText",
+            .tool_presentation => "sh.fx/toolPresentation",
         };
     }
 };
@@ -103,6 +107,10 @@ pub const FxTextKind = enum {
     http_failure,
     /// A reply that starts again: the text of the attempt before it is dropped.
     restart,
+    /// A context notice, such as skill descriptions fx shortened.
+    context_notice,
+    /// A session notice with its topic, such as the model that served the turn.
+    session_notice,
 
     pub fn jsonName(self: FxTextKind) []const u8 {
         return switch (self) {
@@ -111,6 +119,8 @@ pub const FxTextKind = enum {
             .diff_preview => "diffPreview",
             .http_failure => "httpFailure",
             .restart => "restart",
+            .context_notice => "contextNotice",
+            .session_notice => "sessionNotice",
         };
     }
 };

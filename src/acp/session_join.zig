@@ -315,8 +315,11 @@ pub fn memberTakes(joiner: Joiner, need: Need) bool {
         .prompt_chunk => |chunk| joiner.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(joiner, chunk.sender),
         .steer_chunk => |chunk| joiner.extensions.contains(.session_clients) == chunk.listed and
             joiner.sendsSteerInput() == chunk.steer_input,
-        .context_text => |text| !joiner.client_notices and joiner.extensions.contains(.context_notice) == text.listed,
+        .context_text => |text| !joiner.client_notices and joiner.extensions.contains(.context_notice) == text.listed and
+            joiner.extensions.contains(.fx_text) == text.fx_text,
         .fx_text_notice => |text| joiner.client_notices == text.notices and joiner.extensions.contains(.fx_text) == text.listed,
+        .tool_card => |card| joiner.extensions.contains(.tool_call) == card.tool_call and
+            (joiner.extensions.contains(.tool_call) and joiner.extensions.contains(.tool_presentation)) == card.presentation,
         .except_sender => |sender| !connection.sameConnection(joiner.connection_id, sender),
     };
 }

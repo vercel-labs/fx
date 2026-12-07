@@ -24,19 +24,36 @@
 // Gateway.
 //
 // The story covers these hook points: the loop's events (text, progress,
-// model calls, a tool's card), a call's start and completion (a shell call,
-// an MCP call, a web fetch that fails, and a file edit with its committed
-// diff and deferred completion), command output, MCP progress, web fetch
-// progress, a compaction and the turn's end. Not covered: web search
-// progress, which needs fx's own search runtime and a Gateway search; and a
-// subagent's report, which the TUI cannot show on the call that sent the
-// work, since its hand-off keeps no call id (app_agents_runtime.zig
-// `ReportPost`).
+// model calls, a tool's card, a streamed row with the label the provider gave
+// it), a call's start and completion (a shell call,
+// a shell command whose output holds an escape sequence and a byte that is
+// not UTF-8 and that exits 2, a shell request with an invalid field, a
+// call that a deny rule refuses, a read whose arguments stream in first, so
+// its provisional row shows before the call starts, an MCP call, a web fetch that fails, a
+// subagent call that starts lander, whose work never ends by itself, then a status call that
+// concerns every subagent, whose card names lander as its display target, then a call that
+// stops lander, so it owes no report (each subagent call's outcome says what its result
+// says), two stop calls in one step for subagents that do not exist, which run together
+// and fail, so each shows its result before its end (its preview says what the result
+// says), a read of a file that a shell call in the same step makes in a folder whose
+// instructions fx has not read yet, which fx does not run (its outcome says why), and a
+// file edit with its committed diff and deferred
+// completion, a new empty file, whose change says it is new, and an edit of a file
+// outside the project through a folder link whose real name is not UTF-8), command
+// output, MCP progress, web fetch progress, a compaction and the turn's end.
+// The story runs in ask mode, with rules that allow each call but the
+// refused one, so no call asks a person. Not covered: web search progress,
+// which needs fx's own search runtime and a Gateway search; a web fetch that
+// succeeds, since web_fetch refuses every address that is not public
+// (`isPublicAddress` in src/tools/web/http_fetch.zig) and the fake Gateway
+// is local; and a subagent's report, which the TUI cannot show on the call
+// that sent the work, since its hand-off keeps no call id
+// (app_agents_runtime.zig `ReportPost`).
 //
 // Messages that fx acp's session code sends around a turn (state, clients,
 // commands, title, context use) are no turn hook point's: the driver lists them and
 // leaves them out of the comparison.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { binary, shellQuote, targetHelpers, testEnvironment } from "../../lib/context";
@@ -58,17 +75,35 @@ const LISTED = [
   "sh.fx/contextNotice",
   "sh.fx/fxText",
   "sh.fx/rawText",
+  "sh.fx/toolPresentation",
 ];
 const CAPABILITIES = { session: { compaction: {}, notices: {} }, _meta: Object.fromEntries(LISTED.map((name) => [name, {}])) };
 
 const SHELL_ID = "tui_client_shell_1";
 const EDIT_ID = "tui_client_edit_1";
+const NEW_FILE_ID = "tui_client_new_file_1";
+const NEW_FILE = "empty.txt";
+const OUTSIDE_ID = "tui_client_outside_1";
 const MCP_OPEN_ID = "tui_client_mcp_open_1";
 const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
-// A shell call in an old input shape, which fails validation before it runs: fx acp sends its
-// failed update with the validation error at once (X188).
+const EXIT_ID = "tui_client_exit_1";
 const INVALID_ID = "tui_client_invalid_1";
+// A shell call in an old input shape, which fails the loop's validation before it runs: fx acp
+// sends its failed update with the validation error at once (X188).
+const OLD_SHAPE_ID = "tui_client_old_shape_1";
+const MALFORMED_ID = "tui_client_malformed_1";
+const DENIED_ID = "tui_client_denied_1";
+const STREAM_ID = "tui_client_stream_1";
+const SUBAGENT_ID = "tui_client_subagent_1";
+const LANDER_ID = "tui_client_lander_1";
+const STOP_ID = "tui_client_stop_1";
+const MAKE_ID = "tui_client_make_1";
+const READ_MADE_ID = "tui_client_read_made_1";
+const GHOST_IDS = ["tui_client_ghost_1", "tui_client_ghost_2"];
+// A folder with instructions of its own, and the file a shell call makes in it.
+const SCOPED_DIR = "scoped";
+const MADE = `${SCOPED_DIR}/made.txt`;
 // The MCP fixture's echo tool, in its mode that sends one progress message before its result.
 const MCP_FIXTURE = join(import.meta.dir, "..", "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
@@ -82,9 +117,11 @@ const PROMPTS = ["Write the long reply.", "Read the note, fix the answer, then f
 const FINAL = "TUI_CLIENT_DONE";
 
 /// The story's replies, in order: the long reply, then (after the turn
-/// compacts first) a shell call, an MCP call, a fetch, a shell call that
-/// fails validation, an edit, and the last reply.
-async function replies() {
+/// compacts first) a shell call, an MCP call, a fetch, calls that fail or
+/// that fx does not run, the subagent calls, the edits, and the last reply.
+/// The status call waits for `landerWorking`, so both hosts list and stop a
+/// lander that is in its turn, not one whose message still waits.
+async function replies(landerWorking: Promise<void>) {
   const helpers = await targetHelpers();
   const usage = { inputTokens: { total: 900, noCache: 900, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 12, text: 12, reasoning: 0 } };
   const text = (delta: string, withUsage: boolean) => helpers.fakeGatewaySse([
@@ -98,8 +135,53 @@ async function replies() {
     helpers.fakeGatewayToolCall(MCP_OPEN_ID, "toolbox", { open: MCP_TOOL }),
     helpers.fakeGatewayToolCall(MCP_RUN_ID, "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
     helpers.fakeGatewayToolCall(FETCH_ID, "web_fetch", { url: FETCH_URL }),
-    helpers.fakeGatewayToolCall(INVALID_ID, "shell", { command: "cat note.txt", description: "Read the note" }),
+    // Prints a colored word and a byte that is not UTF-8, so its output carries raw bytes, then exits 2.
+    helpers.fakeGatewayToolCall(EXIT_ID, "shell", { action: "run", command: "sh out.sh", yield_time_ms: 30_000 }),
+    // A zero time limit is an invalid field, so the shell refuses the request before it runs.
+    helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
+    helpers.fakeGatewayToolCall(OLD_SHAPE_ID, "shell", { command: "cat note.txt", description: "Read the note" }),
+    // A read whose arguments are not JSON, which fx blocks before it runs: its card says so.
+    helpers.fakeGatewaySse([
+      { type: "tool-call", toolCallId: MALFORMED_ID, toolName: "read_file", input: "{\"path\":" },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    // The settings' deny rule refuses every glob.
+    helpers.fakeGatewayToolCall(DENIED_ID, "glob_files", { pattern: "*.md" }),
+    // Starts lander, whose work never ends by itself, so the status call after it names it.
+    helpers.fakeGatewayToolCall(LANDER_ID, "subagent", { action: "message", agent: "lander", message: "Land block B." }),
+    // A status call that concerns every subagent: its card names lander, and its outcome says ok.
+    async () => {
+      await landerWorking;
+      return helpers.fakeGatewayToolCall(SUBAGENT_ID, "subagent", { action: "status" });
+    },
+    // Stops lander's work, which then owes no report: a report is no turn hook point's (see above).
+    helpers.fakeGatewayToolCall(STOP_ID, "subagent", { action: "stop", agent: "lander" }),
+    // One step: two stop calls for subagents that do not exist, which run together and fail.
+    // fx groups subagent calls by the subagent their `request` names.
+    helpers.fakeGatewaySse([
+      ...GHOST_IDS.map((id, index) => ({ type: "tool-call", toolCallId: id, toolName: "subagent", input: { request: { action: "stop", agent: `ghost${index + 1}` } } })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    // One step: a shell call makes a file in the scoped folder, then a read of it, which fx does
+    // not run, since the folder's instructions apply to it and fx has not read them yet.
+    helpers.fakeGatewaySse([
+      { type: "tool-call", toolCallId: MAKE_ID, toolName: "shell", input: { action: "run", command: "sh mk.sh", yield_time_ms: 30_000 } },
+      { type: "tool-call", toolCallId: READ_MADE_ID, toolName: "read_file", input: { path: MADE } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    // A read whose arguments stream in first, so its row shows before the call starts.
+    helpers.fakeGatewaySse([
+      { type: "tool-input-start", id: STREAM_ID, toolName: "read_file" },
+      { type: "tool-input-delta", id: STREAM_ID, delta: JSON.stringify({ path: "note.txt" }) },
+      { type: "tool-call", toolCallId: STREAM_ID, toolName: "read_file", input: { path: "note.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
     helpers.fakeGatewayToolCall(EDIT_ID, "edit_file", { path: "main.ts", old_string: "41", new_string: "42" }),
+    // A new empty file: its change says the file is new, which fx's terminal words as "empty file".
+    helpers.fakeGatewayToolCall(NEW_FILE_ID, "write_file", { path: NEW_FILE, content: "" }),
+    // A file outside the project through a folder link whose real name holds 0xFF: the
+    // resolved paths are sent as text, with their bytes in base64 (X180).
+    helpers.fakeGatewayToolCall(OUTSIDE_ID, "edit_file", { path: folder.outsideFile, old_string: "old", new_string: "new" }),
     text(`Fixed the answer. ${FINAL}`, true),
   ];
 }
@@ -108,6 +190,10 @@ class Folder {
   readonly root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-acp-tui-client-")));
   readonly home = join(this.root, "home");
   readonly workspace = join(this.root, "workspace");
+  /// A folder outside the project whose real name holds the byte 0xFF, and the path to a file
+  /// in it through a link named `away`, which is valid UTF-8.
+  readonly outsideReal = Buffer.concat([Buffer.from(join(this.root, "outside", "d")), Buffer.from([0xff]), Buffer.from("r")]);
+  readonly outsideFile = join(this.root, "outside", "away", "x.txt");
 
   /// The same home and workspace for each run: settings, a note, and the file the edit changes.
   reset() {
@@ -115,12 +201,23 @@ class Folder {
     rmSync(this.workspace, { recursive: true, force: true });
     mkdirSync(join(this.home, ".fx"), { recursive: true });
     mkdirSync(this.workspace, { recursive: true });
-    writeFileSync(join(this.home, ".fx", "settings.json"), `${JSON.stringify({ session_titles: false, permission_mode: "full-access", sandbox: "none" })}\n`, { mode: 0o600 });
+    rmSync(join(this.root, "outside"), { recursive: true, force: true });
+    mkdirSync(this.outsideReal, { recursive: true });
+    writeFileSync(Buffer.concat([this.outsideReal, Buffer.from("/x.txt")]), "old\n");
+    symlinkSync(this.outsideReal, join(this.root, "outside", "away"));
+    // Ask mode with rules: every call is allowed but a glob, which a rule denies, so no call asks a person.
+    const permission = { "*": "allow", web_fetch: { "domain:tui-client.invalid": "allow" }, glob: "deny" };
+    writeFileSync(join(this.home, ".fx", "settings.json"), `${JSON.stringify({ session_titles: false, permission_mode: "ask", permission, sandbox: "none" })}\n`, { mode: 0o600 });
     writeFileSync(join(this.home, ".fx", "mcp.json"), `${JSON.stringify({
       mcp: { fixture: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { FX_MCP_MODE: "progress" } } },
     })}\n`);
     writeFileSync(join(this.workspace, "note.txt"), "TUI_CLIENT_NOTE\n");
     writeFileSync(join(this.workspace, "main.ts"), MAIN_TS);
+    writeFileSync(join(this.workspace, "out.sh"), "printf '\\033[31mred\\033[0m \\377\\n'\nexit 2\n");
+    mkdirSync(join(this.workspace, SCOPED_DIR));
+    writeFileSync(join(this.workspace, SCOPED_DIR, "AGENTS.md"), "Files here are scoped notes.\n");
+    // Makes the file the read then asks for; run as a script, as out.sh is, so no rule asks first.
+    writeFileSync(join(this.workspace, "mk.sh"), `printf made > ${MADE}\n`);
   }
 
   dispose() {
@@ -148,7 +245,18 @@ async function environment(folder: Folder, gateway: any, extra: Record<string, s
 
 async function startGateway() {
   const helpers = await targetHelpers();
-  return helpers.startFakeGateway(await replies(), {
+  let working = () => {};
+  const queue = await replies(new Promise<void>((resolve) => (working = resolve)));
+  return helpers.startDynamicFakeGateway(async (body: string) => {
+    // Lander works until main stops it: its requests get no answer.
+    if (body.includes("You are the subagent")) {
+      working();
+      return new Promise<Response>(() => {});
+    }
+    const next = queue.shift();
+    if (!next) return new Response("unexpected request", { status: 500 });
+    return typeof next === "function" ? await next(body) : next;
+  }, {
     models: [{ id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
   });
 }
@@ -235,6 +343,26 @@ function normalizer() {
     return value;
   };
   return walk;
+}
+
+/// The two stop calls of one step run together, so each host sends their updates in the order
+/// the calls happen to end. Each list gets them in the order of GHOST_IDS: in the places the two
+/// calls' messages took, all of the first call's messages and then all of the second's, each in
+/// its own order. Every other message keeps its place.
+function parallelCallsInOrder(list: any[]): any[] {
+  const callOf = (message: any) => {
+    const id = message.params?.update?.toolCallId;
+    return typeof id === "string" ? GHOST_IDS.indexOf(id) : -1;
+  };
+  const places = list.flatMap((message, index) => (callOf(message) >= 0 ? [index] : []));
+  const ordered = places
+    .map((index, order) => ({ message: list[index], order }))
+    .sort((a, b) => callOf(a.message) - callOf(b.message) || a.order - b.order);
+  const out = [...list];
+  places.forEach((index, n) => {
+    out[index] = ordered[n].message;
+  });
+  return out;
 }
 
 /// The two lists' differences, in order, from their longest common run.
@@ -327,9 +455,80 @@ try {
   const session = sent.filter(fromSessionCode);
   const acpWalk = normalizer();
   const tuiWalk = normalizer();
-  const acp = sent.filter((message) => !fromSessionCode(message)).map((message) => acpWalk(message));
+  const acp = parallelCallsInOrder(sent.filter((message) => !fromSessionCode(message))).map((message) => acpWalk(message));
   const built = await tuiMessages(folder);
-  const tui = built.messages.map((message) => tuiWalk(message));
+  const tui = parallelCallsInOrder(built.messages).map((message) => tuiWalk(message));
+  // Both lists name the two stop calls by their own ids, which the order above needs.
+  for (const [side, list] of [["fx acp", sent], ["the TUI", built.messages]] as const) {
+    for (const id of GHOST_IDS) {
+      if (!list.some((message) => message.params?.update?.toolCallId === id)) {
+        failed = true;
+        console.log(`${side}: no message names the stop call ${id}`);
+      }
+    }
+  }
+  // The subagent calls' outcomes say what their results say, and the status call's card names
+  // lander as its display target, on both sides, so the lists compare them.
+  for (const [side, list] of [["fx acp", acp], ["the TUI", tui]] as const) {
+    const said = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.outcome?.subagent).filter((value) => value !== undefined);
+    // Lander's start, the status call and the stop say ok; the two stop calls for subagents
+    // that do not exist do not.
+    if (said.length !== 5 || said.slice(0, 3).some((value) => value.ok !== true) || said.slice(3).some((value) => value.ok !== false)) {
+      failed = true;
+      console.log(`${side}: the subagent calls' outcomes say ${JSON.stringify(said)}, not three with ok and then two without`);
+    } else console.log(`${side}: the subagent calls' outcomes say ${JSON.stringify(said)}`);
+    const status = list.find((message) => message.params?.update?.sessionUpdate === "tool_call" && message.params.update.rawInput?.action === "status");
+    const target = status?.params.update._meta?.["sh.fx/toolCall"]?.displayTarget;
+    if (target !== "lander") {
+      failed = true;
+      console.log(`${side}: the status call's card names ${JSON.stringify(target)} as its display target, not "lander"`);
+    } else console.log(`${side}: the status call's card names "lander" as its display target`);
+    // The read fx did not run: its outcome says it did not run, and why, on both sides.
+    const madeCard = list.find((message) => message.params?.update?.sessionUpdate === "tool_call" && message.params.update.rawInput?.path === MADE);
+    const madeEnd = list.find((message) => message.params?.update?.sessionUpdate === "tool_call_update" && message.params.update.toolCallId === madeCard?.params.update.toolCallId && message.params.update._meta?.["sh.fx/toolCall"]?.outcome);
+    const why = madeEnd?.params.update._meta["sh.fx/toolCall"].outcome;
+    if (why?.kind !== "denied" || why.reason !== "notExecuted" || why.cause !== "scopedInstructionsPending") {
+      failed = true;
+      console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}, not denied, notExecuted, scopedInstructionsPending`);
+    } else console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}`);
+    // The two stop calls that ran together show what their results say before their ends.
+    const previews = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.preview).filter((value) => value !== undefined);
+    if (previews.length !== 2 || previews.some((value) => value.kind !== "failed" || value.subagent?.ok !== false)) {
+      failed = true;
+      console.log(`${side}: the previews say ${JSON.stringify(previews)}, not two failed results`);
+    } else console.log(`${side}: the previews say ${JSON.stringify(previews)}`);
+    // The read whose arguments are not JSON: its card says they were not, on both sides.
+    const integrity = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.argumentIntegrity).filter((value) => value !== undefined);
+    if (JSON.stringify(integrity) !== JSON.stringify(["malformedJson"])) {
+      failed = true;
+      console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}, not one malformedJson`);
+    } else console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}`);
+    // The file changes: only the new empty file's says it was created, on both sides.
+    const changes = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.diff).filter((value) => value !== undefined);
+    const created = changes.filter((change) => change.created === true).map((change) => change.displayPath);
+    if (changes.length !== 3 || JSON.stringify(created) !== JSON.stringify([NEW_FILE])) {
+      failed = true;
+      console.log(`${side}: of ${changes.length} file changes, ${JSON.stringify(created)} say they made a new file, not only ${NEW_FILE}`);
+    } else console.log(`${side}: of ${changes.length} file changes, ${JSON.stringify(created)} says it made a new file`);
+    // The edit outside the project: its file change and outcome carry the real path's bytes in
+    // base64, and no text holds U+FFFD, the mark of bytes that were not UTF-8 (X180).
+    const realFile = Buffer.concat([folder.outsideReal, Buffer.from("/x.txt")]).toString("base64");
+    const copies = list.flatMap((message) => {
+      const meta = message.params?.update?._meta?.["sh.fx/toolCall"];
+      return [meta?.diff?.pathBase64, meta?.diff?.displayPathBase64, meta?.pathBase64].filter((value) => value !== undefined);
+    });
+    const lossy = list.filter((message) => JSON.stringify(message).includes("\uFFFD"));
+    if (JSON.stringify(copies) !== JSON.stringify([realFile, realFile, realFile]) || lossy.length > 0) {
+      failed = true;
+      console.log(`${side}: the outside edit's copies are ${JSON.stringify(copies)}, not three of the real path, and ${lossy.length} messages hold U+FFFD`);
+    } else console.log(`${side}: the outside edit's path, display path and outcome path carry the real path's bytes, and no message holds U+FFFD`);
+    // The streamed read's row names the label the provider gave it when its arguments ended.
+    const labels = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.providerLabel).filter((value) => value !== undefined);
+    if (!labels.includes("note.txt")) {
+      failed = true;
+      console.log(`${side}: the streamed rows name the provider labels ${JSON.stringify(labels)}, not "note.txt"`);
+    } else console.log(`${side}: the streamed rows name the provider labels ${JSON.stringify(labels)}`);
+  }
   // The shadow changes nothing the TUI shows: no warning for an edit it could not report.
   if (built.screen.includes(UNREPORTED_EDIT)) {
     failed = true;

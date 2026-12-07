@@ -584,6 +584,9 @@ pub const PreparedFileMutation = struct {
     arguments_hash: types.ContentHash,
     target_path: []const u8,
     display_path: []const u8,
+    /// The path `display_path` shows, before it was made terminal-safe: the path as the call
+    /// named it, or the resolved path for a file outside the workspace.
+    display_source_path: []const u8,
     policy_targets: PolicyEvaluatedFileTargets,
     kind: Kind,
     preimage: Preimage,

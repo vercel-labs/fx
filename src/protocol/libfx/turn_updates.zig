@@ -26,6 +26,9 @@ const connection = @import("connection.zig");
 const fx_messages = @import("fx_messages.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const CommandOutputText = @import("command_output_text.zig").CommandOutputText;
+const diff_mod = @import("../../libfx/lib.zig").agent_runtime.file_change;
+const jsonrpc = @import("../jsonrpc.zig");
+const writeJsonStr = jsonrpc.writeJsonStr;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -112,6 +115,10 @@ pub const TurnUpdates = struct {
     /// only in `deinit` at turn end (`RULES.md` R3.9).
     published_tool_calls: std.StringHashMapUnmanaged(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
+    /// Provisional cards: rows that stream before their call starts, which only members that
+    /// list `sh.fx/toolPresentation` get. Apart from `published_tool_calls`, so no other client
+    /// ever gets an update for them. Keys are owned. Under `published_tool_calls_mutex`.
+    provisional_cards: std.StringHashMapUnmanaged(ProvisionalCard) = .empty,
     /// Calls whose command output ended partway through a character. A
     /// command's worker thread sends its output, and keeps sending after
     /// `yield_time_ms` while the turn goes on, so this list has its own lock.
@@ -153,6 +160,12 @@ pub const TurnUpdates = struct {
             var keys = self.published_tool_calls.keyIterator();
             while (keys.next()) |key| self.alloc.free(key.*);
             self.published_tool_calls.deinit(self.alloc);
+            var provisional = self.provisional_cards.iterator();
+            while (provisional.next()) |entry| {
+                self.alloc.free(entry.key_ptr.*);
+                entry.value_ptr.free(self.alloc);
+            }
+            self.provisional_cards.deinit(self.alloc);
         }
         if (self.progress.provider) |provider| self.alloc.free(provider);
         self.progress.provider = null;
@@ -169,19 +182,209 @@ pub const TurnUpdates = struct {
         while (self.command_output_tails.pop()) |popped| {
             var tail = popped;
             defer self.alloc.free(tail.call_id);
-            for (&tail.streams.values) |*output| {
-                if (output.pending_len == 0) continue;
-                const text = output.finish(self.alloc) catch |err| {
+            var streams = tail.streams.iterator();
+            while (streams.next()) |entry| {
+                if (entry.value.pending_len == 0) continue;
+                const sent = entry.value.finishWithBytes(self.alloc) catch |err| {
                     debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
                     continue;
                 };
-                defer self.alloc.free(text);
-                self.sendToolCallOutputText(tail.call_id, text) catch |err| {
+                defer sent.deinit(self.alloc);
+                self.sendCommandOutputText(tail.call_id, entry.key, sent.text, sent.bytes) catch |err| {
                     debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
                 };
             }
         }
         self.command_output_tails.deinit(self.alloc);
+    }
+
+    /// Whether `tool_call_id` has a card a member that lists `sh.fx/toolPresentation` knows: a
+    /// published card or a provisional one.
+    fn hasPresentedCard(self: *TurnUpdates, tool_call_id: []const u8) bool {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        if (self.provisional_cards.contains(tool_call_id)) return true;
+        const entry = self.published_tool_calls.get(tool_call_id) orelse return false;
+        return entry.state == .published;
+    }
+
+    /// Whether some member takes a card's presentation, so a message only it reads is worth building.
+    pub fn anyTakesPresentation(self: *TurnUpdates) bool {
+        const audience = self.sink.hold();
+        defer audience.release();
+        return audience.anyLists(.tool_presentation);
+    }
+
+    /// Sends `params` to each member that lists `sh.fx/toolCall` and `sh.fx/toolPresentation`.
+    fn deliverPresented(self: *TurnUpdates, update_json: []const u8) !void {
+        const params = try self.updateParams(update_json);
+        defer self.alloc.free(params);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, params, null);
+    }
+
+    /// What a provisional card last told its members: its activity, a static name, and its
+    /// target, the provider's label and the tool the model invoked, owned.
+    const ProvisionalCard = struct {
+        activity: ?[]const u8,
+        target: ?[]u8,
+        provider_label: ?[]u8 = null,
+        invoked_tool: ?[]u8 = null,
+
+        fn free(self: ProvisionalCard, alloc: Allocator) void {
+            if (self.target) |value| alloc.free(value);
+            if (self.provider_label) |value| alloc.free(value);
+            if (self.invoked_tool) |value| alloc.free(value);
+        }
+
+        /// Whether `presentation` tells its members what this card last told them.
+        fn says(self: ProvisionalCard, presentation: acp_types.ToolPresentation) bool {
+            return sameText(self.activity, presentation.activity) and sameText(self.target, presentation.target) and
+                sameText(self.provider_label, presentation.provider_label) and sameText(self.invoked_tool, presentation.invoked_tool);
+        }
+
+        fn sameText(a: anytype, b: ?[]const u8) bool {
+            const left: ?[]const u8 = a;
+            if (left == null or b == null) return left == null and b == null;
+            return std.mem.eql(u8, left.?, b.?);
+        }
+    };
+
+    /// Whether `call_id` has a provisional card, which the call's own card replaces.
+    pub fn hasProvisionalCard(self: *TurnUpdates, call_id: []const u8) bool {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        return self.provisional_cards.contains(call_id);
+    }
+
+    /// Announces a provisional card for a row whose call's arguments still stream, to each
+    /// member that lists `sh.fx/toolPresentation`; a later announcement of the same row sends
+    /// its activity and target only when one of them changed. Other members get nothing.
+    /// `card.presentation` must be set, and its `activity` must be a static name.
+    pub fn announceProvisionalCard(self: *TurnUpdates, arena: Allocator, card: Card) !void {
+        const presentation = card.presentation.?;
+        const first = blk: {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            if (self.provisional_cards.getPtr(card.call_id)) |known| {
+                if (known.says(presentation)) return;
+            }
+            var told: ProvisionalCard = .{ .activity = presentation.activity, .target = null };
+            errdefer told.free(self.alloc);
+            if (presentation.target) |value| told.target = try self.alloc.dupe(u8, value);
+            if (presentation.provider_label) |value| told.provider_label = try self.alloc.dupe(u8, value);
+            if (presentation.invoked_tool) |value| told.invoked_tool = try self.alloc.dupe(u8, value);
+            if (self.provisional_cards.getPtr(card.call_id)) |known| {
+                known.free(self.alloc);
+                known.* = told;
+                break :blk false;
+            }
+            try self.provisional_cards.ensureUnusedCapacity(self.alloc, 1);
+            const id = try self.alloc.dupe(u8, card.call_id);
+            self.provisional_cards.putAssumeCapacity(id, told);
+            break :blk true;
+        };
+        var update: std.Io.Writer.Allocating = .init(arena);
+        defer update.deinit();
+        if (first) {
+            var meta = card.meta;
+            meta.presentation = presentation;
+            fx_messages.writeToolCall(&update.writer, card.call_id, card.name, card.title, card.kind, .pending, card.raw_input, meta) catch return error.OutOfMemory;
+        } else {
+            try acp_types.writeToolPresentationUpdate(&update.writer, card.call_id, .{
+                .activity = presentation.activity,
+                .target = presentation.target,
+                .provider_label = presentation.provider_label,
+                .invoked_tool = presentation.invoked_tool,
+            });
+        }
+        try self.deliverPresented(update.writer.buffered());
+    }
+
+    /// Sends an edit's file change, as facts, to each member that lists `sh.fx/toolPresentation`:
+    /// its path, the path fx's terminal shows for it when the host names one, its counts, its
+    /// preview as fx's terminal shows it, and its review rows as Ctrl+O shows them, within `diff.max_review_bytes` of rows. Rows that would make one update pass
+    /// `diff.max_review_wire_bytes` go on in later updates of their own, in `reviewRows`, and each
+    /// part but the last says `reviewContinues`, so no frame passes the reader's limit. Only a row
+    /// whose own update would pass that budget is left out, with every row after it; the first
+    /// part's `reviewTruncated` and `reviewOmittedRows` count what the row limit and that row left
+    /// out. Each part is a message of its own, so a member that joins between two parts gets the
+    /// earlier ones from the turn's copy and the later ones live. A call without a card sends
+    /// nothing. Display only: a change fx cannot read is traced and dropped.
+    pub fn sendFileChange(self: *TurnUpdates, tool_call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const preview = diff_mod.buildBoundedPreview(arena, old_text orelse "", new_text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ tool_call_id, @errorName(err) }),
+        };
+        const review = diff_mod.captureReviewFacts(arena, old_text, new_text, diff_mod.max_review_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ tool_call_id, @errorName(err) }),
+        };
+        const room = self.partRoom(tool_call_id);
+        const sent_rows = try sentReviewRows(review.rows, try laterReviewPartStartBytes(tool_call_id), room);
+        const omitted = review.omitted_rows + (review.rows.len - sent_rows);
+
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try writeToolCallMetaStart(w, tool_call_id);
+        try w.writeAll("\"diff\":{");
+        try acp_types.writeSystemTextField(w, "path", path);
+        if (display_path) |shown| {
+            try w.writeByte(',');
+            try acp_types.writeSystemTextField(w, "displayPath", shown);
+        }
+        // No text before means the file did not exist: fx's terminal words a new empty file's
+        // change as "empty file" and an unchanged file's as "no content changes".
+        if (old_text == null) try w.writeAll(",\"created\":true");
+        try w.print(",\"additions\":{d},\"deletions\":{d},\"truncated\":{s},\"preview\":[", .{ preview.additions, preview.deletions, if (preview.truncated) "true" else "false" });
+        var wrote = false;
+        for (preview.lines) |line| {
+            const op = diffRowOp(line.op) orelse continue;
+            if (wrote) try w.writeByte(',');
+            wrote = true;
+            try acp_types.writeDiffRow(w, op, line.old_line, line.new_line, line.text, null);
+        }
+        try w.writeAll("],\"review\":[");
+        var row: std.Io.Writer.Allocating = .init(arena);
+        var first_part = true;
+        var part_rows: usize = 0;
+        for (review.rows[0..sent_rows]) |fact| {
+            const op = diffRowOp(fact.op) orelse continue;
+            row.clearRetainingCapacity();
+            try writeReviewRow(&row.writer, op, fact);
+            const separator: usize = @intFromBool(part_rows > 0);
+            // A later part that holds no row yet takes this one: `sentReviewRows` kept only rows it can hold.
+            if (out.written().len + separator + row.written().len > room and (first_part or part_rows > 0)) {
+                try endReviewPart(w, first_part, omitted, true);
+                try self.deliverPresented(out.written());
+                out.clearRetainingCapacity();
+                try writeToolCallMetaStart(w, tool_call_id);
+                try w.writeAll("\"reviewRows\":[");
+                first_part = false;
+                part_rows = 0;
+            }
+            if (part_rows > 0) try w.writeByte(',');
+            try w.writeAll(row.written());
+            part_rows += 1;
+        }
+        try endReviewPart(w, first_part, omitted, false);
+        try self.deliverPresented(out.written());
+    }
+
+    /// Sends a running card's progress, as facts, to each member that lists
+    /// `sh.fx/toolPresentation`. A call without a card sends nothing.
+    fn sendProgressFacts(self: *TurnUpdates, tool_call_id: []const u8, progress: acp_types.ToolProgress) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolProgressUpdate(&update.writer, tool_call_id, progress);
+        try self.deliverPresented(update.writer.buffered());
     }
 
     pub fn hasPublishedToolCall(self: *TurnUpdates, tool_call_id: []const u8) bool {
@@ -381,6 +584,9 @@ pub const TurnUpdates = struct {
         plain,
         /// A context notice's chunk, which carries `sh.fx/contextNotice`.
         context_notice,
+        /// A context notice's chunk for a client that lists both marks: `sh.fx/contextNotice`, and
+        /// `sh.fx/fxText` with its kind.
+        context_fx_text: acp_types.FxTextMeta,
         /// Text fx wrote, which carries `sh.fx/fxText` with its kind.
         fx_text: acp_types.FxTextMeta,
     };
@@ -396,6 +602,7 @@ pub const TurnUpdates = struct {
             .plain => try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain),
             .context_notice => try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain),
             .fx_text => |meta| try acp_types.writeFxTextChunk(&update.writer, message_id, plain, meta),
+            .context_fx_text => |meta| try acp_types.writeContextNoticeFxTextChunk(&update.writer, message_id, plain, meta),
         }
         return self.updateParams(update.writer.buffered());
     }
@@ -471,8 +678,16 @@ pub const TurnUpdates = struct {
         title: []const u8,
         kind: acp_types.ToolCallKind,
         raw_input: ?std.json.Value,
+        /// The card's `sh.fx/toolCall`, without its presentation.
         meta: acp_types.ToolCallMeta,
+        /// What a client that lists `sh.fx/toolPresentation` takes in the card's `sh.fx/toolCall`,
+        /// or null when fx knows none, as for a card that only a tool's run announces.
+        presentation: ?acp_types.ToolPresentation = null,
     };
+
+    /// Which of a card's versions a client takes: without `_meta`, with `sh.fx/toolCall`, or
+    /// with `sh.fx/toolCall` and its presentation.
+    const CardVersion = enum { plain, meta, presented };
 
     /// The id `call_id`'s card was announced under, or null when it has no card yet. Waits while
     /// another thread announces it, and returns the error its announcement failed with.
@@ -491,21 +706,35 @@ pub const TurnUpdates = struct {
         // Without `follow_supported` no follower takes the other card, so only
         // the owner's is built. Both are built before the call is reserved, so
         // a failed build leaves no announcing entry for a lookup to wait on.
-        const owner_meta: ?bool = if (comptime connection.follow_supported) null else owner: {
+        // A card with a presentation has a third version, with it, for a member that lists
+        // `sh.fx/toolPresentation`; the other two stay as they were.
+        const presented_meta: ?acp_types.ToolCallMeta = if (card.presentation) |presentation| meta: {
+            var meta = card.meta;
+            meta.presentation = presentation;
+            break :meta meta;
+        } else null;
+        const owner_version: ?CardVersion = if (comptime connection.follow_supported) null else owner: {
             const audience = self.sink.hold();
             defer audience.release();
-            break :owner !audience.lacks(.{ .extension = .tool_call });
+            if (audience.lacks(.{ .extension = .tool_call })) break :owner .plain;
+            if (presented_meta != null and !audience.lacks(.{ .tool_card = .{ .tool_call = true, .presentation = true } })) break :owner .presented;
+            break :owner .meta;
         };
-        const with_params: ?[]u8 = if (owner_meta orelse true)
+        const with_params: ?[]u8 = if ((owner_version orelse .meta) == .meta)
             try self.pendingCardParams(arena, card.call_id, card.name, card.title, card.kind, card.raw_input, card.meta)
         else
             null;
         defer if (with_params) |params| self.alloc.free(params);
-        const without_params: ?[]u8 = if (!(owner_meta orelse false))
+        const without_params: ?[]u8 = if ((owner_version orelse .plain) == .plain)
             try self.pendingCardParams(arena, card.call_id, card.name, card.title, card.kind, card.raw_input, null)
         else
             null;
         defer if (without_params) |params| self.alloc.free(params);
+        const presented_params: ?[]u8 = if (presented_meta != null and (owner_version orelse .presented) == .presented)
+            try self.pendingCardParams(arena, card.call_id, card.name, card.title, card.kind, card.raw_input, presented_meta)
+        else
+            null;
+        defer if (presented_params) |params| self.alloc.free(params);
 
         const card_state: ToolCallCard = if (card.provider_search)
             .awaiting_provider_terminal
@@ -524,11 +753,16 @@ pub const TurnUpdates = struct {
         const sent: anyerror!void = sent: {
             const audience = self.sink.hold();
             defer audience.release();
-            const delivered = if (owner_meta != null)
-                audience.deliver(self.alloc, "session/update", .none, (with_params orelse without_params).?, null)
-            else
-                audience.deliver(self.alloc, "session/update", .{ .extension = .tool_call }, with_params.?, without_params.?);
-            delivered catch |err| break :sent err;
+            if (owner_version != null) {
+                const params = (with_params orelse without_params orelse presented_params).?;
+                audience.deliver(self.alloc, "session/update", .none, params, null) catch |err| break :sent err;
+            } else if (presented_params) |presented| {
+                audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = false, .presentation = false } }, without_params.?, null) catch |err| break :sent err;
+                audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = false } }, with_params.?, null) catch |err| break :sent err;
+                audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, presented, null) catch |err| break :sent err;
+            } else {
+                audience.deliver(self.alloc, "session/update", .{ .extension = .tool_call }, with_params.?, without_params.?) catch |err| break :sent err;
+            }
             // A closed client's writer drops the card without an error. A card that reached
             // no client was never announced, so its id is not published.
             if (audience.reachedNobody()) break :sent error.BrokenPipe;
@@ -594,6 +828,67 @@ pub const TurnUpdates = struct {
             .pending, .in_progress => unreachable,
         }
     }
+
+    /// Sends a published card's new facts to each member that lists `sh.fx/toolPresentation`,
+    /// such as the query a provider's search names once the provider sent it. A call without a
+    /// card sends nothing.
+    pub fn sendToolFacts(self: *TurnUpdates, tool_call_id: []const u8, presentation: acp_types.ToolPresentation) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolPresentationUpdate(&update.writer, tool_call_id, presentation);
+        try self.deliverPresented(update.written());
+    }
+
+    /// Gives a published card how its call ended, as facts, and the path fx resolved for it,
+    /// for each member that lists `sh.fx/toolPresentation`. A result text that would make the
+    /// update pass `diff.max_review_wire_bytes` goes on in later updates of their own, in
+    /// `resultTextPart`, cut between characters, and each part but the last says
+    /// `resultTextContinues`, as a file change's review does. A call without a card sends nothing.
+    /// Sends a card's `preview` to each member that lists `sh.fx/toolPresentation`. A call
+    /// without a card sends nothing.
+    pub fn sendToolPreview(self: *TurnUpdates, tool_call_id: []const u8, preview: acp_types.ToolPreview) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolPreviewUpdate(&update.writer, tool_call_id, preview);
+        try self.deliverPresented(update.written());
+    }
+
+    pub fn sendToolOutcome(self: *TurnUpdates, tool_call_id: []const u8, outcome: acp_types.ToolOutcome, path: ?[]const u8) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        const room = self.partRoom(tool_call_id);
+        const text = outcome.result_text orelse "";
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        var first = outcome;
+        first.result_text = null;
+        try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, first, path, true);
+        const first_text = jsonPrefixWithin(text, room -| (update.written().len + result_text_key_bytes));
+        update.clearRetainingCapacity();
+        first.result_text = outcome.result_text;
+        if (first_text < text.len) first.result_text = text[0..first_text];
+        try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, first, path, first_text < text.len);
+        try self.deliverPresented(update.written());
+        var rest = text[first_text..];
+        while (rest.len > 0) {
+            update.clearRetainingCapacity();
+            try writeResultTextPart(&update.writer, tool_call_id, "", true);
+            const part = jsonPrefixWithin(rest, room -| update.written().len);
+            if (part == 0) return debug_trace.logf("acp", "dropped a result text's end for ACP: call_id={s} bytes={d}", .{ tool_call_id, rest.len });
+            update.clearRetainingCapacity();
+            try writeResultTextPart(&update.writer, tool_call_id, rest[0..part], part < rest.len);
+            try self.deliverPresented(update.written());
+            rest = rest[part..];
+        }
+    }
+
+    /// The bytes one part of a card's update may give its rows or its text: the wire budget less
+    /// the room for the part's end, its session envelope and the JSON-RPC frame around it.
+    fn partRoom(self: *const TurnUpdates, tool_call_id: []const u8) usize {
+        return diff_mod.max_review_wire_bytes -| (4096 + tool_call_id.len + self.session_id.len);
+    }
+
     pub fn finalUpdateSent(self: *TurnUpdates, tool_call_id: []const u8) bool {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
@@ -650,25 +945,25 @@ pub const TurnUpdates = struct {
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .in_progress, plain);
         try self.sendUpdate(out.writer.buffered());
     }
-    pub fn sendToolCallOutputText(self: *TurnUpdates, tool_call_id: []const u8, text: []const u8) !void {
-        const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain);
-        try self.sendUpdate(out.writer.buffered());
-    }
     pub fn sendWebSearchProgress(self: *TurnUpdates, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try writeWebSearchProgressUpdate(self.alloc, &out.writer, tool_call_id, progress);
         try self.sendUpdate(out.writer.buffered());
+        try self.sendProgressFacts(tool_call_id, switch (progress) {
+            .query_started => |query| .{ .phase = "searching", .query = query },
+            .results_received => |received| .{ .phase = "resultsReceived", .query = received.query, .results = received.result_count },
+        });
     }
     pub fn sendWebFetchProgress(self: *TurnUpdates, tool_call_id: []const u8, progress: types.WebFetchProgress) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try writeWebFetchProgressUpdate(self.alloc, &out.writer, tool_call_id, progress);
         try self.sendUpdate(out.writer.buffered());
+        try self.sendProgressFacts(tool_call_id, switch (progress) {
+            .fetching => |url| .{ .phase = "fetching", .url = url },
+            .converting => |url| .{ .phase = "converting", .url = url },
+        });
     }
     /// Sends one chunk of a command's output as content, holding back a
     /// character the chunk cuts off. Runs on the command's worker thread.
@@ -678,7 +973,7 @@ pub const TurnUpdates = struct {
         self.command_output_mutex.lockUncancelable(io);
         defer self.command_output_mutex.unlock(io);
         const held = self.commandOutputTailIndex(call_id);
-        if (held == null and std.unicode.utf8ValidateSlice(chunk)) return self.sendToolCallOutputText(call_id, chunk);
+        if (held == null and std.unicode.utf8ValidateSlice(chunk)) return self.sendCommandOutputText(call_id, stream, chunk, chunk);
         const index = held orelse index: {
             const owned_id = try self.alloc.dupe(u8, call_id);
             errdefer self.alloc.free(owned_id);
@@ -686,10 +981,50 @@ pub const TurnUpdates = struct {
             break :index self.command_output_tails.items.len - 1;
         };
         const tail = &self.command_output_tails.items[index];
-        const text = try tail.streams.getPtr(stream).append(self.alloc, chunk);
-        defer self.alloc.free(text);
+        const sent = try tail.streams.getPtr(stream).appendWithBytes(self.alloc, chunk);
+        defer sent.deinit(self.alloc);
         if (!tail.held()) self.alloc.free(self.command_output_tails.swapRemove(index).call_id);
-        if (text.len > 0) try self.sendToolCallOutputText(call_id, text);
+        if (sent.text.len > 0) try self.sendCommandOutputText(call_id, stream, sent.text, sent.bytes);
+    }
+
+    /// Sends one update of a command's output: `text`, with escape sequences taken out, to
+    /// every member, and to each member that lists `sh.fx/toolPresentation` also the stream it
+    /// came on and, when the text differs from `bytes`, the command's bytes it stands for in
+    /// base64. Joined in order, a stream's bytes are the command's own. The bytes ride only on
+    /// an update every member gets, so no member gets more output than the text carries.
+    fn sendCommandOutputText(self: *TurnUpdates, tool_call_id: []const u8, stream: command_output_content.Stream, text: []const u8, bytes: []const u8) !void {
+        const plain = try stripAnsiAlloc(self.alloc, text);
+        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain);
+        if (!self.anyTakesPresentation()) return self.sendUpdate(out.writer.buffered());
+        const raw_base64: ?[]u8 = if (std.mem.eql(u8, plain, bytes)) null else raw: {
+            const encoded = try self.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+            break :raw @constCast(std.base64.standard.Encoder.encode(encoded, bytes));
+        };
+        defer if (raw_base64) |raw| self.alloc.free(raw);
+        var presented: std.Io.Writer.Allocating = .init(self.alloc);
+        defer presented.deinit();
+        try acp_types.writeToolCallOutputUpdate(&presented.writer, tool_call_id, plain, @tagName(stream), raw_base64);
+        const with = try self.updateParams(presented.writer.buffered());
+        defer self.alloc.free(with);
+        const without = try self.updateParams(out.writer.buffered());
+        defer self.alloc.free(without);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, with, without);
+    }
+    /// Tells each member that lists `sh.fx/toolPresentation` that a call's command output
+    /// ended, where fx's terminal ends the call's output block: the call returned. A command that
+    /// still runs then, as one its call left running past its wait, can send more output after
+    /// it. A call without a card sends nothing.
+    pub fn sendCommandOutputComplete(self: *TurnUpdates, tool_call_id: []const u8) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolOutputCompleteUpdate(&update.writer, tool_call_id);
+        try self.deliverPresented(update.writer.buffered());
     }
     /// Sends what a call's command output held back, escaped, once its
     /// output ends or its card gets its final update. A yielded command that
@@ -703,11 +1038,12 @@ pub const TurnUpdates = struct {
         const index = self.commandOutputTailIndex(call_id) orelse return;
         var tail = self.command_output_tails.swapRemove(index);
         defer self.alloc.free(tail.call_id);
-        for (&tail.streams.values) |*output| {
-            if (output.pending_len == 0) continue;
-            const text = try output.finish(self.alloc);
-            defer self.alloc.free(text);
-            try self.sendToolCallOutputText(call_id, text);
+        var streams = tail.streams.iterator();
+        while (streams.next()) |entry| {
+            if (entry.value.pending_len == 0) continue;
+            const sent = try entry.value.finishWithBytes(self.alloc);
+            defer sent.deinit(self.alloc);
+            try self.sendCommandOutputText(call_id, entry.key, sent.text, sent.bytes);
         }
     }
     /// Caller holds `command_output_mutex`.
@@ -855,6 +1191,107 @@ pub const TurnUpdates = struct {
         return result;
     }
 };
+
+/// The bytes `"resultText":""` adds to an outcome, beside its text.
+const result_text_key_bytes = ",\"resultText\":\"\"".len;
+
+/// A later part of a card's result text: `part`, and `resultTextContinues` when more follows.
+fn writeResultTextPart(w: *std.Io.Writer, tool_call_id: []const u8, part: []const u8, continues: bool) !void {
+    try writeToolCallMetaStart(w, tool_call_id);
+    try w.writeAll("\"resultTextPart\":");
+    try writeJsonStr(part, w);
+    if (continues) try w.writeAll(",\"resultTextContinues\":true");
+    try w.writeAll("}}}");
+}
+
+/// The length of the longest prefix of `text` that ends between two characters and that JSON
+/// writes in at most `budget` bytes, inside its quotes.
+fn jsonPrefixWithin(text: []const u8, budget: usize) usize {
+    return jsonrpc.jsonStrPrefixWithin(text, budget);
+}
+
+// A result text goes in parts, each cut where its JSON reaches the part's room.
+// writeJsonStr writes a byte that is not UTF-8 as the text \xNN, so the cut
+// counts each byte as writeJsonStr writes it.
+test "a result text's part is cut where writeJsonStr's text reaches the part's room" {
+    const alloc = std.testing.allocator;
+    const texts = [_][]const u8{ "plain text", "a\"b\\c\nd\x01e", "caf\xc3\xa9 \xe2\x9c\x93", "bad \xff byte", "lone \x80 byte", "cut \xe2\x9c", "\xed\xa0\x80 half" };
+    for (texts) |text| {
+        var whole: std.Io.Writer.Allocating = .init(alloc);
+        defer whole.deinit();
+        try writeJsonStr(text, &whole.writer);
+        const body = whole.written()[1 .. whole.written().len - 1];
+        for (0..body.len + 2) |budget| {
+            const cut = jsonPrefixWithin(text, budget);
+            var head: std.Io.Writer.Allocating = .init(alloc);
+            defer head.deinit();
+            try writeJsonStr(text[0..cut], &head.writer);
+            var tail: std.Io.Writer.Allocating = .init(alloc);
+            defer tail.deinit();
+            try writeJsonStr(text[cut..], &tail.writer);
+            // The part fits its room, and the two parts make the whole text's JSON.
+            try std.testing.expect(head.written().len - 2 <= budget);
+            const joined = try std.mem.concat(alloc, u8, &.{ head.written()[1 .. head.written().len - 1], tail.written()[1 .. tail.written().len - 1] });
+            defer alloc.free(joined);
+            try std.testing.expectEqualStrings(body, joined);
+        }
+    }
+}
+
+/// Writes the start of a `tool_call_update` for `tool_call_id` up to its `sh.fx/toolCall` fields.
+fn writeToolCallMetaStart(w: *std.Io.Writer, tool_call_id: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{");
+}
+
+/// The bytes a later part of `tool_call_id`'s file change holds before its first row.
+fn laterReviewPartStartBytes(tool_call_id: []const u8) !usize {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    try writeToolCallMetaStart(&counter.writer, tool_call_id);
+    try counter.writer.writeAll("\"reviewRows\":[");
+    return @intCast(counter.fullCount());
+}
+
+fn writeReviewRow(w: *std.Io.Writer, op: []const u8, fact: diff_mod.ReviewFact) !void {
+    try acp_types.writeDiffRow(w, op, fact.old_line, fact.new_line, fact.text, if (fact.op == .elision) fact.elision_count else null);
+}
+
+/// How many of `rows` a file change sends: all of them, or the rows before the first one that no
+/// part can hold, whose JSON after a later part's `start_bytes` passes `room`.
+fn sentReviewRows(rows: []const diff_mod.ReviewFact, start_bytes: usize, room: usize) !usize {
+    for (rows, 0..) |fact, index| {
+        const op = diffRowOp(fact.op) orelse continue;
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        try writeReviewRow(&counter.writer, op, fact);
+        if (start_bytes + counter.fullCount() > room) return index;
+    }
+    return rows.len;
+}
+
+/// Ends one part of a file change's update: its rows, on the first part the end of the file
+/// change with what its review left out, and `reviewContinues` when a later part follows.
+fn endReviewPart(w: *std.Io.Writer, first_part: bool, omitted: usize, continues: bool) !void {
+    try w.writeByte(']');
+    if (first_part) {
+        if (omitted > 0) try w.print(",\"reviewTruncated\":true,\"reviewOmittedRows\":{d}", .{omitted});
+        try w.writeByte('}');
+    }
+    if (continues) try w.writeAll(",\"reviewContinues\":true");
+    try w.writeAll("}}}");
+}
+
+/// A diff row's `op` in `sh.fx/toolCall`'s `diff`, or null for a notice row, which no file change
+/// sends: `additions` and `deletions` of 0 say what it says.
+fn diffRowOp(op: diff_mod.PreviewOp) ?[]const u8 {
+    return switch (op) {
+        .context => "context",
+        .addition => "add",
+        .deletion => "remove",
+        .elision => "elision",
+        .notice => null,
+    };
+}
 
 fn providerTerminalStatus(outcome: types.ToolOutcomeKind) ?acp_types.ToolCallStatus {
     return switch (outcome) {
@@ -1200,37 +1637,40 @@ pub fn deliverNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const u8, fal
 }
 
 /// Sends a context notice as `deliverNotice` does with `.shared`. A member that shows notices takes
-/// `with`. A member that lists `sh.fx/contextNotice` and shows none takes the text as agent text marked
-/// with that capability, so a client that hides the marked text keeps the model's own text. Any other
-/// member that shows no notices takes the text it took before. Display only: a failed send is traced
-/// and the turn goes on.
-pub fn deliverContextNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const u8) void {
+/// the notice, marked with `meta` in `sh.fx/fxText` when it lists that. A member that shows none takes
+/// the text as agent text: marked with `sh.fx/contextNotice` when it lists that, so a client that
+/// hides the marked text keeps the model's own text, and with `meta` beside it when it lists
+/// `sh.fx/fxText`. A member that lists neither takes the text it took before. Display only: a failed
+/// send is traced and the turn goes on.
+pub fn deliverContextNotice(ctx: *TurnUpdates, text: []const u8, meta: acp_types.FxTextMeta) void {
     const audience = ctx.sink.hold();
     defer audience.release();
     var fresh: acp_types.MessageIdBuffer = undefined;
     const message_id: ?[]const u8 = if (!audience.lacks(.notices)) null else ctx.fallbackMessageId(audience, &fresh, .notices);
-    if (with) |notice| {
-        audience.deliver(ctx.alloc, "session/update", .notices, notice, null) catch |err| {
-            debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        };
+    const plain_notice = ctx.noticeParams(.info, text) catch |err| return dropContextNotice(text, err);
+    defer if (plain_notice) |params| ctx.alloc.free(params);
+    if (plain_notice) |plain| {
+        const marked = (ctx.markedNoticeParams(.info, text, meta) catch |err| return dropContextNotice(text, err)).?;
+        defer ctx.alloc.free(marked);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = true, .listed = false } }, plain, null) catch |err| dropContextNotice(text, err);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = true, .listed = true } }, marked, null) catch |err| dropContextNotice(text, err);
     }
     const id = message_id orelse return;
-    const marked = ctx.textParams(id, text, .context_notice) catch |err| {
-        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        return;
+    const marks = [_]struct { listed: bool, fx_text: bool, mark: TurnUpdates.TextMark }{
+        .{ .listed = true, .fx_text = true, .mark = .{ .context_fx_text = meta } },
+        .{ .listed = true, .fx_text = false, .mark = .context_notice },
+        .{ .listed = false, .fx_text = true, .mark = .{ .fx_text = meta } },
+        .{ .listed = false, .fx_text = false, .mark = .plain },
     };
-    defer ctx.alloc.free(marked);
-    const plain = ctx.agentTextParams(id, text) catch |err| {
-        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        return;
-    };
-    defer ctx.alloc.free(plain);
-    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = true } }, marked, null) catch |err| {
-        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
-    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = false } }, plain, null) catch |err| {
-        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
+    for (marks) |version| {
+        const params = ctx.textParams(id, text, version.mark) catch |err| return dropContextNotice(text, err);
+        defer ctx.alloc.free(params);
+        audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = version.listed, .fx_text = version.fx_text } }, params, null) catch |err| dropContextNotice(text, err);
+    }
+}
+
+fn dropContextNotice(text: []const u8, err: anyerror) void {
+    debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
 }
 
 /// The text that ends a turn on an error, such as a provider's error event or

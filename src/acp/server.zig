@@ -6022,7 +6022,7 @@ test "ACP initialize answers fixed bytes with a leader and without one" {
     defer plain.deinit();
     try writeInitializeAnswer(&plain, alloc, .{ .integer = 1 });
     const golden_without =
-        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[]}}
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{},"sh.fx/toolPresentation":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[]}}
         \\
     ;
     const expected_without = try std.mem.replaceOwned(u8, alloc, golden_without, "@VERSION@", build_options.app_version);
@@ -6040,7 +6040,7 @@ test "ACP initialize answers fixed bytes with a leader and without one" {
     defer led.deinit();
     try writeInitializeAnswer(&led, alloc, .{ .integer = 1 });
     const golden_with =
-        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{},"sh.fx/toolPresentation":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
         \\
     ;
     const expected_with = try std.mem.replaceOwned(u8, alloc, golden_with, "@VERSION@", build_options.app_version);
@@ -6993,7 +6993,7 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// model recovery, turn events, the kind of fx's own text, and a reply's raw
 /// text to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text, .tool_presentation });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {

@@ -89,6 +89,7 @@
   { "file": "tui-transcript-window.test.ts", "weight": 79 },
   { "file": "tui-reply-screen.test.ts", "weight": 20 },
   { "file": "tui-turn-screen.test.ts", "weight": 8 },
+  { "file": "cancelled-wait-hosts.test.ts", "weight": 5 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 35 },
   { "file": "vision-route-fake-gateway.test.ts", "weight": 38 },
   { "file": "web-fetch-fake-network.test.ts", "weight": 1 },

@@ -190,6 +190,7 @@ const listed_extensions = sh_fx.Set.initMany(&.{
     .context_notice,
     .fx_text,
     .raw_text,
+    .tool_presentation,
 });
 
 /// The shadow's client as fx acp's audience sees a member: it lists
@@ -505,28 +506,23 @@ pub fn failCall(tool_name: []const u8, id: ?[]const u8, failure: anyerror) void 
     updates.sendToolCallError(id orelse return, err_text) catch |err| traced("fail_call", err);
 }
 
-/// A call that the loop refused before it ran, such as one that failed its validation: its card's
-/// failed update with the refusal's text, at once, as fx acp's `record_tool_call_rejected` hook
-/// sends it (X188).
-pub fn rejectCall(reads: Reads, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) void {
+/// A call that never ran: the loop refused it, or the tool's own checks failed it before it
+/// ran. Its card's failed update, with the result the model got, as fx acp's
+/// `record_tool_call_rejected` and `record_tool_call_failed` hooks send it
+/// (`turn_messages.finishUnrunCall`).
+pub fn finishUnrunCall(reads: Reads, how: turn_messages.UnrunCall, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) void {
     const self = active() orelse return;
     const updates = turnOf(self, reads) orelse return;
-    rejectCallTo(updates, hostOf(self), call, model_output, display_output, command_result_json) catch |err| traced("reject_call", err);
-}
-
-fn rejectCallTo(updates: *turn_updates.TurnUpdates, host: turn_messages.Host, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) !void {
-    if (turn_messages.refusalAlreadyFinal(updates, call)) return;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_state.deinit();
-    const id = try turn_messages.announcedCallId(updates, host, arena_state.allocator(), call);
-    try turn_messages.sendRefusal(updates, id, model_output, display_output, command_result_json);
+    turn_messages.finishUnrunCall(updates, hostOf(self), arena_state.allocator(), how, call, model_output, display_output, command_result_json) catch |err| traced("unrun_call", err);
 }
 
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
-pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) void {
+pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
-    _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text });
+    _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text }, display_path);
 }
 
 /// A chunk of a command's output.
@@ -824,8 +820,11 @@ test "a call that the loop refused gets its failed update with the refusal's tex
     var turn: TestTurn = undefined;
     try turn.init();
     defer turn.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const call: ToolCall = .{ .id = "call_bad_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" };
-    try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "{\"error\":{\"code\":\"invalid_shell_request\"}}", null, null);
+    try turn_messages.finishUnrunCall(&turn.updates, hostOf(&turn.state), arena, .rejected, call, "{\"error\":{\"code\":\"invalid_shell_request\"}}", null, null);
     if (!connection.follow_supported) return;
     const bytes = turn.joiner_bytes.items;
     const card = std.mem.find(u8, bytes, "\"tool_call\"") orelse return error.TestNoCard;
@@ -834,7 +833,7 @@ test "a call that the loop refused gets its failed update with the refusal's tex
     try std.testing.expect(std.mem.find(u8, bytes, "invalid_shell_request") != null);
     // One final update: a second refusal of the same call sends nothing.
     const before = bytes.len;
-    try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "again", null, null);
+    try turn_messages.finishUnrunCall(&turn.updates, hostOf(&turn.state), arena, .rejected, call, "again", null, null);
     try std.testing.expectEqual(before, turn.joiner_bytes.items.len);
 }
 
@@ -850,6 +849,8 @@ test "takes gives the answers of the rule it had before it called memberTakes, f
                 .steer_chunk => |chunk| chunk.listed and !chunk.steer_input,
                 .context_text => false,
                 .fx_text_notice => |text| text.notices and listed_extensions.contains(.fx_text) == text.listed,
+                .tool_card => |card| listed_extensions.contains(.tool_call) == card.tool_call and
+                    (listed_extensions.contains(.tool_call) and listed_extensions.contains(.tool_presentation)) == card.presentation,
                 .except_sender => true,
             };
         }
@@ -864,8 +865,9 @@ test "takes gives the answers of the rule it had before it called memberTakes, f
         try needs.append(alloc, .{ .prompt_chunk = .{ .listed = flag, .sender = null } });
         for (senders) |sender| try needs.append(alloc, .{ .prompt_chunk = .{ .listed = flag, .sender = sender } });
         for ([_]bool{ true, false }) |steer_input| try needs.append(alloc, .{ .steer_chunk = .{ .listed = flag, .steer_input = steer_input } });
-        try needs.append(alloc, .{ .context_text = .{ .listed = flag } });
+        for ([_]bool{ true, false }) |fx_text| try needs.append(alloc, .{ .context_text = .{ .listed = flag, .fx_text = fx_text } });
         for ([_]bool{ true, false }) |notices| try needs.append(alloc, .{ .fx_text_notice = .{ .notices = notices, .listed = flag } });
+        for ([_]bool{ true, false }) |presentation| try needs.append(alloc, .{ .tool_card = .{ .tool_call = flag, .presentation = presentation } });
     }
     for (senders) |sender| try needs.append(alloc, .{ .except_sender = sender });
 

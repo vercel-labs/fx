@@ -469,6 +469,7 @@ pub fn Bindings(comptime App: type) type {
                     .describe_tool_action = agentDescribeToolAction,
                     .describe_tool_action_completed = agentDescribeToolActionCompleted,
                     .describe_tool_action_denied = agentDescribeToolActionDenied,
+                    .dynamic_tool_available = if (comptime @hasDecl(App, "dynamicToolAvailable")) agentDynamicToolAvailable else null,
                     .subagent_status_renderer = subagentStatusRenderer(agent),
                     .compaction_activity = if (comptime @hasDecl(Worker, "beginCompactionActivity")) .{
                         .begin = beginCompactionActivity,
@@ -1237,6 +1238,12 @@ pub fn Bindings(comptime App: type) type {
             return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
         }
 
+        fn agentDynamicToolAvailable(ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.dynamicToolAvailable(agent, name, advertised_dynamic_tool_names);
+        }
+
         fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1275,7 +1282,8 @@ pub fn Bindings(comptime App: type) type {
             display_output: ?[]const u8,
             command_result_json: ?[]const u8,
         ) !void {
-            if (messageReads(@ptrCast(@alignCast(ctx)))) |reads| tui_messages.rejectCall(reads, call, model_output, display_output, command_result_json);
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent)) |reads| tui_messages.finishUnrunCall(reads, .rejected, call, model_output, display_output, command_result_json);
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
@@ -1291,10 +1299,11 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
-            _: ?[]const u8,
-            _: ?[]const u8,
+            display_output: ?[]const u8,
+            command_result_json: ?[]const u8,
         ) !void {
-            _ = ctx;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent)) |reads| tui_messages.finishUnrunCall(reads, .failed, call, model_output, display_output, command_result_json);
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
@@ -1312,7 +1321,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) if (handoff.full_view) |view| {
-                tui_messages.keepCommittedDiff(view.lifecycle_id.call_id, handoff.tracker.raw_path, handoff.tracker.previous_content, view.after_content);
+                tui_messages.keepCommittedDiff(view.lifecycle_id.call_id, handoff.tracker.raw_path, handoff.display_source_path, handoff.tracker.previous_content, view.after_content);
             };
             return .{
                 .diff = publishCommittedDiff(app, agent, handoff),
@@ -3938,6 +3947,7 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .describe_tool_action = B.agentDescribeToolAction,
         .describe_tool_action_completed = B.agentDescribeToolActionCompleted,
         .describe_tool_action_denied = B.agentDescribeToolActionDenied,
+        .dynamic_tool_available = if (comptime @hasDecl(App, "dynamicToolAvailable")) B.agentDynamicToolAvailable else null,
         .subagent_status_renderer = B.subagentStatusRenderer(agent),
         .permission_target_for_call = B.agentPermissionTargetForCall,
         .execute_tool_call = B.agentExecuteToolCall,
