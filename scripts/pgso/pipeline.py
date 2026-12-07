@@ -862,8 +862,16 @@ def rewrite_sparse_constants(
         exclude_path: pathlib.Path | None = None
         if no_merge_functions is not None:
             if not no_merge_functions.is_file():
-                raise PgsoError(f"no-merge function list is missing: {no_merge_functions}")
-            if no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape").strip():
+                raise PgsoError(f"no-merge function list is missing: {display(str(no_merge_functions))}")
+            try:
+                listed = no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape")
+            except OSError as error:
+                # The same rule as the opt-size list in apply_profile: a list
+                # that exists but cannot be read is an error that names it.
+                raise PgsoError(
+                    f"could not read no-merge function list: {display(str(no_merge_functions))}: {error.strerror or error}"
+                ) from error
+            if listed.strip():
                 exclude_path = no_merge_functions
         run_checked(
             merge_similar_cold_argv(

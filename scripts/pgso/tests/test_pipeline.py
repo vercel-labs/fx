@@ -2086,6 +2086,46 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertEqual(1, len(merge_lines))
         self.assertIn(f"--exclude-functions {no_merge_path}", merge_lines[0])
 
+    def test_rewrite_sparse_constants_reports_a_no_merge_list_it_cannot_read(self) -> None:
+        # The deep review of #4749: the no-merge list read caught no OSError,
+        # so a list without read permission ended the run in a traceback.
+        from scripts.pgso import pipeline
+
+        listed = self.root / "unreadable\n[pgso] no-merge.txt"
+        listed.write_text("bench.executed\n", encoding="utf-8")
+        self.paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+        started: list[tuple[str, ...]] = []
+
+        def run_checked(argv, **_kwargs):
+            started.append(tuple(argv))
+            for argument in argv:
+                path = pathlib.Path(argument)
+                if str(path).startswith(str(self.paths.root)) and not path.exists():
+                    path.write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        real_read_text = pathlib.Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path == listed:
+                raise PermissionError(13, "Permission denied", str(listed))
+            return real_read_text(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(pipeline, "run_checked", side_effect=run_checked),
+            mock.patch.object(pathlib.Path, "read_text", read_text),
+            self.assertRaises(PgsoError) as caught,
+        ):
+            pipeline.rewrite_sparse_constants(self.toolchain, self.paths, no_merge_functions=listed)
+        message = str(caught.exception)
+        self.assertEqual(
+            "could not read no-merge function list: " + display(str(listed)) + ": Permission denied",
+            message,
+        )
+        self.assertNotIn("\n", message)
+        self.assertTrue(any("sparse-constants" in argv for argv in started))
+        self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
+
     def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions
 
