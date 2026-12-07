@@ -172,6 +172,7 @@ test {
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
+    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");

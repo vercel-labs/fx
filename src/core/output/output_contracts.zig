@@ -1761,6 +1761,201 @@ fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Va
     }
 }
 
+/// One theme `fx theme list` shows.
+pub const ThemeEntrySnapshot = struct {
+    name: []const u8,
+    /// `reserved`, `shipped`, `file`, or `mod`.
+    source: []const u8,
+    /// `light`, `dark`, `both`, or null for a file that does not load.
+    mode: ?[]const u8,
+    /// What `/theme` says about it.
+    about: []const u8,
+    file: ?[]const u8 = null,
+    mod: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+    current: bool = false,
+};
+
+/// Widest name column `fx theme list` pads to, so one long file name does
+/// not push every row's text off the screen.
+const theme_list_name_columns = 32;
+
+pub const ThemeListSnapshot = struct {
+    /// In the order `/theme` lists them.
+    themes: []const ThemeEntrySnapshot,
+    /// A themes folder held more files than fx lists, so some are left out.
+    capped: bool = false,
+    /// Most files fx lists from one folder.
+    cap: usize,
+
+    pub fn render(self: ThemeListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var name_width: usize = 0;
+        for (self.themes) |theme| name_width = @max(name_width, text_utils.terminalSafeVisibleWidth(theme.name));
+        name_width = @min(name_width, theme_list_name_columns);
+        for (self.themes) |theme| {
+            try out.writer.writeAll(if (theme.current) "* " else "  ");
+            try writeSafeInline(&out.writer, arena, theme.name, 128);
+            const width = text_utils.terminalSafeVisibleWidth(theme.name);
+            try out.writer.splatByteAll(' ', (if (width < name_width) name_width - width else 0) + 2);
+            try writeSafeInline(&out.writer, arena, theme.about, 240);
+            try out.writer.writeByte('\n');
+        }
+        if (self.capped) try out.writer.print("fx lists at most {d} files from each themes folder, so some files are left out\n", .{self.cap});
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{ .kind = strVal("theme_list"), .count = self.themes.len, .capped = self.capped });
+        try j.beginArrayField("themes");
+        for (self.themes, 0..) |theme, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.obj(.{
+                .name = theme.name,
+                .source = theme.source,
+                .mode = theme.mode,
+                .about = theme.about,
+                .file = theme.file,
+                .mod = theme.mod,
+                .problem = theme.problem,
+                .current = theme.current,
+            });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+/// One reason a theme does not show as it is set.
+pub const ThemeProblemSnapshot = struct {
+    /// The file the problem is in, or null when there is no file.
+    file: ?[]const u8 = null,
+    /// `error` when fx shows other colors instead, `warning` when it does so
+    /// by design, such as for a theme with no file for this mode.
+    level: []const u8,
+    why: []const u8,
+};
+
+/// The theme a run uses, as `fx theme show` reports it.
+pub const ThemeShowSnapshot = struct {
+    /// The theme value: `fx`, `off`, `light`, `dark`, or a name.
+    value: []const u8,
+    /// `env`, `global`, `workspace`, or `default`, as `fx config get` says.
+    origin: []const u8,
+    /// `FX_THEME` when `origin` is `env`.
+    variable: ?[]const u8 = null,
+    /// The value whose colors show: `value`, or `fx` when it does not load.
+    shown: []const u8,
+    /// `reserved`, `shipped`, `file`, or `mod`, for `shown`.
+    source: []const u8,
+    file: ?[]const u8 = null,
+    mod: ?[]const u8 = null,
+    /// `light` or `dark`: the mode of the colors fx shows.
+    mode: []const u8,
+    /// `light`, `dark`, or null when nothing says.
+    terminal_mode: ?[]const u8,
+    /// `pin`, `colorfgbg`, or `unknown`.
+    terminal_mode_from: []const u8,
+    problems: []const ThemeProblemSnapshot = &.{},
+
+    pub fn render(self: ThemeShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &out.writer;
+        try w.writeAll("theme     ");
+        try writeSafeInline(w, arena, self.value, 128);
+        try w.writeAll(if (std.mem.eql(u8, self.origin, "env"))
+            ", from FX_THEME\n"
+        else if (std.mem.eql(u8, self.origin, "global"))
+            ", from settings.json\n"
+        else if (std.mem.eql(u8, self.origin, "workspace"))
+            ", from this workspace in settings.json\n"
+        else
+            ", the default\n");
+        try w.writeAll("shows     ");
+        try writeSafeInline(w, arena, self.shown, 128);
+        if (self.file) |file| {
+            try w.writeAll(", ");
+            try writeSafeInline(w, arena, file, 1024);
+        } else if (self.mod) |mod| {
+            try w.writeAll(", from mod ");
+            try writeSafeInline(w, arena, mod, 128);
+        }
+        try w.writeAll("\nmode      ");
+        try w.writeAll(self.mode);
+        try w.writeAll("\nterminal  ");
+        if (self.terminal_mode) |mode| {
+            try w.writeAll(mode);
+            try w.writeAll(if (std.mem.eql(u8, self.terminal_mode_from, "pin"))
+                ", fixed by the theme value\n"
+            else
+                ", from COLORFGBG\n");
+        } else {
+            try w.writeAll("unknown: nothing says whether it is light or dark, so fx shows dark colors\n");
+        }
+        for (self.problems) |problem| {
+            try w.writeAll(if (std.mem.eql(u8, problem.level, "error")) "problem   " else "note      ");
+            try writeSafeInline(w, arena, problem.why, 1024);
+            try w.writeByte('\n');
+        }
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{
+            .kind = strVal("theme"),
+            .value = self.value,
+            .origin = self.origin,
+            .variable = omitStr(self.variable),
+            .shown = self.shown,
+            .source = self.source,
+            .file = self.file,
+            .mod = self.mod,
+            .mode = self.mode,
+            .terminal_mode = self.terminal_mode,
+            .terminal_mode_from = self.terminal_mode_from,
+        });
+        try j.beginArrayField("problems");
+        for (self.problems, 0..) |problem, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.obj(.{ .file = problem.file, .level = problem.level, .why = problem.why });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
 pub const WorkspaceSnapshot = struct {
     primary_directory: []const u8,
     saved_suppressed: bool,

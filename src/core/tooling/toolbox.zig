@@ -876,8 +876,12 @@ test "a short line trims vertical tabs and form feeds as the rest of the menu do
     try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
 }
 
+/// The most bytes of an input that `fuzzMenu` reads. A saved input past it
+/// reads as empty.
+const toolbox_menu_buffer_bytes = 2048;
+
 fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [toolbox_menu_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var entries: [32]Entry = undefined;
@@ -955,6 +959,6 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
     });
 }
 
-test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_menu);
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").toolbox_menu, toolbox_menu_buffer_bytes);
 }

@@ -2164,19 +2164,11 @@ pub fn Runtime(comptime App: type) type {
                     .{},
                 .custom_tool_guidance = tool_projection.custom_guidance,
                 .agent_step_limit = app.agent_step_limit,
-                .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes,
-                .auto_compact_percent = job.agent_settings.auto_compact_percent,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .yield_flag = agent.worker.restartFlag(),
                 .review_enabled = false,
-                .fast_mode = job.agent_settings.fast_mode,
-                .ultrafast_mode = job.agent_settings.ultrafast_mode,
-                .effort = job.agent_settings.effort,
-                .effort_if_unlisted = job.agent_settings.effort_if_unlisted,
-                .gateway_routing = .on(job.provider, job.agent_settings.provider_order, job.agent_settings.provider_strict),
-                .first_call_tool_choice = job.agent_settings.first_call_tool_choice,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
@@ -4721,7 +4713,7 @@ test "app agent runtime discards every snapshot in a failed multi-image prefligh
     );
 }
 
-test "app agent runtime queued prompt config uses captured job settings over stale live app state" {
+test "app agent runtime queued prompt config builds from the captured job, not stale live app state" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc);
     defer app.deinit();
@@ -4753,10 +4745,6 @@ test "app agent runtime queued prompt config uses captured job settings over sta
     defer tool_projection.deinit(alloc);
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
 
-    try std.testing.expect(config.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), config.effort);
-    try std.testing.expectEqual(@as(usize, 8192), config.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, config.first_call_tool_choice);
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
     try std.testing.expectEqualStrings(tool_projection.custom_guidance, config.custom_tool_guidance);

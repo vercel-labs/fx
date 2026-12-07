@@ -24,6 +24,7 @@ const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
+const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const provider_runtime = @import("provider_runtime.zig");
@@ -4876,6 +4877,9 @@ pub fn Runtime(comptime App: type) type {
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
             if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
+            // Its waiting prompt and the ones held behind it never reached its worker. Their image snapshot
+            // files go with them, unless Up history names them (R3.9).
+            _ = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
             agent.worker.deinit(std.heap.c_allocator);
             // Only `agent`'s own images. The composer's image tokens are the
             // draft of the agent on screen, never this one's: a close shows

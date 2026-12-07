@@ -9887,8 +9887,14 @@ pub const TranscriptRuntime = struct {
             if (identity.publication_entries.len > 0 or (self.fullTranscriptActive() and identity.lines.len > 0)) {
                 switch (self.transcript_commit_state) {
                     .stable => |*anchor| {
+                        // Rows owed behind the live view are on no screen,
+                        // and the history replay writes them from the
+                        // current flow, so only the live view repaints; a
+                        // recovery would paint old history over it once the
+                        // full transcript closes (`tests/tla/flow_ledger/FlowLedger.tla`
+                        // LiveShown).
+                        if (!historyOwedBehindView(anchor.*)) anchor.normal_buffer_recovery_pending = true;
                         anchor.flow_materialized = false;
-                        anchor.normal_buffer_recovery_pending = true;
                         anchor.history_catchup_pending = true;
                     },
                     .recovering => |*receipt| {
@@ -10269,9 +10275,11 @@ pub const TranscriptRuntime = struct {
         anchor: CommittedTranscriptAnchor,
         rendered_flow: []const u8,
     ) ?[]const u8 {
-        // A published projection or the full transcript defers the
-        // invalidation instead (`invalidateTranscriptAnchor`).
-        if (self.fullTranscriptActive()) return "full_transcript";
+        // A published projection defers the invalidation instead
+        // (`invalidateTranscriptAnchor`). The full transcript does not: the
+        // rewrite changes only the live view, which the next frame after it
+        // closes repaints (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace,
+        // which replaces while the full transcript is open).
         if (anchor.retention_identity.publication_entries.len > 0) return "publication";
         return self.structuredRewritePreserveBlocker(anchor, rendered_flow);
     }

@@ -728,10 +728,14 @@ test "toolbox keeps a run's arguments as JSON and defaults them to an empty obje
 const fuzz_keys = [_][]const u8{ "open", "run", "search", "resource", "server", "offset", "kind", "limit", "cursor", "arguments", "note" };
 const fuzz_values = [_][]const u8{ "\"mcp_fixture_echo\"", "\"\"", "\"  \"", "3", "-1", "{}", "{\"text\":\"hi\"}", "[1]", "null", "true", "\"tool\"", "\"a\\u0000b\"", "\"{\\\"text\\\":\\\"hi\\\"}\"", "\"{}\"", "\"[1]\"" };
 
+/// The most bytes of an input that `fuzzRunShape` reads. A saved input past it
+/// reads as empty.
+const toolbox_run_shape_buffer_bytes = 64;
+
 /// Byte pairs pick an arguments object's keys and values; a first byte of
 /// 0xff takes the rest as the arguments' text.
 fn fuzzRunShape(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [64]u8 = undefined;
+    var buffer: [toolbox_run_shape_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer json.deinit();
@@ -776,8 +780,8 @@ test "a toolbox call is carried as a run exactly when its decode reads a run" {
     });
 }
 
-test "every saved input of the toolbox_run_shape fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_run_shape);
+test "every saved input of the toolbox_run_shape fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").toolbox_run_shape, toolbox_run_shape_buffer_bytes);
 }
 
 /// A runner that describes `glob_files` only, for the search tests.

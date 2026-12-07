@@ -1220,9 +1220,12 @@ pub fn resumePageLimitForRows(rows: u16) usize {
 
 pub const JsHostSessionStore = struct {
     ctx: ?*anyopaque = null,
-    load_fn: *const fn (?*anyopaque, Allocator, []const u8) anyerror!?js_host_session_store.Loaded = if (host_target.is_wasm) loadDefault else loadUnavailable,
-    commit_fn: *const fn (?*anyopaque, Allocator, session_codec.DurableSessionState, ?[]const u8) anyerror![]u8 = if (host_target.is_wasm) commitDefault else commitUnavailable,
-    list_fn: *const fn (?*anyopaque, Allocator) anyerror![]js_host_session_store.Metadata = if (host_target.is_wasm) listDefault else listUnavailable,
+    // A store made with its defaults reaches no host on any target: the
+    // terminal app gives fx-term.wasm the host's own (`app_session_runtime`
+    // `initPersistence`), where code that libfx builds cannot reach it.
+    load_fn: *const fn (?*anyopaque, Allocator, []const u8) anyerror!?js_host_session_store.Loaded = loadUnavailable,
+    commit_fn: *const fn (?*anyopaque, Allocator, session_codec.DurableSessionState, ?[]const u8) anyerror![]u8 = commitUnavailable,
+    list_fn: *const fn (?*anyopaque, Allocator) anyerror![]js_host_session_store.Metadata = listUnavailable,
 
     pub fn load(self: JsHostSessionStore, alloc: Allocator, id: []const u8) !?js_host_session_store.Loaded {
         return self.load_fn(self.ctx, alloc, id);
@@ -1239,23 +1242,6 @@ pub const JsHostSessionStore = struct {
 
     pub fn list(self: JsHostSessionStore, alloc: Allocator) ![]js_host_session_store.Metadata {
         return self.list_fn(self.ctx, alloc);
-    }
-
-    fn loadDefault(_: ?*anyopaque, alloc: Allocator, id: []const u8) !?js_host_session_store.Loaded {
-        return js_host_session_store.load(alloc, id);
-    }
-
-    fn commitDefault(
-        _: ?*anyopaque,
-        alloc: Allocator,
-        state: session_codec.DurableSessionState,
-        expected_revision: ?[]const u8,
-    ) ![]u8 {
-        return js_host_session_store.commit(alloc, state, expected_revision);
-    }
-
-    fn listDefault(_: ?*anyopaque, alloc: Allocator) ![]js_host_session_store.Metadata {
-        return js_host_session_store.list(alloc);
     }
 
     fn loadUnavailable(_: ?*anyopaque, _: Allocator, _: []const u8) !?js_host_session_store.Loaded {
@@ -1827,9 +1813,9 @@ pub const Persistence = struct {
     /// How many accepted user prompts stayed queued in the previous session
     /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
-    /// Whether the last switch dropped a prompt that had not started, which
+    /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
-    switch_dropped_unstarted_prompt: bool = false,
+    switch_dropped_unstarted_prompts: usize = 0,
     /// Deferred save-failure notice preserved across `beginLiveSessionCancellation`
     /// and `clearTranscript` until the switched session is ready on screen.
     switch_deferred_save_failure: ?anyerror = null,
@@ -1909,7 +1895,7 @@ pub const Persistence = struct {
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
-        storage.switch_dropped_unstarted_prompt = false;
+        storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_deferred_save_failure = null;
         storage.written_save_failure = null;
         storage.title_generation = .{};

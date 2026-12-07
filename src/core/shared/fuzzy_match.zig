@@ -766,6 +766,10 @@ test "filters keep as-typed matches when any exist and otherwise fall back" {
     try std.testing.expectEqual(@as(?usize, 2), picked.at(0));
 }
 
+/// The most bytes of an input that `fuzzMatchLaws` reads. A saved input past it
+/// reads as empty.
+const fuzzy_match_buffer_bytes = 512;
+
 /// The model's laws on arbitrary bytes: the answer is well formed and
 /// repeatable, case never matters, typing more never shows more once the
 /// query has a word character, a query of only ASCII punctuation matches
@@ -773,7 +777,7 @@ test "filters keep as-typed matches when any exist and otherwise fall back" {
 /// typed, a field equal to the query gives the best tier its kind allows, and
 /// adding a field never lowers the tier.
 fn fuzzMatchLaws(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [fuzzy_match_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
 
@@ -853,6 +857,6 @@ test "fuzzy match keeps the model's laws on arbitrary bytes" {
     });
 }
 
-test "every saved input of the fuzzy_match fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").fuzzy_match);
+test "every saved input of the fuzzy_match fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").fuzzy_match, fuzzy_match_buffer_bytes);
 }
