@@ -23,6 +23,7 @@ import {
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { bunSpawnFxSync } from "./fx-spawn";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -424,7 +425,7 @@ function lastRecoveryRecords(home: string) {
 
 // Every frame of the tape at `path`, as text.
 function tapeFrames(path: string): string {
-  const replay = Bun.spawnSync([FX_BIN, "replay", path, "--frames"], { stdout: "pipe", stderr: "pipe" });
+  const replay = bunSpawnFxSync(["replay", path, "--frames"], { stdout: "pipe", stderr: "pipe" });
   expect(replay.exitCode).toBe(0);
   return new TextDecoder().decode(replay.stdout);
 }
