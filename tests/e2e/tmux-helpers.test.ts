@@ -1893,7 +1893,7 @@ test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environ
   }
 });
 
-test("TmuxSession's refusal advises the test's own names first, and an fx-spawn door's advises fxChildEnv first", () => {
+test("TmuxSession's and runFx's refusals advise the test's own names first, and an fx-spawn door's advises fxChildEnv first", async () => {
   const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
   const message = (refuse: () => unknown) => {
     try {
@@ -1908,6 +1908,17 @@ test("TmuxSession's refusal advises the test's own names first, and an fx-spawn 
   expect(tmux.indexOf("Set only the names")).toBeLessThan(tmux.indexOf("fxChildEnv(...)"));
   const door = message(() => fxProcessEnv("spawnFx", { env: { ...inherited } }, inherited));
   expect(door).toContain("Build it with fxChildEnv(...), or set only the names the test needs.");
+  // runFx builds fx's environment itself, so fxChildEnv(...) there would
+  // replace runFx's own names, such as NO_COLOR.
+  const run = await runFx(["--version"], { env: { ...process.env } }).then(
+    () => {
+      throw new Error("expected a refusal");
+    },
+    (err: unknown) => String(err),
+  );
+  expect(run).toContain("runFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.");
+  expect(run).toContain("Pass only the names the test sets; runFx builds the rest.");
+  expect(run).not.toContain("fxChildEnv");
 });
 
 test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
