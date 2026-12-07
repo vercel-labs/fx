@@ -869,6 +869,10 @@ pub const Session = struct {
     fn writeBodies(session: *Session, live: *Live, bodies: []const schema.Body, ts: u64, cause: Cause) AppendError!void {
         const gpa = session.env.gpa;
         const first_seq = live.log.next_seq;
+        // Every line written must read back, so the batch's last seq stays
+        // at most `max_seq`; a log with no room left takes no more lines
+        // (R3.1).
+        if (first_seq > schema.max_seq or bodies.len > schema.max_seq - first_seq + 1) return error.TooLarge;
         const base = live.log.end;
         session.batch.clearRetainingCapacity();
         session.bounds.clearRetainingCapacity();
@@ -3558,6 +3562,72 @@ const session_tests = struct {
         _ = try s.append(&.{.turn_started});
         const interrupted = try s.appendReport(&.{.{ .turn_interrupted = .cancel }}, null);
         try testing.expect(interrupted.turn_ended);
+    }
+
+    /// Writes session `id`'s log again as its first line, then `lines`, each
+    /// a payload without its closing brace, framed and sealed.
+    fn rewriteLog(t: *TestEnv, id: []const u8, lines: []const []const u8) !void {
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const line1_end = std.mem.findScalar(u8, bytes, '\n').? + 1;
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..line1_end]);
+        for (lines) |payload| try log_mod.appendFramed(gpa, &rewritten, payload);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+    }
+
+    test "a session at the largest turn number refuses the next turn and stays readable (R3.1)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        var turn_buffer: [400]u8 = undefined;
+        const snapshot = try std.mem.print(&turn_buffer, "{{\"v\":1,\"seq\":2,\"ts\":5,\"kind\":\"snapshot\",\"covers_seq\":1,\"state\":{{\"open_turn\":null,\"last_turn\":{d},\"committed\":1,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{schema.max_turn});
+        try rewriteLog(&t, id, &.{ snapshot, "{\"v\":1,\"seq\":3,\"ts\":6,\"kind\":\"closed\"" });
+
+        const r = try resumeRoot(&t, id);
+        try testing.expectError(error.InvalidTransition, r.append(&.{ .turn_started, item }));
+        try closeAndDestroy(r);
+        // Nothing fx refuses to read was written.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(schema.max_turn, listed.state.last_turn);
+    }
+
+    test "a log near the largest seq takes the lines that fit and refuses a batch that does not, staying readable (R3.1)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        // The snapshot sits two below the top, so one more line fits.
+        const top = schema.max_seq - 1;
+        var buffers: [3][400]u8 = undefined;
+        const started = try std.mem.print(&buffers[0], "{{\"v\":1,\"seq\":{d},\"ts\":5,\"kind\":\"turn_started\",\"turn\":1", .{top - 2});
+        const committed = try std.mem.print(&buffers[1], "{{\"v\":1,\"seq\":{d},\"ts\":6,\"kind\":\"turn_committed\",\"turn\":1", .{top - 1});
+        const snapshot = try std.mem.print(&buffers[2], "{{\"v\":1,\"seq\":{d},\"ts\":7,\"kind\":\"snapshot\",\"covers_seq\":{d},\"state\":{{\"open_turn\":null,\"last_turn\":1,\"committed\":1,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{ top, top - 1 });
+        try rewriteLog(&t, id, &.{ started, committed, snapshot });
+
+        const r = try resumeRoot(&t, id);
+        try testing.expectError(error.TooLarge, r.append(&.{ .turn_started, item }));
+        _ = try r.append(&.{.{ .set = .{ .key = .title, .value = "\"last\"" } }});
+        try testing.expectError(error.TooLarge, r.append(&.{.{ .set = .{ .key = .title, .value = "\"past\"" } }}));
+        crash(&t, r);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqualStrings("\"last\"", listed.state.title.?);
     }
 
     test "a second writer gets Busy while the first holds the session" {
