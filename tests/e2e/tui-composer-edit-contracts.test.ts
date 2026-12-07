@@ -535,6 +535,33 @@ tmuxTest(
   TIMEOUT,
 );
 
+for (const menu of [
+  { command: "/model", title: "models", clipboard: "zz-no-model", count: 0 },
+  { command: "/skills", title: "skills", clipboard: "review", count: 1 },
+]) {
+  tmuxTest(
+    `Ctrl+V pastes clipboard text into the ${menu.command} search`,
+    async () => {
+      const active = await startFx(true);
+      await active.sendText(menu.command);
+      await active.waitForPane(
+        (pane) => catalogMenuItemCount(pane.split("\n"), menu.title) !== null && pane.includes("esc close"),
+        TIMEOUT,
+      );
+      setFakeClipboardText(menu.clipboard);
+
+      await active.sendHexBytes(["16"]);
+      const pane = await active.waitForPane(
+        (pane) => composerContains(pane, menu.clipboard) && catalogMenuItemCount(pane.split("\n"), menu.title) === menu.count,
+        10_000,
+      );
+      expect(pane).not.toContain("[Image #");
+      expectCleanRuntime(active);
+    },
+    TIMEOUT,
+  );
+}
+
 tmuxTest(
   "Ctrl+V filters escape bytes from clipboard text",
   async () => {
