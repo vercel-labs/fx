@@ -22,6 +22,7 @@ import json
 import pathlib
 import re
 import sys
+from collections.abc import Callable
 from typing import Any
 
 # LLVM 22 C-API enum constants (verified against llvm-c/Core.h)
@@ -1918,6 +1919,21 @@ def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
     return frozenset(line for line in lines if line.strip())
 
 
+def _display_rule() -> Callable[[str], str]:
+    """The pgso rule for showing outside text, `runner.display_text`, as in
+    ir_size.py. The error names outside text, such as the --libllvm path, and
+    the pipeline copies this script's stderr to the terminal as it comes. The
+    script runs by its path, so it finds the `scripts` package from its own
+    place, and only on the error path, which keeps a normal run's imports as
+    they are."""
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso.runner import display_text
+
+    return display_text
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Merge structurally identical cold functions in LLVM bitcode.")
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -1927,14 +1943,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("input_bc", type=pathlib.Path)
     parser.add_argument("output_bc", type=pathlib.Path)
     args = parser.parse_args(argv)
-    summary = merge_similar_cold(
-        args.libllvm,
-        args.input_bc,
-        args.output_bc,
-        max_k=args.max_k,
-        min_insts=args.min_insts,
-        exclude_functions=_read_exclude_functions(args.exclude_functions),
-    )
+    try:
+        summary = merge_similar_cold(
+            args.libllvm,
+            args.input_bc,
+            args.output_bc,
+            max_k=args.max_k,
+            min_insts=args.min_insts,
+            exclude_functions=_read_exclude_functions(args.exclude_functions),
+        )
+    except (OSError, RuntimeError) as error:
+        display_text = _display_rule()
+        sys.stderr.write(f"ir_merge_similar: {display_text(str(error))}\n")
+        return 1
     print(json.dumps(summary, sort_keys=True))
     return 0
 

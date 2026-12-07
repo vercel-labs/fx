@@ -2049,5 +2049,28 @@ attributes #0 = { minsize nounwind }
             self.assertNotIn("_pgso.merged.", m.group(0))
 
 
+
+class IrMergeSimilarErrorTests(unittest.TestCase):
+    def test_an_error_names_the_library_path_escaped_with_no_traceback(self) -> None:
+        # The deep review of #4664: the pipeline copies this script's stderr
+        # to the terminal, and a missing --libllvm ended in a traceback that
+        # printed the path raw.
+        script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
+            result = subprocess.run(
+                [sys.executable, str(script), "--libllvm", str(library), str(pathlib.Path(tmp) / "in.bc"), str(pathlib.Path(tmp) / "out.bc")],
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertTrue(result.stderr.startswith("ir_merge_similar: "), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("lib\\x1b]0;t\\x07\\u202e.so", result.stderr)
+        for raw in ("\x1b", "\x07", "\u202e"):
+            self.assertNotIn(raw, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
