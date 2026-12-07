@@ -19,6 +19,7 @@ import {
   assertSingleFooter,
 } from "./tui-render-assertions";
 import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 45_000;
@@ -163,7 +164,7 @@ describe("tui: render record/replay", () => {
       const goldenPath = join(workDir, "grid.txt");
       const tracePath = join(workDir, "trace.log");
 
-      const replayJsonOutput = execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replayJsonOutput = execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       });
       const replay = parseReplayJson(replayJsonOutput);
@@ -171,7 +172,7 @@ describe("tui: render record/replay", () => {
       expect(replay.resize_count).toBe(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--golden", goldenPath], {
+      execFxSync(["replay", tapePath, "--golden", goldenPath], {
         env: fxChildEnv({
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: TRACE_SCOPES,
@@ -234,7 +235,7 @@ describe("tui: render record/replay", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("why");
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       const grid = readFileSync(launched.goldenPath, "utf8");
       expect(grid).toContain("why");
 
@@ -265,7 +266,7 @@ describe("tui: render record/replay", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("x");
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       expect(readFileSync(launched.goldenPath, "utf8")).toContain("x");
 
       await session.sendKeys("C-u");
@@ -290,7 +291,7 @@ describe("tui: render record/replay", () => {
       const goldenPath = join(workDir, "grid.txt");
       const tracePath = join(workDir, "trace.log");
 
-      const replayJsonOutput = execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replayJsonOutput = execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       });
       const replay = parseReplayJson(replayJsonOutput);
@@ -298,7 +299,7 @@ describe("tui: render record/replay", () => {
       expect(replay.resize_count).toBe(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--golden", goldenPath], {
+      execFxSync(["replay", tapePath, "--golden", goldenPath], {
         env: fxChildEnv({
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: TRACE_SCOPES,
@@ -346,7 +347,7 @@ describe("tui: render record/replay", () => {
       expect(pasteEnd).toBeGreaterThanOrEqual(recordedPaste.length);
       expect(stdin.slice(pasteEnd)).toMatch(/^(?:\x1b\[\?[\d;]*c)*\r/);
 
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       expect(
         readFileSync(launched.goldenPath, "utf8").replaceAll("|", " ").replace(/\s+/g, " "),
       ).toContain(authNotice);
@@ -379,8 +380,7 @@ describe("tui: render record/replay", () => {
       await session.resizeWindow(116, 36);
       await session.resizeWindow(88, 30);
 
-      const replayJsonOutput = execFileSync(
-        FX_BIN,
+      const replayJsonOutput = execFxSync(
         ["replay", launched.tapePath, "--json"],
         { encoding: "utf8" },
       );
@@ -389,7 +389,7 @@ describe("tui: render record/replay", () => {
       if (replay.stdout_bytes <= 0) failures.push("replay reported no stdout bytes");
       if (replay.resize_count < 3) failures.push("replay reported too few resize frames");
 
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       const gridText = readFileSync(launched.goldenPath, "utf8");
       const grid = gridText.replace(/\n$/, "").split("\n");
       assertPaneContains(gridText, inputTail, failures, "replay grid");
@@ -431,15 +431,14 @@ describe("tui: render record/replay", () => {
       await session.waitForText(inputTail, 5_000);
       await session.resizeWindow(120, 28);
 
-      const replayJsonOutput = execFileSync(
-        FX_BIN,
+      const replayJsonOutput = execFxSync(
         ["replay", launched.tapePath, "--json"],
         { encoding: "utf8" },
       );
       const replay = parseReplayJson(replayJsonOutput);
       if (replay.resize_count < 1) failures.push("replay reported no resize frame");
 
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       const gridText = readFileSync(launched.goldenPath, "utf8");
       assertPaneContains(gridText, inputTail, failures, "automatic recording replay grid");
 
@@ -477,7 +476,7 @@ describe("tui: render record/replay", () => {
 
       await session.sendText(marker);
       await session.waitForText("fx needs access to Vercel AI Gateway", 5_000);
-      execFileSync(FX_BIN, [
+      execFxSync([
         "replay",
         launched.tapePath,
         "--golden",

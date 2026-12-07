@@ -205,7 +205,10 @@ const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .de
 const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
 
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
-const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
+/// How many recent runs `fx hook log` shows when `--limit` is not given. Its
+/// help and its parser read it from here.
+pub const hook_log_default_limit = 20;
+const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
 /// `fx hook log` options.
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
@@ -350,7 +353,7 @@ const ask_option_docs = agentRunOptions("this request", saved_choice, .with_prov
     .{ .flag = "--config <key=value>", .description = "Override a setting for this request, with the keys fx config set takes; repeatable" },
     .{ .flag = "--no-save", .description = "Do not save the session; incompatible with --resume" },
     .{ .flag = "--no-color", .description = "Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off" },
-    .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder" },
+    .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder, in the folder that session last worked in" },
     .{ .flag = "--resume-id <id>", .description = "Continue a session by exact id", .replacement = "use --resume <id>" },
     .{ .flag = "--", .description = "Treat every following argument as prompt text" },
 };

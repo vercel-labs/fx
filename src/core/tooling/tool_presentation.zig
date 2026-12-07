@@ -258,17 +258,20 @@ fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
 /// What a `toolbox` call does, read from its arguments while they still
 /// stream in: the first of its own `run`, `search`, and `open` keys whose
 /// value is a whole string, with no escape in it, as a JSON object with that
-/// one key, so its row can read as the finished call's will. A search with
-/// no words yet may list one server's tools, so it waits. Null until then.
-/// The caller owns the result.
+/// one key, so its row can read as the finished call's will. A search is
+/// never read here: its `server` may stream in after its words and make it
+/// a search of that server's tools, so its row waits for the whole call.
+/// Null until then. The caller owns the result.
 pub fn toolboxStreamedAction(alloc: std.mem.Allocator, json: []const u8) !?[]const u8 {
-    for ([_][]const u8{ "run", "search", "open" }) |key| {
+    for (toolbox_streamed_keys) |key| {
         const value = streamedStringField(json, key, 1, 1) orelse continue;
-        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
     return null;
 }
+
+/// The toolbox keys whose value alone says what the call does.
+const toolbox_streamed_keys = [_][]const u8{ "run", "open" };
 
 /// The value of `key` in `json` at a depth from `min_depth` to `max_depth`,
 /// read while the JSON still streams in and may stop anywhere. Null until
@@ -500,10 +503,12 @@ test "a streaming toolbox call names its action once its whole value arrives" {
         .{ .json = "{\"run\":\"glob", .action = null },
         .{ .json = "{\"run\":\"glob_files\"", .action = "{\"run\":\"glob_files\"}" },
         .{ .json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .action = "{\"run\":\"mcp_fixture_echo\"}" },
+        // A server may follow a search's words and narrow it, so a search
+        // waits for the whole call.
         .{ .json = "{\"search\":\"list fi", .action = null },
-        .{ .json = "{\"search\":\"list files\"", .action = "{\"search\":\"list files\"}" },
-        // An empty search may list one server's tools, so it waits.
+        .{ .json = "{\"search\":\"list files\"", .action = null },
         .{ .json = "{\"search\":\"\",\"ser", .action = null },
+        .{ .json = "{\"server\":\"fixture\",\"search\":\"echo\"", .action = null },
         .{ .json = "{\"open\":\"fixture\",\"res", .action = "{\"open\":\"fixture\"}" },
         // Only the call's own keys count, not ones inside its arguments.
         .{ .json = "{\"arguments\":{\"run\":\"x\"},\"run\":\"gl", .action = null },
@@ -901,9 +906,8 @@ fn expectedStreamedReadings(alloc: Allocator, root: std.json.ObjectMap) !Streame
 }
 
 fn expectedToolboxAction(alloc: Allocator, root: std.json.ObjectMap) !?[]const u8 {
-    for ([_][]const u8{ "run", "search", "open" }) |key| {
+    for (toolbox_streamed_keys) |key| {
         const value = tool_args.optionalStringArg(root, key) orelse continue;
-        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
     return null;
@@ -1968,8 +1972,13 @@ pub fn shownLabelValue(alloc: Allocator, kind: tool_dispatch.LabelArgKind, value
 }
 
 /// `shownLabelValue` of the value a call's arguments name. Null when they
-/// name none.
+/// name none. A toolbox search or list names what it looks through
+/// (`toolbox.searchTarget`), which lives in `alloc`.
 pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    switch (presentation.label_arg_kind) {
+        .search, .server => return try toolbox.searchTarget(alloc, args),
+        else => {},
+    }
     const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
     return try shownLabelValue(alloc, presentation.label_arg_kind, value);
 }
@@ -2149,6 +2158,9 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+    // A toolbox open or search asks in its row's words, since its own name
+    // says nothing a person knows.
+    if (toolbox.isCall(call.name)) return formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
@@ -2756,6 +2768,32 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
         const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = .{ .id = "run", .name = "toolbox", .arguments_json = case.arguments_json } });
         defer alloc.free(label);
         try std.testing.expectEqualStrings(case.expected, label);
+    }
+}
+
+test "a toolbox open or search reads as what it does, and its approval asks in the same words" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.registry;
+    const cases = [_]struct { arguments_json: []const u8, expected: []const u8 }{
+        .{ .arguments_json = "{\"search\":\"review\"}", .expected = "Searching skills and tools for review" },
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .expected = "Searching fixture's tools for echo" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing fixture's tools" },
+        .{ .arguments_json = "{\"search\":\"  \"}", .expected = "Searching skills and tools" },
+        .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Opening demo-review" },
+        // An open that names nothing never ends in a bare verb.
+        .{ .arguments_json = "{\"open\":\"\"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"   \"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .expected = "Opening demo-review" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .expected = "Reading skill resource notes.md" },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "t", .name = "toolbox", .arguments_json = case.arguments_json };
+        const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+        defer alloc.free(label);
+        try std.testing.expectEqualStrings(case.expected, label);
+        const permission = try formatPermissionLabel(alloc, registry, call);
+        defer alloc.free(permission);
+        try std.testing.expectEqualStrings(case.expected, permission);
     }
 }
 

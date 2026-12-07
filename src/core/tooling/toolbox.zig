@@ -11,7 +11,7 @@
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -54,6 +54,42 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
 pub const default_behind = [_][]const u8{"install_skill"};
+
+/// What a search that names no server looks through, as its row says it.
+pub const all_searched = "skills and tools";
+/// What a list of one server's tools shows when its server has no name.
+pub const unnamed_server_tools = "an MCP server's tools";
+/// What an open shows when it names nothing.
+pub const unnamed_opened = "a skill or tool";
+
+/// The server a search names, or null for none or only spaces.
+fn searchedServer(args: std.json.ObjectMap) ?[]const u8 {
+    const server = tool_args.optionalStringArg(args, "server") orelse return null;
+    return if (std.mem.trim(u8, server, " \t\r\n").len == 0) null else server;
+}
+
+fn searchWords(args: std.json.ObjectMap) []const u8 {
+    const words = tool_args.optionalStringArg(args, "search") orelse "";
+    return std.mem.trim(u8, words, " \t\r\n");
+}
+
+/// Whether a search lists one server's tools: it names a server and no words.
+pub fn listsServer(args: std.json.ObjectMap) bool {
+    return searchedServer(args) != null and searchWords(args).len == 0;
+}
+
+/// What a search's row names after its verb, in the words a person knows:
+/// "skills and tools for review", "fixture's tools for echo", or, for a
+/// list, "fixture's tools". The caller owns the result.
+pub fn searchTarget(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]u8 {
+    const words = searchWords(args);
+    const server = searchedServer(args) orelse {
+        if (words.len == 0) return alloc.dupe(u8, all_searched);
+        return std.mem.concat(alloc, u8, &.{ all_searched, " for ", words });
+    };
+    if (words.len == 0) return std.mem.concat(alloc, u8, &.{ server, "'s tools" });
+    return std.mem.concat(alloc, u8, &.{ server, "'s tools for ", words });
+}
 
 /// What a toolbox open or search stands for, so the permission rules and a
 /// subagent's profile decide it as the tool it replaced: reading a skill is

@@ -2131,5 +2131,27 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         self.assertIn("cannot read", str(raised.exception))
 
 
+class IrMergeSimilarJsonOutputTests(unittest.TestCase):
+    def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4753, as for ir_size.py: the pipeline copies this
+        # script's stdout to the CI log, and the summary can hold function
+        # names from the bitcode.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from scripts.pgso import ir_merge_similar
+
+        summary = {"merged": ["f ##[add-mask]secret", "g\n::error::forged ##[error]x"], "count": 2}
+        stdout = io.StringIO()
+        with mock.patch.object(ir_merge_similar, "merge_similar_cold", lambda *args, **kwargs: summary):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(0, ir_merge_similar.main(["--libllvm", "lib.so", "in.bc", "out.bc"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertEqual(1, len(shown.splitlines()), shown)
+        self.assertEqual(summary, json.loads(shown))
+
+
 if __name__ == "__main__":
     unittest.main()
