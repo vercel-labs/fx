@@ -5,7 +5,9 @@
 # every reach into them; this checks that no file in src/acp imports the
 # libfx journal, the snapshot store, or session_persistence.zig, whose
 # JsHostSessionStore also reaches the snapshot store, and that no code there
-# switches over the sink or takes its session log with @field.
+# switches over the sink, takes its session log with @field, or declares a
+# host import (extern "fx", @extern), which would reach a store with no
+# import at all.
 # So no code in src/acp holds a store, and every fact a session keeps names
 # its barrier once (RULES.md R6.6). Zig's own parser reads the imports and
 # which text is code; scripts/check_boundaries.py holds the rule and runs the
