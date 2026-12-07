@@ -271,6 +271,18 @@ fn startingRunSources(state: *const server.ServerState) server.RunSources {
     };
 }
 
+/// Where a native session's provider and model come from: `fx acp`'s
+/// `--provider` and `--model`, the environment's `FX_PROVIDER` and
+/// `FX_MODEL`, else the session's own. A new session keeps the flags' pair
+/// and never the environment's, and a model the client picks is kept only
+/// with a provider that is not the environment's (`session_codec.runChoices`).
+fn nativeRunSources(state: *const server.ServerState) server.RunSources {
+    return .{
+        .provider = if (state.cfg.provider_override != null) .flag else if (state.process_provider_override) .env else .session,
+        .model = if (state.cfg.model_override != null) .flag else if (state.process_model_override) .env else .session,
+    };
+}
+
 /// Saves the whole session to a wasm host's snapshot store
 /// (`SessionSink.wholeSessionChanged`). The caller holds the session's write
 /// lock.
@@ -494,14 +506,23 @@ fn startV2Session(
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
     try server.awaitTokenPassForNewSession(state);
+    // The session runs with the run's pair, which may be the environment's;
+    // its log keeps the settings' pair with `fx acp`'s flags over it
+    // (`nativeRunSources`).
+    const run_sources = nativeRunSources(state);
+    const seed_preferences = (session_codec.DurableSessionPreferences{
+        .provider = state.seed_provider,
+        .model = state.seed_model,
+        .effort = state.turn_settings.effort,
+        .fast_mode = state.turn_settings.fast_mode,
+        .ultrafast_mode = state.configured_ultrafast_mode,
+    }).withRunChoices(session_codec.runChoices(.{
+        .provider = .{ .value = state.provider, .source = run_sources.provider },
+        .model = .{ .value = state.selected_model, .source = run_sources.model },
+        .durable_provider_model = if (state.cfg.provider_override) |provider| server.settingsModelFor(state, provider) catch null else null,
+    }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
-        .preferences = .{
-            .provider = state.provider,
-            .model = state.configured_model,
-            .effort = state.turn_settings.effort,
-            .fast_mode = state.turn_settings.fast_mode,
-            .ultrafast_mode = state.configured_ultrafast_mode,
-        },
+        .preferences = seed_preferences,
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
     }) catch
@@ -530,6 +551,7 @@ fn startV2Session(
     activateSession(state, .{
         .session_id = session_id,
         .sink = sink,
+        .run_sources = run_sources,
         .model = model_copy,
         .provider = state.provider,
         .fast_mode = state.turn_settings.fast_mode,
@@ -959,6 +981,7 @@ fn handleRestoreSession(
     activateSession(state, .{
         .session_id = sid_copy,
         .sink = sink,
+        .run_sources = nativeRunSources(state),
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
@@ -1352,6 +1375,7 @@ fn sessionTurnSettings(state: *const server.ServerState, saved: SavedTurnSetting
 const SessionActivation = struct {
     session_id: []u8,
     sink: session_sink.SessionSink,
+    run_sources: server.RunSources,
     model: []u8,
     provider: model_provider.ProviderId,
     credential: ?*credentials.Credential = null,
@@ -1402,6 +1426,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     state.active_session = .{
         .session_id = activation.session_id,
         .sink = activation.sink,
+        .run_sources = activation.run_sources,
         .client_system_prompt = client_system_prompt,
         .tool_identities = tool_identities,
         .model = activation.model,
@@ -3693,6 +3718,9 @@ fn initAcpSessionTestState(
     errdefer alloc.free(selected_model);
     const configured_model = try alloc.dupe(u8, "test/model");
     errdefer alloc.free(configured_model);
+    // What a new session keeps, as `initialize` sets it from startup.
+    const seed_model = try alloc.dupe(u8, "test/model");
+    errdefer alloc.free(seed_model);
 
     return .{
         .alloc = alloc,
@@ -3703,6 +3731,7 @@ fn initAcpSessionTestState(
         .credential_source = .ai_gateway_api_key,
         .selected_model = selected_model,
         .configured_model = configured_model,
+        .seed_model = seed_model,
         .agent_step_limit = 8,
     };
 }
