@@ -6654,11 +6654,38 @@ test "a session whose skills load cannot start gets its own folder's skills at t
     // The session folder's load cannot start a thread, at the rebind or when
     // the first prompt starts it; the prompt that sees that may fail.
     skill_runtime.failNextRefreshStartForTest();
+    defer skill_runtime.resetRefreshStartFailureForTest();
     startSkillsLoad(&state, state.workspace_root) catch {}; // The prompt below must recover either way.
     awaitSkills(&state) catch {}; // Only the next prompt's skills are checked.
     try awaitSkills(&state);
     try std.testing.expect(hasSkillForTest(&state, "session-skill"));
     try std.testing.expect(!hasSkillForTest(&state, "launch-skill"));
+}
+
+test "startSkillsLoad under the minimal kernel starts no load and touches no skills" {
+    const alloc = std.testing.allocator;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try home.dir.createDirPath(io_mod.getIo(), "session/.fx/skills");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "session"),
+    };
+    defer state.deinit();
+    state.cfg.minimal_kernel = true;
+
+    try startSkillsLoad(&state, state.workspace_root);
+    try std.testing.expect(!state.skills.refreshActive());
+    try std.testing.expectEqual(@as(usize, 0), state.skills.dir.len);
 }
 
 test "ACP initialize reads the fx login once when settings prefer a sign-in of another provider" {

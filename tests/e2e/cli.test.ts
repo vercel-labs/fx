@@ -68,6 +68,7 @@ import {
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
+import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 /** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
 function turnOnGoogle(home: string): void {
@@ -3797,7 +3798,7 @@ describe("cli: closed terminal", () => {
     }
     const stderrFd = openSync("/dev/full", "w");
     try {
-      const proc = Bun.spawn([FX_BIN, ...argv], { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
+      const proc = bunSpawnFx(argv, { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
       const stdout = await new Response(proc.stdout).text();
       return { status: await proc.exited, stdout };
     } finally {
@@ -4349,7 +4350,7 @@ describe("cli: closed terminal", () => {
       for (const [key, value] of Object.entries(fxChildEnv(own))) {
         if (value !== undefined) env[key] = value;
       }
-      const fx = Bun.spawn([FX_BIN, "login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const fx = bunSpawnFx(["login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       try {
         const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
         await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
@@ -6343,7 +6344,7 @@ describe("cli: resumed token calibration", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       const ask = async (args: string[], prompt: string) => {
-        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
           cwd: workspace,
           env,
           stdin: "ignore",
@@ -6424,7 +6425,7 @@ describe("cli: resumed token calibration", () => {
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "context_compaction",
       });
-      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+      const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
         cwd: workspace,
         env,
         stdin: "ignore",
@@ -6471,7 +6472,7 @@ describe("cli: resumed token calibration", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       const ask = async (args: string[], prompt: string) => {
-        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
           cwd: workspace,
           env,
           stdin: "ignore",
@@ -9279,7 +9280,7 @@ describe("cli: models", () => {
       const gateway = startFakeGateway([], {
         models: () => new Promise<Response>(() => {}),
       });
-      const proc = Bun.spawn([FX_BIN, "models", "--json"], {
+      const proc = bunSpawnFx(["models", "--json"], {
         cwd: REPO_ROOT,
         env: fxChildEnv(modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`)),
         stdout: "pipe",
@@ -10550,7 +10551,7 @@ describe("cli: ask input validation", () => {
   }, 180_000);
 
   test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const version = spawnSync(FX_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
@@ -10690,7 +10691,7 @@ describe("cli: session", () => {
   // Starts fx without waiting, so a test can work while it runs. The caller
   // owns `proc` and must end it.
   function startFx(args: string[], env: Record<string, string | undefined>, cwd: string) {
-    const proc = Bun.spawn([FX_BIN, ...args], {
+    const proc = bunSpawnFx(args, {
       cwd,
       env: Object.fromEntries(
         Object.entries({ ...env, NO_COLOR: "1", FX_SOUND: "0", PATH: process.env.PATH })
@@ -13711,7 +13712,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(issuer.revocations).toEqual([]);
 
       // The next sign-in that completes revokes the kept grant and saves its own.
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env,
         stdin: new Response("2\n"),
@@ -13735,7 +13736,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     const gateway = startLoginGateway();
     const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
     try {
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
         stdin: new Response("2\n"),
@@ -13759,7 +13760,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     const gateway = startLoginGateway();
     const issuer = startTeamPickerIssuer([PICKER_TEAMS[0]], () => {});
     try {
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
         stdin: new Response(""),
@@ -14831,8 +14832,8 @@ describe("cli: ask stream events", () => {
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
       ]);
-      const proc = Bun.spawn(
-        [FX_BIN, "ask", "--stream-events", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run sleep 10"],
+      const proc = bunSpawnFx(
+        ["ask", "--stream-events", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run sleep 10"],
         {
           cwd: workspace,
           env: fxChildEnv({
