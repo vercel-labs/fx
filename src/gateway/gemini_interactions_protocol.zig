@@ -1572,10 +1572,11 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
 
 test "gemini interactions usage counts thought tokens once in the output, across step.stop and the final count" {
     const alloc = std.testing.allocator;
-    const Case = struct { stop: []const u8, completed: []const u8, output: ?u64, reasoning: ?u64 };
+    const Case = struct { name: []const u8, stop: []const u8, completed: []const u8, output: ?u64, reasoning: ?u64 };
     const cases = [_]Case{
-        .{ .stop = test_stop_0, .completed = test_completed, .output = 27, .reasoning = 20 },
+        .{ .name = "output and thoughts", .stop = test_stop_0, .completed = test_completed, .output = 27, .reasoning = 20 },
         .{
+            .name = "thoughts only",
             .stop = test_stop_0,
             .completed =
             \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5,"total_thought_tokens":20}}}
@@ -1584,6 +1585,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = 20,
         },
         .{
+            .name = "output only",
             .stop = test_stop_0,
             .completed =
             \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5,"total_output_tokens":7}}}
@@ -1592,6 +1594,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = null,
         },
         .{
+            .name = "no output or thought count",
             .stop = test_stop_0,
             .completed =
             \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5}}}
@@ -1600,6 +1603,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = null,
         },
         .{
+            .name = "a negative thought count",
             .stop = test_stop_0,
             .completed =
             \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":-3}}}
@@ -1608,6 +1612,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = null,
         },
         .{
+            .name = "a thought count that is a string",
             .stop = test_stop_0,
             .completed =
             \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":"many"}}}
@@ -1616,6 +1621,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = null,
         },
         .{
+            .name = "thoughts on step.stop, output on the final count",
             .stop =
             \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
             ,
@@ -1626,6 +1632,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = 5,
         },
         .{
+            .name = "the same thought count on both events",
             .stop =
             \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
             ,
@@ -1636,6 +1643,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = 5,
         },
         .{
+            .name = "step.stop with output and thoughts",
             .stop =
             \\{"event_type":"step.stop","index":0,"usage":{"total_output_tokens":3,"total_thought_tokens":5}}
             ,
@@ -1646,6 +1654,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
             .reasoning = 5,
         },
         .{
+            .name = "a null thought count",
             .stop = test_stop_0,
             .completed =
             \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":null}}}
@@ -1655,6 +1664,7 @@ test "gemini interactions usage counts thought tokens once in the output, across
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var wire: std.ArrayList(u8) = .empty;
         defer wire.deinit(alloc);
         for ([_][]const u8{ test_created, test_text_start, test_text_delta, case.stop, case.completed, test_done }) |event| {
