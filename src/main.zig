@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("core/agents/agents.zig");
+const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
@@ -562,6 +563,11 @@ const App = struct {
 
     pub fn cooperativeTransportPulse(self: *Self, agent: *agents.Agent) !void {
         if (comptime !host_target.is_wasm) return;
+        // The turn runs on this stack, so fx exits only once it returns. Each
+        // step below can ask to exit, by input or by a command it replays,
+        // so the turn stops whichever step asked, as a native exit's
+        // `requestShutdown` does.
+        defer if (self.should_exit) agent.worker.requestShutdown();
         try self.endHeldTerminalReplies();
         if (try event_loop.pump_ready_input(
             self.terminal,
@@ -569,15 +575,16 @@ const App = struct {
             RenderAppRuntime.eventLoopCallbacks(self),
         )) |exit_cause| {
             if (exit_cause == .input_closed) self.should_exit = true;
-            // The turn runs on this stack, so fx exits only once it returns:
-            // stop it here, as a native exit's `requestShutdown` does.
-            agent.worker.requestShutdown();
             return;
         }
-        // The decoder ends a quiet sequence, such as a lone Esc, after its timeout.
+        // As the loop's fact collection does: armed gestures expire, a stalled
+        // paste ends, and the decoder ends a quiet sequence, such as a lone Esc.
+        const input_now_ms = io_mod.milliTimestamp();
+        try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
+        try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
         try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
             self,
-            io_mod.milliTimestamp(),
+            input_now_ms,
             input_escape_timeout_ms,
         ));
         try WorkerAppRuntime.tick(
@@ -1796,6 +1803,7 @@ const App = struct {
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
+            .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3185,14 +3193,30 @@ const App = struct {
     }
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        {
+            const hold = holdModelListWait(self, agent);
+            defer agent.worker.releaseTurnWait(hold);
+            _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        }
         return self.resolvedModelCapabilitiesOf(agent, model);
+    }
+
+    /// While the model cache fetches the list, the turn's wait for it shows
+    /// over the turn's row (`WorkerRuntime.holdTurnWait`) until the caller
+    /// gives back the hold it returns. A subagent's model check on a tool's
+    /// thread holds it too, and holds given back in any order leave no wait
+    /// behind. A read that does not wait holds nothing.
+    fn holdModelListWait(self: *App, agent: *agents.Agent) ?wait.TurnWait.Hold {
+        if (!self.model_cache.fetchPending()) return null;
+        return agent.worker.holdTurnWait(.loading_models);
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        const hold = holdModelListWait(self, agent);
+        defer agent.worker.releaseTurnWait(hold);
         const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
@@ -14047,7 +14071,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
 
     // The person leaves the picker without a choice: Esc dismisses it this
     // way, and the card returns with the choices its own screen offers.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -15423,7 +15447,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
 
     // And the same when the person leaves the picker without a choice.
     try app.openModelPickerFor(&refuser.agent);
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.edit_state.cursor);
@@ -15488,7 +15512,7 @@ test "wait card: the picker the out-of-credits answer opens keeps the view's dra
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 
     // Closing the picker without a choice gives the draft back exactly.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
@@ -15607,7 +15631,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     try std.testing.expect(app.wait_card_lender == null);
 
     // Closed without a choice: the oldest item is lent again.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == payer);

@@ -379,13 +379,13 @@ fn settle(
     arena: Allocator,
     step: []const u8,
     fetched: Fetched,
-    comptime parse: fn (Allocator, []const u8) ParseError!T,
+    comptime parse: Parse(T),
 ) Allocator.Error!Outcome(T) {
     switch (fetched) {
         .body => |bytes| {
             // Every value a parse returns is copied out of the reply, so the reply can be wiped.
             defer secret.zeroAndFree(arena, bytes);
-            const value = parse(arena, bytes) catch |err| switch (err) {
+            const value = parseWiped(T, arena, bytes, parse) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadReply => return failedAs(T, step, .bad_reply),
             };
@@ -434,9 +434,26 @@ const ProjectEntry = struct {
 };
 const ProjectsPageReply = struct { projects: ?[]const ProjectEntry = null };
 
-/// Parses a setup reply into its typed fields, skipping every other field.
-fn parseSetup(comptime T: type, arena: Allocator, bytes: []const u8) ParseError!T {
-    return json_decode.parseFromSliceLeaky(T, arena, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+/// A setup reply parser: it decodes `bytes` on `scratch` and copies every value it returns
+/// onto `arena`, which owns the result.
+fn Parse(comptime T: type) type {
+    return fn (arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!T;
+}
+
+/// Runs `parse` with a scratch arena that is wiped before it gives its blocks back. A decoded
+/// reply can hold the sent token that its bytes only quote escaped, such as in `pagination` or
+/// in a field that fails its check, and the caller's arena gives its blocks back as they are
+/// (R4.8). The result is on `arena` and holds nothing of the scratch arena.
+fn parseWiped(comptime T: type, arena: Allocator, bytes: []const u8, comptime parse: Parse(T)) ParseError!T {
+    var wiping: secret.Wiping = .init(arena);
+    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer scratch.deinit();
+    return parse(arena, scratch.allocator(), bytes);
+}
+
+/// Parses a setup reply into its typed fields on `scratch`, skipping every other field.
+fn parseSetup(comptime T: type, scratch: Allocator, bytes: []const u8) ParseError!T {
+    return json_decode.parseFromSliceLeaky(T, scratch, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadReply,
     };
@@ -451,8 +468,8 @@ fn optionalText(arena: Allocator, value: ?std.json.Value, max: usize) ParseError
     };
 }
 
-fn parseUser(arena: Allocator, bytes: []const u8) ParseError!User {
-    const user = (try parseSetup(UserReply, arena, bytes)).user orelse return error.BadReply;
+fn parseUser(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!User {
+    const user = (try parseSetup(UserReply, scratch, bytes)).user orelse return error.BadReply;
     return .{
         .id = try requiredText(arena, user.id, max_id_bytes),
         .default_team_id = try optionalText(arena, user.defaultTeamId, max_id_bytes),
@@ -467,12 +484,12 @@ fn teamFrom(arena: Allocator, entry: TeamEntry) ParseError!Team {
     };
 }
 
-fn parseTeamReply(arena: Allocator, bytes: []const u8) ParseError!Team {
-    return teamFrom(arena, try parseSetup(TeamEntry, arena, bytes));
+fn parseTeamReply(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!Team {
+    return teamFrom(arena, try parseSetup(TeamEntry, scratch, bytes));
 }
 
-fn parseTeamsPage(arena: Allocator, bytes: []const u8) ParseError!TeamsPage {
-    const page = try parseSetup(TeamsPageReply, arena, bytes);
+fn parseTeamsPage(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!TeamsPage {
+    const page = try parseSetup(TeamsPageReply, scratch, bytes);
     const items = page.teams orelse return error.BadReply;
     if (items.len > max_reply_items) return error.BadReply;
     const teams = try arena.alloc(Team, items.len);
@@ -509,12 +526,12 @@ fn projectFrom(arena: Allocator, entry: ProjectEntry) ParseError!Project {
     };
 }
 
-fn parseProjectReply(arena: Allocator, bytes: []const u8) ParseError!Project {
-    return projectFrom(arena, try parseSetup(ProjectEntry, arena, bytes));
+fn parseProjectReply(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!Project {
+    return projectFrom(arena, try parseSetup(ProjectEntry, scratch, bytes));
 }
 
-fn parseProjectsPage(arena: Allocator, bytes: []const u8) ParseError![]const Project {
-    const items = (try parseSetup(ProjectsPageReply, arena, bytes)).projects orelse return error.BadReply;
+fn parseProjectsPage(arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError![]const Project {
+    const items = (try parseSetup(ProjectsPageReply, scratch, bytes)).projects orelse return error.BadReply;
     if (items.len > max_reply_items) return error.BadReply;
     const projects = try arena.alloc(Project, items.len);
     for (items, 0..) |item, index| {
@@ -624,6 +641,108 @@ test "setup replies that quote the token are wiped before the arena gives them b
     try std.testing.expect(refused == .rejected);
     try std.testing.expect(kept_id);
     try scan.expectWiped();
+}
+
+// The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
+// decodes it does. These pin that the parse is wiped too, in ReleaseFast, where a free does
+// not overwrite a block (R4.8).
+const escaped_token = "\\u0066" ++ transport.test_token[1..];
+
+test "a teams page whose pagination quotes the token leaves no decoded copy in the arena" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"teams\":[{\"id\":\"team_1\",\"slug\":\"fake-1\",\"name\":\"Fake 1\"}],\"pagination\":{\"next\":null,\"note\":\"invalid token " ++ escaped_token ++ "\"}}" },
+    } };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const outcome = try listTeamsFirstPage(arena_state.allocator(), link);
+    const kept_slug = switch (outcome) {
+        .ok => |teams| teams.len == 1 and std.mem.eql(u8, "fake-1", teams[0].slug),
+        else => false,
+    };
+    arena_state.deinit();
+
+    try std.testing.expect(kept_slug);
+    try scan.expectWiped();
+}
+
+test "a 2xx reply refused for a field that quotes the token leaves no decoded copy in the arena" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"user\":{\"id\":\"user_fake_1\",\"defaultTeamId\":{\"error\":\"invalid token " ++ escaped_token ++ "\"}}}" },
+    } };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const outcome = try getUser(arena_state.allocator(), link);
+    const refused = switch (outcome) {
+        .failed => |failure| failure.reason == .bad_reply,
+        else => false,
+    };
+    arena_state.deinit();
+
+    try std.testing.expect(refused);
+    try scan.expectWiped();
+}
+
+test "every field a setup reply gives stays readable after its parse is wiped" {
+    // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
+    // still pointed there would read as wiped bytes.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .body = "{\"user\":{\"id\":\"user_\\u0031\",\"defaultTeamId\":\"team_\\u0031\"}}" },
+        .{ .body = "{\"teams\":[{\"id\":\"team_\\u0031\",\"slug\":\"fake-\\u0031\",\"name\":\"Fake \\u0031\"}],\"pagination\":{\"next\":\"cur\\u0073or\"}}" },
+        .{ .body = "{\"teams\":[{\"id\":\"team_\\u0032\",\"slug\":\"fake-\\u0032\",\"name\":\"Fake \\u0032\"}],\"pagination\":{\"next\":null}}" },
+        .{ .body = "{\"projects\":[{\"id\":\"prj_\\u0031\",\"name\":\"web-\\u0031\"}]}" },
+        .{ .body = "{\"id\":\"prj_\\u0032\",\"name\":\"fx-\\u0073andbox\"}" },
+        .{ .body = "{\"id\":\"team_\\u0033\",\"slug\":\"fake-\\u0033\",\"name\":\"Fake \\u0033\"}" },
+    } };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
+
+    const user = try expectOk(User, try getUser(arena, link));
+    const teams = try expectOk([]const Team, try listTeams(arena, link));
+    const projects = try expectOk([]const Project, try listProjects(arena, link, "team_1"));
+    const project = try expectOk(Project, try createProject(arena, link, "team_1"));
+    const team = try expectOk(Team, try getTeamBySlug(arena, link, "fake-3"));
+    server.close();
+
+    try std.testing.expectEqualStrings("user_1", user.id);
+    try std.testing.expectEqualStrings("team_1", user.default_team_id orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(@as(usize, 2), teams.len);
+    try std.testing.expectEqualStrings("team_1", teams[0].id);
+    try std.testing.expectEqualStrings("fake-1", teams[0].slug);
+    try std.testing.expectEqualStrings("Fake 1", teams[0].name);
+    try std.testing.expectEqualStrings("Fake 2", teams[1].name);
+    try std.testing.expectEqualStrings("GET /v2/teams?limit=100&until=cursor HTTP/1.1", server.line(2));
+    try std.testing.expectEqual(@as(usize, 1), projects.len);
+    try std.testing.expectEqualStrings("prj_1", projects[0].id);
+    try std.testing.expectEqualStrings("web-1", projects[0].name);
+    try std.testing.expectEqualStrings("prj_2", project.id);
+    try std.testing.expectEqualStrings("fx-sandbox", project.name);
+    try std.testing.expectEqualStrings("team_3", team.id);
+    try std.testing.expectEqualStrings("fake-3", team.slug);
+    try std.testing.expectEqualStrings("Fake 3", team.name);
 }
 
 test "getUser decodes optional defaultTeamId when present and ignores null" {
@@ -889,7 +1008,7 @@ test "a projects reply of twenty 200 KiB entries parses within three times its s
     var counter: PeakCounter = .{ .backing = std.testing.allocator };
     var arena_state = std.heap.ArenaAllocator.init(counter.allocator());
     defer arena_state.deinit();
-    const projects = try parseProjectsPage(arena_state.allocator(), bytes);
+    const projects = try parseWiped([]const Project, arena_state.allocator(), bytes, parseProjectsPage);
     try std.testing.expectEqual(@as(usize, 20), projects.len);
     try std.testing.expect(counter.peak < 3 * bytes.len);
 }
@@ -1251,12 +1370,12 @@ fn fuzzSetupReply(_: void, smith: *std.testing.Smith) !void {
     const body = raw[1..len];
     switch (raw[0] % 5) {
         0 => {
-            const user = parseUser(arena, body) catch |err| return refusedOnly(err);
+            const user = parseWiped(User, arena, body, parseUser) catch |err| return refusedOnly(err);
             try expectBoundedId(user.id);
             if (user.default_team_id) |team_id| try expectBoundedId(team_id);
         },
         1 => {
-            const page = parseTeamsPage(arena, body) catch |err| return refusedOnly(err);
+            const page = parseWiped(TeamsPage, arena, body, parseTeamsPage) catch |err| return refusedOnly(err);
             try std.testing.expect(page.teams.len <= max_reply_items);
             for (page.teams) |team| {
                 try expectBoundedId(team.id);
@@ -1266,7 +1385,7 @@ fn fuzzSetupReply(_: void, smith: *std.testing.Smith) !void {
             if (page.next) |next| try expectBoundedText(next, max_cursor_bytes);
         },
         2 => {
-            const projects = parseProjectsPage(arena, body) catch |err| return refusedOnly(err);
+            const projects = parseWiped([]const Project, arena, body, parseProjectsPage) catch |err| return refusedOnly(err);
             try std.testing.expect(projects.len <= max_reply_items);
             for (projects) |project| {
                 try expectBoundedId(project.id);
@@ -1274,12 +1393,12 @@ fn fuzzSetupReply(_: void, smith: *std.testing.Smith) !void {
             }
         },
         3 => {
-            const project = parseProjectReply(arena, body) catch |err| return refusedOnly(err);
+            const project = parseWiped(Project, arena, body, parseProjectReply) catch |err| return refusedOnly(err);
             try expectBoundedId(project.id);
             try expectBoundedText(project.name, max_name_bytes);
         },
         4 => {
-            const team = parseTeamReply(arena, body) catch |err| return refusedOnly(err);
+            const team = parseWiped(Team, arena, body, parseTeamReply) catch |err| return refusedOnly(err);
             try expectBoundedId(team.id);
             try expectBoundedText(team.slug, max_name_bytes);
             try expectBoundedText(team.name, max_name_bytes);

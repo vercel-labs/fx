@@ -31,13 +31,18 @@ pub const State = struct {
     input: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     selection_anchor: ?usize = null,
+    /// Counts the changes to `input`: every function here that changes the
+    /// text adds one, and nothing else writes it. A picker list that Esc hid
+    /// shows again once the revision moves on (`picker_state`).
+    text_revision: u64 = 0,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.input.deinit(alloc);
-        self.* = .{};
+        self.* = .{ .text_revision = self.text_revision +% 1 };
     }
 
     pub fn setText(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        self.text_revision +%= 1;
         self.input.clearRetainingCapacity();
         self.cursor = 0;
         self.selection_anchor = null;
@@ -46,6 +51,7 @@ pub const State = struct {
     }
 
     pub fn clearRetainingCapacity(self: *State) void {
+        self.text_revision +%= 1;
         self.input.clearRetainingCapacity();
         self.cursor = 0;
         self.selection_anchor = null;
@@ -54,6 +60,7 @@ pub const State = struct {
     /// Exchanges owned text storage with `other` and resets transient edit state.
     pub fn swapInput(self: *State, other: *std.ArrayList(u8)) void {
         std.mem.swap(std.ArrayList(u8), &self.input, other);
+        self.text_revision +%= 1;
         self.cursor = self.input.items.len;
         self.selection_anchor = null;
     }
@@ -176,6 +183,7 @@ pub const State = struct {
     pub fn insertSliceAssumeCapacity(self: *State, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.input.insertSliceAssumeCapacity(self.cursor, bytes);
+        self.text_revision +%= 1;
         self.cursor += bytes.len;
         self.selection_anchor = null;
     }
@@ -183,6 +191,7 @@ pub const State = struct {
     pub fn insertSlice(self: *State, alloc: Allocator, bytes: []const u8) Allocator.Error!void {
         if (bytes.len == 0) return;
         try self.input.insertSlice(alloc, self.cursor, bytes);
+        self.text_revision +%= 1;
         self.cursor += bytes.len;
         self.selection_anchor = null;
     }
@@ -195,6 +204,7 @@ pub const State = struct {
         if (self.selection_anchor) |anchor| {
             self.selection_anchor = offsetAfterDelete(anchor, clamped_start, clamped_end);
         }
+        self.text_revision +%= 1;
         return deleteRange(&self.input, &self.cursor, clamped_start, clamped_end);
     }
 
@@ -203,6 +213,7 @@ pub const State = struct {
         const index = self.cursor - 1;
         if (self.input.items[index] != expected) return false;
         self.input.items[index] = replacement;
+        self.text_revision +%= 1;
         self.selection_anchor = null;
         return true;
     }
