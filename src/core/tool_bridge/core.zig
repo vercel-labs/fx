@@ -24,7 +24,7 @@ const std = @import("std");
 pub const protocol_version: u32 = 1;
 
 /// The requests a state can hold at once, in any stage: one for each
-/// connection the bridge serves (`mcp_call_bridge.zig` `max_connections`).
+/// connection the bridge serves (`bridge.zig` `max_connections`).
 pub const max_entries = 64;
 
 /// How long a request whose permission check needs a person may wait for a
@@ -38,7 +38,7 @@ pub const turn_wait_ms: u32 = 120_000;
 pub const default_capacity: u8 = 16;
 
 /// The bridge's own registration and the shell calls it serves at once. The
-/// bridge refuses a shell call past it (`mcp_call_bridge.zig` `register`).
+/// bridge refuses a shell call past it (`bridge.zig` `register`).
 pub const max_owners = 1 + 256;
 
 /// A bearer secret the shell makes for one owner: 32 random bytes.

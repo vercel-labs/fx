@@ -6926,6 +6926,11 @@ pub const TranscriptRuntime = struct {
                 return null;
             }
             const name = tool_name orelse return null;
+            // A row that shows its cancelled end keeps it.
+            if (record.cancellation_presentation == .tool_status) {
+                traceLateLifecycleEvent(id, "provisional");
+                return null;
+            }
             var detail_start = try self.prepareToolDetailStart(
                 alloc,
                 record.entry_id,
@@ -7030,25 +7035,31 @@ pub const TranscriptRuntime = struct {
                 );
                 defer detail_start.deinit(alloc);
                 detail_start.command_placement = command_placement;
+                const keeps_row = alias_record.cancellation_presentation == .tool_status;
+                if (keeps_row) try self.keepShownToolDetail(alloc, alias_record.entry_id, &detail_start);
                 try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
                 const owned_call_id = try alloc.dupe(u8, id.call_id);
                 errdefer alloc.free(owned_call_id);
-                const owned_tool_name = try alloc.dupe(u8, tool_name);
+                const owned_tool_name = try alloc.dupe(u8, if (keeps_row) alias_record.tool_name orelse tool_name else tool_name);
                 errdefer alloc.free(owned_tool_name);
-                const line = try lifecycleStartLine(alloc, tool_name);
-                defer alloc.free(line);
-                if (!try self.replacePinnedLifecycleStatus(
-                    alloc,
-                    alias_record.entry_id,
-                    line,
-                    place_after_current_transcript,
-                )) return error.MissingLifecycleTranscriptEntry;
+                if (keeps_row) {
+                    traceLateLifecycleEvent(alias, "authoritative_started");
+                } else {
+                    const line = try lifecycleStartLine(alloc, tool_name);
+                    defer alloc.free(line);
+                    if (!try self.replacePinnedLifecycleStatus(
+                        alloc,
+                        alias_record.entry_id,
+                        line,
+                        place_after_current_transcript,
+                    )) return error.MissingLifecycleTranscriptEntry;
+                }
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
                     alias,
                     .{ .turn_id = id.turn_id, .call_id = owned_call_id },
                     owned_tool_name,
-                    activity_kind,
+                    if (keeps_row) alias_record.activity_kind else activity_kind,
                 );
                 self.commitLifecycleToolDetailStart(
                     alloc,
@@ -7056,13 +7067,15 @@ pub const TranscriptRuntime = struct {
                     alias_record.entry_id,
                     &detail_start,
                 );
+                if (keeps_row) return null;
                 self.commitToolPresentationGroup(alias_record.entry_id, id, presentation_group_id);
                 return activity_kind;
             }
         }
 
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
-            if (record.phase == .terminal) {
+            // A row that shows its cancelled end keeps it.
+            if (record.phase == .terminal or record.cancellation_presentation == .tool_status) {
                 traceLateLifecycleEvent(id, "authoritative_started");
                 return null;
             }
@@ -7145,7 +7158,8 @@ pub const TranscriptRuntime = struct {
             );
             return error.UnknownToolLifecycleIdentity;
         };
-        if (record.phase == .terminal) {
+        // A row that shows its cancelled end keeps it.
+        if (record.phase == .terminal or record.cancellation_presentation == .tool_status) {
             traceLateLifecycleEvent(id, "progress");
             return null;
         }
@@ -7530,6 +7544,10 @@ pub const TranscriptRuntime = struct {
         started: @FieldType(types.ToolLifecycleEvent, "authoritative_started"),
     ) void {
         const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return;
+        // A row that shows its cancelled end keeps the name it shows.
+        if (self.notebook.lifecycle_state.record(started.id)) |record| {
+            if (record.cancellation_presentation == .tool_status) return;
+        }
         const call: types.ToolCall = .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = arguments_json };
         switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, sessions, call)) {
             .none, .session, .unnamed => {},
@@ -7771,6 +7789,8 @@ pub const TranscriptRuntime = struct {
     fn nameMcpTool(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, name: ?types.McpToolName) !void {
         const value = name orelse return;
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
+        // A row that shows its cancelled end keeps the name it shows.
+        if (record.cancellation_presentation == .tool_status) return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
         try setMcpToolName(alloc, detail, value);
     }
@@ -7780,6 +7800,7 @@ pub const TranscriptRuntime = struct {
     fn keepCancelledSummary(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, summary: ?[]const u8) !void {
         const value = summary orelse return;
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
+        if (record.cancellation_presentation == .tool_status) return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
         const owned = try alloc.dupe(u8, value);
         if (detail.cancelled_summary) |old| alloc.free(old);
@@ -7791,6 +7812,23 @@ pub const TranscriptRuntime = struct {
     fn cancelledToolLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) ![]u8 {
         const summary = if (self.toolDetailPtr(entry_id)) |detail| detail.cancelled_summary else null;
         return lifecycleTerminalLine(alloc, .cancelled, summary orelse "Cancelled");
+    }
+
+    /// A late start of a call whose row already shows its cancelled end takes
+    /// only the call's new identity, so the call's own end still finds the
+    /// row: its name, kind, and arguments stay as the row shows them, since a
+    /// shown end never changes.
+    fn keepShownToolDetail(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32, pending: *PendingToolDetailStart) !void {
+        const detail = self.toolDetailPtr(entry_id) orelse return;
+        const name = try alloc.dupe(u8, detail.tool_name);
+        if (pending.tool_name) |old| alloc.free(old);
+        pending.tool_name = name;
+        if (pending.arguments_json) |old| alloc.free(old);
+        pending.arguments_json = null;
+        pending.activity_kind = detail.activity_kind;
+        pending.captured_command = null;
+        pending.streaming = detail.streaming;
+        pending.command_placement = null;
     }
 
     /// A copy of the row a tool's entry shows now. The caller owns it.

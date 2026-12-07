@@ -8,11 +8,11 @@
 // or Grok subscription login (the provider's token endpoint and its
 // responses endpoint). Tokens are numbered by the issuer's generation, and
 // the saved login starts at generation 0.
-import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, fxChildEnv } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { spawnFx } from "./fx-spawn";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -448,7 +448,8 @@ export function spawnSharedAsk(
     ...extraEnv,
   });
   for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
-  const child = spawn(bin, ["ask", "--json", "--no-save", sharedAskPrompt(label)], {
+  const child = spawnFx(["ask", "--json", "--no-save", sharedAskPrompt(label)], {
+    bin,
     env,
     cwd: REPO_ROOT,
     stdio: ["ignore", "pipe", "pipe"],

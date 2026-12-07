@@ -8,6 +8,7 @@ import { completion, createConfiguredProviderFixture, toolCompletion } from "./f
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
 import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -725,7 +726,7 @@ describe("fx mod add", () => {
           Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0", GIT_SSH_COMMAND: join(f.home, "fake-ssh.sh") }))
             .filter((entry): entry is [string, string] => entry[1] !== undefined),
         );
-        const child = Bun.spawn([FX_BIN, "mod", "add", "--yes", "ssh://example.invalid/repo.git"], {
+        const child = bunSpawnFx(["mod", "add", "--yes", "ssh://example.invalid/repo.git"], {
           cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
         });
         const started = await waitForCondition(() => existsSync(pidFile) && existsSync(childPidFile), 10000);
