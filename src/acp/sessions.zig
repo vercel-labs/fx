@@ -336,6 +336,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cfg = acpSessionTestConfig(),
         .writer = jsonrpc.Writer.init(),
         .configured_model = @constCast("openai/test"),
+        .seed_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
     };
     var fresh = try freshAcpState(&state, alloc, "/workspace");
