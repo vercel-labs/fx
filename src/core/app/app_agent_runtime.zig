@@ -1631,25 +1631,11 @@ pub fn Runtime(comptime App: type) type {
         /// agent and each subagent's have a worker and a session of their
         /// own, so a child's mark goes in the child's own log.
         fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps) void {
-            if (comptime !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
-            keepWorkCancel(agent);
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
             const v2 = agent.session_persistence.v2 orelse return;
             v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced);
             deps.cancel_intent = &agent.worker.cancel_intent;
-        }
-
-        /// A parent's stop of a subagent's work can come after the work's
-        /// prompt was queued and before this turn took it, and the take
-        /// cleared the worker's flag: the work's own flag still holds the
-        /// stop, so the turn keeps it (D108). Runs on the turn's worker
-        /// thread, after the take; a stop from here on sets the worker's flag
-        /// itself.
-        fn keepWorkCancel(agent: *AppAgent) void {
-            const run = childRun(agent) orelse return;
-            const turn = run.turn orelse return;
-            const flag = turn.durable_cancel orelse return;
-            if (flag.load(.seq_cst)) agent.worker.noteDurableCancel();
         }
 
         pub fn processContextCompaction(
@@ -4538,53 +4524,6 @@ test "a command's fx mcp call of a subagent in a run main started asks on the su
     try std.testing.expectEqualStrings("api-key", built.ctx.api_key);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, built.ctx.credential_source);
     try std.testing.expect(built.ctx.cancel_flag == null);
-}
-
-test "a parent's stop that came before a subagent's turn took its prompt is kept for that turn, and only then (D108)" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc);
-    defer app.deinit();
-    const admission = try subagent_domain.captureAdmission(alloc, .{
-        .parent_id = "parent",
-        .source_id = "parent",
-        .model = "test-model",
-        .effort = .auto,
-        .permission_mode = .auto,
-        .rules = .{},
-    });
-    // The work's slot holds its cancel (`managed_owner.zig` Slot.durable_cancel).
-    var work_cancel = std.atomic.Value(bool).init(false);
-    var turn: subagent_execution.TurnContext = undefined;
-    turn.durable_cancel = &work_cancel;
-    app.main_agent.child_run = .{
-        .child_id = try alloc.dupe(u8, "child"),
-        .admission = admission,
-        .authority_resolver = undefined,
-        .work_id = try alloc.dupe(u8, "work-1"),
-        .turn = &turn,
-    };
-    defer {
-        app.main_agent.child_run.?.deinit(alloc);
-        app.main_agent.child_run = null;
-    }
-    const worker = &app.agent().worker;
-    var deps: runtime_deps.AgentRuntimeDeps = undefined;
-
-    // A turn of a work nobody stopped starts with no cancel.
-    try std.testing.expect(worker.beginDirectProcessing(7));
-    Runtime(FakeApp).watchPersonCancel(app.agent(), &deps);
-    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
-    worker.finishProcessing();
-
-    // The parent's stop set the work's flag and the worker's while the
-    // work's prompt waited; the turn's start then cleared the worker's.
-    work_cancel.store(true, .seq_cst);
-    worker.noteDurableCancel();
-    try std.testing.expect(worker.beginDirectProcessing(8));
-    defer worker.finishProcessing();
-    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
-    Runtime(FakeApp).watchPersonCancel(app.agent(), &deps);
-    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
 }
 
 test "a command's fx mcp call of main reviews with main's sign-in and its account" {

@@ -2562,6 +2562,11 @@ pub const Runtime = struct {
         /// The child's own worker, which runs the turn, so the parent's
         /// stop can end it. Borrowed; null when the caller has none.
         worker: ?*worker_runtime.WorkerRuntime,
+        /// How many prompt turns `worker` had begun when the work's prompt
+        /// was queued, so a stop before its turn begins makes that turn begin
+        /// stopped (`WorkerRuntime.stopTurnIfNotBegun`); null for a work
+        /// whose turn had begun when it opened.
+        prompt_turns_before: ?u64,
         /// False while the parent's work the child was finishing still
         /// holds it: this one opens in the log when that one ends.
         opened: bool,
@@ -2587,7 +2592,9 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.isBusyLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        return self.openTurnWorkLocked(alloc, child_id, .user, worker, true) catch |err| {
+        // Opened once the user's prompt, or a hand-off's, is queued.
+        const prompt_turns_before = if (worker) |value| value.queuedPromptTurnsBegun() else null;
+        return self.openTurnWorkLocked(alloc, child_id, .user, worker, prompt_turns_before, true) catch |err| {
             debug_trace.eventf("mailbox", "user_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
@@ -2603,7 +2610,7 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.inTurnWorkLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        return self.openTurnWorkLocked(alloc, child_id, started_by, worker, !self.isBusyLocked(child_id)) catch |err| {
+        return self.openTurnWorkLocked(alloc, child_id, started_by, worker, null, !self.isBusyLocked(child_id)) catch |err| {
             debug_trace.eventf("mailbox", "turn_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
@@ -2625,6 +2632,7 @@ pub const Runtime = struct {
         child_id: []const u8,
         started_by: reports.StartedBy,
         worker: ?*worker_runtime.WorkerRuntime,
+        prompt_turns_before: ?u64,
         open_now: bool,
     ) ![]u8 {
         const suffix = try session_store.generateSessionId(self.alloc);
@@ -2636,6 +2644,7 @@ pub const Runtime = struct {
             .work_id = undefined,
             .started_by = started_by,
             .worker = worker,
+            .prompt_turns_before = prompt_turns_before,
             .opened = open_now,
         };
         errdefer self.alloc.free(work.child_id);
@@ -3434,11 +3443,12 @@ pub const Runtime = struct {
         const index = self.findTurnWorkLocked(child_id) orelse return false;
         const work = &self.turn_works.items[index];
         work.stopped_by = .parent;
-        if (work.worker) |worker| {
-            // The child's own log keeps the stop's cancel (D108).
-            worker.noteDurableCancel();
-            worker.requestTurnCancel();
-        }
+        const worker = work.worker orelse return true;
+        // A turn that has not begun begins stopped. The child's own log
+        // keeps the stop's cancel either way (D108).
+        if (work.prompt_turns_before) |before| if (worker.stopTurnIfNotBegun(before, true)) return true;
+        worker.noteDurableCancel();
+        worker.requestTurnCancel();
         return true;
     }
 

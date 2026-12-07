@@ -3549,6 +3549,8 @@ pub fn Runtime(comptime App: type) type {
         ) !?anyerror {
             var committed: ?types.HistoryTurn = null;
             defer acknowledgeFinishCommitted(agent, committed, finished.snapshot_file_ownership);
+            var end_saved = false;
+            defer app_worker_runtime.Runtime(App).noteTurnEnd(agent, finished.turn_id, end_saved);
             var turn = finished.turn;
             if (finished.summary) |summary| {
                 types.setHistoryTurnSummary(&turn, summary);
@@ -3562,6 +3564,9 @@ pub fn Runtime(comptime App: type) type {
                 finished.capture_turn,
                 defer_save_notice,
             );
+            // No failure is a saved end, or one a close held back, whose
+            // close writes the cancel's mark itself (`Session.markClosing`).
+            end_saved = save_failure == null;
             committed = turn;
             if (comptime agents.hasAgentField(App, "child_run")) {
                 @import("app_agents_runtime.zig").Runtime(App).commitChildTurn(app, agent, finished);

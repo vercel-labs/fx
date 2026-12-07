@@ -530,13 +530,25 @@ pub fn Runtime(comptime App: type) type {
 
         /// Tells `agent`'s worker that a finished turn it pushed could not be
         /// saved, so its commit gate stops waiting for it
-        /// (`WorkerRuntime.acknowledgeFinishDropped`).
-        pub fn acknowledgeDroppedFinish(agent: *AppAgent, reason: []const u8) void {
+        /// (`WorkerRuntime.acknowledgeFinishDropped`), and a cancel of that
+        /// turn learns its end is not in the log.
+        pub fn acknowledgeDroppedFinish(agent: *AppAgent, finished: types.FinishedPrompt, reason: []const u8) void {
+            noteTurnEnd(agent, finished.turn_id, false);
             if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishDropped"))
             {
                 agent.worker.acknowledgeFinishDropped(reason);
             }
+        }
+
+        /// Records whether the main loop saved the end of turn `turn_id` in
+        /// its session's log, for the cancel whose "Cancelling…" waits on it
+        /// (`finishCancelNotice`).
+        pub fn noteTurnEnd(agent: *AppAgent, turn_id: u64, saved: bool) void {
+            if (comptime !@hasField(AppAgent, "cancel_notice")) return;
+            const notice = if (agent.cancel_notice) |*value| value else return;
+            if (turn_id == 0 or notice.turn_id != turn_id) return;
+            notice.end = if (saved) .saved else .not_saved;
         }
 
         /// Clears the pacer of `app`: pending presentation text, tail slots, held
@@ -562,7 +574,7 @@ pub fn Runtime(comptime App: type) type {
                             };
                         } else {
                             debug_trace.logf("worker", "finished turn not persisted after earlier save failure", .{});
-                            acknowledgeDroppedFinish(agent, "not_persisted");
+                            acknowledgeDroppedFinish(agent, finished, "not_persisted");
                         }
                     },
                     else => debug_trace.logf("worker", "presentation failure discarded worker event kind={s}", .{@tagName(event)}),
@@ -1123,12 +1135,19 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(AppAgent, "cancel_notice") or
                 !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
             const notice = agent.cancel_notice orelse return;
-            // Read in this order: the worker pushes the turn's finish before
-            // it is done with the turn, and this loop saves the turn's end
-            // only when it commits that finish.
-            const worker_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
-            const end_saved = worker_done and !agent.worker.hasUnsavedFinish();
-            if (!agent.worker.cancelMarkSynced() and !end_saved) return;
+            // A failed or dropped save of the turn's end keeps nothing, so
+            // only its synced mark keeps the cancel then.
+            const kept = agent.worker.cancelMarkSynced() or notice.end == .saved;
+            if (!kept) {
+                // Each turn's start clears the cancel's flag, so once a later
+                // turn began no mark comes for this one: the line keeps
+                // saying "Cancelling…".
+                if (agent.worker.isProcessing() and agent.worker.activeTurnId() != notice.turn_id) {
+                    agent.cancel_notice = null;
+                    debug_trace.logf("interrupt", "cancel notice left as cancelling turn_id={d} end={s} reason=cancel_not_kept", .{ notice.turn_id, @tagName(notice.end) });
+                }
+                return;
+            }
             agent.cancel_notice = null;
             // The line belongs to the screen that showed it; a view that
             // moved on to another agent rebuilds this one's when it comes back.
@@ -1726,7 +1745,7 @@ pub fn Runtime(comptime App: type) type {
                                 };
                             } else {
                                 debug_trace.logf("worker", "finished turn not persisted after earlier save failure", .{});
-                                acknowledgeDroppedFinish(agent, "not_persisted");
+                                acknowledgeDroppedFinish(agent, finished, "not_persisted");
                             }
                         };
                         try flushPendingCommandOutputAtTurnBoundary(app, handlers);
