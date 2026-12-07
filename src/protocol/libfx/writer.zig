@@ -6,6 +6,7 @@ const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 const io_mod = @import("../../libfx/lib.zig").io_mod;
 const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const host_target = @import("../../libfx/lib.zig").host_target;
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
@@ -41,24 +42,32 @@ pub const Writer = struct {
         return .{ .stdout = std.Io.File.stdout(), .outbox = outbox };
     }
 
+    /// The writer's queue. Only the leader socket's connections queue their frames, and the
+    /// WebAssembly builds have no leader socket, so there it is null at compile time and the
+    /// queue's code stays out of them.
+    fn queue(self: *const Writer) ?*Outbox {
+        if (comptime host_target.is_wasm) return null;
+        return self.outbox;
+    }
+
     /// Writes one notification from a thread that may hold an audience lock. A queued writer
     /// queues it or refuses it at once and never waits: past its limit it returns
     /// `error.OutboxFull` (see `refusal`), and the connection then ends. Any other writer writes
     /// it as `writeNotification` does.
     pub fn offerNotification(self: *Writer, alloc: Allocator, method: []const u8, params_json: []const u8) !void {
-        const box = self.outbox orelse return self.writeNotification(alloc, method, params_json);
+        const box = self.queue() orelse return self.writeNotification(alloc, method, params_json);
         return box.offer(try encodeFrame(box.alloc, .{ .notification = .{ .method = method, .params_json = params_json } }));
     }
 
     /// `offerNotification` for a request.
     pub fn offerRequest(self: *Writer, alloc: Allocator, id: RequestId, method: []const u8, params_json: []const u8) !void {
-        const box = self.outbox orelse return self.writeRequest(alloc, id, method, params_json);
+        const box = self.queue() orelse return self.writeRequest(alloc, id, method, params_json);
         return box.offer(try encodeFrame(box.alloc, .{ .request = .{ .id = id, .method = method, .params_json = params_json } }));
     }
 
     /// `offerNotification` for a frame `encodeFrame` made, which stays the caller's.
     pub fn offerEncoded(self: *Writer, frame: []const u8) !void {
-        const box = self.outbox orelse return self.writeBytes(frame);
+        const box = self.queue() orelse return self.writeBytes(frame);
         return box.offer(try box.alloc.dupe(u8, frame));
     }
 
@@ -66,13 +75,13 @@ pub const Writer = struct {
     /// fails, a write that waits for room wakes and fails, and the drain ends the connection.
     /// A writer with no queue writes to its client at once, and is left as it is.
     pub fn cut(self: *Writer, reason: []const u8) void {
-        const box = self.outbox orelse return;
+        const box = self.queue() orelse return;
         box.cut(reason);
     }
 
     /// What the queue held when it refused a frame, once it has.
     pub fn refusal(self: *Writer) ?Outbox.Refusal {
-        const box = self.outbox orelse return null;
+        const box = self.queue() orelse return null;
         const io = io_mod.getIo();
         box.mutex.lockUncancelable(io);
         defer box.mutex.unlock(io);
@@ -82,7 +91,7 @@ pub const Writer = struct {
     /// Whether the writer has stopped: its client closed, or its queue was cut or refused a frame.
     pub fn stopped(self: *Writer) bool {
         const io = io_mod.getIo();
-        if (self.outbox) |box| {
+        if (self.queue()) |box| {
             box.mutex.lockUncancelable(io);
             defer box.mutex.unlock(io);
             return box.broken;
@@ -143,7 +152,7 @@ pub const Writer = struct {
     fn writeFrame(self: *Writer, alloc: Allocator, frame: jsonrpc.OutgoingFrame, notification: bool) !void {
         // A queue that refuses every frame refuses this one before it is built, so a handler
         // that goes on after a cut or a stop, as the ACP handlers do, costs nothing per frame.
-        if (self.outbox) |box| {
+        if (self.queue()) |box| {
             if (box.closed()) {
                 if (notification) return;
                 return error.BrokenPipe;
@@ -165,7 +174,7 @@ pub const Writer = struct {
     /// The one place a finished frame reaches the client. It holds the writer's lock
     /// and applies the closed-client rule (R1.8).
     fn writeSlice(self: *Writer, slice: []const u8, notification: bool) !void {
-        if (self.outbox) |box| return box.write(slice, notification);
+        if (self.queue()) |box| return box.write(slice, notification);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
