@@ -876,7 +876,7 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// is no reset, but the 0 of `38;0` is, and a bare `38` or `38;2;0;0` sets
 /// no color. `ESC[1;0m` ends styles; `ESC[0;1m` starts bold. A sequence with
 /// a private marker, such as `ESC[>4;0m`, is no SGR.
-fn sgrEndsStyles(sequence: []const u8) bool {
+pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
     for (parameters) |byte| switch (byte) {
