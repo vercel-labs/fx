@@ -2676,7 +2676,7 @@ pub const Grid = struct {
 
     /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
     pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
-        if (a.cols != b.cols or row > a.rows or row > b.rows) return false;
+        if (a.cols != b.cols or row == 0 or row > a.rows or row > b.rows) return false;
         const a_base = a.rowBase(row);
         const b_base = b.rowBase(row);
         var col: usize = 0;
@@ -6144,4 +6144,14 @@ test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS c
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
     try grid.feed("\x1b]10;#010203\x07\x1bc");
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+}
+
+test "rowsMatch is false for a row outside either grid, row 0 included" {
+    var a = try Grid.init(std.testing.allocator, 4, 2);
+    defer a.deinit();
+    var b = try Grid.init(std.testing.allocator, 4, 2);
+    defer b.deinit();
+    try std.testing.expect(Grid.rowsMatch(a, b, 1));
+    try std.testing.expect(!Grid.rowsMatch(a, b, 0));
+    try std.testing.expect(!Grid.rowsMatch(a, b, 3));
 }
