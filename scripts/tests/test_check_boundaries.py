@@ -996,6 +996,16 @@ class SessionStoreTests(unittest.TestCase):
                     'test "t" {\n'
                     "    _ = session.wasm_revision;\n"
                     "}\n"
+                    "fn alias(session: anytype) void {\n"
+                    "    const store = session.sink;\n"
+                    "    const held = store.journal;\n"
+                    "    held.log.dropOutsideWindow(undefined, undefined, undefined);\n"
+                    "}\n"
+                    "fn any(session: anytype) void {\n"
+                    "    switch (session.sink) {\n"
+                    "        inline else => |payload| _ = payload,\n"
+                    "    }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1015,7 +1025,12 @@ class SessionStoreTests(unittest.TestCase):
                     "}\n"
                 ),
                 # A site the rule listed until sink PR 3b.
-                "src/acp/server.zig": "fn destroyActiveSession(active: anytype) void {\n    _ = active.wasm_state;\n}\n",
+                "src/acp/server.zig": (
+                    "fn destroyActiveSession(active: anytype) void {\n"
+                    "    _ = active.wasm_state;\n"
+                    "    active.sink.journal.log.startYieldClock(null);\n"
+                    "}\n"
+                ),
                 "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    _ = sink.journal.log;\n    _ = sink.snapshot_store;\n}\n",
             }
         )
@@ -1023,11 +1038,12 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
-        for line in (1, 3, 6, 7, 8, 13, 16, 17):
+        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
-        for line in (1, 3, 5, 8, 9, 11):
+        for line in (1, 3, 4, 5, 8, 9, 11):
             self.assertIn(f"src/acp/snapshot.zig:{line}: ".encode(), result.stderr)
-        self.assertIn(b"src/acp/server.zig:2: ", result.stderr)
+        for line in (2, 3):
+            self.assertIn(f"src/acp/server.zig:{line}: ".encode(), result.stderr)
         # A comment, a string that only reads like a name, another .journal,
         # a test, the fact a snapshot keeps, and the sink itself are not.
         for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", b"snapshot.zig:14:", b"session_sink.zig:"):
