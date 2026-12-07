@@ -14,6 +14,7 @@ from scripts.pgso import linux, macos, platforms
 from scripts.pgso.model import PgsoError, sha256_file, size_gate
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.runner import CommandResult
+from scripts.zig_imports import display
 
 # `llvm-readelf --file-header --program-headers --wide` of a static musl fx
 # control, trimmed to the lines the layout reads.
@@ -285,6 +286,31 @@ class LinuxPlatformTests(unittest.TestCase):
         libc.write_bytes(b"rebuilt")
         with self.assertRaisesRegex(PgsoError, "control link input changed"):
             linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
+
+    def test_a_control_link_input_that_cannot_be_checked_is_a_pgso_error(self) -> None:
+        # The deep review of #4791: _control_link checked each input with
+        # is_file() and its hash outside any OSError handler, so an input in a
+        # folder without search permission ended the run in a traceback.
+        crt1 = self.root / "crt1.o"
+        libc = self.root / "libc\x1b[2J\u202e.a"
+        self.write_control_link(inputs=(crt1, libc))
+        for method in ("is_file", "open"):
+            with self.subTest(method=method):
+                real = getattr(pathlib.Path, method)
+
+                def denied(path, *args, _real=real, **kwargs):
+                    if path == libc:
+                        raise PermissionError(13, "Permission denied", str(libc))
+                    return _real(path, *args, **kwargs)
+
+                with mock.patch.object(pathlib.Path, method, denied), self.assertRaises(PgsoError) as caught:
+                    linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
+                message = str(caught.exception)
+                self.assertEqual("could not read control link input: " + display(str(libc)) + ": Permission denied", message)
+                for raw in ("\x1b", "\u202e"):
+                    self.assertNotIn(raw, message)
+        argv = linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
+        self.assertIn(str(libc), argv)
 
     def test_function_symbols_keep_names_with_spaces_and_skip_undefined(self) -> None:
         text = (

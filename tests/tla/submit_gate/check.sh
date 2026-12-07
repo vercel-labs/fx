@@ -12,13 +12,15 @@
 # turn-start hold is let go, or before the pending prompt, are out of order;
 # held prompts dropped on Ctrl+C are lost; a list with no cap passes it; a
 # close that frees the waiting prompts with no notice drops them silently;
-# and a held prompt that takes the place of one whose sign-in the person
-# cancelled asks for that sign-in again. current-foreign-credential.cfg shows
-# fx before the change queuing a prompt with the credential another agent's
-# check chose while it was hidden. Three mutants send a prompt with such a
-# credential: one never clears a passed check, one clears it only in a hidden
-# tick and not at the switch, and one is fx before the clear-first fix, which
-# also clears it only after the return of a prompt that waits for a hook check.
+# a held prompt that takes the place of one whose sign-in the person
+# cancelled asks for that sign-in again; and a session switch whose notice
+# counts the agent's dropped prompts but not its hidden subagent's drops
+# those silently. current-foreign-credential.cfg shows fx before the change
+# queuing a prompt with the credential another agent's check chose while it
+# was hidden. Three mutants send a prompt with such a credential: one never
+# clears a passed check, one clears it only in a hidden tick and not at the
+# switch, and one is fx before the clear-first fix, which also clears it only
+# after the return of a prompt that waits for a hook check.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
@@ -52,6 +54,7 @@ SubmitGate mutant-drop-held-on-cancel PromptKept
 SubmitGate mutant-no-cap HeldCapped
 SubmitGate mutant-close-silently NoSilentDrop
 SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
+SubmitGate mutant-switch-misses-child-prompts NoSilentDrop
 SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-no-clear NoForeignCredential
 SubmitGate mutant-clear-after-hook-return NoForeignCredential
