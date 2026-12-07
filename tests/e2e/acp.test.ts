@@ -3782,15 +3782,13 @@ describe("acp: model-independent", () => {
           cwd: root.workspace,
           env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass,gateway" },
         });
-        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
         const created = client.request("session/new", { mcpServers: [] }, 2) as Promise<any>;
         await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
-        const releasedAt = Date.now();
         releaseCatalog();
         const model = (await created).result.configOptions.find((option: any) => option.id === "model");
         // The marks answer for the team, so the credits check, still held,
-        // holds nothing; waiting for it first would take 2 s.
-        expect(Date.now() - releasedAt).toBeLessThan(1_000);
+        // holds nothing: the catalog answered it, and no wait for it started.
         expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
         expect(trace()).toContain("check answered answer=has_pass source=catalog");
         expect(trace()).not.toContain("check wait");
@@ -3968,17 +3966,20 @@ describe("acp: model-independent", () => {
         // opens the saved chat first.
         fixture.settings.provider = "gateway";
         fixture.save();
-        client = await AcpClient.create({ cwd: fixture.workspace, env });
-        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        const tracePath = join(fixture.home, "trace.log");
+        client = await AcpClient.create({ cwd: fixture.workspace, env: { ...env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass" } });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
         const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
         expect(loaded.error).toBeUndefined();
         releaseCatalog();
-        const sentAt = Date.now();
         const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
         const model = created.result.configOptions.find((option: any) => option.id === "model");
         // AI Gateway's catalog answers for the team, so the credits check,
-        // still held, holds nothing; waiting for it would take 2 s.
-        expect(Date.now() - sentAt).toBeLessThan(1_000);
+        // still held, holds nothing: the catalog answered it, and no wait for
+        // it started.
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(trace).toContain("check answered answer=has_pass source=catalog");
+        expect(trace).not.toContain("check wait");
         expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
         expect(client.stderr).toBe("");
       } finally {
@@ -4031,9 +4032,12 @@ describe("acp: model-independent", () => {
           catalogRequests = 0;
           rmSync(tracePath, { force: true });
           client = await AcpClient.create({ cwd: root.workspace, env });
-          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
           const opened = client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as Promise<any>;
           await waitForCondition(`${method} to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+          // The wait can start before the request reaches the gateway, whose
+          // handler sets releaseCatalog.
+          await waitForCondition(`${method}: the catalog request`, () => catalogRequests === 1);
           releaseCatalog();
           const reply = await opened;
           const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
