@@ -8822,40 +8822,54 @@ test "admission returns out of memory for a write a saved session rule denies an
     const arena = arena_state.allocator();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/existing.txt", .data = "before" });
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.workspace_root = workspace;
-    const call = ToolCall{
-        .id = "prepared-file-session-deny-oom",
-        .name = "write_file",
-        .arguments_json = "{\"path\":\"blocked.txt\",\"content\":\"blocked\"}",
+    const calls = [_]ToolCall{
+        .{
+            .id = "prepared-edit-session-deny-oom",
+            .name = "edit_file",
+            .arguments_json = "{\"path\":\"existing.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+        },
+        .{
+            .id = "prepared-file-session-deny-oom",
+            .name = "write_file",
+            .arguments_json = "{\"path\":\"blocked.txt\",\"content\":\"blocked\"}",
+        },
     };
-    const identity = try preparePermissionStateAction(input, arena, call);
-    var empty: session_permission_state.State = .{};
-    defer empty.deinit(alloc);
-    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
-        .key = identity.key,
-        .display_identity = identity.display_identity,
-        .decision = .deny,
-        .expected_generation = null,
-    } });
-    var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
-    defer state.deinit(alloc);
-    input.session_permission_state = &state;
+    for (calls) |call| {
+        errdefer std.debug.print("the saved deny of {s} did not hold under out of memory\n", .{call.name});
+        const identity = try preparePermissionStateAction(input, arena, call);
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(alloc);
+        var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+            .key = identity.key,
+            .display_identity = identity.display_identity,
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
 
-    // A new file is reversible, so in auto mode it runs without review: a key
-    // lost to out of memory would skip the saved deny and approve the write.
-    for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
-        try std.testing.checkAllAllocationFailures(
-            testing_allocator.no_resize,
-            checkDeniedWriteAllocationFailures,
-            .{ input, call, mode },
-        );
-        try expectEveryAllocationFailureReturned(input, call, mode);
+        // A new file is reversible, so in auto mode it runs without review: a key
+        // lost to out of memory would skip the saved deny and approve the write.
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            try std.testing.checkAllAllocationFailures(
+                testing_allocator.no_resize,
+                checkDeniedWriteAllocationFailures,
+                .{ input, call, mode },
+            );
+            try expectEveryAllocationFailureReturned(input, call, mode);
+        }
     }
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.openFile(io_mod.getIo(), "workspace/blocked.txt", .{}),
     );
+    const kept = try tmp.dir.readFileAlloc(io_mod.getIo(), "workspace/existing.txt", alloc, .limited(64));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("before", kept);
 }
 
 test "js host workspace sandbox default is lowest priority and prompt disables it" {
