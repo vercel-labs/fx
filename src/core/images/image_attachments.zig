@@ -1211,8 +1211,12 @@ fn checkNameSavedImages(text: []const u8) !void {
     if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(named));
 }
 
+/// The most bytes of an input that `fuzzNameSavedImages` reads. A saved input past it
+/// reads as empty.
+const subagent_image_names_buffer_bytes = 4096;
+
 fn fuzzNameSavedImages(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [subagent_image_names_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkNameSavedImages(buffer[0..len]);
 }
@@ -1229,8 +1233,8 @@ test "image placeholders in a message to a subagent keep their laws on fuzzed te
     });
 }
 
-test "every saved input of the subagent_image_names fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_image_names);
+test "every saved input of the subagent_image_names fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_image_names, subagent_image_names_buffer_bytes);
 }
 
 test "image placeholders keep their laws on seeded random text" {

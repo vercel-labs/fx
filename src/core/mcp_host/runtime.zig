@@ -6201,8 +6201,12 @@ fn spacedErrorData(a: Allocator, script: *ErrorDataScript, shape: u8, string: []
     return out.items;
 }
 
+/// The most bytes of an input that `fuzzErrorData` reads. A saved input past it
+/// reads as empty.
+const mcp_error_data_buffer_bytes = 64;
+
 fn fuzzErrorData(_: void, smith: *testing.Smith) !void {
-    var buffer: [64]u8 = undefined;
+    var buffer: [mcp_error_data_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: ErrorDataScript = .{ .bytes = buffer[0..len] };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -6361,8 +6365,8 @@ test "a failed call's error data is kept whole or cut at a character, within the
     });
 }
 
-test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_error_data);
+test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_error_data, mcp_error_data_buffer_bytes);
 }
 
 test "a session past the owner's key limit runs the extra server itself" {

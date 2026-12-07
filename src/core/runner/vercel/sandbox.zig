@@ -2565,12 +2565,16 @@ test "a manifest of 2,000 brought records reads back, past the reply size limit 
     try std.testing.expectEqualStrings("generation-1", back.generation.?);
 }
 
+/// The most bytes of an input that `fuzzStateFiles` reads. A saved input past it
+/// reads as empty.
+const vercel_state_files_buffer_bytes = max_state_bytes + 1;
+
 /// The first byte picks the reader (0 sandbox.json, 1 manifest.json, 2 a pending record).
 fn fuzzStateFiles(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, max_state_bytes + 1);
+    const raw = try arena.alloc(u8, vercel_state_files_buffer_bytes);
     const len = smith.slice(raw);
     if (len == 0) return;
     const body = raw[1..len];
@@ -2696,8 +2700,8 @@ test "a sandbox answer parses or is refused, and a parsed size and session id ar
     });
 }
 
-test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_sandbox_answer);
+test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_sandbox_answer, transport.max_response_bytes);
 }
 
 test "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes" {
@@ -2706,8 +2710,8 @@ test "sandbox.json, manifest.json, the journal and a pending record parse or are
     });
 }
 
-test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_state_files);
+test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_state_files, vercel_state_files_buffer_bytes);
 }
 
 test "a journal of three records and a torn fourth folds into the manifest at the next start, then is removed (V9)" {
