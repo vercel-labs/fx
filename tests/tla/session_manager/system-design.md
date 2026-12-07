@@ -2704,15 +2704,23 @@ not drop the cached prompt):
 - **D112 Decision:** a resume by id works in the folder the session last
   worked in, the newest `set workspace` or else line 1's, while that folder
   exists. The host reads it without the lock before it opens the session
-  (`session_adapter.sessionFolder`, D37), and passes that folder to
+  (`session_adapter.sessionFolderInProfile`, D37), and passes that folder to
   `open(.resume)`, so the session's `set workspace` changes only when the
   folder is gone or the person chooses another. Each such change shows a
   line that names both folders, and a gone folder never stops the open
   (`src/core/session/resume_folder.zig`). `fx ask --resume <id>` goes back
   to the folder before it reads its settings, since no terminal can answer
   a question there. `--resume last` and `-c` already choose only among the
-  sessions of the current folder. This narrows the Portability contract:
-  sessions stay global, and a resume no longer moves one silently.
+  sessions of the current folder. Both folders compare as real paths, so a
+  saved folder that is now a link to the current one is here. A run from a
+  folder that is gone goes back to the session's folder while that exists,
+  and else reports the missing folder as before. Paths the person typed,
+  such as a relative `--add-dir`, keep naming what they named in the folder
+  the run started in. A session only the older v1 format holds has no
+  folder fx can read before its conversion, so it still opens here; its
+  conversion is the exception to the rule. This narrows the Portability
+  contract: sessions stay global, and a resume no longer moves one
+  silently.
 
   The session picker (`fx -r`, `/resume`) asks instead. Its worker reads
   the folder before the open, without the lock, and a session that works in
