@@ -2914,6 +2914,7 @@ describe("acp: model-independent", () => {
       const waits = () => trace().split("model catalog first load wait started").length - 1;
       try {
         late.held = true;
+        const catalogRequestsBefore = late.gateway.modelRequests.length;
         client = await AcpClient.create({
           cwd: root.workspace,
           env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
@@ -2930,8 +2931,6 @@ describe("acp: model-independent", () => {
           await waitForCondition(`${configId}: the catalog request`, () => late.open === 1);
           client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
           const answered = await readResponse(client, requestId, 8_000);
-          // The answer did not wait for the catalog, which is still out.
-          expect([configId, late.open]).toEqual([configId, 1]);
           expect([configId, answered.error]).toEqual([configId, { code: -32800, message: "Request cancelled" }]);
         }
         // Nothing changed, and the same changes work once the catalog lands.
@@ -2944,6 +2943,8 @@ describe("acp: model-independent", () => {
         expect(effort.result.configOptions.find((option: any) => option.id === "effort").currentValue).toBe("high");
         const fast = await client.request("session/set_config_option", { configId: "fast", value: "true" }, id++, 8_000) as any;
         expect(fast.result.configOptions.find((option: any) => option.id === "fast").currentValue).toBe("true");
+        // Both cancels left the catalog load running: the changes after them took the same load.
+        expect(late.gateway.modelRequests.length - catalogRequestsBefore).toBe(1);
         expect(client.stderr).toBe("");
       } finally {
         late.release();
@@ -3157,6 +3158,7 @@ describe("acp: model-independent", () => {
           const tracePath = join(root.root, "trace.log");
           const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
           held.held = true;
+          const catalogRequestsBefore = held.gateway.modelRequests.length;
           client = await AcpClient.create({
             cwd: root.workspace,
             env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
@@ -3189,8 +3191,6 @@ describe("acp: model-independent", () => {
             const message = await client.readLine(8_000) as any;
             if (message.id === 2 || message.id === 3) answered.push(message);
           }
-          // A cancel leaves the catalog load running for the next request.
-          if (cancels) expect([way, held.open]).toEqual([way, 1]);
           expect([way, answered.map((message) => message.id)]).toEqual([way, [2, 3]]);
           expect([way, answered[0].error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
           expect([way, answered[1].error, Array.isArray(answered[1].result?.sessions)]).toEqual([way, undefined, true]);
@@ -3203,6 +3203,8 @@ describe("acp: model-independent", () => {
             held.release();
             const set = await client.request("session/set_config_option", { configId: "mode", value: mode }, 4, 8_000) as any;
             expect([way, optionValues(set.result?.configOptions ?? [], "effort")]).toEqual([way, ["auto", "low", "high"]]);
+            // The cancel left the catalog load running: the next request took the same load.
+            expect([way, held.gateway.modelRequests.length - catalogRequestsBefore]).toEqual([way, 1]);
           }
           expect([way, client.stderr]).toEqual([way, ""]);
           await client.close();
@@ -3497,6 +3499,7 @@ describe("acp: model-independent", () => {
             const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
             if (testCase.settings) writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(testCase.settings), { mode: 0o600 });
             held.held = true;
+            const catalogRequestsBefore = held.gateway.modelRequests.length;
             client = await AcpClient.create({
               cwd: root.workspace,
               env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
@@ -3517,9 +3520,7 @@ describe("acp: model-independent", () => {
             }
             const reply = await readResponse(client, 1, 8_000);
             // A reader blocked by the wait reads the cancel or EOF only once
-            // the catalog arrives, which is held until after this reply. A
-            // cancel leaves the catalog load running.
-            if (way === "$/cancel_request") expect([label, held.open]).toEqual([label, 1]);
+            // the catalog arrives, which is held until after this reply.
             expect([label, reply.error]).toEqual([label, { code: -32800, message: "Request cancelled" }]);
             // The watch reads the lines in order, so the EOF after them ends
             // the wait only when they did not.
@@ -3531,6 +3532,8 @@ describe("acp: model-independent", () => {
               held.release();
               const retried = await client.request("initialize", { protocolVersion: 1 }, 2, 8_000) as any;
               expect([label, retried.error?.message === "Request cancelled"]).toEqual([label, false]);
+              // The cancel left the catalog load running: the next request took the same load.
+              expect([label, held.gateway.modelRequests.length - catalogRequestsBefore]).toEqual([label, 1]);
             }
             expect([label, client.stderr]).toEqual([label, ""]);
             await client.close();
@@ -3563,6 +3566,7 @@ describe("acp: model-independent", () => {
           const tracePath = join(root.root, "trace.log");
           const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
           held.held = true;
+          const catalogRequestsBefore = held.gateway.modelRequests.length;
           client = await AcpClient.create({
             cwd: root.workspace,
             env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
@@ -3591,8 +3595,6 @@ describe("acp: model-independent", () => {
             const message = await client.readLine(8_000) as any;
             if (message.id === 2 || message.id === 3) answered.push(message);
           }
-          // A cancel leaves the catalog load running for the next request.
-          if (cancels) expect([way, held.open]).toEqual([way, 1]);
           expect([way, answered.map((message) => message.id)]).toEqual([way, [2, 3]]);
           expect([way, answered[0].error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
           expect([way, answered[1].error, Array.isArray(answered[1].result?.sessions)]).toEqual([way, undefined, true]);
@@ -3605,6 +3607,8 @@ describe("acp: model-independent", () => {
             held.release();
             const created = await client.request("session/new", { mcpServers: [] }, 4, 8_000) as any;
             expect([way, typeof created.result?.sessionId]).toEqual([way, "string"]);
+            // The cancel left the catalog load running: the next request took the same load.
+            expect([way, held.gateway.modelRequests.length - catalogRequestsBefore]).toEqual([way, 1]);
           }
           expect([way, client.stderr]).toEqual([way, ""]);
           await client.close();
@@ -3646,6 +3650,7 @@ describe("acp: model-independent", () => {
             const label = `${method}, ${way}`;
             held.held = true;
             rmSync(tracePath, { force: true });
+            const catalogRequestsBefore = held.gateway.modelRequests.length;
             client = await AcpClient.create({ cwd: root.workspace, env });
             await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
             client.send({ jsonrpc: "2.0", id: 2, method, params: { sessionId, cwd: root.workspace, mcpServers: [] } });
@@ -3666,10 +3671,16 @@ describe("acp: model-independent", () => {
             const model = reply.result?.configOptions?.find((option: any) => option.id === "model");
             expect([label, reply.error, model?.currentValue]).toEqual([label, undefined, FAKE_GATEWAY_MODEL]);
             const cancelled = way === "$/cancel_request" || way === "session/cancel";
-            // A cancel leaves the catalog load running.
-            if (cancelled) expect([label, held.open]).toEqual([label, 1]);
             expect([label, trace().includes("input watch: the waiting request was cancelled")]).toEqual([label, cancelled]);
             expect([label, trace().includes("input watch: the input ended")]).toEqual([label, !cancelled]);
+            if (cancelled) {
+              // The cancel left the catalog load running: the next request took the same load.
+              held.held = false;
+              held.release();
+              const created = await client.request("session/new", { mcpServers: [] }, 3, 8_000) as any;
+              expect([label, typeof created.result?.sessionId]).toEqual([label, "string"]);
+              expect([label, held.gateway.modelRequests.length - catalogRequestsBefore]).toEqual([label, 1]);
+            }
             expect([label, client.stderr]).toEqual([label, ""]);
             await client.close();
             client = undefined;
@@ -3713,6 +3724,7 @@ describe("acp: model-independent", () => {
         // gets the usual reply.
         held.held = true;
         rmSync(tracePath, { force: true });
+        const catalogRequestsBefore = held.gateway.modelRequests.length;
         client = await AcpClient.create({ cwd: root.workspace, env });
         await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
         client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
@@ -3726,8 +3738,6 @@ describe("acp: model-independent", () => {
         await waitForCondition("the catalog request", () => held.open === 1);
         client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
         const cancelled = await readResponse(client, 3, 8_000);
-        // A cancel leaves the catalog load running.
-        expect(held.open).toBe(1);
         expect(cancelled.error).toEqual({ code: -32800, message: "Request cancelled" });
 
         // Nothing of the new session is left.
@@ -3741,6 +3751,8 @@ describe("acp: model-independent", () => {
         const sentBefore = held.gateway.requests.length;
         sendPrompt(client, 5, "Is this still the same chat?");
         expect((await readResponse(client, 5)).result.stopReason).toBe("end_turn");
+        // Both cancels left the catalog load running: the prompt took the same load.
+        expect(held.gateway.modelRequests.length - catalogRequestsBefore).toBe(1);
         const sent = held.gateway.requests.slice(sentBefore);
         expect(sent.length).toBeGreaterThan(0);
         expect(sent.map((request) => bearer(request.headers))).toEqual(sent.map(() => "fake-acp-file-key"));
