@@ -553,7 +553,7 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
             on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
             if name == "read_text" and on_path:
                 found.add((node.lineno, "read_text"))
-            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names)) or any(keyword.arg == "file" and names_zig(keyword.value, zig_names) for keyword in node.keywords)):
+            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names)) or any(keyword.arg in ("file", "filename") and names_zig(keyword.value, zig_names) for keyword in node.keywords)):
                 mode = open_mode(node, 0 if on_path else 1)
                 if mode is None or not set(mode) & set("bwax"):
                     found.add((node.lineno, "open"))
@@ -665,9 +665,13 @@ class ZigTextTests(unittest.TestCase):
                     io.open(file=path, encoding="utf-8")
                     open(file=path, mode="rb").read()
                     open(mode="w", file=path)
+                    codecs.open(filename=path, encoding="utf-8")
+                    tokenize.open(filename=path)
+                    codecs.open(filename=path, mode="wb")
             """
         ).encode()
-        self.assertEqual(["k.py:4: open", "k.py:5: open"], zig_text_reads(source, "k.py"))
+        # `codecs.open` and `tokenize.open` name it `filename` (the #4831 gate).
+        self.assertEqual(["k.py:4: open", "k.py:5: open", "k.py:8: open", "k.py:9: open"], zig_text_reads(source, "k.py"))
 
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
         # The deep review of #4418: reads in a class body or a lambda, and
@@ -782,8 +786,10 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
             return []
         texts = [argument for argument in call.args if not is_stderr(argument)]
         # A keyword's value is text too, but for `show`'s own `give_up`,
-        # which is a callable, not text; another function's `give_up` counts.
-        is_show = isinstance(function, ast.Name) and function.id == "show"
+        # which is a callable, not text, whether `show` is called by its name
+        # or through its module, as `runner.show`; another function's
+        # `give_up` counts.
+        is_show = (isinstance(function, ast.Name) and function.id == "show") or (isinstance(function, ast.Attribute) and function.attr == "show")
         return texts + [keyword.value for keyword in call.keywords if not is_stderr(keyword.value) and not (is_show and keyword.arg == "give_up")]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
         return [argument for argument in call.args if not is_status(argument)]
@@ -961,6 +967,10 @@ class StderrTests(unittest.TestCase):
             "emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(f"{raw}", sink=sys.stderr)\n',
             "emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(raw, None, sys.stderr)\n',
             "print('ok', end='', file=sys.stderr, flush=True)": 'import sys\ndef f():\n    print("ok", end="", file=sys.stderr, flush=True)\n',
+            # The #4831 gate: `show` called through its module keeps its
+            # `give_up` exemption.
+            "x.show(sink=sys.stderr, text='plain', give_up=stop)": 'import sys\ndef f(x, stop):\n    x.show(sink=sys.stderr, text="plain", give_up=stop)\n',
+            "pgso.show(sys.stderr, 'plain', give_up=stop)": 'import sys\ndef f(stop):\n    pgso.show(sys.stderr, "plain", give_up=stop)\n',
         }
         for name, source in safe.items():
             with self.subTest(safe=name):
