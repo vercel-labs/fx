@@ -2833,7 +2833,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "Escape closes slash picker until the slash trigger restarts",
+    "Escape closes the slash picker until the next edit",
     async () => {
       const workDir = mkdtempSync(join(tmpdir(), "fx-slash-escape-e2e-"));
       workDirs.push(workDir);
@@ -2867,9 +2867,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
+      // The next edit shows the list again.
       await session.sendLiteralText("d");
       await session.waitForPane(
-        (pane) => composerContains(pane, "/mod") && !pane.includes(description),
+        (pane) => composerContains(pane, "/mod") && pane.includes(description),
         5_000,
       );
 
