@@ -939,9 +939,11 @@ pub fn SubmitRuntime(comptime App: type) type {
 
             const trimmed = std.mem.trim(u8, expanded.text, " \t\r\n");
 
-            // Nothing to send: no turn is readied for it.
-            if (trimmed.len == 0 and agents.screenAgentOf(app).pending_images.items.len == 0) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            // Nothing to send: no turn is readied for it. Each image the
+            // composer shows is a placeholder in its text, so an image staged
+            // without one is not the person's and leaves with the rest.
+            if (trimmed.len == 0) {
+                try clearComposerKeepingImagePrefix(app, agents.screenAgentOf(app), null);
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -968,18 +970,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             else
                 false;
-
-            if (trimmed.len == 0) {
-                const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), "", &.{});
-                if (try composerKeepsPrompt(app, admission)) return;
-                if (own_turn) app.openSubagentTurnWork();
-                releasePendingImages(app, agents.screenAgentOf(app));
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                if (acceptedPromptNeedsImmediateFooter(app, agents.screenAgentOf(app))) {
-                    app.shell.render_requests.request(.footer);
-                }
-                return;
-            }
 
             const first_image_id = if (comptime @hasDecl(App, "peekNextImageId"))
                 app.peekNextImageId(agents.screenAgentOf(app))
@@ -1385,15 +1375,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             const command_copy = try app.alloc.dupe(u8, command_text);
             defer app.alloc.free(command_copy);
             try clearComposerKeepingImagePrefix(app, agent, retained_prefix);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            if (retained_prefix == null and agent.pending_images.items.len > 0) {
-                debug_trace.logf(
-                    "input",
-                    "draft images dropped count={d} reason=local_command",
-                    .{agent.pending_images.items.len},
-                );
-                app.clearPendingImages(agent);
-            }
             app.shell.render_requests.request(.footer);
             defer if (retained_prefix != null) {
                 if (agent.pending_images.items.len == 0) {
@@ -1409,16 +1390,15 @@ pub fn SubmitRuntime(comptime App: type) type {
             try App.handleCommand(app, command_copy);
         }
 
-        /// Clears the composer, then puts back `image_prefix`, the image
-        /// placeholders typed before a command, with their image tokens, so
-        /// those images stay for the next prompt. `image_prefix` may point
-        /// into the composer's own text. Nothing changes when it fails.
+        /// Clears the composer's text with its pasted blocks and its images,
+        /// which are one draft (R3.9), then puts back `image_prefix`, the
+        /// image placeholders typed before a command, with their image
+        /// tokens, so those images stay for the next prompt. Every other
+        /// image leaves with its placeholder, as an edit that deletes a
+        /// placeholder discards its image. `image_prefix` may point into the
+        /// composer's own text. Nothing changes when it fails.
         fn clearComposerKeepingImagePrefix(app: *App, agent: *AppAgent, image_prefix: ?[]const u8) !void {
-            const prefix = image_prefix orelse {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                return;
-            };
-            const prefix_copy = try app.alloc.dupe(u8, prefix);
+            const prefix_copy = try app.alloc.dupe(u8, image_prefix orelse "");
             defer app.alloc.free(prefix_copy);
             var retained_image_tokens = try projectRetainedImageTokens(app, agent, prefix_copy.len);
             defer retained_image_tokens.deinit(app.alloc);
@@ -1426,8 +1406,31 @@ pub fn SubmitRuntime(comptime App: type) type {
             try app.input_runtime.entities.image_tokens.ensureTotalCapacity(app.alloc, retained_image_tokens.items.len);
 
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+            discardImagesNotRetained(app, agent, retained_image_tokens.items);
             app.input_runtime.edit_state.insertSliceAssumeCapacity(prefix_copy);
             app.input_runtime.entities.image_tokens.appendSliceAssumeCapacity(retained_image_tokens.items);
+        }
+
+        /// Discards each staged image that no token in `retained` shows, and
+        /// its snapshot unless a retained image uses the same file. The
+        /// retained images keep their order.
+        fn discardImagesNotRetained(app: *App, agent: *AppAgent, retained: []const entity_spans.ImageTokenSpan) void {
+            const images = agent.pending_images.items;
+            var kept: usize = 0;
+            for (images, 0..) |image, index| {
+                for (retained) |token| {
+                    if (token.id == image.id) break;
+                } else continue;
+                std.mem.swap(types.ImageAttachment, &images[kept], &images[index]);
+                kept += 1;
+            }
+            const dropped = images[kept..];
+            if (dropped.len == 0) return;
+            debug_trace.logf("input", "draft images dropped count={d} kept={d} reason=left_composer", .{ dropped.len, kept });
+            image_attachments.deleteUnreferencedImageSnapshots(dropped, images[0..kept]);
+            for (dropped) |image| types.freeImageAttachment(app.alloc, image);
+            agent.pending_images.shrinkRetainingCapacity(kept);
         }
 
         fn projectRetainedImageTokens(
