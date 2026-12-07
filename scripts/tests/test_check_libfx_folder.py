@@ -319,6 +319,31 @@ class CheckLibfxFolderTests(unittest.TestCase):
         code, err, _ = self.run_check({"src/libfx/socket.zig": 'const own = @embedFile("recovery/own.zig");\n'})
         self.assertEqual(0, code, err)
 
+    def test_a_planted_use_of_the_shared_theme_fails(self) -> None:
+        code, err, _ = self.run_check({"src/libfx/socket.zig": 'const std = @import("std");\nconst theme = @import("shared").theme;\n'})
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 uses shared.theme", err)
+
+    def test_a_use_of_the_shared_theme_through_the_module_s_const_fails_in_test_code_too(self) -> None:
+        code, err, _ = self.run_check(
+            {"src/libfx/socket.zig": 'const shared = @import("shared");\ntest "x" {\n    _ = shared.theme_retint;\n}\n'}
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:3 uses shared.theme_retint", err)
+
+    def test_other_names_of_shared_and_a_commented_theme_pass(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": (
+                    'const shared = @import("shared");\n'
+                    'const text_utils = @import("shared").text_utils;\n'
+                    'const themes = shared.themes_list;\n'
+                    '// const theme = @import("shared").theme;\n'
+                )
+            }
+        )
+        self.assertEqual(0, code, err)
+
     def test_the_repository_passes(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):
