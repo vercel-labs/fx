@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT_MS = 30_000;
@@ -1924,7 +1924,7 @@ describe("mods change a running fx", () => {
 
   // The same hold as the test above: a prompt sent now waits about 5 s for its
   // skill refresh, in the adopted phase. Returns once the composer shows.
-  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
     for (let i = 1; i <= 4; i++) {
       const name = `locked-${i}`;
@@ -1938,7 +1938,7 @@ describe("mods change a running fx", () => {
     let session: TmuxSession | null = null;
     try {
       for (const mod of mods) rmSync(mod.link);
-      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, ...options.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
       await session.waitForComposer(TIMEOUT_MS);
       writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
@@ -2159,6 +2159,47 @@ describe("mods change a running fx", () => {
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh reaches the model while another instance is on screen", async () => {
+    // The hidden instance's prompt goes on without its screen once its refresh finishes
+    // (`src/core/app/input_submit_runtime.zig` collectHiddenPendingSubmissionFacts). It runs on AI Gateway: a
+    // configured connection's credential does not say which connection it is for, so that prompt waits for its
+    // screen (`src/core/app/app_auth_runtime.zig` credentialCheckHolds).
+    const f = fixture();
+    const gateway = startFakeGateway([fakeGatewayFinalText("gateway reply")]);
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: {
+          FX_PROVIDER: "gateway",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          AI_GATEWAY_API_KEY: "mods-gateway-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+        },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "first on the first instance");
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(gateway.requestCount()).toBe(0);
+
+      held.locks.release();
+      expect(await waitForCondition(() => gateway.requests.some(request => request.body.includes("first on the first instance")), TIMEOUT_MS)).toBe(true);
+      expect(await session.capturePane()).toContain("fx 2/2");
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_queued turn_id=\d+/);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
       f.close();
     }
   }, 90000);
