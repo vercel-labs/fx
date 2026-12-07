@@ -3,6 +3,7 @@ const testing_allocator = @import("shared").testing_allocator;
 const display_width = @import("shared").display_width;
 const io_mod = @import("shared").io;
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const full_transcript_screen = @import("../full_transcript_screen.zig");
@@ -16763,11 +16764,11 @@ test "retint rewrites inline code and links inside table cells" {
     custom_light.link_style = "\x1b[38;2;0;100;176m";
 
     // The table renders its cells in the theme active when it finishes.
-    const previous = shared_theme.current();
-    shared_theme.activate(custom_dark);
+    const previous = active_theme.current();
+    active_theme.activate(custom_dark);
     assistant_presentation.applyTheme(custom_dark);
     defer {
-        shared_theme.activate(previous);
+        active_theme.activate(previous);
         assistant_presentation.applyTheme(previous);
     }
     var table = try assistant_presentation.parseTablePayload(

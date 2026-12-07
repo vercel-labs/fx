@@ -6,7 +6,7 @@
 const std = @import("std");
 const types = @import("shared").types;
 const text_utils = @import("shared").text_utils;
-const theme = @import("shared").theme;
+const active_theme = @import("../theme/active_theme.zig");
 const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 
 const Allocator = std.mem.Allocator;
@@ -23,7 +23,7 @@ fn valueRow(comptime value_spec: []const u8) []const u8 {
 /// visible escapes; text already escaped stays the same. The caller owns the
 /// returned text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
-    return alloc.print(valueRow("f"), .{ label, theme.current().tool_stdout_style, text_utils.terminalSafe(value) });
+    return alloc.print(valueRow("f"), .{ label, active_theme.current().tool_stdout_style, text_utils.terminalSafe(value) });
 }
 
 /// The status line of a call made through `fx mcp call` once it ended, the
@@ -37,7 +37,7 @@ pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.B
 /// one, its value as the engine shows it. The caller owns the returned text.
 pub fn formatRowWords(alloc: Allocator, words: types.ToolRowWords) Allocator.Error![]u8 {
     const value = words.value orelse return alloc.print("● {s}\x1b[0m", .{words.label});
-    return alloc.print(valueRow("s"), .{ words.label, theme.current().tool_stdout_style, value });
+    return alloc.print(valueRow("s"), .{ words.label, active_theme.current().tool_stdout_style, value });
 }
 
 /// `event` as a terminal draws it: a progress row the engine worded gets its

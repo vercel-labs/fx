@@ -5,7 +5,7 @@ const types = @import("shared").types;
 const io_mod = @import("shared").io;
 const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../host/theme/active_theme.zig");
 const theme_loading = @import("../host/theme/theme_loading.zig");
 const shell_runtime = @import("shell_runtime.zig");
 const test_pty = @import("shared").test_pty;
@@ -632,7 +632,7 @@ fn probeTerminal(
 
     if (sets_theme and !no_color and !theme_locked) {
         const theme = ui_render.detectTheme(std.heap.c_allocator, terminal);
-        if (shared_theme.sourceName()) |name| {
+        if (active_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
             var theme_source: theme_loading.PinnedSource = .{};

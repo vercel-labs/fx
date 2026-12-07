@@ -9,7 +9,7 @@ const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const code_highlight = @import("../../ui/agent/code_highlight.zig");
 const code_highlight_languages = @import("../../ui/agent/code_highlight_languages.zig");
 const app_callbacks = @import("app_callbacks.zig");
@@ -2108,7 +2108,7 @@ fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_
 /// Command rows keep the muted tool-text base and add shell syntax colors for
 /// quoted strings, numbers, comments, and keywords.
 fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []const u8) ![]const u8 {
-    const theme = shared_theme.current();
+    const theme = active_theme.current();
     const profile = code_highlight_languages.resolve("sh") orelse
         return tool_row_style.formatToolActionValue(arena, label, command);
     const highlighted = try code_highlight.highlight(

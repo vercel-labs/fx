@@ -5,7 +5,7 @@ const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const types = @import("shared").types;
 const display_width = @import("shared").display_width;
 const mem_utils = @import("shared").mem_utils;
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const sort_utils = @import("shared").sort_utils;
 const ui_render = @import("../render.zig");
 const code_highlight = @import("../agent/code_highlight.zig");
@@ -7607,7 +7607,7 @@ fn shortCommand(scratch: std.mem.Allocator, command: []const u8) !?[]const u8 {
 /// shows in the same color, and the ", " between them stays plain.
 fn formatShortCommand(scratch: std.mem.Allocator, short: ShortCommand, base_style: ?[]const u8) ![]const u8 {
     const profile = if (base_style != null) code_highlight_languages.resolve("sh") else null;
-    const variant: code_highlight.Theme = if (shared_theme.current().light) .light else .dark;
+    const variant: code_highlight.Theme = if (active_theme.current().light) .light else .dark;
     var out: std.Io.Writer.Allocating = .init(scratch);
     if (short.earlier > 0) try writeCount(&out.writer, "+", short.earlier, ", ");
     for (short.steps, 0..) |step, position| {
@@ -8443,7 +8443,7 @@ test "a failed command sent with a space after it colors the command, not its ex
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    const variant: code_highlight.Theme = if (shared_theme.current().light) .light else .dark;
+    const variant: code_highlight.Theme = if (active_theme.current().light) .light else .dark;
     const colored = try code_highlight.highlight(scratch, command, code_highlight_languages.resolve("sh").?, variant, null);
     try std.testing.expect(!std.mem.eql(u8, colored, command));
     const want = try std.mem.concat(scratch, u8, &.{ "Exited 1 ", colored });
@@ -8520,7 +8520,7 @@ fn highlightCommandPhrase(
     const split = label_end orelse display_end orelse knownLabelPrefix(phrase) orelse findByte(phrase, ' ') orelse return null;
     if (split + 1 >= phrase.len) return null;
     const command = try terminalSafeText(scratch, phrase[split + 1 ..]);
-    const theme = shared_theme.current();
+    const theme = active_theme.current();
     const profile = code_highlight_languages.resolve("sh") orelse return null;
     const variant: code_highlight.Theme = if (theme.light) .light else .dark;
     // Commands without tokens keep their exact plain bytes.

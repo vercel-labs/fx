@@ -1,8 +1,8 @@
 //! Loads custom themes for the host: `~/.fx/themes/<name>.json` first, then
 //! enabled mods' `themes/<name>.json` in mod name order (selected with
 //! FX_THEME=<name>). It reads the files and pins a mod's version for the
-//! session; the theme types, the parser and the active theme are in
-//! `src/core/shared/theme.zig`.
+//! session; the theme types and the parser are in `src/core/shared/theme.zig`,
+//! and the active theme is in `active_theme.zig`.
 
 const std = @import("std");
 const build_options = @import("build_options");

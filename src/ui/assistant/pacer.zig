@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const debug_trace = @import("shared").debug_trace;
 const display_width = @import("shared").display_width;
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const theme_retint = @import("shared").theme_retint;
 const types = @import("shared").types;
 const HistoryTurn = types.HistoryTurn;
@@ -199,9 +200,9 @@ pub const SgrState = struct {
                 }
             }
             if (hasForegroundColor(body)) {
-                if (std.mem.eql(u8, seq, shared_theme.current().inline_code_open)) {
+                if (std.mem.eql(u8, seq, active_theme.current().inline_code_open)) {
                     self.fg = .inline_code;
-                } else if (std.mem.eql(u8, seq, shared_theme.current().link_style)) {
+                } else if (std.mem.eql(u8, seq, active_theme.current().link_style)) {
                     self.fg = .link;
                 } else if (seq.len <= self.fg_buf.len) {
                     @memcpy(self.fg_buf[0..seq.len], seq);
@@ -246,8 +247,8 @@ pub const SgrState = struct {
         if (self.strike) append(buf, &n, "\x1b[9m");
         switch (self.fg) {
             .none => {},
-            .inline_code => append(buf, &n, shared_theme.current().inline_code_open),
-            .link => append(buf, &n, shared_theme.current().link_style),
+            .inline_code => append(buf, &n, active_theme.current().inline_code_open),
+            .link => append(buf, &n, active_theme.current().link_style),
             .other => append(buf, &n, self.fg_buf[0..self.fg_len]),
         }
         return n;
@@ -1689,11 +1690,11 @@ test "an escape with an intermediate byte emits whole, at once or when its final
 
 test "theme-supplied inline code color is restored across rendered blocks" {
     const alloc = std.testing.allocator;
-    const previous = shared_theme.current();
-    defer shared_theme.activate(previous);
+    const previous = active_theme.current();
+    defer active_theme.activate(previous);
     var custom = shared_theme.fx_dark;
     custom.inline_code_open = "\x1b[38;2;130;210;206m";
-    shared_theme.activate(custom);
+    active_theme.activate(custom);
 
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
@@ -1767,9 +1768,9 @@ test "theme change retints active code before the next block" {
 
     // Production flips the active theme first; the pacer's restore re-resolves
     // theme-owned opens against it.
-    const previous = shared_theme.current();
-    defer shared_theme.activate(previous);
-    shared_theme.activate(shared_theme.fx_light);
+    const previous = active_theme.current();
+    defer active_theme.activate(previous);
+    active_theme.activate(shared_theme.fx_light);
     try pacer.retintForTheme(alloc, shared_theme.fx_dark, shared_theme.fx_light);
     try pacer.enqueue(alloc, "\x1b[39m");
     _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
@@ -1892,7 +1893,7 @@ test "tick on empty pacer without deferred finish is a no-op" {
 }
 
 test "link color is tracked and restored like the themed inline-code color" {
-    const link_open = shared_theme.current().link_style;
+    const link_open = active_theme.current().link_style;
     var sgr: SgrState = .{};
     sgr.apply("\x1b[4m");
     sgr.apply(link_open);

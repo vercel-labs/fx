@@ -16,7 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing_allocator = @import("shared").testing_allocator;
 const debug_trace = @import("shared").debug_trace;
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const render_engine = @import("../render_engine.zig");
@@ -381,7 +381,7 @@ fn foldedPartialTailBytes(self: anytype, bytes: []const u8, partial_skip_rows: u
 }
 
 fn foldedLineBytes(alloc: Allocator, text: []const u8, stream: command_output_content.Stream) ![]u8 {
-    const theme = shared_theme.current();
+    const theme = active_theme.current();
     const style = if (stream == .stderr) theme.tool_stderr_style else theme.tool_stdout_style;
     const trimmed = stripTrailingNewline(text);
     const reset = "\x1b[0m";

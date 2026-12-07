@@ -12,6 +12,7 @@ const close_active_requests = @import("../../libfx/lib.zig").closeActiveRequests
 const profile_paths = @import("shared").profile_paths;
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("shared").types;
 const startup_state = @import("../config/startup_state.zig");
@@ -332,11 +333,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
                 const light = choice == .pin_light;
                 // The flag marks "pinned", not the direction: any configured
                 // pin locks live theme updates out.
-                shared_theme.setSource(null, true);
+                active_theme.setSource(null, true);
                 ui_render.initTheme(light, null);
             },
             .custom => |name| {
-                shared_theme.setSource(name, false);
+                active_theme.setSource(name, false);
                 const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
                 const custom_theme = state.theme_source.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                     debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
@@ -350,7 +351,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             },
         }
     } else {
-        shared_theme.setSource(null, false);
+        active_theme.setSource(null, false);
         const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
         ui_render.initTheme(detected.light, detected.rgb);
     }

@@ -12,6 +12,7 @@ const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("shared").terminal_hangup;
@@ -5474,10 +5475,10 @@ fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
     const choice = if (configured) |value| shared_theme.classifyValue(value) else null;
     if (choice) |selected| switch (selected) {
         .pin_light, .pin_dark => {
-            shared_theme.setSource(null, true);
+            active_theme.setSource(null, true);
             ui_render.initTheme(selected == .pin_light, null);
         },
-        .custom => |name| shared_theme.setSource(name, false),
+        .custom => |name| active_theme.setSource(name, false),
     };
 }
 

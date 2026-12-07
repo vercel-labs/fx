@@ -55,6 +55,7 @@ const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const theme_loading = @import("../../host/theme/theme_loading.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
@@ -526,9 +527,9 @@ pub fn Runtime(comptime App: type) type {
 
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
-            const prior_theme = shared_theme.current();
+            const prior_theme = active_theme.current();
             var resolved_target: ?shared_theme.Theme = null;
-            if (shared_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
+            if (active_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
                 // builtin fallback, same rule as startup, keeping the mod pin
                 // taken at startup so mid-session updates never mix versions.

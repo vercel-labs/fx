@@ -7,6 +7,7 @@ const tu = @import("text_util.zig");
 const unicode_classes = @import("shared").unicode_classes;
 const payload = @import("payload.zig");
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../theme/active_theme.zig");
 const build_options = @import("build_options");
 const host_target = @import("shared").target;
 
@@ -749,7 +750,7 @@ fn emitInlineLink(
     try out.appendSlice(alloc, link.url);
     try out.appendSlice(alloc, "\x1b\\");
     // Link text carries the theme's link color in addition to the underline.
-    const link_style = shared_theme.current().link_style;
+    const link_style = active_theme.current().link_style;
     try out.appendSlice(alloc, link_style);
     try out.appendSlice(alloc, ansi.underline_open);
     if (visible_prefix) |prefix| try out.appendSlice(alloc, prefix);

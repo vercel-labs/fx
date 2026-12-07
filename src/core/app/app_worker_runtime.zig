@@ -19,7 +19,7 @@ const command_output_content = @import("../../libfx/lib.zig").command_output_con
 const io_mod = @import("shared").io;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const text_utils = @import("shared").text_utils;
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
@@ -1897,11 +1897,11 @@ fn formatWebSearchProgress(alloc: std.mem.Allocator, progress: types.WebSearchPr
     return switch (progress) {
         .query_started => |query| alloc.print(
             "● Searching\x1b[0m {s}{s}\x1b[0m",
-            .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&query_buf, query, 120) },
+            .{ active_theme.current().tool_stdout_style, text_utils.clippedLabel(&query_buf, query, 120) },
         ),
         .results_received => |entry| alloc.print(
             "● Found {d} result{s}\x1b[0m {s}{s}\x1b[0m",
-            .{ entry.result_count, if (entry.result_count == 1) "" else "s", shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&query_buf, entry.query, 120) },
+            .{ entry.result_count, if (entry.result_count == 1) "" else "s", active_theme.current().tool_stdout_style, text_utils.clippedLabel(&query_buf, entry.query, 120) },
         ),
     };
 }
@@ -1911,11 +1911,11 @@ fn formatWebFetchProgress(alloc: std.mem.Allocator, progress: types.WebFetchProg
     return switch (progress) {
         .fetching => |url| alloc.print(
             "● Fetching\x1b[0m {s}{s}\x1b[0m",
-            .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
+            .{ active_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
         ),
         .converting => |url| alloc.print(
             "● Converting\x1b[0m {s}{s}\x1b[0m",
-            .{ shared_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
+            .{ active_theme.current().tool_stdout_style, text_utils.clippedLabel(&url_buf, url, 120) },
         ),
     };
 }

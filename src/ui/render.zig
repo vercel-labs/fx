@@ -10,6 +10,7 @@ const assistant_presentation = @import("../host/agent/assistant_presentation.zig
 const theme_detection = @import("terminal/theme_detection.zig");
 const theme_protocol = @import("terminal/theme_protocol.zig");
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../host/theme/active_theme.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
@@ -60,7 +61,7 @@ pub fn setTruecolorSupport(enabled: bool) void {
 // variant. Custom themes keep the live monitor so terminal mode flips
 // re-resolve the theme pair without a restart.
 pub fn themeInputLocked() bool {
-    return explicitThemeOverride() != null or shared_theme.variantPinned();
+    return explicitThemeOverride() != null or active_theme.variantPinned();
 }
 
 pub fn truecolorIsEnabled() bool {
@@ -92,7 +93,7 @@ pub fn initTheme(light: bool, terminal_bg: ?TerminalRgb) void {
 }
 
 pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
-    shared_theme.activate(theme);
+    active_theme.activate(theme);
     is_light = theme.light;
     active_terminal_background = terminal_bg;
     assistant_presentation.applyTheme(theme);
@@ -107,7 +108,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     warning_style = theme.warning_style;
     green_style = theme.green_style;
     red_style = theme.red_style;
-    failure_style = failureStyle(theme, shared_theme.sourceName() != null);
+    failure_style = failureStyle(theme, active_theme.sourceName() != null);
     diff_added_style = theme.diff_added_style;
     diff_removed_style = theme.diff_removed_style;
     approval_button_active_style = theme.approval_button_active_style;
@@ -117,7 +118,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
 
     // Terminal-following defaults keep diff markers monochrome. An explicit
     // light/dark pin or named theme enables its green/red marker colors.
-    const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
+    const theme_selected = active_theme.variantPinned() or active_theme.sourceName() != null;
     if (!theme_selected) {
         diff_added_marker_style = "";
         diff_removed_marker_style = "";
@@ -890,12 +891,12 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
 test "diff markers are monochrome by default and colored for selected themes" {
     const saved_truecolor = truecolorIsEnabled();
     defer {
-        shared_theme.setSource(null, false);
+        active_theme.setSource(null, false);
         setTruecolorSupport(saved_truecolor);
         initTheme(false, null);
     }
 
-    shared_theme.setSource(null, false);
+    active_theme.setSource(null, false);
     setTruecolorSupport(true);
     initTheme(false, null);
     try std.testing.expectEqualStrings("", diff_added_marker_style);
@@ -906,7 +907,7 @@ test "diff markers are monochrome by default and colored for selected themes" {
 
     // Explicit builtin pins are configured themes even though they use the
     // same palette as the terminal-following default.
-    shared_theme.setSource(null, true);
+    active_theme.setSource(null, true);
     initTheme(false, null);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_added_marker_truecolor, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_removed_marker_truecolor, diff_removed_marker_style);
@@ -917,7 +918,7 @@ test "diff markers are monochrome by default and colored for selected themes" {
 
     // A named theme remains explicitly selected when its file is missing and
     // startup falls back to the builtin variant.
-    shared_theme.setSource("missing-light", false);
+    active_theme.setSource("missing-light", false);
     initTheme(true, null);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_added_marker_fallback, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_removed_marker_fallback, diff_removed_marker_style);
