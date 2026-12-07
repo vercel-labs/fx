@@ -227,12 +227,32 @@ fn announceProvisionalCard(updates: *TurnUpdates, host: Host, provisional: @Fiel
     };
 }
 
+/// A provider's search, which no start of its own follows: its card goes to every member with
+/// its first event, with the facts a streamed card has for the members that list
+/// `sh.fx/toolPresentation`, and they get the new facts of each later event, such as its query.
+fn announceProviderSearch(updates: *TurnUpdates, host: Host, call: ToolCall, provisional: @FieldType(types.ToolLifecycleEvent, "provisional")) !void {
+    if (try updates.publishedCallId(call.id)) |published| {
+        if (provisional.target == null and provisional.label_value == null) return;
+        return updates.sendToolFacts(published, .{
+            .activity = @tagName(provisional.activity_kind),
+            .target = provisional.target,
+            .provider_label = provisional.label_value,
+        });
+    }
+    try announceLifecycleCard(updates, host, call, .{
+        .activity = provisional.activity_kind,
+        .group = provisional.presentation_group_id,
+        .target = provisional.target,
+        .label_value = provisional.label_value,
+    });
+}
+
 fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecycleEvent) !void {
     switch (event) {
         .provisional => |provisional| {
             // A tool call the model announced is no reply a steer cuts short.
             host.vtable.note_steering_tools_phase(host.context);
-            if (lifecycleCardCall(event)) |call| return announceLifecycleCard(updates, host, call, .{});
+            if (lifecycleCardCall(event)) |call| return announceProviderSearch(updates, host, call, provisional);
             try announceProvisionalCard(updates, host, provisional);
         },
         .authoritative_started => |started| {

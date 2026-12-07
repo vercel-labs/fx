@@ -23,6 +23,10 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
+/// The tool a provider's search is worded from. Core words every provider's search tool's rows
+/// alike (`isProviderSearchAlias`), and the card names none of them.
+const provider_search_tool = "exa_search";
+
 /// What the TUI knows about the message it is about to send: the drawing
 /// event it stands for, the TUI's own id for the call, and the facts only
 /// the leader's own screen shows. Lent for the one hook.
@@ -109,8 +113,13 @@ const Card = struct {
     tool_name: []u8,
     activity: types.ToolActivityKind,
     started: bool = false,
+    /// The call's whole arguments, from its start, or from its streamed card once they all came.
     local_arguments_json: ?[]u8 = null,
     local_display_target: ?[]u8 = null,
+    /// The tool the model invoked for a streamed card, such as `toolbox` for a toolbox run.
+    invoked_tool: ?[]u8 = null,
+    /// What fx resolved the call's target to (the card's `path`), which core words some rows from.
+    resolved_display_target: ?[]u8 = null,
     /// The label the call's last streamed row named, which its next one keeps.
     previous_label: ?[]u8 = null,
     mcp_tool_available: bool = false,
@@ -120,18 +129,34 @@ const Card = struct {
     /// An outcome whose result text goes on in later updates, and the text so far.
     pending_outcome: ?[]u8 = null,
     result_text: std.ArrayList(u8) = .empty,
-    /// A file change whose review rows go on in later updates: its first part, then each later part's rows, as JSON.
-    diff_parts: std.ArrayList([]u8) = .empty,
+    /// A file change whose review rows go on in later updates.
+    change: ?Change = null,
 
     fn deinit(self: *Card, alloc: Allocator) void {
         alloc.free(self.tool_name);
-        inline for (.{ "local_arguments_json", "local_display_target", "previous_label", "pending_outcome" }) |field| {
+        inline for (.{ "local_arguments_json", "local_display_target", "invoked_tool", "resolved_display_target", "previous_label", "pending_outcome" }) |field| {
             if (@field(self, field)) |value| alloc.free(value);
         }
         self.result_text.deinit(alloc);
-        for (self.diff_parts.items) |part| alloc.free(part);
-        self.diff_parts.deinit(alloc);
+        self.dropChange(alloc);
     }
+
+    fn dropChange(self: *Card, alloc: Allocator) void {
+        if (self.change) |*change| {
+            change.review.deinit(alloc);
+            change.arena.deinit();
+        }
+        self.change = null;
+    }
+};
+
+/// A file change's first part's facts and every part's review rows so far, with their strings
+/// in `arena`. Each part's rows are kept as lines when the part comes, not as its JSON.
+const Change = struct {
+    arena: std.heap.ArenaAllocator,
+    view: ?FileChangeView = null,
+    omitted: usize = 0,
+    review: std.ArrayList(diff.ReviewLine) = .empty,
 };
 
 fn replaceOwned(alloc: Allocator, slot: *?[]u8, value: ?[]const u8) !void {
@@ -190,8 +215,8 @@ pub const Reader = struct {
         const is_card = std.mem.eql(u8, kind, "tool_call");
         switch (note.kind) {
             .provisional => if (meta) |facts| {
-                if (is_card and boolOf(facts.get("provisional"))) return self.provisionalCard(alloc, arena, draw, note, call_id, update, facts);
-                if (!is_card and facts.get("outcome") == null) return self.provisionalFacts(alloc, arena, draw, note, call_id, facts);
+                if (is_card) return self.provisionalCard(alloc, arena, draw, note, call_id, update, facts);
+                if (facts.get("outcome") == null) return self.provisionalFacts(alloc, arena, draw, note, call_id, facts);
             },
             .started => if (is_card and !(if (meta) |facts| boolOf(facts.get("provisional")) else false)) return self.startedCard(alloc, arena, draw, note, call_id, update, meta),
             .terminal => if (meta) |facts| {
@@ -199,8 +224,8 @@ pub const Reader = struct {
                 if (facts.get("resultTextPart")) |part| return self.outcomePart(alloc, arena, draw, note, call_id, stringOf(part) orelse return error.InvalidMessage, facts);
             },
             .diff => if (meta) |facts| {
-                if (facts.get("diff")) |value| return self.fileChange(alloc, arena, draw, note, call_id, value, facts);
-                if (facts.get("reviewRows")) |rows| return self.fileChange(alloc, arena, draw, note, call_id, rows, facts);
+                if (facts.get("diff")) |value| return self.fileChange(alloc, draw, note, call_id, value, facts);
+                if (facts.get("reviewRows")) |rows| return self.fileChange(alloc, draw, note, call_id, rows, facts);
             },
             .output => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (stringOf(output.get("stream"))) |stream_name| {
                 const stream = std.meta.stringToEnum(command_output_content.Stream, stream_name) orelse return error.InvalidMessage;
@@ -254,9 +279,12 @@ pub const Reader = struct {
 
     /// A streamed card: the row core words for it from the tool the model
     /// invoked, the provider's label, the arguments so far and the label
-    /// its last row named.
+    /// its last row named. A card of a streamed event that is not provisional
+    /// is a provider's search, which has no start of its own
+    /// (`turn_messages.announceProviderSearch`): its card names it as a web
+    /// search, and its rows are worded from a provider's search tool.
     fn provisionalCard(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, update: ObjectMap, facts: ObjectMap) !void {
-        const name = stringOf(update.get("name")) orelse return error.InvalidMessage;
+        const name = if (boolOf(facts.get("provisional"))) stringOf(update.get("name")) orelse return error.InvalidMessage else provider_search_tool;
         const activity = try activityOf(facts) orelse return error.InvalidMessage;
         const card = try self.cardFor(alloc, call_id, name, activity);
         return self.streamedRow(alloc, arena, draw, note, card, name, facts);
@@ -300,6 +328,10 @@ pub const Reader = struct {
         } });
         if (row.text) |text| try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = text } });
         try replaceOwned(alloc, &card.previous_label, note.local_target);
+        // A streamed call that runs without a start of its own, such as a web fetch, ends with
+        // the row core words from the call the model made (`finishExecutedToolStatus`).
+        if (invoked) |tool| try replaceOwned(alloc, &card.invoked_tool, tool);
+        if (try agent_tool_presentation.wholeArguments(arena, note.local_arguments_json)) |whole| try replaceOwned(alloc, &card.local_arguments_json, whole);
     }
 
     /// A call that starts: its card, and the start row core words for it,
@@ -315,6 +347,7 @@ pub const Reader = struct {
         card.placement = if (stringOf(facts.get("placement"))) |placement| std.meta.stringToEnum(types.CommandPlacement, placement) orelse return error.InvalidMessage else null;
         try replaceOwned(alloc, &card.local_arguments_json, note.local_arguments_json);
         try replaceOwned(alloc, &card.local_display_target, note.local_display_target);
+        try replaceOwned(alloc, &card.resolved_display_target, try systemTextOf(arena, facts, "path"));
         const arguments = if (note.local_arguments_json) |value| try text_utils.maskSecrets(arena, value) else try rawInputOf(arena, update);
         try draw.lifecycle(draw.ctx, .{ .authoritative_started = .{
             .id = note.id,
@@ -333,7 +366,15 @@ pub const Reader = struct {
             .local_display_target = note.local_display_target,
             .argument_integrity = card.integrity,
         } });
-        const call: types.ToolCall = .{ .id = note.id.call_id, .name = name, .arguments_json = note.local_arguments_json orelse arguments, .argument_integrity = card.integrity };
+        // Core words the start row from the call fx resolved: its target's resolution and its placement.
+        const call: types.ToolCall = .{
+            .id = note.id.call_id,
+            .name = name,
+            .arguments_json = note.local_arguments_json orelse arguments,
+            .argument_integrity = card.integrity,
+            .resolved_display_target = card.resolved_display_target,
+            .command_placement = card.placement,
+        };
         if (try agent_tool_presentation.startRow(draw.words, arena, call, note.local_display_target, card.mcp_tool_available)) |text| {
             try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = text } });
         }
@@ -361,65 +402,28 @@ pub const Reader = struct {
     /// One part of an edit's file change: the first part's `diff`, or a later
     /// part's `reviewRows`. With its last part, the change is drawn as the
     /// edit's diff block, and its counts are kept for the edit's row.
-    fn fileChange(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, part: Value, facts: ObjectMap) !void {
+    fn fileChange(self: *Reader, alloc: Allocator, draw: Draw, note: Note, call_id: []const u8, part: Value, facts: ObjectMap) !void {
         const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try std.json.Stringify.value(part, .{}, &out.writer);
-        const owned = try out.toOwnedSlice();
-        card.diff_parts.append(alloc, owned) catch |err| {
-            alloc.free(owned);
-            return err;
-        };
+        errdefer card.dropChange(alloc);
+        if (card.change == null) card.change = .{ .arena = .init(alloc) };
+        const change = &card.change.?;
+        const kept = change.arena.allocator();
+        if (change.view == null) {
+            const first = objectOf(part) orelse return error.InvalidMessage;
+            change.view = try changeView(kept, first);
+            change.omitted = std.math.cast(usize, intOf(first.get("reviewOmittedRows")) orelse 0) orelse return error.InvalidMessage;
+            try appendReview(alloc, kept, &change.review, first.get("review") orelse return error.InvalidMessage);
+        } else try appendReview(alloc, kept, &change.review, part);
         if (boolOf(facts.get("reviewContinues"))) return;
-        defer {
-            for (card.diff_parts.items) |kept| alloc.free(kept);
-            card.diff_parts.clearRetainingCapacity();
-        }
-        const first = objectOf(try std.json.parseFromSliceLeaky(Value, arena, card.diff_parts.items[0], .{})) orelse return error.InvalidMessage;
-        var review: std.ArrayList(diff.ReviewLine) = .empty;
-        for (card.diff_parts.items, 0..) |kept, index| {
-            const parsed = try std.json.parseFromSliceLeaky(Value, arena, kept, .{});
-            const rows = if (index == 0) first.get("review") orelse return error.InvalidMessage else parsed;
-            for (try arrayOf(rows)) |row| {
-                const fields = objectOf(row) orelse return error.InvalidMessage;
-                try review.append(arena, .{
-                    .op = try rowOp(fields),
-                    .old_line = try lineOf(fields.get("oldLine")),
-                    .new_line = try lineOf(fields.get("newLine")),
-                    .text = stringOf(fields.get("text")) orelse return error.InvalidMessage,
-                    .elision_count = std.math.cast(usize, intOf(fields.get("count")) orelse 0) orelse return error.InvalidMessage,
-                });
-            }
-        }
-        var preview: std.ArrayList(diff.PreviewLine) = .empty;
-        for (try arrayOf(first.get("preview") orelse return error.InvalidMessage)) |row| {
-            const fields = objectOf(row) orelse return error.InvalidMessage;
-            try preview.append(arena, .{
-                .op = try rowOp(fields),
-                .old_line = try lineOf(fields.get("oldLine")),
-                .new_line = try lineOf(fields.get("newLine")),
-                .text = stringOf(fields.get("text")) orelse return error.InvalidMessage,
-            });
-        }
-        const additions = std.math.cast(usize, intOf(first.get("additions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
-        const deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        defer card.dropChange(alloc);
+        var view = change.view.?;
         // The host's review notices, which a file change sends only as counts
         // (`diff.captureReviewLines`): no line added or removed, and rows left out at its limit.
-        if (additions == 0 and deletions == 0 and review.items.len == 0) try review.append(arena, .{ .op = .notice, .text = "No content changes" });
-        const omitted = std.math.cast(usize, intOf(first.get("reviewOmittedRows")) orelse 0) orelse return error.InvalidMessage;
-        if (omitted > 0) try review.append(arena, .{ .op = .notice, .text = try arena.print("{d} more rows not saved ⋯", .{omitted}) });
-        card.diff_stats = .{ .additions = additions, .deletions = deletions };
-        try draw.diff_block(draw.ctx, note.id, .{
-            .path = try systemTextOf(arena, first, "path") orelse return error.InvalidMessage,
-            .display_path = try systemTextOf(arena, first, "displayPath"),
-            .created = boolOf(first.get("created")),
-            .additions = additions,
-            .deletions = deletions,
-            .truncated = boolOf(first.get("truncated")),
-            .preview = preview.items,
-            .review = review.items,
-        });
+        if (view.additions == 0 and view.deletions == 0 and change.review.items.len == 0) try change.review.append(alloc, .{ .op = .notice, .text = "No content changes" });
+        if (change.omitted > 0) try change.review.append(alloc, .{ .op = .notice, .text = try kept.print("{d} more rows not saved ⋯", .{change.omitted}) });
+        card.diff_stats = .{ .additions = view.additions, .deletions = view.deletions };
+        view.review = change.review.items;
+        try draw.diff_block(draw.ctx, note.id, view);
     }
 
     /// The first part of a call's outcome; when its result text goes on, the
@@ -450,25 +454,33 @@ pub const Reader = struct {
         self.dropCard(alloc, call_id);
     }
 
-    /// A call's end: the row core words from its kind and facts, a streamed
-    /// call's own end row for a call that never started, and what Ctrl+O and
-    /// the compact rows read.
+    /// A call's end: the row core words from its kind and facts, and what
+    /// Ctrl+O and the compact rows read. A streamed call that never started
+    /// ends with its own row when it ended before it ran (`streamedEndRow`), and
+    /// else, as one that ran without a start of its own, such as a web fetch,
+    /// with the row core words from the call the model made.
     fn end(_: *Reader, arena: Allocator, draw: Draw, note: Note, card: *Card, value: ObjectMap, facts: ObjectMap, result_text: ?[]const u8) !void {
         const kind = std.meta.stringToEnum(types.ToolOutcomeKind, stringOf(value.get("kind")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
         const outcome_facts = try factsOf(arena, value);
-        const row = if (!card.started)
-            (try agent_tool_presentation.streamedEndRow(arena, draw.registry, card.tool_name, card.previous_label, kind, outcome_facts.reason)) orelse return error.NoRow
-        else
-            try agent_tool_presentation.outcomeRow(draw.words, arena, .{
-                .call = .{ .id = note.id.call_id, .name = card.tool_name, .arguments_json = card.local_arguments_json orelse "{}", .argument_integrity = card.integrity, .command_placement = card.placement },
-                .display_target = card.local_display_target,
-                .activity_kind = card.activity,
-                .kind = kind,
-                .facts = outcome_facts,
-                .noop_text = result_text orelse "",
-                .result_text = result_text orelse "",
-                .diff_stats = card.diff_stats,
-            });
+        const ended: agent_tool_presentation.EndedCall = .{
+            .call = .{
+                .id = note.id.call_id,
+                .name = if (card.started) card.tool_name else card.invoked_tool orelse card.tool_name,
+                .arguments_json = card.local_arguments_json orelse "{}",
+                .argument_integrity = card.integrity,
+                .resolved_display_target = card.resolved_display_target,
+                .command_placement = card.placement,
+            },
+            .display_target = card.local_display_target,
+            .activity_kind = card.activity,
+            .kind = kind,
+            .facts = outcome_facts,
+            .noop_text = result_text orelse "",
+            .result_text = result_text orelse "",
+            .diff_stats = card.diff_stats,
+        };
+        const streamed_row = if (card.started) null else try agent_tool_presentation.streamedEndRow(arena, draw.registry, card.tool_name, card.previous_label, kind, outcome_facts.reason);
+        const row = streamed_row orelse try agent_tool_presentation.outcomeRow(draw.words, arena, ended);
         var memory: types.ToolResultMemory = .{
             .notice = stringOf(value.get("notice")),
             .output_handle = stringOf(value.get("resultFile")),
@@ -498,6 +510,47 @@ pub const Reader = struct {
 
 /// A path as fx resolved it: the bytes of `<name>Base64` when the message has them, because
 /// the bytes are not UTF-8, else the text of `name` (R-S14c2-draw X180).
+/// A file change's facts from its first part, its rows aside, with its strings copied to `kept`.
+fn changeView(kept: Allocator, first: ObjectMap) !FileChangeView {
+    var preview: std.ArrayList(diff.PreviewLine) = .empty;
+    for (try arrayOf(first.get("preview") orelse return error.InvalidMessage)) |row| {
+        const fields = objectOf(row) orelse return error.InvalidMessage;
+        try preview.append(kept, .{
+            .op = try rowOp(fields),
+            .old_line = try lineOf(fields.get("oldLine")),
+            .new_line = try lineOf(fields.get("newLine")),
+            .text = try kept.dupe(u8, stringOf(fields.get("text")) orelse return error.InvalidMessage),
+        });
+    }
+    const display_path = try systemTextOf(kept, first, "displayPath");
+    return .{
+        .path = try kept.dupe(u8, try systemTextOf(kept, first, "path") orelse return error.InvalidMessage),
+        .display_path = if (display_path) |value| try kept.dupe(u8, value) else null,
+        .created = boolOf(first.get("created")),
+        .additions = std.math.cast(usize, intOf(first.get("additions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+        .deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+        .truncated = boolOf(first.get("truncated")),
+        .preview = preview.items,
+        .review = &.{},
+    };
+}
+
+/// Adds a part's review rows to `review`, with their text copied to `kept`.
+fn appendReview(alloc: Allocator, kept: Allocator, review: *std.ArrayList(diff.ReviewLine), rows: Value) !void {
+    const items = try arrayOf(rows);
+    try review.ensureUnusedCapacity(alloc, items.len);
+    for (items) |row| {
+        const fields = objectOf(row) orelse return error.InvalidMessage;
+        review.appendAssumeCapacity(.{
+            .op = try rowOp(fields),
+            .old_line = try lineOf(fields.get("oldLine")),
+            .new_line = try lineOf(fields.get("newLine")),
+            .text = try kept.dupe(u8, stringOf(fields.get("text")) orelse return error.InvalidMessage),
+            .elision_count = std.math.cast(usize, intOf(fields.get("count")) orelse 0) orelse return error.InvalidMessage,
+        });
+    }
+}
+
 fn systemTextOf(arena: Allocator, object: ObjectMap, comptime name: []const u8) !?[]const u8 {
     const encoded = stringOf(object.get(name ++ "Base64")) orelse return stringOf(object.get(name));
     const decoder = std.base64.standard.Decoder;
@@ -808,11 +861,18 @@ const Recorder = struct {
     }
 
     fn describeActive(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) anyerror![]const u8 {
-        return arena.print("Starting {s} {s} on {?s}", .{ call.name, call.arguments_json, display_target });
+        return arena.print("Starting {s} {s} on {?s}{s}", .{ call.name, call.arguments_json, display_target, try resolved(arena, call) });
     }
 
     fn describeCompleted(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) anyerror![]const u8 {
-        return arena.print("Done {s} on {?s}", .{ call.name, display_target });
+        return arena.print("Done {s} on {?s}{s}", .{ call.name, display_target, try resolved(arena, call) });
+    }
+
+    /// The facts fx resolved for a call that core words rows from, when it has any.
+    fn resolved(arena: Allocator, call: types.ToolCall) ![]const u8 {
+        const placement = if (call.command_placement) |value| try arena.print(" placement={s}", .{@tagName(value)}) else "";
+        const target = if (call.resolved_display_target) |value| try arena.print(" resolved={s}", .{value}) else "";
+        return std.mem.concat(arena, u8, &.{ placement, target });
     }
 
     fn describeDenied(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, label: []const u8, _: bool) anyerror![]const u8 {
@@ -888,6 +948,30 @@ test "a card's outcome draws its end with the row core words, and its state goes
     try std.testing.expectEqual(@as(usize, 3), recorder.lines.items.len);
     try std.testing.expectEqualStrings("terminal internal_1 completed row=Done read_file on notes.md result=hello notice=one notice path=/w/notes.md", recorder.lines.items[2]);
     try std.testing.expectEqual(@as(usize, 0), reader.openCards());
+}
+
+test "a call's rows are worded from its placement and its resolved target, as core's are" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    const run: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "run" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = run, .local_arguments_json = "{\"action\":\"run\",\"command\":\"make\"}" }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"run","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","placement":"remote"}}}
+    ));
+    const read: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "read" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = read, .local_arguments_json = "{\"path\":\"notes.md\"}", .local_display_target = "notes.md" }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"read","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"notes.md"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","target":"notes.md","path":"saved notes"}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = read }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"read","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","resultText":"hello"}}}}
+    ));
+    try std.testing.expectEqual(@as(usize, 5), recorder.lines.items.len);
+    try std.testing.expectEqualStrings("progress run Starting shell {\"action\":\"run\",\"command\":\"make\"} on null placement=remote", recorder.lines.items[1]);
+    try std.testing.expectEqualStrings("progress read Starting read_file {\"path\":\"notes.md\"} on notes.md resolved=saved notes", recorder.lines.items[3]);
+    try std.testing.expectEqualStrings("terminal read completed row=Done read_file on notes.md resolved=saved notes result=hello notice=null path=null", recorder.lines.items[4]);
 }
 
 test "a command's output updates draw its bytes and its end" {
