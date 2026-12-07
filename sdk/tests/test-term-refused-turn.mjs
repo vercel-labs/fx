@@ -113,7 +113,8 @@ async function abortScenario() {
   terminal.runtime.abort();
   const code = await terminal.runtime.exited;
   if (code !== 130) throw new Error(`the aborted terminal exited with ${code}`);
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  // A zero-delay timer: it fires only when the event loop runs timers again.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   const server = createServer((_request, response) => response.end("AFTER_ABORT_SERVED"));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
