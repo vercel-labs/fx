@@ -1241,12 +1241,16 @@ test "fuzz display unit boundaries" {
     });
 }
 
-test "every saved input of the display_width fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").display_width);
+test "every saved input of the display_width fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").display_width, display_width_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzDisplayUnitBoundaries` reads. A saved input past it
+/// reads as empty.
+const display_width_buffer_bytes = 256;
+
 fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [256]u8 = undefined;
+    var buffer: [display_width_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 
@@ -1348,12 +1352,16 @@ test "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape b
     });
 }
 
-test "every saved input of the next_word_piece_end fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").next_word_piece_end);
+test "every saved input of the next_word_piece_end fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").next_word_piece_end, next_word_piece_end_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzNextWordPieceEnd` reads. A saved input past it
+/// reads as empty.
+const next_word_piece_end_buffer_bytes = 256;
+
 fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [256]u8 = undefined;
+    var buffer: [next_word_piece_end_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 

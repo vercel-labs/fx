@@ -2610,8 +2610,12 @@ test "only a question's listed answers are the user's answer" {
     }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
 }
 
+/// The most bytes of an input that `fuzzAnsweredQuestions` reads. A saved input past it
+/// reads as empty.
+const question_answers_saved_buffer_bytes = 2048;
+
 fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [question_answers_saved_buffer_bytes]u8 = undefined;
     const output = buffer[0..@intCast(smith.slice(&buffer))];
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2641,8 +2645,8 @@ test "a question's saved result lists answers that are text, or none, on fuzzed 
     });
 }
 
-test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").question_answers_saved);
+test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").question_answers_saved, question_answers_saved_buffer_bytes);
 }
 
 test "a question's result gives each question with its answer, in order" {
@@ -2886,8 +2890,12 @@ test "provider finish raw keeps a bounded printable copy" {
     try std.testing.expectEqualStrings(text_utils.repeat("X", ProviderFinishRaw.capacity), long.slice());
 }
 
+/// The most bytes of an input that `fuzzProviderFinishRaw` reads. A saved input past it
+/// reads as empty.
+const provider_finish_raw_buffer_bytes = 256;
+
 fn fuzzProviderFinishRaw(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [256]u8 = undefined;
+    var input_buffer: [provider_finish_raw_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     const raw = ProviderFinishRaw.init(input);
@@ -2918,8 +2926,8 @@ test "fuzz provider finish raw" {
     });
 }
 
-test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_finish_raw);
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").provider_finish_raw, provider_finish_raw_buffer_bytes);
 }
 
 pub const ProviderFailureCause = enum {
@@ -3040,8 +3048,12 @@ test "displayGatewayTeam shows only a valid team name" {
     try std.testing.expectEqualStrings("team_123", displayGatewayTeam(text_utils.repeat("a", 129), "team_123").?);
 }
 
+/// The most bytes of an input that `fuzzDisplayGatewayTeam` reads. A saved input past it
+/// reads as empty.
+const gateway_team_display_buffer_bytes = 192;
+
 fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
-    var slug_buffer: [192]u8 = undefined;
+    var slug_buffer: [gateway_team_display_buffer_bytes]u8 = undefined;
     const slug_len: usize = @intCast(smith.slice(&slug_buffer));
     var id_buffer: [192]u8 = undefined;
     const id_len: usize = @intCast(smith.slice(&id_buffer));
@@ -3070,8 +3082,8 @@ test "fuzzed team slugs and ids show only a valid team name" {
     try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_team_display.*) });
 }
 
-test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_team_display);
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_team_display, gateway_team_display_buffer_bytes);
 }
 
 pub fn validCredentialAccountId(account_id: []const u8) bool {
@@ -4921,8 +4933,12 @@ test "savedArguments keeps depth 256 and stores depth 257 as malformed JSON" {
     try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, already_malformed.argument_integrity);
 }
 
+/// The most bytes of an input that `fuzzToolArgumentDiagnostic` reads. A saved input past it
+/// reads as empty.
+const tool_argument_diagnostic_buffer_bytes = 1024;
+
 fn fuzzToolArgumentDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [1024]u8 = undefined;
+    var input_buffer: [tool_argument_diagnostic_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     if (try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, input) != .malformed_json) return;
@@ -4944,8 +4960,8 @@ test "fuzz tool argument diagnostic" {
     });
 }
 
-test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_argument_diagnostic);
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_argument_diagnostic, tool_argument_diagnostic_buffer_bytes);
 }
 
 pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {
