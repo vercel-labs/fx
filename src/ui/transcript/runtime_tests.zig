@@ -14309,13 +14309,21 @@ test "a row the cancel key showed cancelled names its call and never changes" {
                 .cancelled => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
                     .id = id,
                     .outcome = .{ .kind = .cancelled, .summary = "Cancelled ./hold.sh" },
-                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 143 }, .output_handle = "hold-output" },
+                    .result_memory = .{
+                        .command_process_presentation = .{ .exit_code = 143 },
+                        .output_handle = "hold-output",
+                        .notice = "LATE_NOTICE",
+                        .subagent_started = true,
+                        .opened_record = .{ .kind = .run, .target = "./other.sh" },
+                    },
+                    .check_found_command_ended = true,
                 } }),
                 .completed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
                     .id = id,
                     .outcome = .{ .kind = .completed, .summary = "Ran ./hold.sh" },
                     .result = "exit_code=0\n",
-                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 }, .notice = "LATE_NOTICE" },
+                    .check_found_command_ended = true,
                 } }),
                 .failed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
                     .id = id,
@@ -14336,8 +14344,40 @@ test "a row the cancel key showed cancelled names its call and never changes" {
             // Ctrl+O still opens the output the call's own end stored.
             if (late == .cancelled) try std.testing.expectEqualStrings("hold-output", detail.result_handle.?);
             if (late == .completed) try std.testing.expect(detail.result == null);
+            // Nothing else of the late end reaches what the row shows.
+            try std.testing.expect(detail.notice == null);
+            try std.testing.expect(!detail.subagent_started);
+            try std.testing.expect(detail.opened_record == null);
+            try std.testing.expect(!detail.check_found_command_ended);
+            var rendered = try runtime.prepareTranscriptSource(alloc, null);
+            defer rendered.deinit(alloc);
+            try std.testing.expect(std.mem.find(u8, rendered.bytes, "LATE_NOTICE") == null);
         }
     }
+}
+
+test "an interrupted turn's end names a running call with its own cancelled words" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const named = lifecycleId(1, "named");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = named,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .cancelled_summary = "Cancelled ./hold.sh",
+    } });
+    const unnamed_entry_id = try startLifecycle(&runtime, alloc, 1, "unnamed");
+    // A saved session's cancel shows "Cancelling…" first, and the turn can
+    // end before the cancel key's final row replaces it.
+    try std.testing.expect(try runtime.presentActiveToolCancelling(alloc));
+    _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .interrupted } });
+
+    const named_row = rawEntryBytesForTest(&runtime, runtime.toolActivityRecord(named).?.entry_id);
+    try std.testing.expect(std.mem.find(u8, named_row, "Cancelled ./hold.sh") != null);
+    try std.testing.expect(std.mem.find(u8, rawEntryBytesForTest(&runtime, unnamed_entry_id), "Tool cancelled") != null);
 }
 
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {
