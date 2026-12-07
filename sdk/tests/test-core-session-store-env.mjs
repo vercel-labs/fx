@@ -145,9 +145,11 @@ const compacted = (write) => write.state.history.some((entry) => entry.kind === 
   const chosen = writes.length;
   await request("session/set_config_option", { sessionId, configId: "effort", value: "low" });
   await request("session/set_config_option", { sessionId, configId: "model", value: other });
+  // Fast turns Ultrafast off, and both are the client's choices.
+  await request("session/set_config_option", { sessionId, configId: "fast", value: "true" });
   await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "after the choice" }] });
   assert.ok(writes.length > chosen);
-  assert.deepEqual(kept(writes.at(-1)), { provider: "\"gateway\"", model: other, effort: "low", fast: false, ultrafast: false }, "the chosen model and effort are kept");
+  assert.deepEqual(kept(writes.at(-1)), { provider: "\"gateway\"", model: other, effort: "low", fast: true, ultrafast: false }, "the chosen model, effort, and Fast are kept");
 
   // Reloaded, the session runs with the environment's values again, and keeps
   // its own choices.
@@ -161,7 +163,7 @@ const compacted = (write) => write.state.history.some((entry) => entry.kind === 
   assert.ok(writes.length > reloaded);
   for (const write of writes.slice(reloaded)) {
     assert.equal(write.id, sessionId);
-    assert.deepEqual(kept(write), { provider: "\"gateway\"", model: other, effort: "low", fast: false, ultrafast: false }, "a reloaded session keeps its own choices");
+    assert.deepEqual(kept(write), { provider: "\"gateway\"", model: other, effort: "low", fast: true, ultrafast: false }, "a reloaded session keeps its own choices");
   }
   console.log(`gateway: ${writes.length} writes keep no environment value`);
 }
