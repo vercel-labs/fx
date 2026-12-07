@@ -8044,9 +8044,13 @@ test "a follower connection's session/load does not wait for a provider switch's
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
     fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    // Only the switch's fetch is gated. The Gateway catalog has its own gate,
+    // which stays open: the session's first load and the follower's due
+    // refresh of it answer at once, whenever their threads run.
+    var gateway_catalog = GatedCatalogForTest{};
     var gated = GatedCatalogForTest{};
     var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
-        .context = &gated,
+        .context = &gateway_catalog,
         .fetch_fn = GatedCatalogForTest.fetch,
         .reports_connection = true,
         .refresh_interval_ms = 0,
@@ -8054,9 +8058,9 @@ test "a follower connection's session/load does not wait for a provider switch's
     catalog_set.configured_fn = GatedConfiguredForTest.bundle;
     catalog_set.configured_context = &gated;
     fixture.host.cfg.provider_set = catalog_set;
-    // The gate closes before the owner's initialize starts the catalog's first
-    // load on its own thread, so that load's fetch waits on the gate: the order a
-    // loaded runner takes when the thread runs late.
+    // The switch's gate closes before the owner's initialize starts the
+    // catalog's first load on its own thread, so the test holds whichever order
+    // that thread takes.
     gated.armed.store(true, .seq_cst);
     var owner: server.ServerState = undefined;
     try fixture.connect(alloc, &owner);
