@@ -1358,7 +1358,7 @@ const App = struct {
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // Failed startups (no TTY, too small) never earn a shutdown report.
-        const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
+        const was_interactive = self.holdsTerminal();
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until persistence finishes (`TuiClose.tla` CloseSavesRequest).
         self.releaseTerminalTraced(&shutdown_trace);
@@ -1447,6 +1447,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinitForProcessExit();
         if (comptime !build_options.libfx) {
+            // It waits up to 2 s for mod servers to stop.
+            shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
@@ -1486,7 +1488,7 @@ const App = struct {
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
-        const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
+        const was_interactive = self.holdsTerminal();
         shutdown_trace.begin("stream_stop");
         self.auth.stopProviderPreparation();
         // Client.deinit releases the herdr pane (clear agent + label) when enabled.
@@ -1508,7 +1510,7 @@ const App = struct {
         WorkspaceAppRuntime.requestStop(self);
         shutdown_trace.mark("background_stops_requested");
 
-        shutdown_trace.begin("terminal_release");
+        if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminal();
         shutdown_trace.begin("children_stop");
         // Main's worker can be waiting on a subagent call.
@@ -1583,6 +1585,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
         if (comptime !build_options.libfx) {
+            // It waits up to 2 s for mod servers to stop.
+            shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
@@ -1605,6 +1609,8 @@ const App = struct {
 
         shutdown_trace.begin("credentials_save");
         self.auth.deinit(self.alloc);
+        // It joins the directory completion thread.
+        shutdown_trace.begin("workspace_stop");
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
@@ -1619,8 +1625,13 @@ const App = struct {
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
+    /// Whether fx still holds the terminal: its raw mode or its signal handlers, which a release gives back.
+    fn holdsTerminal(self: *const App) bool {
+        return self.terminal.raw_enabled or self.terminal.signal_handler_installed;
+    }
+
     pub fn releaseTerminal(self: *App) void {
-        if (!self.terminal.raw_enabled and !self.terminal.signal_handler_installed) return;
+        if (!self.holdsTerminal()) return;
         app_lifecycle.shutdownInteractiveShell(
             &self.terminal,
             &self.shell,
@@ -1630,14 +1641,15 @@ const App = struct {
     }
 
     /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
+    /// A terminal an error path already gave back leaves nothing to wait for, so no second begin is written.
     fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
-        shutdown_trace.begin("terminal_release");
+        if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminalForProcessExit();
         shutdown_trace.mark("terminal_released");
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
-        if (!self.terminal.raw_enabled and !self.terminal.signal_handler_installed) return;
+        if (!self.holdsTerminal()) return;
         app_lifecycle.shutdownInteractiveShellForProcessExit(
             &self.terminal,
             &self.shell,
@@ -5835,12 +5847,36 @@ test "app teardown names each step that can wait when it starts" {
         .{ "mcp_children_terminate", "mcp_deinit" },
         .{ "credentials_save", "complete" },
     });
+    // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
+    // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
+    try expectStageBeginsInOrder(alloc, trace, &.{
+        "stream_stop",        "background_stops",        "children_stop",           "worker_join",
+        "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
+        "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
+        "folder_trust_stop",  "mcp_children_terminate",  "mods_stop",               "file_index_join",
+        "hook_runtimes_stop", "credentials_save",        "workspace_stop",
+    });
+}
+
+/// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
+fn expectStageBeginsInOrder(alloc: Allocator, trace: []const u8, steps: []const []const u8) !void {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    const marker = "[shutdown] stage_begin name=";
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        const at = std.mem.find(u8, line, marker) orelse continue;
+        const rest = line[at + marker.len ..];
+        try names.append(alloc, rest[0 .. std.mem.findScalar(u8, rest, ' ') orelse rest.len]);
+    }
+    try std.testing.expectEqual(steps.len, names.items.len);
+    for (steps, names.items) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
 // The step alone, not the whole exit: `shutdownForProcessExit` sets process-wide state, such as the MCP servers'
-// exit flag, that would stop later tests from starting a server. tests/e2e/tui-hooks.test.ts checks that exit
-// begins this step first.
-test "process exit's terminal release is named before it waits" {
+// exit flag, that would stop later tests from starting a server. A test app holds no terminal, as after an error
+// path gave it back; tests/e2e/tui-hooks.test.ts checks that a quit begins this step first while fx holds it.
+test "process exit's terminal release writes no second begin once the terminal was given back" {
     const alloc = std.testing.allocator;
     const trace = try shutdownTraceOf(alloc, struct {
         fn run(app: *App) void {
@@ -5850,7 +5886,8 @@ test "process exit's terminal release is named before it waits" {
     }.run);
     defer alloc.free(trace);
 
-    try expectEachStageBegins(trace, &.{.{ "terminal_release", "terminal_released" }});
+    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage_begin name=terminal_release") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage name=terminal_released ") != null);
 }
 
 test "fresh session resize preflight keeps a pending draft until geometry settles" {
