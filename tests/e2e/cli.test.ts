@@ -68,6 +68,7 @@ import {
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
+import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 /** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
 function turnOnGoogle(home: string): void {
@@ -556,7 +557,7 @@ Options:
   --config <key=value>           Override a setting for this request, with the keys fx config set takes; repeatable
   --no-save                      Do not save the session; incompatible with --resume
   --no-color                     Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off
-  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder
+  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder, in the folder that session last worked in
   --                             Treat every following argument as prompt text
 
 The prompt may be passed as arguments or piped on stdin when no prompt args are given.
@@ -2844,6 +2845,120 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  /**
+   * Runs `fx <argv>` on a terminal that is fx's controlling terminal, as a
+   * shell window's is, against a local fake whose first `/revoke` waits, and
+   * closes the window while it waits: the kernel's SIGHUP ends fx at once,
+   * before it can tell anything. Then runs `fx <argv>` again on a working
+   * terminal against the same fake, which confirms each revocation. `setup`
+   * writes the kept sign-outs and returns the record's path.
+   */
+  async function closeWindowWhileRevokeHeldThenRunAgain(opts: {
+    argv: string[];
+    cwd: string;
+    setup: (base: string) => string;
+    env: (base: string) => Record<string, string | undefined>;
+  }) {
+    const asked = settleable();
+    const held = settleable();
+    let revocations = 0;
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (new URL(request.url).pathname !== "/revoke") return new Response("not found", { status: 404 });
+        revocations += 1;
+        if (revocations === 1) {
+          // The first revocation waits while the window closes.
+          asked.settle();
+          await held.promise;
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    const base = `http://127.0.0.1:${fake.port}`;
+    try {
+      const record = opts.setup(base);
+      const closed = await runInPty({
+        mode: "wait_needle",
+        argv: opts.argv,
+        cwd: opts.cwd,
+        needle: "NEVER-PRINTED",
+        stdinDevNull: true,
+        closeWhen: asked.promise,
+        controllingTerminal: true,
+        env: opts.env(base),
+      });
+      const afterClose = JSON.parse(readFileSync(record, "utf8"));
+      held.settle();
+      const again = await runInPty({ mode: "open", argv: opts.argv, cwd: opts.cwd, stdinDevNull: true, env: opts.env(base) });
+      return { closed, afterClose, again, revocations, recordLeft: existsSync(record) };
+    } finally {
+      held.settle();
+      fake.stop(true);
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout that a closed window's SIGHUP ends while a kept sign-out's revocation hangs keeps the dropped count for the next logout to tell once",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-ctty-kept-")));
+      try {
+        const run = await closeWindowWhileRevokeHeldThenRunAgain({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          setup: (base) => writeKeptMcpSignOut(home, base, 2),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        // Killed by SIGHUP: the shell's 128 + 1, with nothing said.
+        expect(run.closed).toEqual({ status: 129, stderr: "" });
+        expect(run.afterClose.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-mcp-refresh"]);
+        // fx died before it told the person, so the record still counts them.
+        expect(run.afterClose.dropped).toBe(2);
+        expect(run.again).toEqual({
+          status: 0,
+          stderr: "fx: 2 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n",
+        });
+        // The kept sign-out went again, and nothing is left to tell.
+        expect(run.revocations).toBe(2);
+        expect(run.recordLeft).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const [provider, label, file] of [["codex", "Codex", "chatgpt-revocations.json"], ["grok", "Grok", "grok-revocations.json"]] as const) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx logout ${provider} that a closed window's SIGHUP ends while a kept sign-out's revocation hangs keeps the dropped count for the next logout to tell once`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), `fx-logout-${provider}-ctty-kept-`)));
+        try {
+          const run = await closeWindowWhileRevokeHeldThenRunAgain({
+            argv: ["logout", provider],
+            cwd: home,
+            setup: () => writeKeptSignOuts(home, file, { refresh_token: `kept-${provider}-refresh` }, 2),
+            env: (base) => localSubscriptionEnv(home, base),
+          });
+          expect(run.closed).toEqual({ status: 129, stderr: "" });
+          expect(run.afterClose.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual([`kept-${provider}-refresh`]);
+          expect(run.afterClose.dropped).toBe(2);
+          expect(run.again).toEqual({
+            status: 0,
+            stderr: `fx: 2 earlier ${label} sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n`,
+          });
+          expect(run.revocations).toBe(2);
+          expect(run.recordLeft).toBe(false);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   // The watch looks at stdout every 50 ms. In each test below the held request
   // answers the moment the terminal closes, inside that interval: before the
   // fix, fx took the normal path, wrote to stderr, and lost the dropped count.
@@ -3683,7 +3798,7 @@ describe("cli: closed terminal", () => {
     }
     const stderrFd = openSync("/dev/full", "w");
     try {
-      const proc = Bun.spawn([FX_BIN, ...argv], { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
+      const proc = bunSpawnFx(argv, { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
       const stdout = await new Response(proc.stdout).text();
       return { status: await proc.exited, stdout };
     } finally {
@@ -4235,7 +4350,7 @@ describe("cli: closed terminal", () => {
       for (const [key, value] of Object.entries(fxChildEnv(own))) {
         if (value !== undefined) env[key] = value;
       }
-      const fx = Bun.spawn([FX_BIN, "login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const fx = bunSpawnFx(["login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       try {
         const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
         await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
@@ -5006,7 +5121,7 @@ describe("cli: status", () => {
 
         const refusals: [string, string][] = [
           ["nope", "fx config: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or mine)\n"],
-          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fix the file, or use another theme)\n"],
+          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fx theme check half says where, or use another theme)\n"],
         ];
         for (const [value, stderr] of refusals) {
           const result = await runFx(["config", "set", "theme", value], { cwd, env });
@@ -6005,6 +6120,191 @@ describe("cli: status", () => {
   );
 });
 
+describe("cli: fx ask --resume works in the session's folder", () => {
+  const replyText = (text: string) =>
+    fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 1 } } },
+    ]);
+
+  type Run = (cwd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  type RawRun = (cwd: string, args: string[], extraEnv?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>;
+  type Project = { first: string; other: string; ask: Run; fx: Run; raw: RawRun; requests: () => string[]; env: Record<string, string | undefined> };
+  async function withProject(run: (paths: Project) => Promise<void>, replies: Response[]) {
+    const home = createIsolatedTestHome();
+    const first = join(home, "first-project");
+    const other = join(home, "other-project");
+    mkdirSync(first);
+    mkdirSync(other);
+    const gateway = startFakeGateway(replies, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    const env = fxChildEnv({
+      HOME: home,
+      AI_GATEWAY_API_KEY: "resume-folder-key",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    });
+    const raw: RawRun = async (cwd, args, extraEnv = {}) => {
+      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { code: await proc.exited, stdout, stderr };
+    };
+    const fx: Run = async (cwd, args) => {
+      const { code, stdout, stderr } = await raw(cwd, args);
+      expect(code, stderr).toBe(0);
+      return { stdout, stderr };
+    };
+    const ask: Run = (cwd, args) => fx(cwd, ["ask", "--json", "--full-access", ...args]);
+    try {
+      await run({ first: realpathSync(first), other: realpathSync(other), ask, fx, raw, requests: () => gateway.requests.map((request) => request.body), env });
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "a resume from another folder runs in the session's folder, keeps it saved there, and says so",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stdout).toContain(first);
+          expect(resumed.stdout).not.toContain(other);
+          expect(resumed.stderr).toContain(`fx ask: working in ${first}, this session's folder`);
+          const listed = JSON.parse((await fx(other, ["sessions", "--all", "--json"])).stdout) as { sessions: Array<{ id: string; workspace_root: string }> };
+          expect(listed.sessions.map((session) => [session.id, session.workspace_root])).toEqual([[created.session_id, first]]);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a resume whose folder is gone opens in this folder and warns with both folders",
+    () =>
+      withProject(
+        async ({ first, other, ask }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stdout).toContain(other);
+          expect(resumed.stderr).toContain(`fx ask: ${first} no longer exists · this session now works in ${other}`);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  /// `fx ask --json --full-access` with `args`, started in `folder` after
+  /// another process removed it: the shell keeps its folder, gone.
+  async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
+    const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
+      env: env as Record<string, string>,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    return { code: await proc.exited, stdout, stderr };
+  }
+
+  test(
+    "a resume from a folder that is gone goes back to the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, env }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, env, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.code, resumed.stderr).toBe(0);
+          expect(resumed.stdout).toContain(first);
+          expect(resumed.stderr).toContain(`fx ask: working in ${first}, this session's folder`);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a resume from a folder that is gone, of a session whose folder is gone too, reports the missing folder as JSON",
+    () =>
+      withProject(
+        async ({ first, other, ask, env }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, env, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.code).toBe(1);
+          expect(JSON.parse(resumed.stdout).error).toBe("FileNotFound");
+        },
+        [replyText("started")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a relative --add-dir names a folder under the one the resume started in, not under the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx, requests }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          mkdirSync(join(first, "extra"));
+          mkdirSync(join(other, "extra"));
+          await fx(other, ["--add-dir", "./extra", "ask", "--json", "--full-access", "--resume", created.session_id, "Which folders?"]);
+          const resumed = requests().find((body) => body.includes("Which folders?"))!;
+          expect(resumed).toContain(join(other, "extra"));
+          expect(resumed).not.toContain(join(first, "extra"));
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a relative --add-dir from a folder that is gone is not looked for in the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, env, requests }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          mkdirSync(join(first, "extra"));
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, { ...env, PWD: undefined }, ["--resume", created.session_id, "Which folders?"], ["--add-dir", "./extra"]);
+          expect(resumed.code).toBe(1);
+          expect(JSON.parse(resumed.stdout).error).toBe("FileNotFound");
+          expect(requests().some((body) => body.includes("Which folders?"))).toBe(false);
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a session saved under a link to the folder fx runs in works there with no line",
+    () =>
+      withProject(
+        async ({ first, other, ask }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          // The session's folder becomes a link to the other folder.
+          rmSync(first, { recursive: true, force: true });
+          symlinkSync(other, first);
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stderr).not.toContain("fx ask: ");
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+});
+
 describe("cli: resumed token calibration", () => {
   // Each `fx ask` is its own process, so a resumed one starts without the
   // calibration the first one measured. It must take that calibration from the
@@ -6044,7 +6344,7 @@ describe("cli: resumed token calibration", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       const ask = async (args: string[], prompt: string) => {
-        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
           cwd: workspace,
           env,
           stdin: "ignore",
@@ -6125,7 +6425,7 @@ describe("cli: resumed token calibration", () => {
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "context_compaction",
       });
-      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+      const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
         cwd: workspace,
         env,
         stdin: "ignore",
@@ -6172,7 +6472,7 @@ describe("cli: resumed token calibration", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       const ask = async (args: string[], prompt: string) => {
-        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
           cwd: workspace,
           env,
           stdin: "ignore",
@@ -8980,7 +9280,7 @@ describe("cli: models", () => {
       const gateway = startFakeGateway([], {
         models: () => new Promise<Response>(() => {}),
       });
-      const proc = Bun.spawn([FX_BIN, "models", "--json"], {
+      const proc = bunSpawnFx(["models", "--json"], {
         cwd: REPO_ROOT,
         env: fxChildEnv(modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`)),
         stdout: "pipe",
@@ -10251,7 +10551,7 @@ describe("cli: ask input validation", () => {
   }, 180_000);
 
   test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const version = spawnSync(FX_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
@@ -10391,7 +10691,7 @@ describe("cli: session", () => {
   // Starts fx without waiting, so a test can work while it runs. The caller
   // owns `proc` and must end it.
   function startFx(args: string[], env: Record<string, string | undefined>, cwd: string) {
-    const proc = Bun.spawn([FX_BIN, ...args], {
+    const proc = bunSpawnFx(args, {
       cwd,
       env: Object.fromEntries(
         Object.entries({ ...env, NO_COLOR: "1", FX_SOUND: "0", PATH: process.env.PATH })
@@ -12755,7 +13055,7 @@ describe("cli: MCP profile", () => {
 
       const listed = await runFx(["mcp", "list"], { cwd: workspace, env });
       expect(listed.code).toBe(0);
-      expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +not started/);
+      expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +idle · starts on demand$/m);
       expect(existsSync(pidPath)).toBe(false);
 
       // Doctor checks each server in its own `fx mcp show` child.
@@ -12763,7 +13063,7 @@ describe("cli: MCP profile", () => {
       expect(doctor.code).toBe(1);
       const doctorJson = JSON.parse(doctor.stdout.trim());
       expect(doctorJson.mcp.connection_check).toBe("checked");
-      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready, 1 tool" });
+      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
       expect(existsSync(pidPath)).toBe(true);
 
       const shown = await runFx(
@@ -12772,7 +13072,7 @@ describe("cli: MCP profile", () => {
       );
       expect(shown.code).toBe(0);
       expect(shown.stderr).toBe("");
-      expect(shown.stdout).toContain("ready, 1 tool");
+      expect(shown.stdout).toContain("  status     ready · 1 tool\n");
       expect(existsSync(pidPath)).toBe(true);
     } catch (err) {
       bodyFailed = true;
@@ -13412,7 +13712,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(issuer.revocations).toEqual([]);
 
       // The next sign-in that completes revokes the kept grant and saves its own.
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env,
         stdin: new Response("2\n"),
@@ -13436,7 +13736,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     const gateway = startLoginGateway();
     const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
     try {
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
         stdin: new Response("2\n"),
@@ -13460,7 +13760,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     const gateway = startLoginGateway();
     const issuer = startTeamPickerIssuer([PICKER_TEAMS[0]], () => {});
     try {
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
         stdin: new Response(""),
@@ -14532,8 +14832,8 @@ describe("cli: ask stream events", () => {
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
       ]);
-      const proc = Bun.spawn(
-        [FX_BIN, "ask", "--stream-events", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run sleep 10"],
+      const proc = bunSpawnFx(
+        ["ask", "--stream-events", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run sleep 10"],
         {
           cwd: workspace,
           env: fxChildEnv({

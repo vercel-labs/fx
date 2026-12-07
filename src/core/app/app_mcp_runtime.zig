@@ -13,6 +13,7 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
+const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
 const login_words = @import("../mcp_host/login_words.zig");
 const config_file = @import("../mcp_host/config_file.zig");
@@ -642,13 +643,13 @@ pub const State = struct {
         return completionsFor(a, try lease.host.runtime.statusesNow(a));
     }
 
-    /// The verbs, then each verb's servers, every one described by the words the `/mcp` menu uses for its status.
+    /// The verbs, then each verb's servers, every one described by its status row, as `/mcp` and `fx mcp list` say it.
     fn completionsFor(a: Allocator, statuses: []const mcp_host.Status) ![]const mod_registry.ArgumentCompletion {
         var out: std.ArrayList(mod_registry.ArgumentCompletion) = .empty;
         try out.appendSlice(a, &verb_completions);
         for (statuses) |status| {
             if (!mcp_verbs.isValidServerName(status.name)) continue;
-            const description = try mcp_verbs.runStatusText(a, status);
+            const description = try mcp_status_words.row(a, status);
             const applies = [_]struct { verb: []const u8, ok: bool }{
                 .{ .verb = "show", .ok = true },
                 .{ .verb = "remove", .ok = true },
@@ -1663,7 +1664,7 @@ test "a swap test whose retired host is not gone in time and that has no process
     try std.testing.expect(left_by_itself);
 }
 
-test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
+test "the /mcp completions describe each server by its status row, a saved login and a known tool list included" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1672,14 +1673,21 @@ test "the /mcp completions describe an idle server with a saved login as the men
         .{ .name = "fresh", .source = .profile, .transport = .http, .state = .idle },
         .{ .name = "up", .source = .profile, .transport = .http, .state = .ready, .tools = 1, .signed_in = true },
         .{ .name = "proj", .source = .workspace, .transport = .stdio, .state = .idle },
+        .{ .name = "kept", .source = .profile, .transport = .stdio, .state = .idle, .tools = 2, .tools_known = true },
     };
     const entries = try State.completionsFor(a, &statuses);
     var described: usize = 0;
     for (entries) |e| {
         const server = if (std.mem.startsWith(u8, e.full, "/mcp show ")) e.full["/mcp show ".len..] else continue;
         described += 1;
-        const want: []const u8 = if (std.mem.eql(u8, server, "up")) "ready, 1 tool" else "not started";
-        try std.testing.expectEqualStrings(want, e.description.?);
+        const rows = [_][2][]const u8{
+            .{ "saved", "idle · saved login" },
+            .{ "fresh", "idle" },
+            .{ "up", "ready · 1 tool" },
+            .{ "proj", "idle · starts on demand" },
+            .{ "kept", "idle · 2 tools · starts on demand" },
+        };
+        for (rows) |r| if (std.mem.eql(u8, server, r[0])) try std.testing.expectEqualStrings(r[1], e.description.?);
     }
     try std.testing.expectEqual(statuses.len, described);
     // Every verb of the saved-login server says the same words about it, and stdio servers take no login verbs.
@@ -1688,7 +1696,7 @@ test "the /mcp completions describe an idle server with a saved login as the men
     for (entries) |e| {
         if (std.mem.endsWith(u8, e.full, " saved")) {
             saved_verbs += 1;
-            try std.testing.expectEqualStrings("not started", e.description.?);
+            try std.testing.expectEqualStrings("idle · saved login", e.description.?);
         }
         if (std.mem.eql(u8, e.full, "/mcp login proj")) proj_login = true;
     }
@@ -1915,4 +1923,15 @@ test "a typed login links its address only when its link fits what a terminal gr
     try std.testing.expect(std.mem.find(u8, text, "\x1b]8;") == null);
     try std.testing.expect(std.mem.find(u8, text, "If it didn't open, go to:") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, fits ++ "x"));
+    // An address that can't be a link target shows as text too, however
+    // short it is, and its escapes show as text.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        const shown = try State.HostSink.signInText(alloc, arena.allocator(), "linear", odd);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "If it didn't open, go to:") != null);
+        try std.testing.expect(std.mem.findAny(u8, shown, "\x1b\x07") == null);
+    }
+    const escaped = try State.HostSink.signInText(alloc, arena.allocator(), "linear", head ++ "a\x1b]8;;https://evil.example\x07");
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, head ++ "a\\x1b]8;;https://evil.example\\x07"));
 }

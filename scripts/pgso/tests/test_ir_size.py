@@ -844,6 +844,19 @@ class IrSizeErrorTests(unittest.TestCase):
         self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
         self.assertIn("a\\x0a[pgso] fake line", result.stderr)
 
+    def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # anywhere in a line.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/x ##[add-mask]lib.so", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("##[", result.stderr)
+        self.assertIn("x ##\\x5badd-mask]lib.so", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -3054,3 +3067,24 @@ class TailMergeStringsTests(LlvmCase):
         for kept in ("@s_as1 =", "@s_noalign =", "@s_gep_cmp =", "@s_gep_p2i =", "@s_sel_cmp =", "@s_phi_cmp ="):
             self.assertIn(kept, cleaned)
 
+
+class IrSizeJsonOutputTests(unittest.TestCase):
+    def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4753: the pipeline copies this script's stdout
+        # to the CI log, and dropped-outputs puts bitcode function names in
+        # its JSON summary, which json.dumps leaves with "##[" in it.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from scripts.pgso import ir_size
+
+        summary = {"instances": ["f ##[add-mask]secret", "g\n::error::forged ##[error]x"], "count": 2}
+        stdout = io.StringIO()
+        with mock.patch.object(ir_size, "Llvm", lambda path: object()), mock.patch.object(ir_size, "dropped_outputs", lambda llvm, source: summary):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(0, ir_size.main(["--libllvm", "lib.so", "dropped-outputs", "in.bc"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertEqual(1, len(shown.splitlines()), shown)
+        self.assertEqual(summary, json.loads(shown))

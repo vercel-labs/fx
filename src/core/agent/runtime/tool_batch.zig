@@ -215,10 +215,11 @@ pub fn reserveCommittedFileBookkeeping(
 pub fn prepareParallelResult(
     arena: Allocator,
     config: runtime_config.Config,
+    max_tool_result_bytes: usize,
     call: ToolCall,
     execution: ToolExecutionResult,
 ) !result_store.PreparedResult {
-    var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, call, execution, null);
+    var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     runtime_execution_memory.applyToolResultMemory(
         &prepared.memory,
         execution.tool_result_memory,
@@ -229,7 +230,7 @@ pub fn prepareParallelResult(
     // attempt-owned slices must be transferred into the history arena
     // before that deinit runs.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-    try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
+    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
     return prepared;
 }
 
@@ -240,12 +241,13 @@ pub fn prepareParallelResult(
 pub fn prepareParallelPrecomputed(
     arena: Allocator,
     config: runtime_config.Config,
+    max_tool_result_bytes: usize,
     parallel_calls: []const ToolCall,
     precomputed_results: []const ?ToolExecutionResult,
 ) ![]?result_store.PreparedResult {
     const prepared = try arena.alloc(?result_store.PreparedResult, parallel_calls.len);
     for (parallel_calls, precomputed_results, prepared) |call, precomputed, *slot| {
-        slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, call, execution) else null;
+        slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, max_tool_result_bytes, call, execution) else null;
     }
     return prepared;
 }
@@ -254,6 +256,7 @@ pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
     config: runtime_config.Config,
+    max_tool_result_bytes: usize,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     completed_tool_names: *std.ArrayList([]u8),
     batch: *StepBatchState,
@@ -297,7 +300,7 @@ pub fn assembleParallelToolResults(
         const prepared = if (precomputed_prepared[original_index]) |ready|
             ready
         else
-            try prepareParallelResult(arena, config, original_call, execution);
+            try prepareParallelResult(arena, config, max_tool_result_bytes, original_call, execution);
         const safe_tool_output = prepared.model_output;
         if (precomputed == null) {
             runtime_parallel_execution.reportInnerToolUsage(hooks, original_call.name, execution);

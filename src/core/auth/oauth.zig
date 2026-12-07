@@ -1176,9 +1176,13 @@ test "an OAuth reply gives back no block that still holds its secrets on fuzzed 
     });
 }
 
-test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").oauth_reply_secrets);
+test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").oauth_reply_secrets, oauth_reply_secrets_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzReplySecrets` reads. A saved input past it
+/// reads as empty.
+const oauth_reply_secrets_buffer_bytes = 96;
 
 /// Builds a reply from a fuzzed recipe, three bytes a field, in which only
 /// the secret fields carry the marker; one byte left over cuts the reply
@@ -1192,7 +1196,7 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
         "access_token", "refresh_token", "device_code", "token_type",       "scope",
         "expires_in",   "interval",      "user_code",   "verification_uri",
     };
-    var recipe_buf: [96]u8 = undefined;
+    var recipe_buf: [oauth_reply_secrets_buffer_bytes]u8 = undefined;
     const recipe = recipe_buf[0..@intCast(smith.slice(&recipe_buf))];
     var reply: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer reply.deinit();

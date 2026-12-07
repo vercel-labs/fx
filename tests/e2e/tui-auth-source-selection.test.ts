@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -40,6 +39,7 @@ import {
   tokenPassCatalog,
   turnSettled,
 } from "./tmux-helpers";
+import { spawnFx } from "./fx-spawn";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1040,7 +1040,7 @@ async function runGrokLoginWithBrowser(
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, args, {
+  const proc = spawnFx(args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [authorizationCode ? "pipe" : "ignore", "pipe", "pipe"],
@@ -1172,7 +1172,7 @@ async function runCodexLoginWithBrowser(
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, args, {
+  const proc = spawnFx(args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
@@ -8276,7 +8276,7 @@ test("a Codex sign-out stays kept when fx is killed while OpenAI has not answere
       if (value === undefined) delete childEnv[key];
       else childEnv[key] = value;
     }
-    const proc = nodeSpawn(FX_BIN, ["logout", "codex"], { cwd: REPO_ROOT, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawnFx(["logout", "codex"], { cwd: REPO_ROOT, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     const exited = new Promise<void>((resolve) => proc.once("close", () => resolve()));
     const deadline = Date.now() + TIMEOUT;
     while (silent.revocations().length < 1) {
@@ -10252,6 +10252,43 @@ tmuxTest(
     );
     expect(blocked).not.toContain("Welcome to fx");
     expect(blocked).not.toContain("Switch credential");
+    expect(gateway.requests).toHaveLength(0);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "cancelling the sign-in a waiting prompt needs drops the prompts held behind it, with one notice",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-auth-cancel-held-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+
+    session = await startFxWithoutAuth(home, stderrPath, gateway);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("first unauth prompt");
+    await session.waitForPane(
+      (pane) => pane.includes("fx needs access to Vercel AI Gateway") && pane.includes("first unauth prompt"),
+      TIMEOUT,
+    );
+    await session.sendText("second unauth prompt");
+    await session.waitForText("┋ second unauth prompt", TIMEOUT);
+    await session.sendText("third unauth prompt");
+    await session.waitForText("┋ third unauth prompt", TIMEOUT);
+
+    await session.sendText("/provider vercel api-key");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendKeys("Escape");
+    await session.waitForText("Your last 3 prompts had not started, so they were not sent.", TIMEOUT);
+
+    // No held prompt took the first one's place, so none asked for the sign-in again.
+    const output = await session.captureFullScrollback();
+    expect(output.split("fx needs access to Vercel AI Gateway").length - 1).toBe(1);
+    expect(output).not.toContain("┃ second unauth prompt");
+    expect(await session.capturePane()).not.toContain("┋ third unauth prompt");
     expect(gateway.requests).toHaveLength(0);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");

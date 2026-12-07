@@ -1920,8 +1920,16 @@ def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
     return frozenset(line for line in lines if line.strip())
 
 
+def _json_line(summary: dict) -> str:
+    """`summary` as one JSON line, as in ir_size.py and as
+    `runner.json_result` writes it: every "##[" is written as "##\\u005b",
+    because the summary holds function names from the bitcode and the
+    pipeline copies this script's stdout to the CI log as it comes."""
+    return json.dumps(summary, sort_keys=True).replace("##[", "##\\u005b") + "\n"
+
+
 def _display_rule() -> Callable[[str], str]:
-    """The rule for showing outside text on one line, `zig_imports.display`, as
+    """The rule for showing outside text on one line, `runner.display_line`, as
     in ir_size.py. The error names outside text, such as the --libllvm path,
     and the pipeline copies this script's stderr to the terminal as it comes,
     so a line break in it must not start a line of its own. The script runs by
@@ -1930,9 +1938,9 @@ def _display_rule() -> Callable[[str], str]:
     root = str(pathlib.Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from scripts.zig_imports import display
+    from scripts.pgso.runner import display_line
 
-    return display
+    return display_line
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1957,7 +1965,7 @@ def main(argv: list[str] | None = None) -> int:
         display = _display_rule()
         sys.stderr.write(f"ir_merge_similar: {display(str(error))}\n")
         return 1
-    print(json.dumps(summary, sort_keys=True))
+    sys.stdout.write(_json_line(summary))
     return 0
 
 

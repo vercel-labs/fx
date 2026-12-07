@@ -586,28 +586,33 @@ fn pushSteeringRows(
 
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
-    var visible_start = ctx.steering_messages.len;
-    var remaining_rows = steering_row_budget;
-    var oldest_row_limit: u16 = 0;
-    while (visible_start > 0 and remaining_rows > 0) {
-        const candidate = visible_start - 1;
-        const candidate_rows = render_input.steering_message_layout(
-            ctx.steering_messages[candidate],
+    const layout = render_input.bannerLayout(
+        ctx.steering_messages,
+        width,
+        ctx.steering_waits_for_boundary,
+        steering_row_budget,
+    );
+    var painted: u16 = 0;
+    if (layout.hidden_count) |hidden_count| {
+        var count_buf: [render_input.hidden_count_buf_len]u8 = undefined;
+        var count_rows = try input_presentation.composeSteeringMessageRows(
+            alloc,
+            render_input.hiddenCountText(&count_buf, hidden_count),
             width,
+            1,
             ctx.steering_waits_for_boundary,
-            render_input.max_steering_message_rows,
-        ).row_count;
-        visible_start = candidate;
-        oldest_row_limit = @min(candidate_rows, remaining_rows);
-        if (candidate_rows >= remaining_rows) break;
-        remaining_rows -= candidate_rows;
+        );
+        defer count_rows.deinit(alloc);
+        for (count_rows.rows.items) |*row| {
+            try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+            painted +|= 1;
+        }
     }
 
-    var painted: u16 = 0;
-    for (ctx.steering_messages[visible_start..], visible_start..) |message, index| {
+    for (layout.shown, 0..) |message, index| {
         if (painted >= steering_row_budget) break;
-        const row_limit = if (index == visible_start)
-            oldest_row_limit
+        const row_limit = if (index == 0)
+            layout.oldest_row_limit
         else
             render_input.max_steering_message_rows;
         var rows = try input_presentation.composeSteeringMessageRows(
@@ -1639,6 +1644,58 @@ test "steering banner keeps two clean lines and a composer gap in both delivery 
         try expectFrameRowTextTrimmed(&frame, banner + 2, shell.layout.cols, "");
         try expectFrameCellForeground(&frame, banner, shell.layout.cols, 1, .{ .indexed = if (waiting) 245 else 255 });
     }
+}
+
+test "a steering banner too short for its newest messages counts every one it hides" {
+    const alloc = std.testing.allocator;
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 16,
+            .cols = 60,
+            .content_bottom = 10,
+            .divider_top_row = 11,
+            .input_row = 12,
+            .divider_bottom_row = 13,
+            .hint_row = 14,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 4,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
+    var ctx = testContext(&input);
+    ctx.steering_messages = &messages;
+    ctx.steering_waits_for_boundary = true;
+    // Five rows for the banner, after its composer gap: the count row and two messages of two rows each.
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .composer_top_chrome_rows = composerTopChromeRows(),
+        .picker_rows = 0,
+        .footer_extra_rows = 6,
+        .banner_active = true,
+        .banner_rows = 6,
+    };
+
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+
+    const banner = frame_plan.paint.footer.banner;
+    try expectFrameRowContains(&frame, banner, shell.layout.cols, "┋ … 3 more queued");
+    try expectFrameRowContains(&frame, banner + 1, shell.layout.cols, "┋ long-4");
+    try expectFrameRowContains(&frame, banner + 3, shell.layout.cols, "┋ long-5");
+    try expectFrameRowTextTrimmed(&frame, banner + 5, shell.layout.cols, "");
 }
 
 test "current composer renders a white connected rail across its rows" {

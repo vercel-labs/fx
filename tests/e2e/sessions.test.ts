@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -46,6 +46,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -218,7 +219,7 @@ async function waitForSettledChild(fixture: Fixture, id: string, children: numbe
 }
 
 function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.workspace) {
-  const child = spawn(FX_BIN, ["ask", "--json", "--auto", ...args], {
+  const child = spawnFx(["ask", "--json", "--auto", ...args], {
     cwd,
     env: fxChildEnv({ ...env(fixture, gateway), FX_SOUND: "0" }) as Record<string, string>,
     stdio: "ignore",
@@ -624,7 +625,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
     return new Promise<Response>(() => {});
   });
   try {
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "Before the kill."], {
+    const child = spawnFx(["ask", "--json", "--auto", "Before the kill."], {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release }) as Record<string, string>,
       stdio: "ignore",
@@ -1537,7 +1538,7 @@ test("fx ask killed in the middle of a turn resumes with that turn interrupted",
     expect(created.code).toBe(0);
     const id = JSON.parse(created.stdout).session_id;
 
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
+    const child = spawnFx(["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
       cwd: fixture.workspace,
       env: fxChildEnv(env(fixture, gateway)) as Record<string, string>,
       stdio: "ignore",
@@ -2242,12 +2243,14 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
   }
 }, TIMEOUT * 4);
 
-/// The fault fixture's session opened from a second workspace: the turn's
-/// runtime context then differs from the one saved, so the turn holds a
-/// context note of its own and saves itself as failed after the fault.
+/// The fault fixture's session opened from a second workspace once its own is
+/// gone, so the session moves there (D112): the turn's runtime context then
+/// differs from the one saved, so the turn holds a context note of its own and
+/// saves itself as failed after the fault.
 function inOtherWorkspace(fixture: Fixture): Fixture {
   const workspace = join(fixture.root, "other-workspace");
   mkdirSync(workspace, { recursive: true });
+  rmSync(fixture.workspace, { recursive: true, force: true });
   return { ...fixture, workspace: realpathSync(workspace) };
 }
 
@@ -4147,14 +4150,14 @@ class AcpRpc {
 
   constructor(fixture: Fixture, gateway: any, extraEnv: Record<string, string | undefined> = {}, limitBlocks?: number) {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
-    const [command, args] = limitBlocks === undefined
-      ? [FX_BIN, ["acp"]]
-      : ["/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"]];
-    this.proc = spawn(command, args, {
+    const options = {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    } satisfies SpawnOptions;
+    this.proc = limitBlocks === undefined
+      ? spawnFx(["acp"], options)
+      : spawn("/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"], options);
     this.exited = new Promise((resolve) => this.proc.on("exit", (code) => resolve(code)));
     this.proc.stdout!.on("data", (chunk: Buffer) => {
       this.buffer += chunk.toString();
@@ -5493,10 +5496,14 @@ test("a subagent keeps the tools its profile gave it when its session is resumed
     const first = await askIn(fixture, gateway, fixture.workspace, ["First review."]);
     expect(first.code).toBe(0);
     const id = JSON.parse(first.stdout).session_id;
+    // A resume goes back to the session's own repository while it exists
+    // (D112), so it moves to the other one only once the first is gone.
+    rmSync(fixture.workspace, { recursive: true, force: true });
     round.n = 2;
     const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
+    expect(second.stderr).toContain(`${fixture.workspace} no longer exists · this session now works in ${realpathSync(other)}`);
 
     expect(childBodies).toHaveLength(2);
     expect(offeredTools(childBodies[0]!)).toContain("read_file");
@@ -5556,8 +5563,6 @@ test("a user's profile of the same name takes neither the prompt a subagent star
 
 test("a subagent still runs after its session is resumed where its profile does not exist", async () => {
   const fixture = createFixture("fx-v2-subagent-profile-gone-");
-  const other = join(fixture.root, "other");
-  mkdirSync(other);
   writeRepositoryProfile(fixture.workspace, "reviewer", { description: "Reads files", tools: ["read_file"] });
   const round = { n: 1 as 1 | 2 };
   const childBodies: string[] = [];
@@ -5569,7 +5574,7 @@ test("a subagent still runs after its session is resumed where its profile does 
     // The profile is gone from where the session is resumed.
     rmSync(join(fixture.workspace, ".fx"), { recursive: true, force: true });
     round.n = 2;
-    const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
+    const second = await askIn(fixture, gateway, fixture.workspace, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
 
@@ -5587,8 +5592,6 @@ test("a subagent still runs after its session is resumed where its profile does 
 
 test("a subagent an earlier fx saved with only its profile's name fails with the profile named when the profile is gone", async () => {
   const fixture = createFixture("fx-v2-subagent-profile-name-only-");
-  const other = join(fixture.root, "other");
-  mkdirSync(other);
   writeRepositoryProfile(fixture.workspace, "reviewer", { description: "Reads files", tools: ["read_file"] });
   const round = { n: 1 as 1 | 2 };
   const childBodies: string[] = [];
@@ -5606,7 +5609,7 @@ test("a subagent an earlier fx saved with only its profile's name fails with the
     expect(childLines(fixture.home, id)[0].data.started_with).toBeUndefined();
     rmSync(join(fixture.workspace, ".fx"), { recursive: true, force: true });
     round.n = 2;
-    const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
+    const second = await askIn(fixture, gateway, fixture.workspace, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
 
