@@ -5236,6 +5236,15 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             }
             pointWebSearchAtSession(state);
             if (!try dropUnsupportedSpeeds(state, alloc, msg, session)) return;
+        } else if (!session.run_sources.provider.outlivesRun()) {
+            state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+            adoptActiveSessionProvider(state, alloc, session) catch {
+                return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.internal_error,
+                    .message = "Failed to persist session provider",
+                });
+            };
         }
     } else if (std.mem.eql(u8, config_id, "mode")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -5410,6 +5419,28 @@ pub fn mayRefreshCatalog(state: *const ServerState) bool {
     if (!state.cfg.allowsNativeTools()) return true;
     const subagents = state.subagent_host orelse return true;
     return subagents.quiet();
+}
+
+/// The client picked the provider the session already runs on, which the
+/// environment gave (`FX_PROVIDER`): the pick makes it the session's own, as
+/// a switch to it would, so a model picked on it later is kept with it. The
+/// log keeps it with the model the session runs on it, or, when that model is
+/// the environment's too (`FX_MODEL`), with the settings' model for it, and
+/// keeps no new pair when the settings name none (`session_codec.runChoices`).
+/// The session still runs with what it ran.
+fn adoptActiveSessionProvider(state: *const ServerState, alloc: Allocator, session: *ActiveSessionState) !void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const model: ?[]const u8 = if (session.run_sources.model.outlivesRun())
+        session.model
+    else
+        settingsModelFor(state, session.provider) catch null;
+    if (model) |kept| {
+        try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .provider = .{ .id = session.provider, .model = kept } });
+    } else {
+        debug_trace.logf("acp", "provider pick kept no pair: no model outside the environment provider={s}", .{session.provider.label()});
+    }
+    session.run_sources.provider = .flag;
 }
 
 fn commitActiveSessionProvider(
