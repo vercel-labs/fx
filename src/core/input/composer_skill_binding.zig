@@ -93,7 +93,7 @@ test "composer skill binding owns canonical mutation and transient cleanup" {
     try fixture.seedHistoryBothDirections(alloc);
     fixture.picker.slash_completion_index = 4;
     fixture.picker.slash_completion_window_start = 2;
-    fixture.picker.dismissInlinePicker(.file);
+    fixture.picker.dismissInlinePicker(&fixture.edit, .file);
     try fixture.picker.highlightModel(alloc, "a/model");
     fixture.picker.model_completion_window_start = 3;
     fixture.picker.file_completion_index = 6;
@@ -130,7 +130,7 @@ test "composer skill binding owns canonical mutation and transient cleanup" {
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical_navigation.preferredColumn());
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_window_start);
-    try std.testing.expect(!fixture.picker.isInlinePickerDismissed(.file));
+    try std.testing.expect(!fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.picker.modelHighlight() == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_completion_window_start);
     try std.testing.expectEqual(@as(usize, 6), fixture.picker.file_completion_index);

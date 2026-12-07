@@ -19,6 +19,7 @@ const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 
 const submission_state = @import("../session/submission_state.zig");
+const wait = @import("../wait/wait.zig");
 pub const PendingPhase = submission_state.PendingPhase;
 const PendingPhaseError = submission_state.PendingPhaseError;
 pub const PendingPromptDraft = submission_state.PendingPromptDraft;
@@ -177,6 +178,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const pending = if (agent.submission.pending) |*value| value else return false;
             if (pending.phase != .awaiting_auth) return false;
             pending.phase = .adopted;
+            pending.wait = null;
             agent.submission.retry_after_auth = false;
             app.shell.render_requests.request(.footer);
             debug_trace.eventf(
@@ -363,6 +365,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (pending.phase == .awaiting_hook_check) {
                 if (holdsForHookCheck(app)) return;
                 pending.phase = .adopted;
+                pending.wait = null;
                 debug_trace.eventf(
                     "input",
                     "pending_prompt_hook_check_released",
@@ -384,7 +387,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                         return;
                     };
                     switch (readiness) {
-                        .pending => return,
+                        .pending => |name| {
+                            noteWait(&agent.submission.pending.?, name);
+                            return;
+                        },
                         .current => {},
                         .rejected => {
                             pending = &agent.submission.pending.?;
@@ -426,7 +432,10 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
 
             if (comptime @hasDecl(App, "collectPendingTokenPass")) {
-                if (App.collectPendingTokenPass(app, agent) == .pending) return;
+                if (App.collectPendingTokenPass(app, agent) == .pending) {
+                    noteWait(pending, .checking_token_pass);
+                    return;
+                }
             }
 
             if (comptime @hasDecl(App, "collectPendingSkillRefresh")) {
@@ -434,7 +443,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                     finishPendingSubmissionFailure(app, agent, err);
                     return;
                 };
-                if (readiness == .pending and skillRefreshStillHolds(app, pending)) return;
+                if (readiness == .pending and skillRefreshStillHolds(app, pending)) {
+                    noteWait(pending, .loading_skills);
+                    return;
+                }
             }
 
             // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
@@ -473,6 +485,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                 );
                 return;
             }
+            // The worker has the prompt now, and it waits for the worker to start its turn.
+            noteWait(pending, .starting_turn);
             // Before the release, so no turn can start, and none can be steered, until every held prompt is
             // queued behind this one (`tests/tla/submit_gate/SubmitGate.tla` InOrder).
             admitHeldPrompts(app, agent);
@@ -774,10 +788,17 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (held.items.len == 0) return false;
             const draft = held.orderedRemove(0);
             agent.submission.pending = PendingSubmission.init(draft);
+            noteWait(&agent.submission.pending.?, .starting_turn);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
             debug_trace.eventf("input", "held_prompt_promoted", .{ .turn_id = draft.turn_id }, "held={d}", .{held.items.len});
             return true;
+        }
+
+        /// Notes what the waiting prompt waits for now, on the clock the
+        /// activity row reads. The same wait keeps its start (`wait.begin`).
+        fn noteWait(pending: *PendingSubmission, name: wait.Name) void {
+            pending.wait = wait.begin(pending.wait, name, io_mod.milliTimestamp());
         }
 
         /// Whether a prompt whose skill refresh has not finished keeps
@@ -1338,7 +1359,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const command_end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
             if (command_end != text.len) return false;
             if (std.mem.findScalar(u8, text[1..command_end], '/') != null) return false;
-            if (app.input_runtime.picker.isInlinePickerDismissed(.slash)) return false;
+            if (app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state)) return false;
             if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .slash) return false;
             return completion_rt.slashCompletionCandidateCount(app) == 0;
         }
@@ -1570,6 +1591,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 skill_tokens,
             );
             agent.submission.pending = PendingSubmission.init(draft);
+            noteWait(&agent.submission.pending.?, .starting_turn);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
             debug_trace.eventf(
@@ -2703,7 +2725,7 @@ test "manual compaction cancellation and transition clearing prevent late enqueu
 }
 
 const PendingLifecycleFake = struct {
-    const CredentialReadiness = enum { pending, current, rejected };
+    const CredentialReadiness = union(enum) { pending: wait.Name, current, rejected };
 
     alloc: std.mem.Allocator,
     workspace_root: []const u8 = "/tmp/workspace",
@@ -2813,6 +2835,8 @@ const PendingLifecycleFake = struct {
         }
     } = .{},
     skill_refresh: enum { pending, current, failed } = .current,
+    credential: CredentialReadiness = .current,
+    token_pass: enum { pending, current } = .current,
     skill_refresh_checks: usize = 0,
     /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
     /// null reads the real one.
@@ -2893,8 +2917,13 @@ const PendingLifecycleFake = struct {
         _: anytype,
     ) !CredentialReadiness {
         self.credential_checks += 1;
-        self.credential_holds = true;
-        return .current;
+        // A check that passes chose a credential for the agent's own provider.
+        if (self.credential == .current) self.credential_holds = true;
+        return self.credential;
+    }
+
+    pub fn collectPendingTokenPass(self: *PendingLifecycleFake, _: anytype) @TypeOf(self.token_pass) {
+        return self.token_pass;
     }
 
     pub fn waitingPromptCredentialHolds(self: *PendingLifecycleFake, _: anytype, view: submission_state.PromptView) bool {
@@ -3330,6 +3359,8 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     // The hold moved to the promoted prompt: it was never let go and taken again.
     try std.testing.expect(app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.release_count);
+    // It waits to start from now, as a prompt sent from idle does.
+    try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
 
     // The promoted prompt goes on as any waiting prompt does.
     Runtime.noteCommittedFrame(&app, (&app).agent());
@@ -3339,6 +3370,73 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(third, app.held_admissions[0].turn_id);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+}
+
+test "a waiting prompt says what it waits for at each step, and each wait starts when it begins" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "wait for it", &.{}));
+    const installed = app.agent().submission.wait().?;
+    try std.testing.expectEqual(wait.Name.starting_turn, installed.name);
+    try std.testing.expect(installed.started_ms > 0);
+
+    // The frame and the adoption are part of starting.
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(installed, app.agent().submission.wait().?);
+
+    const steps = [_]struct { credential: PendingLifecycleFake.CredentialReadiness, token_pass: @TypeOf(app.token_pass), skill_refresh: @TypeOf(app.skill_refresh), expected: wait.Name }{
+        .{ .credential = .{ .pending = .reading_keychain }, .token_pass = .current, .skill_refresh = .current, .expected = .reading_keychain },
+        .{ .credential = .{ .pending = .refreshing_sign_in }, .token_pass = .current, .skill_refresh = .current, .expected = .refreshing_sign_in },
+        .{ .credential = .{ .pending = .switching_provider }, .token_pass = .current, .skill_refresh = .current, .expected = .switching_provider },
+        .{ .credential = .current, .token_pass = .pending, .skill_refresh = .current, .expected = .checking_token_pass },
+        .{ .credential = .current, .token_pass = .current, .skill_refresh = .pending, .expected = .loading_skills },
+    };
+    var previous = installed;
+    for (steps) |step| {
+        app.credential = step.credential;
+        app.token_pass = step.token_pass;
+        app.skill_refresh = step.skill_refresh;
+        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+        try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+        const current = app.agent().submission.wait().?;
+        try std.testing.expectEqual(step.expected, current.name);
+        try std.testing.expect(current.started_ms >= previous.started_ms);
+        // The same wait on the next tick keeps its start, so its seconds go on.
+        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+        try std.testing.expectEqual(current, app.agent().submission.wait().?);
+        previous = current;
+    }
+
+    // Queued, the prompt waits for the worker to start its turn.
+    app.skill_refresh = .current;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
+    try std.testing.expect(app.agent().submission.wait().?.started_ms >= previous.started_ms);
+}
+
+test "a prompt held for a sign-in publishes no wait, since the sign-in shows its own state" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 652);
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    app.credential = .{ .pending = .refreshing_sign_in };
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.refreshing_sign_in, app.agent().submission.wait().?.name);
+
+    app.credential = .rejected;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(?wait.Wait, null), app.agent().submission.wait());
+
+    // Once the sign-in lets it go on, its next wait starts then, not at the first refresh.
+    app.credential = .{ .pending = .refreshing_sign_in };
+    try std.testing.expect(Runtime.resumePendingPromptAfterAuth(&app, (&app).agent(), "auth_completion"));
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.refreshing_sign_in, app.agent().submission.wait().?.name);
 }
 
 test "cancelling the sign-in a waiting prompt needs drops it and the prompts held behind it, and says how many" {
