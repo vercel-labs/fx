@@ -312,7 +312,7 @@ test "a wait for the read to finish counts its limit from the call, not from eac
     defer waker.finish();
     try std.testing.expectError(error.Timeout, runtime.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
-    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
+    try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }
 
 test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once with what it was started for" {
