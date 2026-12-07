@@ -408,6 +408,8 @@ describe("fx theme show with a long file name", () => {
     writeFileSync(join(r.themes, `${stem}.json`), JSON.stringify({ type: "dark" }));
     const row = JSON.parse(fx(r, ["theme", "list", "--json"]).stdout).themes.find((t: { name: string }) => t.name === escaped);
     expect(row.problem).toBe(`~/.fx/themes/${escaped}.json has a name /theme can't take`);
+    // The text list names it in full too.
+    expect(fx(r, ["theme"]).stdout).toMatch(new RegExp(`^  ${escaped.replaceAll("\\", "\\\\")} +your file has a name /theme can't take$`, "m"));
     const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
     expect(shown.problems).toHaveLength(1);
     expect(shown.problems[0].file).toBe(`~/.fx/themes/${escaped}.json`);

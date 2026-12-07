@@ -1806,7 +1806,7 @@ pub const ThemeListSnapshot = struct {
         name_width = @min(name_width, theme_list_name_columns);
         for (self.themes) |theme| {
             try out.writer.writeAll(if (theme.current) "* " else "  ");
-            try writeSafeInline(&out.writer, arena, theme.name, 128);
+            try writeSafeInline(&out.writer, arena, theme.name, theme_text_max_bytes);
             const width = text_utils.terminalSafeVisibleWidth(theme.name);
             try out.writer.splatByteAll(' ', (if (width < name_width) name_width - width else 0) + 2);
             try writeSafeInline(&out.writer, arena, theme.about, 240);
