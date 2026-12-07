@@ -433,8 +433,8 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeSessionFolderRelaunch()
     else
         null;
-    // Frees the restart's launch prompt on every return: a restart that
-    // starts replaces the process and never returns.
+    // Frees the restart's launch prompt and flags on every return: a restart
+    // that starts replaces the process and never returns.
     defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
     const relaunches = relaunch_request != null or folder_relaunch != null;
     // A quit the user chose removes the terminal's resume record. A relaunch
@@ -591,11 +591,12 @@ fn replaceProcessDefault(
     return std.process.replace(zio, options);
 }
 
-/// Starts fx again as `fx --resume <id>` in the session's folder, which the
-/// picker's folder question chose (D112). The launch then reads that folder's
-/// settings, instructions, skills, hooks, and MCP servers, as any launch
-/// there does. Returns only when the start failed, after it says how to
-/// resume by hand.
+/// Starts fx again as `fx <launch flags> --resume <id>` in the session's
+/// folder, which the picker's folder question chose (D112). The launch then
+/// reads that folder's settings, instructions, skills, hooks, and MCP
+/// servers, as any launch there does, but keeps this launch's flags and the
+/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
+/// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -603,8 +604,8 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     // `std.process.replace` keeps the process folder on Linux whatever its
     // `cwd` says, so the folder changes here.
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
-    var argv_buf: [folder_relaunch_max_args][]const u8 = undefined;
-    const argv = folderRelaunchArgv(&argv_buf, exe_buf[0..exe_len], relaunch);
+    const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    defer alloc.free(argv);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
@@ -615,32 +616,6 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
         .environ_map = if (relaunch_environ) |*environ| environ else null,
     });
     writeFolderRelaunchFailure(deps, err, relaunch);
-}
-
-const folder_relaunch_max_args = 5;
-
-/// `fx --resume <id>`, and the launch's first prompt after `--` when it
-/// waited for the answer, so a prompt that starts with `-` stays a prompt.
-fn folderRelaunchArgv(buf: *[folder_relaunch_max_args][]const u8, exe: []const u8, relaunch: *const app_session_runtime.FolderRelaunch) []const []const u8 {
-    buf[0..3].* = .{ exe, "--resume", relaunch.sessionId() };
-    const prompt = relaunch.launch_prompt orelse return buf[0..3];
-    buf[3..5].* = .{ "--", prompt };
-    return buf[0..5];
-}
-
-test "the folder restart passes the launch's waiting first prompt on after --" {
-    var relaunch = try app_session_runtime.FolderRelaunch.init("/a", "abc123");
-    var buf: [folder_relaunch_max_args][]const u8 = undefined;
-    const plain = folderRelaunchArgv(&buf, "/bin/fx", &relaunch);
-    try std.testing.expectEqual(@as(usize, 3), plain.len);
-    try std.testing.expectEqualStrings("abc123", plain[2]);
-    relaunch.launch_prompt = try std.testing.allocator.dupe(u8, "-fix the bug");
-    defer relaunch.deinit(std.testing.allocator);
-    const with_prompt = folderRelaunchArgv(&buf, "/bin/fx", &relaunch);
-    try std.testing.expectEqual(@as(usize, 5), with_prompt.len);
-    try std.testing.expectEqualStrings("--resume", with_prompt[1]);
-    try std.testing.expectEqualStrings("--", with_prompt[3]);
-    try std.testing.expectEqualStrings("-fix the bug", with_prompt[4]);
 }
 
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {

@@ -725,6 +725,9 @@ const App = struct {
     should_exit: bool = false,
     /// The restart the picker's folder question asked for, which the exit runs.
     session_folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
+    /// This launch's flags as argv words, for the restart in a session's
+    /// folder (`LaunchModifiers.relaunch_args`, D112). Owned.
+    launch_args: [][]u8 = &.{},
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
     /// The clipboard image read for /paste and Ctrl+V, off the input loop.
@@ -903,6 +906,9 @@ const App = struct {
             launch.requested_resume = null;
         }
         errdefer if (app.requested_resume) |*target| target.deinit(alloc);
+        // A copy: a failed init runs again on the same launch.
+        app.launch_args = try cli_surface.dupeArgs(alloc, launch.modifiers.relaunch_args);
+        errdefer cli_surface.freeArgs(alloc, app.launch_args);
         // The `fx "<prompt>"` prompt is the first instance's.
         app.main_agent.submission.launch_prompt = launch.initial_prompt;
         launch.initial_prompt = null;
@@ -1577,6 +1583,9 @@ const App = struct {
             self.requested_resume = null;
         }
         if (self.session_folder_relaunch) |*relaunch| relaunch.deinit(self.alloc);
+        self.session_folder_relaunch = null;
+        cli_surface.freeArgs(self.alloc, self.launch_args);
+        self.launch_args = &.{};
         main_agent.session.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
         app_permission_runtime.Runtime(App).deinitSessionGrants(self, main_agent);

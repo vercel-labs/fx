@@ -741,7 +741,8 @@ test.skipIf(!tmuxAvailable())(
 );
 
 /// A session saved by `fx ask` in `first`, and the picker opened in `other`
-/// (D112). A prompt that holds FOLDER_PWD runs `pwd` in the shell.
+/// (D112). A prompt that holds FOLDER_PWD runs `pwd` in the shell, and one
+/// that holds FOLDER_TOUCH writes a file, which ask mode asks about.
 async function setupTwoFolders() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-folder-")));
   const home = join(root, "home");
@@ -751,6 +752,9 @@ async function setupTwoFolders() {
   const stderrPath = join(root, "stderr.log");
   writeFileSync(stderrPath, "");
   const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("FOLDER_TOUCH")) {
+      return body.includes("touch_1") ? fakeGatewayFinalText("TOUCH_DONE") : fakeShellRun("touch_1", "touch folder-ask-marker.txt");
+    }
     if (!body.includes("FOLDER_PWD")) return fakeGatewayFinalText("FOLDER_STARTED");
     return body.includes("pwd_1") ? fakeGatewayFinalText("PWD_DONE") : fakeShellRun("pwd_1", "pwd");
   });
@@ -791,11 +795,11 @@ async function sessionFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders
   return (JSON.parse(stdout).sessions as Array<{ id: string; workspace_root: string }>).map((session) => [session.id, session.workspace_root]);
 }
 
-/// `fx -r` in the other folder, with the picker on every folder's sessions
-/// and the session's row selected.
-async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>): Promise<TmuxSession> {
+/// `fx -r` in the other folder, with `flags` before it, and the picker on
+/// every folder's sessions with the session's row selected.
+async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>, flags = ""): Promise<TmuxSession> {
   const active = await TmuxSession.create({
-    cmd: `"${FX_BIN}" -r`,
+    cmd: `"${FX_BIN}"${flags ? ` ${flags}` : ""} -r`,
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
@@ -834,6 +838,48 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.other]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the folder restart keeps the launch's --ask, so a write still asks though full access is set (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // FX_PERMISSION_MODE gives full access; the launch flag narrows it to ask.
+      active = await openPickerOnAllFolders(fixture, "--ask");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      await active.sendText("FOLDER_TOUCH");
+      await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      const touchRequest = fixture.gateway.requests.find((request) => request.body.includes("FOLDER_TOUCH"));
+      expect(touchRequest?.body).toContain("Runtime context: permission mode is ask.");
+      expect(touchRequest?.body).toContain(`workspace_root: ${fixture.first}`);
+      // 3 refuses the command, and the turn ends without it.
+      await active.sendKeys("3");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("TOUCH_DONE") && hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      expect(existsSync(join(fixture.first, "folder-ask-marker.txt"))).toBe(false);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {

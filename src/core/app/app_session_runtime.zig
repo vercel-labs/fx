@@ -2156,11 +2156,19 @@ pub fn Runtime(comptime App: type) type {
                         question.refused = true;
                         return;
                     };
+                    const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
+                    const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
+                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, mode) catch |err| {
+                        debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
+                        question.refused = true;
+                        return;
+                    };
                     debug_trace.logf("session", "event=picker_folder_restart session={s}", .{question.request.session_id});
                     if (comptime @hasField(App, "session_folder_relaunch")) {
                         relaunch.launch_prompt = takeWaitingLaunchPrompt(agent);
+                        if (app.session_folder_relaunch) |*old| old.deinit(app.alloc);
                         app.session_folder_relaunch = relaunch;
-                    }
+                    } else relaunch.deinit(app.alloc);
                     open.dropQuestion("restart");
                     if (comptime @hasField(App, "should_exit")) app.should_exit = true;
                 },
