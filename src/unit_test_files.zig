@@ -176,6 +176,7 @@ test {
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
     _ = @import("core/cli/completion.zig");
+    _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/cli/doctor_probes.zig");
     _ = @import("core/cli/doctor_runtime.zig");
