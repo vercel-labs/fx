@@ -958,7 +958,15 @@ pub const Grid = struct {
 
     fn dispatchOscAndFinish(self: *Grid) !void {
         defer self.cancelControlSequence();
-        if (self.string_dropped) return;
+        if (self.string_dropped) {
+            // A link opener too long to keep still starts its link: the
+            // text after it is that link's, not the one open before it, so
+            // it draws unlinked, as after a link the pool cannot hold
+            // (`hyperlinkOverLimit`). The start of the string stays read,
+            // and a close is never this long.
+            if (std.mem.startsWith(u8, self.osc_buffer.items, "8;")) self.clearActiveHyperlink();
+            return;
+        }
         try self.dispatchOsc();
     }
 
@@ -5858,6 +5866,44 @@ test "a string a grid drops ends where a terminal ends it, in any reads, and the
             try testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(case.text.len)).?.style.hyperlink_id);
         } else {
             try testing.expectEqual(@as(u32, 0), first);
+        }
+    };
+}
+
+test "a link opener too long to keep ends the link open before it, in any reads" {
+    // From #4772's ship gate: a dropped opener applied nothing, so the text
+    // after it kept the link open before it, and drew linked to an address
+    // that is not its own.
+    const alloc = testing.allocator;
+    const past = text_utils.repeat("x", max_string_bytes + 8);
+    const short = "\x1b]8;;https://short.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const Case = struct { bytes: []const u8, linked: []const ?[]const u8 };
+    const cases = [_]Case{
+        // Ended by ST or BEL, the long opener ends the short link; the next
+        // link opens as usual.
+        .{ .bytes = short ++ "a\x1b]8;;https://" ++ past ++ "\x1b\\bc" ++ close ++ "d\x1b]8;;https://next.example\x1b\\e" ++ close, .linked = &.{ "https://short.example", null, null, null, "https://next.example" } },
+        .{ .bytes = short ++ "a\x1b]8;id=7;https://" ++ past ++ "\x07bc" ++ close, .linked = &.{ "https://short.example", null, null } },
+        // A string that CAN cancels applies nothing, so the link stays open.
+        .{ .bytes = short ++ "a\x1b]8;;https://" ++ past ++ "\x18b" ++ close, .linked = &.{ "https://short.example", "https://short.example" } },
+        // Another string too long to keep leaves the link as it is.
+        .{ .bytes = short ++ "a\x1b]52;c;" ++ past ++ "\x1b\\b" ++ close, .linked = &.{ "https://short.example", "https://short.example" } },
+    };
+    for (cases) |case| for ([_]usize{ 1, 7, 4093, case.bytes.len }) |read| {
+        errdefer std.debug.print("case {s}... in reads of {d}\n", .{ case.bytes[short.len..@min(case.bytes.len, short.len + 8)], read });
+        var grid = try Grid.init(alloc, 10, 1);
+        defer grid.deinit();
+        grid.over_limit = .drop;
+        var offset: usize = 0;
+        while (offset < case.bytes.len) : (offset += read) try grid.feed(case.bytes[offset..@min(case.bytes.len, offset + read)]);
+        try testing.expect(grid.atControlSequenceBoundary());
+        for (case.linked, 1..) |want, col| {
+            const id = grid.cellAt(1, @intCast(col)).?.style.hyperlink_id;
+            if (want) |url| {
+                try testing.expectEqualStrings(url, grid.hyperlinkUrl(id).?);
+            } else {
+                try testing.expectEqual(@as(u32, 0), id);
+            }
         }
     };
 }
