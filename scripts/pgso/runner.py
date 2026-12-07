@@ -13,7 +13,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import TextIO
+from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
@@ -179,6 +179,15 @@ def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> 
             if not _writable(fd, deadline, give_up):
                 return False
     return True
+
+
+def json_result(value: object, **dumps_options: Any) -> str:
+    """`value` as one JSON result line, as `json.dumps(value, **dumps_options)`
+    writes it, with every LEGACY_COMMAND_MARKER written as "##\\u005b". A
+    result can hold outside text, such as a child's error, and json.dumps
+    leaves "##[" as it is; "#" appears in JSON only inside a string, so the
+    escape is always valid there and the value reads back the same."""
+    return json.dumps(value, **dumps_options).replace(LEGACY_COMMAND_MARKER, "##\\u005b") + "\n"
 
 
 def show_result(text: str) -> None:

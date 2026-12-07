@@ -424,6 +424,39 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(shown, runner.display_line(shown))
         self.assertEqual("plain # [x] #x [y]", runner.display_line("plain # [x] #x [y]"))
 
+    def test_a_json_result_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The #4753 gate: the unit-tests summary keeps a child's error, and
+        # json.dumps leaves "##[" as it is.
+        value = {"error": "fx-test ended early ##[add-mask]x", "list": ["###[error]y"]}
+        for options in ({"indent": 2, "sort_keys": True}, {"separators": (",", ":"), "sort_keys": True}):
+            with self.subTest(options=options):
+                text = runner.json_result(value, **options)
+                self.assertNotIn("##[", text)
+                self.assertTrue(text.endswith("\n"))
+                self.assertEqual(value, json.loads(text))
+        self.assertEqual(json.dumps({"a": [1, "b"]}) + "\n", runner.json_result({"a": [1, "b"]}))
+
+    def test_the_unit_tests_summary_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The #4753 gate: `python3 -m scripts.pgso unit-tests` prints its
+        # summary, which keeps the first run's error, as JSON on stdout.
+        import argparse
+
+        from scripts.pgso import __main__ as pgso_main
+
+        summary = {"retried": True, "first_attempt": {"error": "fx-test ended early ##[add-mask]x", "failed_tests": []}}
+        arguments = argparse.Namespace(command="unit-tests", output_dir=pathlib.Path("out"), zig=None, llvm_bin=None, target=None, update_channel=None, shard=None)
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(pgso_main, "parse_args", return_value=arguments),
+            mock.patch.object(pgso_main, "ensure_fresh_output", return_value=pathlib.Path("out")),
+            mock.patch.object(pgso_main.Toolchain, "discover", return_value=None),
+            mock.patch.object(pgso_main.unit_tests, "transformed_unit_tests", return_value=summary),
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(0, pgso_main.main([]))
+        self.assertNotIn("##[", stdout.getvalue())
+        self.assertEqual(summary, json.loads(stdout.getvalue()))
+
     def test_a_line_break_in_a_command_or_log_path_stays_behind_the_gutter(self) -> None:
         # The deep review of #4698: run_checked's own lines, with a line feed
         # in the command and in the log path.
