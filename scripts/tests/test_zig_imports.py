@@ -416,7 +416,8 @@ def is_zig_text(node: ast.AST, text_names: set[str]) -> bool:
     called = node.func
     if isinstance(called.value, ast.Name) and called.value.id == "zig_text":
         return called.attr in ("read", "decode")
-    return called.attr == "text" and bool(node.args)
+    # `.text(path)`, with its path given by position or by keyword.
+    return called.attr == "text" and bool(node.args or node.keywords)
 
 
 def scope_body(scope: ast.AST) -> list[ast.AST]:
@@ -673,6 +674,20 @@ class ZigTextTests(unittest.TestCase):
         # `codecs.open` and `tokenize.open` name it `filename` (the #4831 gate).
         self.assertEqual(["k.py:4: open", "k.py:5: open", "k.py:8: open", "k.py:9: open"], zig_text_reads(source, "k.py"))
 
+    def test_the_check_finds_zig_text_read_with_its_path_by_keyword(self) -> None:
+        # The deep review of #4831: `.text(path)` counted as Zig text only
+        # with its path given by position, so `tree.text(path=...)` cut into
+        # lines was missed.
+        source = textwrap.dedent(
+            """
+            def f(tree, source):
+                tree.text(path=source).splitlines()
+                tree.text(source).splitlines()
+                tree.text().splitlines()
+            """
+        ).encode()
+        self.assertEqual(["t.py:3: splitlines", "t.py:4: splitlines"], zig_text_reads(source, "t.py"))
+
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
         # The deep review of #4418: reads in a class body or a lambda, and
         # names bound by an annotated assignment or a tuple loop target, were
@@ -777,12 +792,14 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     entry_text itself, whatever its sink."""
     function = call.func
     if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
-        return list(call.args) + [keyword.value for keyword in call.keywords if keyword.arg in ("sep", "end")]
+        # `**options` can hold `sep` or `end`, so it counts as text too.
+        return list(call.args) + [keyword.value for keyword in call.keywords if keyword.arg in ("sep", "end", None)]
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
     sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
     if sink_keyword or any(is_stderr(argument) for argument in call.args):
-        if isinstance(function, ast.Name) and function.id == "emit_progress":
+        # By its name or through its module, as `runner.emit_progress`.
+        if (isinstance(function, ast.Name) and function.id == "emit_progress") or (isinstance(function, ast.Attribute) and function.attr == "emit_progress"):
             return []
         texts = [argument for argument in call.args if not is_stderr(argument)]
         # A keyword's value is text too, but for `show`'s own `give_up`,
@@ -957,6 +974,8 @@ class StderrTests(unittest.TestCase):
             "other(sys.stderr, give_up=raw)": 'import sys\ndef f(raw):\n    other(sys.stderr, give_up=raw)\n',
             "print('ok', sep=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", sep=raw, file=sys.stderr)\n',
             "print('ok', end=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", end=raw, file=sys.stderr)\n',
+            # The deep review of #4831: `**options` can supply `sep` or `end`.
+            "print('ok', file=sys.stderr, **options)": 'import sys\ndef f(options):\n    print("ok", file=sys.stderr, **options)\n',
         }
         for name, source in raw.items():
             with self.subTest(raw=name):
@@ -971,6 +990,9 @@ class StderrTests(unittest.TestCase):
             # `give_up` exemption.
             "x.show(sink=sys.stderr, text='plain', give_up=stop)": 'import sys\ndef f(x, stop):\n    x.show(sink=sys.stderr, text="plain", give_up=stop)\n',
             "pgso.show(sys.stderr, 'plain', give_up=stop)": 'import sys\ndef f(stop):\n    pgso.show(sys.stderr, "plain", give_up=stop)\n',
+            # The deep review of #4831: emit_progress called through its module.
+            "runner.emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(f"{raw}", sink=sys.stderr)\n',
+            "runner.emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(raw, None, sys.stderr)\n',
         }
         for name, source in safe.items():
             with self.subTest(safe=name):
