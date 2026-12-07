@@ -1282,8 +1282,10 @@ test("ACP keeps no FX_MODEL in a new session's log or after an effort change, an
   }
 }, 45000);
 
-test("ACP keeps no FX_PROVIDER in a new session's log or after an effort change, and the session runs on it", async () => {
+test("ACP keeps no FX_PROVIDER in a new session's log or with a model the client picks on it, and the session runs on it", async () => {
   const fixture = createConfiguredProviderFixture();
+  (fixture.settings.providers.remote.model_metadata as Record<string, any>)["remote-other"] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+  fixture.save();
   try {
     const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote" } });
     try {
@@ -1295,19 +1297,23 @@ test("ACP keeps no FX_PROVIDER in a new session's log or after an effort change,
         const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
         return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
       };
-      const sent = fixture.requests.length;
-      // The first prompt writes the session's log (D24).
-      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
-      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      const turnModels = async (text: string) => {
+        const sent = fixture.requests.length;
+        const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }) as any;
+        if (prompted.error) throw new Error(JSON.stringify(prompted));
+        const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
+        expect(turn.length).toBeGreaterThan(0);
+        return [...new Set(turn.map((request) => `${request.body?.model} ${request.authorization}`))];
+      };
+      // The first prompt writes the session's log (D24), and runs on remote.
+      expect(await turnModels("first")).toEqual(["remote-model Bearer own-provider-token"]);
       // FX_PROVIDER is this run's: the session keeps the settings' pair.
       expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
-      const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
-      expect(turn.length).toBeGreaterThan(0);
-      for (const request of turn) {
-        expect({ model: request.body?.model, authorization: request.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
-      }
-      const effort = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }) as any;
-      if (effort.error) throw new Error(JSON.stringify(effort));
+      // A model the client picks runs on FX_PROVIDER's provider, which the
+      // session does not keep, so neither is kept.
+      const picked = await client.request("session/set_config_option", { sessionId, configId: "model", value: "remote-other" }) as any;
+      if (picked.error) throw new Error(JSON.stringify(picked));
+      expect(await turnModels("second")).toEqual(["remote-other Bearer own-provider-token"]);
       expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
       client.endStdin();
       expect(await client.waitForExit()).toBe(0);

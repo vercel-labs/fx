@@ -695,13 +695,14 @@ pub const SessionSink = union(enum) {
     }
 
     /// The client chose `change` for the session, which runs as `live`
-    /// before it, and the store keeps it: the session log writes the
-    /// session's preferences with it, and a snapshot store saves the whole
-    /// session with `runtime`, the change being the session's own choice
-    /// (`takeLive`). A snapshot session never changes its provider, and a
-    /// journal or no store keeps no preferences. The caller holds the
-    /// session's write lock and sets the live value only once this returns,
-    /// on every host.
+    /// before it, and the store keeps it as the session's own choice: the
+    /// session log writes it over the preferences it keeps, and a snapshot
+    /// store saves the whole session with `runtime` (`takeLive`). Neither
+    /// keeps a value of `live` that is not the session's own, such as the
+    /// environment's model (`session_codec.runChoices`). A snapshot session
+    /// never changes its provider, and a journal or no store keeps no
+    /// preferences. The caller holds the session's write lock and sets the
+    /// live value only once this returns, on every host.
     pub fn preferenceChosen(
         self: SessionSink,
         alloc: Allocator,
@@ -714,31 +715,23 @@ pub const SessionSink = union(enum) {
             .v2 => |log| {
                 var stored = try log.currentPreferences(alloc);
                 defer stored.deinit(alloc);
-                // A provider, a model, or an effort is written with what the
-                // session runs on beside it; Fast and Ultrafast change only
-                // their own field of what the log keeps.
-                var next: session_codec.DurableSessionPreferences = .{
-                    .provider = live.provider.value,
-                    .model = @constCast(live.model.value),
-                    .effort = live.effort.value,
-                    .fast_mode = live.fast_mode.value,
-                    .ultrafast_mode = stored.ultrafast_mode,
-                };
+                // Each change writes only its own field of what the log
+                // keeps, and a model only as the pair that runs: with the
+                // provider the session runs on, when that provider is the
+                // session's own and not the environment's.
+                var next = stored;
                 switch (change) {
                     .provider => |chosen| {
                         next.provider = chosen.id;
                         next.model = @constCast(chosen.model);
                     },
-                    .model => |model| next.model = @constCast(model),
+                    .model => |model| next = stored.withRunChoices(session_codec.runChoices(.{
+                        .provider = live.provider,
+                        .model = .{ .value = model, .source = .flag },
+                    })),
                     .effort => |effort| next.effort = effort,
-                    .fast_mode => |fast| {
-                        next = stored;
-                        next.fast_mode = fast;
-                    },
-                    .ultrafast_mode => |ultrafast| {
-                        next = stored;
-                        next.ultrafast_mode = ultrafast;
-                    },
+                    .fast_mode => |fast| next.fast_mode = fast,
+                    .ultrafast_mode => |ultrafast| next.ultrafast_mode = ultrafast,
                 }
                 try log.setPreferences(next);
             },
@@ -1430,6 +1423,56 @@ test "a snapshot sink keeps only the whole session, as the session's one store, 
     const none: SessionSink = .none;
     try std.testing.expectEqual(@as(?*const session_codec.DurableSessionState, null), none.savedSnapshot());
     try std.testing.expectEqual(@as(?i64, null), none.wholeSessionSavedMs());
+}
+
+test "a session log keeps each preference the client chose, and never the environment's model or provider beside it" {
+    if (comptime !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var settings_model = "openai/settings-model".*;
+    const sink = try SessionSink.createLog(alloc, &store, "/w", .acp, .{
+        .preferences = .{ .model = &settings_model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer sink.close();
+    var runtime = session_runtime.SessionRuntime.init(4);
+    defer runtime.deinit(alloc);
+    const Kept = struct {
+        fn expect(log: SessionSink, provider: model_provider.ProviderId, model: []const u8, effort: types.ReasoningEffort) !void {
+            var kept = try log.currentPreferences(std.testing.allocator);
+            defer kept.deinit(std.testing.allocator);
+            try std.testing.expect(kept.provider.eql(provider));
+            try std.testing.expectEqualStrings(model, kept.model);
+            try std.testing.expect(kept.effort.eql(effort));
+        }
+    };
+    // The session runs on FX_MODEL, which an effort change does not keep.
+    var live: LiveSession = .{
+        .provider = .{ .value = .gateway, .source = .session },
+        .model = .{ .value = "openai/env-model", .source = .env },
+        .effort = .{ .value = .auto, .source = .session },
+        .fast_mode = .{ .value = false, .source = .session },
+        .ultrafast_mode = .{ .value = false, .source = .session },
+        .now_ms = 1,
+    };
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .effort = .literal("high") });
+    try Kept.expect(sink, .gateway, "openai/settings-model", .literal("high"));
+    // A model the client picks on the session's own provider is kept.
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .model = "openai/picked" });
+    try Kept.expect(sink, .gateway, "openai/picked", .literal("high"));
+    // On FX_PROVIDER's provider it is not: the log keeps the pair it had.
+    live.provider = .{ .value = .codex, .source = .env };
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .model = "gpt-env-provider" });
+    try Kept.expect(sink, .gateway, "openai/picked", .literal("high"));
+    // A provider the client picks is kept with its model.
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .provider = .{ .id = .codex, .model = "gpt-chosen" } });
+    try Kept.expect(sink, .codex, "gpt-chosen", .literal("high"));
 }
 
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {

@@ -5433,6 +5433,8 @@ fn commitActiveSessionProvider(
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
+    session.run_sources.provider = .flag;
+    session.run_sources.model = .flag;
 }
 
 fn commitActiveSessionModel(
