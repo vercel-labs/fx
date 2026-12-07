@@ -141,6 +141,14 @@ pub const Writer = struct {
     }
 
     fn writeFrame(self: *Writer, alloc: Allocator, frame: jsonrpc.OutgoingFrame, notification: bool) !void {
+        // A queue that refuses every frame refuses this one before it is built, so a handler
+        // that goes on after a cut or a stop, as the ACP handlers do, costs nothing per frame.
+        if (self.outbox) |box| {
+            if (box.closed()) {
+                if (notification) return;
+                return error.BrokenPipe;
+            }
+        }
         const slice = try encodeFrame(alloc, frame);
         defer alloc.free(slice);
         try self.writeSlice(slice, notification);
@@ -278,6 +286,14 @@ pub const Outbox = struct {
         };
         self.bytes += frame.len;
         self.changed.broadcast(io);
+    }
+
+    /// Whether every later frame is refused: the stream broke, or the connection is ending.
+    fn closed(self: *Outbox) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.broken or self.stopping;
     }
 
     /// Breaks the stream, as a cut frame does (`Writer.cut`).
@@ -454,6 +470,18 @@ test "Outbox refuses an offer past its limit at once, and the connection's strea
     try std.testing.expectEqual(@as(usize, 0), outbox.bytes);
     try writer.writeNotification(alloc, "session/update", "{}");
     try std.testing.expectError(error.BrokenPipe, writer.writeResponse(alloc, .{ .integer = 1 }, "{}"));
+}
+
+test "a cut queue refuses a frame before it is built: no allocation, BrokenPipe for a response, nothing for a notification" {
+    var outbox = Outbox.init(std.testing.allocator, 1024);
+    defer outbox.deinit();
+    var writer = Writer.initQueued(&outbox);
+    writer.cut("test");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const alloc = failing.allocator();
+    try std.testing.expectError(error.BrokenPipe, writer.writeResponse(alloc, .{ .integer = 1 }, "{}"));
+    try writer.writeNotification(alloc, "session/update", "{}");
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }
 
 test "Outbox drain sends every frame once in order, and a write waits for room instead of failing" {
