@@ -1400,21 +1400,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest = run_aggregate(arguments)
             show_result(f"{manifest}\n")
             return 0
-    except PgsoError as error:
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
         output = getattr(arguments, "output_dir", None)
         if isinstance(output, pathlib.Path):
-            output.mkdir(parents=True, exist_ok=True)
-            failure = output / "failure.json"
-            _write_json(
-                failure,
-                {
-                    "schema_version": 1,
-                    "status": "failed",
-                    "eligible": False,
-                    "command": arguments.command,
-                    "error": str(error),
-                },
-            )
+            try:
+                output.mkdir(parents=True, exist_ok=True)
+                failure = output / "failure.json"
+                _write_json(
+                    failure,
+                    {
+                        "schema_version": 1,
+                        "status": "failed",
+                        "eligible": False,
+                        "command": arguments.command,
+                        "error": str(error),
+                    },
+                )
+            except OSError as write_error:
+                # The error still prints when its record cannot be written.
+                show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
         show(sys.stderr, f"Distributed PGSO failed: {entry_text(str(error))}\n")
         return 1
 

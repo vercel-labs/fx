@@ -98,5 +98,55 @@ class UnreadablePathTests(unittest.TestCase):
             self.assert_named_error(caught.exception, source)
 
 
+class CommandSafetyNetTests(unittest.TestCase):
+    """An OSError that no step turned into a PgsoError ends each PGSO command
+    with one escaped error line, not a traceback (the #4801 gate: a seed
+    folder that cannot be searched failed in PipelinePaths.open, before any
+    step's own handler)."""
+
+    def run_command(self, label: str, patch: contextlib.AbstractContextManager, run) -> str:
+        import io
+
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with patch, contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            self.assertEqual(1, run())
+        return stderr.getvalue() + stdout.getvalue()
+
+    def assert_one_entry(self, label: str, shown: str) -> None:
+        lines = shown.splitlines()
+        self.assertTrue(lines[0].startswith(label), shown)
+        self.assertIn("Permission denied", shown)
+        self.assertNotIn("Traceback", shown)
+        for line in lines[1:]:
+            self.assertTrue(line.startswith(("     | ", label)), shown)
+
+    def test_every_command_ends_an_os_error_with_one_entry(self) -> None:
+        from scripts.pgso import addon
+
+        error = PermissionError(13, "Permission denied", "/runner/temp/seed\n[pgso] fake")
+        cases = (
+            ("PGSO failed: ", mock.patch.object(pgso_main, "parse_args", side_effect=error), lambda: pgso_main.main([])),
+            ("PGSO corpus failed: ", mock.patch.object(corpus, "load_corpus", side_effect=error), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
+            ("Distributed PGSO failed: ", mock.patch.object(distributed, "run_plan", side_effect=error), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("[pgso] error: ", mock.patch.object(addon, "_run_command", side_effect=error), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
+        )
+        for label, patch, run in cases:
+            with self.subTest(label=label):
+                self.assert_one_entry(label, self.run_command(label, patch, run))
+
+    def test_a_distributed_failure_record_that_cannot_be_written_still_prints_the_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:
+            seed = pathlib.Path(tmp) / "seed"
+            arguments = ["train-shard", "--seed-dir", str(seed), "--output-dir", str(pathlib.Path(tmp) / "out"), "--shard-id", "1", "--scenarios", "a", "--llvm-bin", "/x"]
+            patches = contextlib.ExitStack()
+            patches.enter_context(mock.patch.object(distributed, "run_training_shard", side_effect=PgsoError("seed manifest does not exist")))
+            patches.enter_context(mock.patch.object(distributed, "_write_json", side_effect=PermissionError(13, "Permission denied", "failure.json")))
+            shown = self.run_command("Distributed PGSO", patches, lambda: distributed.main(arguments))
+        self.assertIn("Distributed PGSO could not write failure.json: ", shown)
+        self.assertIn("Distributed PGSO failed: seed manifest does not exist", shown)
+        self.assertNotIn("Traceback", shown)
+
+
 if __name__ == "__main__":
     unittest.main()

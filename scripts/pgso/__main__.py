@@ -637,7 +637,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest_path = run_command(arguments)
             show_result(f"{manifest_path}\n")
             return 0
-    except PgsoError as error:
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
         show(sys.stderr, f"PGSO failed: {entry_text(str(error))}\n")
         return 1
 
