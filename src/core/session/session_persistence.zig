@@ -849,10 +849,11 @@ pub const SessionPickerOpen = struct {
                 },
             };
             defer if (saved) |folder| alloc.free(folder);
-            const saved_is_folder = if (saved) |folder| io_mod.isDirectory(folder) else false;
+            const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(alloc, folder) else null;
+            defer if (saved_real) |folder| alloc.free(folder);
             var line: std.Io.Writer.Allocating = .init(alloc);
             defer line.deinit();
-            switch (resume_folder.choose(saved, saved_is_folder, here)) {
+            switch (resume_folder.choose(saved, saved_real, here)) {
                 .here => return false,
                 .elsewhere => |folder| {
                     if (!self.request.stay_here) {
