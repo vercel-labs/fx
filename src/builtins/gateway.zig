@@ -805,25 +805,25 @@ fn streamAgentCompletion(
         );
         return err;
     };
-    const diagnostics = if (result.status == .ok)
-        vercel_failure_diagnostics.FailureDiagnostics{}
-    else
-        vercel_failure_diagnostics.collect(alloc, payload, result.err_body);
-    if (result.status != .ok) return .{
-        .failed = .{
-            .kind = gatewayFailureKind(alloc, result.status, result.err_body),
+    if (result.status != .ok) {
+        // The body can echo the credential it refused. Only the kind is read
+        // from the raw body, on `Wiping`; the detail and every diagnostic are
+        // made from the masked body, so no copy of the key outlives the masker.
+        const kind = gatewayFailureKind(alloc, result.status, result.err_body);
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null;
+        const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
+        return .{ .failed = .{
+            .kind = kind,
             .http_status = result.status,
-            // The body can echo the credential it refused, and it reaches the
-            // screen and the trace.
-            .detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null,
+            .detail = detail,
             .diagnostics = .{
                 .schema = diagnostics.schema,
                 .request_shape = diagnostics.request_shape,
             },
             .retry_after_seconds = result.retry_after_seconds,
             .ownership = .owned,
-        },
-    };
+        } };
+    }
     return .{ .completed = .{
         .completion = result.completion,
         .ownership = .owned,
@@ -858,6 +858,79 @@ test "Gateway 429 naming a used-up quota is not a rate limit" {
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.rate_limited, gatewayFailureKind(alloc, .too_many_requests, null));
     // Only a 429 changes kind.
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.forbidden, gatewayFailureKind(alloc, .forbidden, quota_body));
+}
+
+test "a Gateway 400 that quotes the key in its schema fields keeps no key in its diagnostics, and wipes every block" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, schema: []const u8 }{
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input","param":["prompt",0,"SECRET_MARK"],"expected":"string","received":"SECRET_MARK"}}
+            ,
+            .schema = "path=prompt.0._ expected=string received=_",
+        },
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input","param":"\u0053ECRET_MARK","received":"\u0053ECRET_MARK"}}
+            ,
+            .schema = "path=_ received=_",
+        },
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input: expected SECRET_MARK, received SECRET_MARK","param":["prompt",0,"content"]}}
+            ,
+            .schema = "path=prompt.0.content",
+        },
+    };
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    for (cases) |case| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "400 Bad Request", case.body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+        defer env.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const failure = switch (result) {
+            .failed => |failed| failed,
+            .completed => return error.TestExpectedFailure,
+        };
+        const schema = try alloc.dupe(u8, failure.diagnostics.schema orelse "");
+        defer alloc.free(schema);
+        const detail_has_key = std.mem.find(u8, failure.detail orelse "", "SECRET_MARK") != null;
+        result.deinit(scan.allocator());
+
+        try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.invalid_request, failure.kind);
+        try std.testing.expectEqualStrings(case.schema, schema);
+        try std.testing.expect(!detail_has_key);
+        try scan.expectWiped();
+    }
 }
 
 fn fetchCredits(

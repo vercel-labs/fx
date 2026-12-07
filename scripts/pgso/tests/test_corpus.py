@@ -1289,5 +1289,25 @@ class PgsoCorpusListErrorTests(unittest.TestCase):
         self.assertNotIn("\u202e", shown)
 
 
+    def test_a_manifest_that_is_not_utf_8_is_an_error_not_a_traceback(self) -> None:
+        # The deep review of #4639: UnicodeDecodeError was not caught.
+        import contextlib
+        import io
+
+        from scripts.pgso import corpus as corpus_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "corpus.json"
+            manifest.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(PgsoError) as raised:
+                corpus_module.load_corpus(manifest)
+            self.assertIn("could not read corpus manifest: ", str(raised.exception))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        self.assertIn("could not read corpus manifest: ", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

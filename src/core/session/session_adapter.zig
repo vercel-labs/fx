@@ -4507,7 +4507,7 @@ pub const Session = struct {
     /// A turn started on disk for `opener`; it holds that capture token's
     /// starts (`appendHeldStarts`).
     fn startedTurn(self: *Session, opener: u64) void {
-        self.last_turn += 1;
+        self.last_turn +|= 1;
         self.turn_open = true;
         self.turn_closing_marked = false;
         self.turn_cancel_marked = false;

@@ -13234,8 +13234,9 @@ pub const TranscriptRuntime = struct {
         const held = lastScreenPaintRowStart(bytes, resume_at, reached);
         // Only rows of this same paint replace what is kept.
         if (held > resume_at) {
-            self.screen_paint_cut.clearRetainingCapacity();
-            try self.screen_paint_cut.appendSlice(alloc, bytes[0..held]);
+            // What is kept is `bytes[0..resume_at]` already, so only the new
+            // rows are added, and an allocation failure leaves it whole.
+            try self.screen_paint_cut.appendSlice(alloc, bytes[resume_at..held]);
         }
         debug_trace.logf("terminal", "screen paint cut bytes={d} resumed_at={d} accepted_bytes={d} held={d} owed={d}", .{ bytes.len, resume_at, partial.accepted_bytes, held, self.terminal_owed.len });
         return .cut;
@@ -17905,4 +17906,47 @@ test "a paint of a changed screen traces the kept start it drops, however the pa
     var want: [96]u8 = undefined;
     try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=screen_changed", .{kept_first})) != null);
     try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=screen_changed", .{kept_second})) != null);
+}
+
+test "a cut paint that cannot grow what it keeps keeps it whole, and a later drop traces it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const alloc = failing.allocator();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    var file = try tmp.dir.createFile(std.testing.io, "screen-paint.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = file };
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+    const paint = try testScreenPaint(alloc, "first ");
+    defer alloc.free(paint);
+
+    tty.budget = 1000;
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.cut, try shell.writeScreenFrame(alloc, &metrics, paint));
+    const kept = shell.screen_paint_cut.items.len;
+    try std.testing.expect(kept > 0);
+
+    // The resumed write gets its wire bytes; growing what is kept fails.
+    failing.fail_index = failing.alloc_index + 1;
+    tty.budget = 2500;
+    try std.testing.expectError(error.OutOfMemory, shell.writeScreenFrame(alloc, &metrics, paint));
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(kept, shell.screen_paint_cut.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, paint, shell.screen_paint_cut.items));
+
+    shell.forgetScreenPaintCut(.alternate_screen_owner_change);
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    var want: [96]u8 = undefined;
+    try std.testing.expect(std.mem.find(u8, trace, try std.mem.print(&want, "screen paint cut dropped bytes={d} reason=alternate_screen_owner_change", .{kept})) != null);
 }

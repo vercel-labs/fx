@@ -7,7 +7,9 @@ set -euo pipefail
 export LC_ALL=C
 
 # report prints a finding to stderr with its control bytes and the bytes that
-# are not UTF-8 written as \xNN, by the rule of display in zig_imports.py,
+# are not UTF-8 written as \xNN, and the characters that change the layout
+# around them, such as a bidi override, as \uNNNN, by the rule of display in
+# zig_imports.py,
 # which sits next to this script, so a path or a line from the repository
 # cannot drive the terminal. The script keeps its own path whole before it
 # changes folder, a relative one read from the folder it started in, and

@@ -18,7 +18,8 @@ or a byte that is not UTF-8 is matched and shown whole.
 The check reads every Zig file git lists for a rule, tracked or untracked but
 not ignored: for a front door, every one in the repository outside the
 module. It prints each finding with every byte that could drive a terminal
-written as \\xNN, and exits 1 when a rule finds any, or 2 when it cannot read
+written as \\xNN, and each character that changes the layout around it as
+\\uNNNN, and exits 1 when a rule finds any, or 2 when it cannot read
 a file or git, when Zig cannot parse a file or rejects one of its import
 paths, when a folder or a file a rule names is not in the tree, or when an
 import path holds a NUL byte.
@@ -583,6 +584,27 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             # worker that runs no thread.
             outside_tests=True,
             allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+        Scan(
+            "src",
+            # The same field named by a string: @field(worker, "agent_turn_settings").
+            (r"@field\([^)]*\bagent_turn_settings\b",),
+            "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
+            "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
+            "turnSettingsCopy, or a syncQueuedPrompt setter:",
+            outside_tests=True,
+            view="code_and_strings",
+            allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+    ),
+    "capability-resolver": (
+        Scan(
+            "src",
+            (r"\b\w*resolver\.state\b",),
+            "Only CapabilityResolver reads its own state. Ask it whether the catalog answered with answered(), the one "
+            "rule for every check that depends on the catalog, or for the models it lists with catalogEntries():",
+            until_test=False,
+            allowed=("src/core/gateway/gateway_provider.zig",),
         ),
     ),
 }

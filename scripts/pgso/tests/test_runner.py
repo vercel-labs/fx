@@ -347,6 +347,34 @@ class PgsoRunnerTests(unittest.TestCase):
             )
             self.assertIn("heartbeat.json", output)
 
+    def test_progress_lines_show_the_command_and_its_log_path_escaped(self) -> None:
+        # The gate of #4661: the command and the log path, which can come from
+        # TMPDIR, reached the progress lines raw.
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp) / "logs\x1b]0;t\x07"
+            root.mkdir()
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                run_checked(
+                    [sys.executable, "-c", "pass", "a\x1b[2J\u202e\rb"],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    timeout_s=5,
+                    log_path=root / "run.json",
+                )
+            output = stdout.getvalue()
+            started = next(line for line in output.splitlines() if line.startswith("[pgso] command started"))
+            self.assertIn("a\\x1b[2J\\u202e\\x0db", started)
+            self.assertIn("logs\\x1b]0;t\\x07/run.json", started)
+            for raw in ("\x1b", "\x07", "\r", "\u202e"):
+                self.assertNotIn(raw, output)
+
+    def test_a_progress_message_keeps_its_line_breaks_and_escaped_text(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            runner.emit_progress("error: first\n\tsecond \\x1b already escaped \x1b[2J")
+        self.assertEqual("[pgso] error: first\n\tsecond \\x1b already escaped \\x1b[2J\n", stdout.getvalue())
+
     def test_success_streams_command_lifecycle_and_child_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)

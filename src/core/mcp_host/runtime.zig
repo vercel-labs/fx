@@ -1210,10 +1210,18 @@ pub const Runtime = struct {
 
     /// Signs out: the token is revoked where the server can, and forgotten.
     /// `failed_lease` says what a revocation the server refuses does with
-    /// its kept sign-out's lease.
-    pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease) Error!Logout {
+    /// its kept sign-out's lease. Once `cancel` is set, the logout stops
+    /// waiting for its revocation: the sign-out stays done here, and its
+    /// revocation stays kept to send again. A logout still queued then ends
+    /// with `error.Cancelled` and changes nothing.
+    pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease, cancel: ?*const std.atomic.Value(bool)) Error!Logout {
         var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa, .logout_failed_lease = failed_lease };
-        try r.submitOk(&req);
+        try r.submit(&req, cancel);
+        switch (req.result) {
+            .ok => {},
+            .failed => |err| return err,
+            else => unreachable,
+        }
         return .{ .kept = req.logout_kept, .revocation = req.logout_revocation, .retry_later = req.logout_retry_later };
     }
 
@@ -5567,7 +5575,7 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false));
-    try testing.expectError(error.UnknownServer, r.logout("nope", .hold));
+    try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
 }
 
 test "a logout's revocation is confirmed by a 2xx, refused once nothing sends it, and unanswered while it is on its way" {

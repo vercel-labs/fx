@@ -4,6 +4,7 @@ const approval_decision = @import("../../core/permissions/approval_decision.zig"
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const ui_render = @import("../render.zig");
@@ -1555,6 +1556,7 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
         );
 
         var action_row: std.ArrayList(u8) = .empty;
+        errdefer action_row.deinit(alloc);
         if (preview != null) {
             try row_text.appendSingleLineEllipsized(
                 alloc,
@@ -1584,6 +1586,7 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
     );
 
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, line, width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -1739,6 +1742,10 @@ fn approvalDraftWindow(
         before_width -|= leading_unit.cell_width;
         before_start += leading_unit.byte_len;
     }
+    // A mark is a unit of its own, so a cut that leaves out a character
+    // leaves out its marks too: they would join the choice's prefix drawn
+    // before the draft.
+    if (before_start > 0) before_start = display_width.zeroWidthMarksEnd(draft[0..safe_cursor], before_start);
 
     const after_width = max_width -| (before_width + cursor_width);
     const after = display_width.prefixByWidth(
@@ -2932,6 +2939,18 @@ test "approval panel keeps the amendment tail and cursor visible" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 32);
 }
 
+test "an approval draft cut at its start leaves out the marks of the character it cuts" {
+    // From #4651's deep review: the window kept the accent of the character
+    // it left out, which joined the choice's prefix drawn before the draft.
+    const draft = "\u{6f22}\u{0301}x";
+    const cut = approvalDraftWindow(draft, draft.len, 2);
+    try std.testing.expectEqualStrings("x", cut.before);
+    // A mark of a kept character stays with it.
+    const kept_draft = "ae\u{0301}x";
+    const kept = approvalDraftWindow(kept_draft, kept_draft.len, 3);
+    try std.testing.expectEqualStrings("e\u{0301}x", kept.before);
+}
+
 test "approval amendment window follows the cursor by display units" {
     const exact = approvalDraftWindow("abc", 1, 3);
     try std.testing.expectEqualStrings("a", exact.before);
@@ -3432,4 +3451,39 @@ test "file approval preview rows fill the row when the diff style has a backgrou
     var plain = try composeFileApprovalPreviewRow(alloc, &word_preview_lines, 0, 1, 80);
     defer plain.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 20), display_width.visibleWidthIgnoringAnsi(plain.items));
+}
+
+fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, row_count: u16) !void {
+    var row_index: u16 = 0;
+    while (row_index < row_count) : (row_index += 1) {
+        var row = try composeInlineApprovalPanelRow(alloc, approval, 160, 24, row_index);
+        row.deinit(alloc);
+    }
+}
+
+test "inline approval rows that run out of memory while they grow are freed" {
+    const alloc = std.testing.allocator;
+    // Rows long enough to grow more than once, so a later growth can fail
+    // after an earlier one. The action row draws an MCP tool's arguments
+    // with its own cut.
+    const requests = [_]permission_request.PermissionRequest{
+        .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" },
+        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" },
+    };
+    for (requests) |request| {
+        var prompt = ApprovalPrompt{};
+        defer prompt.deinit(alloc);
+        try std.testing.expect(try prompt.syncRequest(alloc, request));
+        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, 160, 24);
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, row_count) catch |err| {
+                const any: anyerror = err;
+                if (any != error.OutOfMemory and any != error.WriteFailed) return err;
+            };
+            if (!failing.has_induced_failure) break;
+        }
+        try std.testing.expect(fail_index > row_count);
+    }
 }

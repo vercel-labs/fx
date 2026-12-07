@@ -296,7 +296,7 @@ fn ultrafastPromptAllowed(
     session: *const server.ActiveSessionState,
 ) bool {
     if (!session.turn_settings.ultrafast_mode) return true;
-    const catalog_ready = state.capability_resolver.catalogEntries() != null;
+    const catalog_ready = state.capability_resolver.answered();
     const bundle = state.cfg.provider_set.select(session.provider);
     const capabilities = state.capability_resolver.available(
         session.model,
@@ -475,6 +475,7 @@ const ModelRoute = struct {
     turn_settings: AgentTurnSettings,
     credential_source: ?types.CredentialSource,
     api_key: []u8,
+    credential_refresh_after_ms: ?i64,
     account_id: ?[]u8,
     gateway_team: ?[]u8,
     resolver: gateway_provider.CapabilityResolver,
@@ -497,6 +498,7 @@ const ModelRoute = struct {
             .turn_settings = active.turn_settings,
             .credential_source = active.credential_source,
             .api_key = api_key,
+            .credential_refresh_after_ms = active.credential_refresh_after_ms,
             .account_id = account_id,
             .gateway_team = gateway_team,
             .resolver = resolver,
@@ -2466,7 +2468,7 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
-    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.turn_pieces)) {
+    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.request_records)) {
         // A native session continues the turn its log left open, as the same turn.
         const found = (try session.sink.interruptedRequest()) orelse return noInterruptedTurn();
         if (prompt_input.rerun_call_ids.len > 0) {
@@ -2915,8 +2917,22 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(state),
         .user_hooks = state.hooksRuntime(),
         .hooks_trust_required = true,
-        .host_manages_provider_routes = server.hostManagesProviderRoutes(state.cfg),
+        // The rule keeps only what this run sends: its own copy of the route.
+        .route_credential = .{ .context = state, .prepare_fn = childRouteCredential },
+        .credential_refresh_after_ms = route.credential_refresh_after_ms,
     }, turn, message, admission, cancel);
+}
+
+/// A subagent's route gets its credential by the main agent's rule.
+fn childRouteCredential(
+    raw: *anyopaque,
+    alloc: Allocator,
+    transport: @import("../core/auth/oauth_transport.zig").Provider,
+    provider: model_provider.ProviderId,
+    copy: subagent_agent_adapter.CredentialInUse,
+) subagent_agent_adapter.RouteCredentialError!?credentials.Credential {
+    const state: *server.ServerState = @ptrCast(@alignCast(raw));
+    return server.prepareChildCredentialForRoute(state, alloc, transport, provider, copy);
 }
 
 fn refreshProjectContext(
@@ -3552,12 +3568,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.sink.keeps(.turn_pieces))
-            SessionCallbacks.turnProgress
-        else if (session.sink.libfxJournal() != null)
-            appendJournalToolIntent
-        else
-            null,
+        .append_turn_piece = if (session.sink.keeps(.turn_pieces)) SessionCallbacks.turnProgress else null,
         // ACP leaves a refused or failed turn out of the history, and the host
         // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
         // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
@@ -3570,10 +3581,10 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .cancel_intent = &session.cancel_intent,
-        .recovery_checkpoint = if (session.sink.libfxJournal() != null)
+        .recovery_checkpoint = if (session.sink.keeps(.checkpoints))
             .{
-                .set = setJournalProgress,
-                .clear = clearJournalProgress,
+                .set = SessionCallbacks.requestCheckpoint,
+                .clear = SessionCallbacks.checkpointCleared,
             }
         else
             null,
@@ -3583,7 +3594,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_reasoning_delta = pushReasoningDelta,
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
-        .save_recovery_record = if (session.sink.keeps(.turn_pieces)) SessionCallbacks.requestRecord else null,
+        .save_recovery_record = if (session.sink.keeps(.request_records)) SessionCallbacks.requestRecord else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -4526,17 +4537,17 @@ fn completeAuthorizedToolCallTransport(
     return completeToolCallTransport(ctx, request.call, acp_id, result);
 }
 
-/// Records a finished call's result in a journaled libfx session, so a
-/// crash before the next progress answers it with what the model sees,
-/// its images too, instead of with "may have partly run". Nothing waits for
-/// it. A cancelled call did not finish and stays unanswered.
-fn recordJournalToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult) void {
+/// Gives the session's store a finished call's result (`SessionSink.toolResult`):
+/// a journal keeps it, so a crash before the next checkpoint answers the call
+/// with what the model sees, its images too, instead of with "may have partly
+/// run". Nothing waits for it. A cancelled call did not finish and stays
+/// unanswered.
+fn keepToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult) void {
     if (result.cancelled) return;
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return;
-    journal.recordToolResult(ctx.alloc, session.session_id, .{
+    session.sink.toolResult(.{
         .id = call.id,
         .name = call.name,
         .failed = result.status == .failure,
@@ -4553,7 +4564,7 @@ fn completeToolCallTransport(
     acp_id: []const u8,
     result: ToolExecutionResult,
 ) ToolExecutionResult {
-    recordJournalToolResult(ctx, call, result);
+    keepToolResult(ctx, call, result);
     const shell_text = tool_call_presentation.shellUpdateContentText(
         ctx.alloc,
         call.name,
@@ -4729,6 +4740,41 @@ const SessionCallbacks = session_callbacks.SessionCallbacks(AcpContext, struct {
         const session = if (ctx.state.active_session) |*value| value else return .none;
         return session.sink;
     }
+
+    /// A call the provider runs has no effect here to guard. A call to an
+    /// idempotent tool that does not write runs ahead of its intent: a crash
+    /// before the intent lands only makes the model ask again, and running a
+    /// lookup twice under a new execution id is harmless. Every other call
+    /// waits, so a call with effects is never unrecorded, and an idempotent
+    /// writer keeps the execution id its effect is keyed on: only a stored
+    /// intent reruns a call under the same id.
+    pub fn intentWaits(ctx: *AcpContext, calls: []const ToolCall) bool {
+        const registry = ctx.toolRegistry();
+        for (calls) |call| {
+            const tool = registry.lookup(call.name) orelse continue;
+            if (tool.provider_executed or (tool.host_idempotent and tool.host_concurrent)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn model(ctx: *AcpContext) []const u8 {
+        const session = if (ctx.state.active_session) |*value| value else return "";
+        return session.model;
+    }
+
+    pub fn yieldRequested(ctx: *AcpContext) bool {
+        const session = if (ctx.state.active_session) |*value| value else return false;
+        return hostAskedToYield(session);
+    }
+
+    /// The turn ends here, cancelled or stopped: the libfx steers it never
+    /// placed are withdrawn while they still belong to it, before the clear
+    /// ends it.
+    pub fn turnEnding(ctx: *AcpContext) !void {
+        const session = if (ctx.state.active_session) |*value| value else return;
+        try handBackUnplacedSteersLocked(ctx.alloc, ctx.state.alloc, session);
+    }
 });
 
 /// Where a subagent's captures go: the store's home and the active
@@ -4790,41 +4836,6 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
     const session = if (ctx.state.active_session) |*value| value else return;
     const context = workspaceCaptureContext(session) orelse return;
     session.turn_capture.reach(context, dir, tool_name, &session.session_write_mutex);
-}
-
-/// `AgentRuntimeDeps.append_turn_piece` for a journaled libfx session. The
-/// orchestrator calls it before any call in a batch runs: the calls reach the
-/// journal first, and a batch with a call fx runs itself waits until the host
-/// holds them, unless every such call runs ahead (see below). Finished pieces
-/// travel in `turn_progress` instead.
-fn appendJournalToolIntent(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
-    if (progress.running_calls.len == 0) return;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
-    const registry = ctx.toolRegistry();
-    const waits = for (progress.running_calls) |call| {
-        const tool = registry.lookup(call.name) orelse continue;
-        // A call the provider runs has no effect here to guard. A call to an
-        // idempotent tool that does not write runs ahead of its intent: a
-        // crash before the intent lands only makes the model ask again, and
-        // running a lookup twice under a new execution id is harmless. Every
-        // other call waits, so a call with effects is never unrecorded, and
-        // an idempotent writer keeps the execution id its effect is keyed
-        // on: only a stored intent reruns a call under the same id.
-        if (tool.provider_executed or (tool.host_idempotent and tool.host_concurrent)) continue;
-        break true;
-    } else false;
-    const intent_mark = intent: {
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-        if (!waits) {
-            try journal.append(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
-            break :intent null;
-        }
-        break :intent try journal.appendBarrier(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
-    };
-    if (intent_mark) |mark| return session.sink.store(mark);
 }
 
 /// The wire a libfx journal on this connection reaches its host by: each
@@ -5335,80 +5346,12 @@ fn commitContextCompaction(
     prepared_owned = false;
 }
 
-/// `recovery_checkpoint.set` for a journaled libfx session: the open turn
-/// so far reaches the host before each model request.
-/// The first progress of a turn is a barrier: it holds the prompt, or a
-/// resumed turn's answers for calls a crash left running.
-///
-/// When the host gave the turn a time to stop at and it has passed, the
-/// progress before a model request is where the turn yields: the journal
-/// records the yield, the host stores both, and the request never goes out.
-fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
-    var yields = false;
-    const stop_requested = hostAskedToYield(session);
-    const mark = mark: {
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-        const progress_mark = try journal.appendProgress(ctx.alloc, ctx.state.alloc, session.session_id, checkpoint, session.model);
-        // Only the progress right before a request can yield; a compaction
-        // or a paused retry finishes where it is.
-        const kind: libfx_journal.QuiesceKind = if (!checkpoint.outstanding_reservation)
-            .other
-        else if (checkpoint.cause == .compaction_prepared)
-            .compaction
-        else
-            .request;
-        if (!journal.yieldsAt(io_mod.milliTimestamp(), kind, stop_requested)) break :mark progress_mark;
-        yields = true;
-        break :mark session_sink.Unstored.later(progress_mark, try journal.appendBarrier(ctx.alloc, session.session_id, .turn_yielded));
-    };
-    if (mark) |unstored| session.sink.store(unstored) catch |err| {
-        // The turn commits from this progress as interrupted.
-        if (err == error.Cancelled) try keepCancelledProgress(ctx.state.alloc, session, checkpoint);
-        return err;
-    };
-    if (!yields) return;
-    {
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
-        const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-        try journal.keepYielded(ctx.state.alloc, checkpoint);
-    }
-    debug_trace.logf("session", "event=libfx_journal_turn_yielded session={s} requested={s}", .{ session.session_id, if (stop_requested) "host" else "deadline" });
-    return error.TurnYielded;
-}
-
 /// Whether the host asked the running turn to stop at its next safe point: a
 /// web host through its import, since the web core reads no ACP message while a
 /// prompt runs, and a native host through `libfx/yield`.
 fn hostAskedToYield(session: *const server.ActiveSessionState) bool {
     if (comptime host_target.is_wasm) return js_host_steering.yieldRequested();
     return session.yield_requested.load(.seq_cst);
-}
-
-fn keepCancelledProgress(session_alloc: Allocator, session: *server.ActiveSessionState, checkpoint: session_codec.RecoveryCheckpoint) !void {
-    var owned = try checkpoint.dupe(session_alloc);
-    errdefer owned.deinit(session_alloc);
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (session.sink.libfxJournal()) |value| value else return error.SessionPersistenceUnavailable;
-    if (journal.cancelled_progress) |*old| old.deinit(session_alloc);
-    journal.cancelled_progress = owned;
-}
-
-fn clearJournalProgress(raw_ctx: *anyopaque) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (session.sink.libfxJournal() == null) return error.SessionPersistenceUnavailable;
-    // The turn ends here, cancelled or stopped: the steers it never placed
-    // are withdrawn while they still belong to it, before the clear ends it.
-    try handBackUnplacedSteersLocked(ctx.alloc, ctx.state.alloc, session);
-    try session.sink.dropOpenTurn("cleared");
 }
 
 /// Stores grants on the active ACP session without persisting them.
@@ -8651,6 +8594,261 @@ test "a subagent's model route is its own copy, which a switch of the session le
     try std.testing.expectEqual(model_provider.ProviderId.gateway, live.provider);
     try std.testing.expectEqualStrings("second-key", (try own.toolSignIn(arena)).api_key);
     try std.testing.expect(own.capabilityResolver() == &state.capability_resolver);
+}
+
+/// What a subagent's one model request carried, and how often its run read
+/// fx's own sign-in through the OAuth transport or the secret store.
+const AcpRoutedChildForTest = struct {
+    const oauth_transport = @import("../core/auth/oauth_transport.zig");
+    const authority = @import("../core/subagent/authority.zig");
+
+    source: ?types.CredentialSource = null,
+    secret_buf: [64]u8 = undefined,
+    secret_len: usize = 0,
+    requests: usize = 0,
+    transport_calls: usize = 0,
+    store_calls: usize = 0,
+
+    fn secret(self: *const AcpRoutedChildForTest) []const u8 {
+        return self.secret_buf[0..self.secret_len];
+    }
+
+    fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        try request.admission.admit();
+        self.requests += 1;
+        self.source = request.credential.credentialSource();
+        const bytes = request.credential.secret() orelse "";
+        self.secret_len = @min(bytes.len, self.secret_buf.len);
+        @memcpy(self.secret_buf[0..self.secret_len], bytes[0..self.secret_len]);
+        return .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    }
+
+    fn execute(raw: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.transport_calls += 1;
+        return error.TestUnexpectedResult;
+    }
+
+    fn storeDisabled(raw: ?*anyopaque) bool {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return .missing;
+    }
+
+    fn storeLoad(raw: ?*anyopaque, _: Allocator) host.SecretStoreLoadError!?[]u8 {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return null;
+    }
+
+    fn storeWrite(raw: ?*anyopaque, _: Allocator, _: []const u8) host.SecretStoreWriteError!void {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+    }
+
+    fn storeInteractive(raw: ?*anyopaque) host.SecretStoreWriteError!bool {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+};
+
+const AcpRoutedChildCase = struct {
+    parent_provider: model_provider.ProviderId = .gateway,
+    child_provider: model_provider.ProviderId,
+    child_model: []const u8,
+    /// A libfx host that manages every provider route but Gateway and hands
+    /// fx its Gateway key; otherwise plain `fx acp`.
+    libfx_host: bool = true,
+    /// The live session holds a ready Grok login of its own.
+    live_grok_login: bool = false,
+    /// Runs the adapter with ACP's route rule on this copy of the parent's
+    /// sign-in, the copy `runSubagentChild` holds when the client switched
+    /// the session after it was taken.
+    stale_copy: ?ToolSignIn = null,
+};
+
+/// Runs one subagent turn as `case` says: through `runSubagentChild`, or the
+/// adapter with ACP's route rule on a stale copy. HOME holds a stored Grok
+/// and Codex login.
+fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
+    const parent_provider = case.parent_provider;
+    const alloc = std.testing.allocator;
+    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const stored_login_testing = @import("../core/auth/stored_login_testing.zig");
+    const child_state = @import("../core/subagent/child_state.zig");
+    const tool_host = @import("../core/subagent/tool_host.zig");
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const login = "{\"version\":1,\"access_token\":\"stored-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_fixture\"}";
+    for ([_][]const u8{ profile_paths.grok_auth_file_name, profile_paths.chatgpt_auth_file_name }) |file_name| {
+        var path_buf: [128]u8 = undefined;
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
+            .data = login,
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+    }
+
+    var observed: AcpRoutedChildForTest = .{};
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.cfg.auth_mode = .local;
+    if (case.libfx_host) {
+        // What a libfx host's ACP config sets (`napi_core_main.zig`, `wasm_core_main.zig`).
+        state.cfg.provider_auth_mode = .host_managed;
+        state.cfg.credential_override = "host-gateway-key";
+    }
+    state.cfg.gateway_provider.oauth_transport = .{ .context = &observed, .execute_fn = AcpRoutedChildForTest.execute };
+    state.cfg.secret_store = .{
+        .context = &observed,
+        .backend_label = "counting store",
+        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
+        .presence_fn = AcpRoutedChildForTest.storePresence,
+        .load_fn = AcpRoutedChildForTest.storeLoad,
+        .store_fn = AcpRoutedChildForTest.storeWrite,
+        .store_interactive_fn = AcpRoutedChildForTest.storeInteractive,
+    };
+    const fake_stream: provider_set.Bundle = .{
+        .agent_stream = .{ .context = &observed, .stream_fn = AcpRoutedChildForTest.stream },
+    };
+    state.cfg.provider_set = .{ .gateway = fake_stream, .codex = fake_stream, .grok = fake_stream, .google = fake_stream };
+    var capture_dir = std.testing.tmpDir(.{});
+    defer capture_dir.cleanup();
+    var capture = try capture_dir.dir.createFile(io_mod.getIo(), "acp-out.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = capture };
+
+    const active = &state.active_session.?;
+    active.provider = parent_provider;
+    if (case.live_grok_login) {
+        // The client switched the session to Grok, which signed in.
+        const live_token = try alloc.dupe(u8, "live-grok-token");
+        secret.zeroAndFree(alloc, state.api_key);
+        state.api_key = live_token;
+        state.credential_source = .grok_subscription;
+        active.api_key = state.api_key;
+        active.credential_source = .grok_subscription;
+    } else if (parent_provider != .gateway) {
+        // The parent's turn on a route the host manages left the host marker.
+        secret.zeroAndFree(alloc, state.api_key);
+        state.api_key = &.{};
+        state.credential_source = .host_managed;
+        active.api_key = &.{};
+        active.credential_source = .host_managed;
+    }
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const subagent_host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AcpRoutedChildForTest.resolve }, .{});
+    state.subagent_host = subagent_host;
+    // The host ends here, before the store it reads, and not in `state.deinit`.
+    defer {
+        state.subagent_host = null;
+        subagent_host.deinit();
+    }
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "routed-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try subagent_execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.active_work_id = "routed-work";
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "routed-work"),
+        .message = try alloc.dupe(u8, "hello"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "routed-child", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = AcpRoutedChildForTest.authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = AcpRoutedChildForTest.resolve },
+    };
+    turn.live_authority = &resolver;
+    turn.child_id = "routed-child";
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = case.child_model,
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = case.child_provider,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    const message: subagent_domain.QueuedMessage = .{
+        .id = @constCast("routed-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("hello"),
+        .created_at_ms = 0,
+    };
+    const outcome = if (case.stale_copy) |copy| outcome: {
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        break :outcome try subagent_agent_adapter.run(.{
+            .host = subagent_host,
+            .tool_context = ctx.toolContextWithSignIn(copy, &.{}),
+            .provider_set = state.cfg.provider_set,
+            .system_prompt = "",
+            .context_registry = state.cfg.context_registry,
+            .context_enabled = false,
+            .route_credential = .{ .context = &state, .prepare_fn = childRouteCredential },
+        }, &turn, message, admission, &cancel);
+    } else try runSubagentChild(&state, &turn, message, admission, &cancel);
+    try std.testing.expectEqual(subagent_execution.RunOutcome.completed, outcome);
+    return observed;
+}
+
+test "a libfx subagent sends the host marker on the routes its host manages and the host's key on Gateway" {
+    // A Grok child under a Gateway parent reads no login of fx's own.
+    const grok = try runAcpRoutedChildForTest(.{ .child_provider = .grok, .child_model = "grok-4.5" });
+    try std.testing.expectEqual(@as(usize, 1), grok.requests);
+    try std.testing.expectEqual(types.CredentialSource.host_managed, grok.source.?);
+    try std.testing.expectEqualStrings("", grok.secret());
+    try std.testing.expectEqual(@as(usize, 0), grok.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), grok.store_calls);
+
+    // A Gateway child under a Grok parent, which holds the host marker, sends the host's Gateway key.
+    const gateway = try runAcpRoutedChildForTest(.{ .parent_provider = .grok, .child_provider = .gateway, .child_model = "test-model" });
+    try std.testing.expectEqual(@as(usize, 1), gateway.requests);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
+    try std.testing.expectEqualStrings("host-gateway-key", gateway.secret());
+    try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), gateway.store_calls);
+}
+
+test "a subagent never sends its copy of the Gateway key on a Grok route that the live session signed in to" {
+    // The child took its copy while the session was on Gateway; the client
+    // then switched the session to Grok. Only the copy decides what it keeps.
+    const grok = try runAcpRoutedChildForTest(.{
+        .parent_provider = .grok,
+        .child_provider = .grok,
+        .child_model = "grok-4.5",
+        .libfx_host = false,
+        .live_grok_login = true,
+        .stale_copy = .{ .api_key = "gateway-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null },
+    });
+    try std.testing.expectEqual(@as(usize, 1), grok.requests);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
+    try std.testing.expect(!std.mem.eql(u8, grok.secret(), "gateway-key"));
+    try std.testing.expectEqualStrings("stored-access", grok.secret());
 }
 
 test "ACP refreshes typed registry context and propagates enabled gathering errors" {

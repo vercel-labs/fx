@@ -3320,6 +3320,8 @@ test.skipIf(!tmuxAvailable())(
     const failedUrl = "https://user:tok_test_F1@docs.example.org/p";
     // The #4187 review's form: no reader reads one host from it, so none of it shows.
     const unreadableUrl = "https://user:pw@host:tok_test_T3/x";
+    // A URL inside a query value shows by the same rule (FXC-3349).
+    const nestedUrl = "https://example.com/n?next=https://user:tok_test_N1@other.com/x";
     const finalText = "FXC3024_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
@@ -3328,6 +3330,7 @@ test.skipIf(!tmuxAvailable())(
         { type: "tool-call", toolCallId: "fetch_path_token", toolName: "web_fetch", input: { url: pathTokenUrl } },
         { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
         { type: "tool-call", toolCallId: "fetch_unreadable", toolName: "web_fetch", input: { url: unreadableUrl } },
+        { type: "tool-call", toolCallId: "fetch_nested", toolName: "web_fetch", input: { url: nestedUrl } },
         TOOL_CALLS_FINISH,
       ]),
       fakeGatewayFinalText(finalText),
@@ -3351,6 +3354,7 @@ test.skipIf(!tmuxAvailable())(
       "Denied [redacted] · example.com",
       "Couldn't fetch p · docs.example.org",
       "Couldn't fetch [redacted URL]",
+      "Denied n · example.com",
     ];
     // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
     const fullLines = [
@@ -3359,6 +3363,7 @@ test.skipIf(!tmuxAvailable())(
       "Denied https://example.com/v1/[redacted]",
       "Failed https://[redacted]@docs.example.org/p",
       "Failed [redacted URL]",
+      "Denied https://example.com/n?next=https://[redacted]@other.com/x",
     ];
     const expectNoToken = (screen: string, lines: string[]) => {
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);

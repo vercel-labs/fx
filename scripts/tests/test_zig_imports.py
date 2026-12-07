@@ -368,14 +368,32 @@ class ReaderTests(unittest.TestCase):
         # The gate of #4620: a right-to-left override can make a name read as
         # another, and a line separator breaks a line in some terminals.
         self.assertEqual("a\\u202egiz.b", zig_imports.display("a\u202egiz.b"))
-        for o in (0x061C, 0x200E, 0x200F, 0x202A, 0x202E, 0x2066, 0x2069, 0x2028, 0x2029):
+        # Each of the 14, by name, not by the set the code uses.
+        for o in (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x2028, 0x2029):
             with self.subTest(hex(o)):
                 self.assertEqual(f"a\\u{o:04x}b", zig_imports.display(f"a{chr(o)}b"))
         # Text that only looks alike stays: right-to-left letters, a joiner in
         # an emoji sequence, CJK.
-        for text in ("\u05e9\u05dc\u05d5\u05dd", "\U0001f469\u200d\U0001f4bb", "\u6f22\u5b57"):
+        for text in ("\u05e9\u05dc\u05d5\u05dd", "\U0001f469\u200d\U0001f4bb", "\u6f22\u5b57", ""):
             with self.subTest(text):
                 self.assertEqual(text, zig_imports.display(text))
+        # The neighbours of each range stay (the deep review of #4629).
+        for o in (0x061B, 0x061D, 0x200D, 0x2010, 0x2027, 0x202F, 0x2065, 0x206A):
+            with self.subTest(hex(o)):
+                self.assertEqual(f"a{chr(o)}b", zig_imports.display(f"a{chr(o)}b"))
+
+    def test_the_rule_is_the_same_as_the_zig_skill_s(self) -> None:
+        # scripts/zig_imports.py display names the zig skill's zig_source.py
+        # display as its rule; the deep review of #4629 asked to pin that.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zig_source", ROOT / ".fx" / "skills" / "zig" / "scripts" / "zig_source.py")
+        assert spec is not None and spec.loader is not None
+        zig_source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(zig_source)
+        self.assertEqual(zig_source.INVISIBLE_LAYOUT, zig_imports.INVISIBLE_LAYOUT)
+        sample = "".join(chr(o) for o in range(0x3000) if not 0xD800 <= o < 0xE000) + "\udc80\udcff\U0001f469\U000e0001"
+        self.assertEqual(zig_source.display(sample), zig_imports.display(sample))
 
     def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
         text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
@@ -767,10 +785,6 @@ RAW_STDERR = {
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
         "adds only line numbers to parts made with display()",
-    ),
-    ("scripts/pgso/ir_size.py", "main"): (
-        ("sys.stderr.write(f'ir_size: {error}\\n')",),
-        "runs only as a child of pgso's run_checked, which shows a command's output as the command wrote it",
     ),
     ("scripts/pgso/runner.py", "run_checked"): (
         ("_Shown(sys.stderr, stderr_capture, signalled)",),

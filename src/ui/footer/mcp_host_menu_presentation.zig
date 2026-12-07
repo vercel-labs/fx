@@ -201,8 +201,13 @@ const ServerScreen = struct {
 /// Test builds only: how many times `Projection.addressRows` wrapped an address.
 var test_address_builds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
+/// The indent of each row of the waiting address.
+const address_indent: usize = 4;
+
+/// The columns the waiting address is wrapped to: the row after its indent,
+/// and never fewer than 16.
 fn addressWidth(width: u16) usize {
-    return @max(@as(usize, width) -| 4, 16);
+    return @max(@as(usize, width) -| address_indent, 16);
 }
 
 /// The waiting address as a row draws it (`drawnText`), cut to
@@ -570,7 +575,12 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         const piece = s.address[after - 2];
         var row: Row = .empty;
         errdefer row.deinit(alloc);
-        try row.appendSlice(alloc, "    ");
+        try row.appendNTimes(alloc, ' ', @min(address_indent, width));
+        // Below 20 columns a piece keeps its 16 columns, wider than the row
+        // after its indent, so the row cuts it with "…", as an approval's
+        // line is cut (`drawnRow`).
+        const room = @as(usize, width) -| address_indent;
+        if (room == 0) return row;
         // One link on every row of it, so a click on any opens the whole
         // address; one the screen can't link is shown unlinked.
         const linked = linksAddress(url);
@@ -579,7 +589,11 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
             try row.appendSlice(alloc, url);
             try row.appendSlice(alloc, "\x1b\\\x1b[4m");
         }
-        try row_text.appendTerminalSafeSingleLine(alloc, &row, piece, addressWidth(width));
+        // The piece is drawn text already (`drawnAddress`), wrapped to the
+        // row, so it is drawn as it is: encoding it again as untrusted text
+        // would cut it at that encoder's byte limit, which a piece that fits
+        // its columns can pass with zero-width marks.
+        try row_text.appendSingleLineEllipsized(alloc, &row, piece, @min(room, addressWidth(width)));
         if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
         return row;
     }
@@ -1919,6 +1933,87 @@ test "a waiting address past the size limit shows its start, ending in ..., in a
     }
     try testing.expect(std.mem.endsWith(u8, drawn[count - 1].items, "..."));
     try testing.expect(bytes < menu.max_sign_in_text_bytes + 64 * @as(usize, count));
+}
+
+test "a waiting address row draws its piece whole, however many bytes its zero-width marks take" {
+    // From #4637's deep review: an address the screen can't link, with 30
+    // combining marks on each of 68 letters, fits one 120-column row in 92
+    // columns but takes more than 4096 bytes, and the row drew its piece
+    // again as untrusted text, which cut it at 4096 bytes behind "...".
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const url = "https://a.example/" ++ text_utils.repeat("a" ++ text_utils.repeat("\u{0301}", 30), 68) ++ "&end=1";
+    const p = testWaiting(&rows, url);
+    const count = try menuRowCount(testing.allocator, p, 120, 40);
+    const drawn = try composeRows(testing.allocator, p, 120, count);
+    defer {
+        for (drawn) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    var address: std.ArrayList(u8) = .empty;
+    defer address.deinit(testing.allocator);
+    for (drawn) |row| {
+        try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
+        var grid = try vt_emulator.Grid.init(testing.allocator, 120, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        if (std.mem.startsWith(u8, row.items, "    https://")) try address.appendSlice(testing.allocator, row.items[4..]);
+    }
+    try testing.expect(std.mem.find(u8, address.items, "...") == null);
+    try testing.expectEqual(@as(usize, 68 * 30), std.mem.count(u8, address.items, "\u{0301}"));
+    try testing.expect(std.mem.endsWith(u8, address.items, "&end=1"));
+}
+
+test "an approval below 20 columns cuts each line to its row" {
+    // Below 20 columns a confirmation line keeps its 16 columns, wider than
+    // the row after its indent, so the row cuts it with "…"; `renderIn`
+    // checks that no row is wider than the panel.
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(12) }};
+    for ([_]u16{ 1, 4, 16, 19 }) |width| {
+        const p = testApproval(&rows);
+        const text = try renderIn(p, width, maxInlineRows(p));
+        defer testing.allocator.free(text);
+        if (width >= 16) try testing.expect(std.mem.find(u8, text, "…") != null);
+    }
+}
+
+test "a waiting address below 20 columns cuts each row to the panel" {
+    // From #4653's deep review: below 20 columns each address row kept its
+    // 16-column piece after a 4-column indent, so it was wider than the
+    // panel, and the frame cut it at the edge with no marker. Now a row cuts
+    // its piece to the width after the indent, as an approval's lines are
+    // cut; `renderIn` checks that no row is wider than the panel.
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const urls = [_][]const u8{
+        // One the screen links, and one it can't link.
+        "https://auth.example/authorize?state=" ++ text_utils.repeat("x", 40),
+        "https://a.example/" ++ text_utils.repeat("a\u{0301}", 40) ++ "&end=1",
+    };
+    for (urls) |url| {
+        // Below 8 columns the screen's choice rows are wider than the panel
+        // (FXC-3391), so the sweep starts at 8.
+        for ([_]u16{ 8, 12, 16, 19, 20 }) |width| {
+            const p = testWaiting(&rows, url);
+            const text = try renderIn(p, width, 60);
+            defer testing.allocator.free(text);
+            // Narrower rows have no room for "https" before the "…".
+            if (width < 12) continue;
+            // The first address row: below 20 columns its 16-column piece
+            // is wider than the row, so the row ends in "…".
+            const start = std.mem.find(u8, text, "\n    https") orelse return error.TestExpectedAddressRow;
+            const line_end = std.mem.findScalarPos(u8, text, start + 1, '\n') orelse text.len;
+            const line = text[start + 1 .. line_end];
+            try testing.expectEqual(width < 20, std.mem.endsWith(u8, line, "…"));
+        }
+    }
 }
 
 test "the screen links a waiting address only as long as the terminal engine reads its link" {

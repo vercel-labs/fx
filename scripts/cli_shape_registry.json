@@ -221,6 +221,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_DOCTOR_SESSIONS_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_DOCTOR_SESSIONS_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_FAIL_ON_DURABLE_MUTATION": {
       "job": "test",
       "stability": "internal"

@@ -333,6 +333,8 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
         out[i] = switch (event) {
             .turn_started => blk: {
                 if (open_turn != null) return error.InvalidTransition;
+                // No turn follows the largest number a reader accepts (R3.1).
+                if (last_turn >= schema.max_turn) return error.InvalidTransition;
                 last_turn += 1;
                 open_turn = last_turn;
                 cancelling = false;
@@ -501,6 +503,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     // than ended ones, or counts that overflow, are a damaged snapshot (R3.1).
     const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
     if (state.continued > ended) return error.BadBody;
+    if (state.last_turn > schema.max_turn) return error.BadBody;
     return .{ .state = state, .counts_continued = continued != null };
 }
 
@@ -1019,7 +1022,8 @@ fn fuzzSnapshotState(_: void, smith: *testing.Smith) anyerror!void {
     defer reread.deinit(testing.allocator);
     try testing.expect(again.counts_continued);
     try testing.expectEqual(turns, reread.listedTurns());
-    try testing.expectEqual(state.open_turn_continues, reread.open_turn_continues);
+    // The whole state, not only its counts, survives the round trip.
+    try testing.expect(state.eql(&reread));
 }
 
 test "a snapshot state decodes or is refused on fuzzed bytes" {
@@ -1028,4 +1032,24 @@ test "a snapshot state decodes or is refused on fuzzed bytes" {
 
 test "every saved input of the snapshot_state fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("testing_corpus.zig").expectSavedSlicesWithin(@import("build_options").fuzz_corpus_snapshot_state, snapshot_state_buffer_bytes);
+}
+
+test "a snapshot whose last turn has no next number is damaged, and no turn starts past it (R3.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tail = ",\"committed\":0,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
+    const raw = try std.mem.concat(arena.allocator(), u8, &.{ "{\"open_turn\":null,\"last_turn\":18446744073709551615", tail });
+    try testing.expectError(error.BadBody, decodeSnapshotState(testing.allocator, arena.allocator(), raw));
+    const top: State = .{ .last_turn = std.math.maxInt(u64) };
+    var out: [1]schema.Body = undefined;
+    try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
+}
+
+test "plan starts a turn at the largest number a reader accepts, and none after it (R3.1)" {
+    var out: [1]schema.Body = undefined;
+    const below: State = .{ .last_turn = schema.max_turn - 1 };
+    try plan(&below, &.{.turn_started}, &out);
+    try testing.expectEqual(schema.max_turn, out[0].turn_started.turn);
+    const top: State = .{ .last_turn = schema.max_turn };
+    try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
 }

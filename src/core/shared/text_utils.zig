@@ -289,8 +289,11 @@ pub fn encodeTerminalSafePathTail(
             break;
         }
     }
-    const start = suffix_start orelse return error.PathBasenameTooLong;
-    if (start > basename_start) return error.PathBasenameTooLong;
+    const boundary = suffix_start orelse return error.PathBasenameTooLong;
+    if (boundary > basename_start) return error.PathBasenameTooLong;
+    // The marks of the last character the cut leaves out would join the
+    // marker, so they stay out too; the basename keeps its own.
+    const start = @min(display_width.zeroWidthMarksEnd(encoded.items, boundary), basename_start);
 
     const output = try alloc.alloc(
         u8,
@@ -319,7 +322,9 @@ pub fn suffixTerminalSafeByWidth(
         width -|= display_width.visibleWidth(token);
         start += token_len;
     }
-    return encoded[start..];
+    // The marks of the last character the cut leaves out would join what the
+    // caller draws before the kept end, so they stay out too.
+    return encoded[display_width.zeroWidthMarksEnd(encoded, start)..];
 }
 
 pub fn prefixTerminalSafeByWidth(
@@ -859,6 +864,17 @@ fn writeMaskedSecrets(
     if (!modified) return false;
     try writer.writeAll(text[written..]);
     return true;
+}
+
+/// Whether `maskSecrets` masks the byte at `index` of `text` as part of a
+/// secret value that starts at or before it, such as the value of an
+/// `API_KEY=` that ends at `index`.
+pub fn secretValueCovers(text: []const u8, index: usize) bool {
+    var spans: SecretSpans = .{ .text = text };
+    while (spans.nextBefore(index + 1)) |span| {
+        if (span.prefix_end <= index and index < span.prefix_end + span.value_len) return true;
+    }
+    return false;
 }
 
 /// The text that replaces each secret span in masked output.
@@ -2751,9 +2767,12 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
 
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
-/// them, such as in an approval's command; they show as escapes too.
+/// them, such as in an approval's command; they show as escapes too. The
+/// Arabic letter mark (U+061C) is a bidirectional control like the marks
+/// from U+200E, so it shows as an escape with them.
 fn isNonPrintingCodepoint(codepoint: u21) bool {
     return (codepoint >= 0x80 and codepoint <= 0x9f) or
+        codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
         (codepoint >= 0x2028 and codepoint <= 0x202e) or
         (codepoint >= 0x2060 and codepoint <= 0x206f) or
@@ -2762,47 +2781,35 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
-test "terminal-safe text shows tag characters and supplementary variation selectors as escapes" {
+test "terminal-safe text shows every bidirectional control and line separator as an escape" {
+    // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
-    var encoded = try encodeTerminalSafeInline(alloc, "a\u{e0001}b\u{e0020}\u{e007f}c\u{e0100}\u{e01ef}d", std.math.maxInt(usize));
+    // The deep review of #4645: all 14, not 9 of them.
+    var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
     defer encoded.deinit(alloc);
-    try std.testing.expectEqualStrings("a\\u{e0001}b\\u{e0020}\\u{e007f}c\\u{e0100}\\u{e01ef}d", encoded.bytes);
-    // The marks and selectors that shape visible text stay as they are.
-    var kept = try encodeTerminalSafeInline(alloc, "e\u{0301} \u{2764}\u{fe0f} \u{e0080}", std.math.maxInt(usize));
-    defer kept.deinit(alloc);
-    try std.testing.expectEqualStrings("e\u{0301} \u{2764}\u{fe0f} \u{e0080}", kept.bytes);
+    try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
+    // Its neighbours are Arabic punctuation and letters, which stay.
+    var neighbours = try encodeTerminalSafeInline(alloc, "\u{061b}\u{061d}", std.math.maxInt(usize));
+    defer neighbours.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{061b}\u{061d}", neighbours.bytes);
 }
 
-const secret_prefixes = [_][]const u8{
-    "OPENAI_API_KEY=",
-    "ANTHROPIC_API_KEY=",
-    "AI_GATEWAY_API_KEY=",
-    "VERCEL_OIDC_TOKEN=",
-    "GITHUB_TOKEN=",
-    "AWS_SECRET_ACCESS_KEY=",
-    "DATABASE_URL=",
-    "SECRET_KEY=",
-    "API_KEY=",
-    "TOKEN=",
-    "PASSWORD=",
-    "PRIVATE_KEY=",
-};
+test "terminal-safe text shows tag characters and supplementary variation selectors as escapes" {
+    const alloc = std.testing.allocator;
+    var encoded = try encodeTerminalSafeInline(alloc, "\u{e0000}a\u{e0001}b\u{e0020}\u{e007f}c\u{e0100}\u{e01ef}d", std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    try std.testing.expectEqualStrings("\\u{e0000}a\\u{e0001}b\\u{e0020}\\u{e007f}c\\u{e0100}\\u{e01ef}d", encoded.bytes);
+    // The marks and selectors that shape visible text stay as they are, and
+    // so do the code points right outside both ranges.
+    var kept = try encodeTerminalSafeInline(alloc, "e\u{0301} \u{2764}\u{fe0f} \u{e0080} \u{e00ff} \u{e01f0}", std.math.maxInt(usize));
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("e\u{0301} \u{2764}\u{fe0f} \u{e0080} \u{e00ff} \u{e01f0}", kept.bytes);
+}
 
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     if (matchesBasicAuthUrl(text, start)) |span| return span;
     if (matchesAwsAccessKey(text, start)) |span| return span;
     if (matchesSensitiveAssignment(text, start)) |span| return span;
-    for (secret_prefixes) |prefix| {
-        if ((start == 0 or !isAssignmentKeyChar(text[start - 1])) and
-            start + prefix.len < text.len and
-            eqlIgnoreCase(text[start .. start + prefix.len], prefix))
-        {
-            const value_start = start + prefix.len;
-            if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-                return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
-            }
-        }
-    }
     if (start + 3 < text.len) {
         if (matchesInlineKey(text, start)) |span| return span;
     }
@@ -2900,7 +2907,7 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
     while (eq < text.len and isAssignmentKeyChar(text[eq])) : (eq += 1) {}
     if (eq == start or eq >= text.len or text[eq] != '=') return null;
     const key = text[start..eq];
-    if (!sensitiveAssignmentKey(key)) return null;
+    if (!isSecretKey(key)) return null;
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
@@ -3023,28 +3030,22 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
     return if ((end - at) % 2 == 1) end - 1 else end;
 }
 
-fn sensitiveAssignmentKey(key: []const u8) bool {
-    const exact = [_][]const u8{
-        "password",
-        "passwd",
-        "api_key",
-        "apikey",
-        "secret",
-        "token",
-        "private_key",
-        "access_key",
-    };
-    for (exact) |needle| {
-        if (eqlIgnoreCase(key, needle)) return true;
+/// Whether `key`, the name before an `=`, names a secret value: the one key
+/// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
+/// case: the key is one of `secret_key_names`, or holds one of
+/// `secret_key_parts`.
+pub fn isSecretKey(key: []const u8) bool {
+    for (secret_key_names) |name| {
+        if (eqlIgnoreCase(key, name)) return true;
     }
-    return containsIgnoreCase(key, "password") or
-        containsIgnoreCase(key, "api_key") or
-        containsIgnoreCase(key, "apikey") or
-        containsIgnoreCase(key, "secret") or
-        containsIgnoreCase(key, "token") or
-        containsIgnoreCase(key, "private_key") or
-        containsIgnoreCase(key, "access_key");
+    for (secret_key_parts) |part| {
+        if (containsIgnoreCase(key, part)) return true;
+    }
+    return false;
 }
+
+const secret_key_names = [_][]const u8{ "passwd", "database_url" };
+const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
     var index = start;
@@ -3488,7 +3489,7 @@ test "secretSafeSuffixStart skips the rest of a split token or a URL credential"
         try std.testing.expect(std.mem.find(u8, masked, "hidden") == null);
     }
 
-    // A key only the assignment prefix list names, not `sensitiveAssignmentKey`.
+    // A key `isSecretKey` names whole, not by a part.
     var database: std.Io.Writer.Allocating = .init(arena);
     try database.writer.writeAll("export DATABASE_URL=\"postgres://u:p@h/db?options=dbsecret ");
     try database.writer.writeAll(repeat("part of the value ", 70));
@@ -4579,6 +4580,29 @@ test "suffixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {
             4,
         ),
     );
+}
+
+test "terminal-safe suffix cuts leave out the marks of the character they cut" {
+    // From #4624's deep review: the kept end started with the accent of the
+    // character the cut left out, which joined the "…" before it.
+    try std.testing.expectEqualStrings("x", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}x", 1));
+    // A mark of a kept character stays with it.
+    try std.testing.expectEqualStrings("e\u{0301}x", suffixTerminalSafeByWidth("prefix/e\u{0301}x", 2));
+
+    var encoded = try encodeTerminalSafePathTail(std.testing.allocator, "aa\u{6f22}\u{0301}/b", 7);
+    defer encoded.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…/b", encoded.bytes);
+    try std.testing.expectEqualStrings("b", encoded.bytes[encoded.basename_start..]);
+
+    // A cut that leaves out only marks leaves an empty end.
+    try std.testing.expectEqualStrings("", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}\u{0302}", 1));
+    // A basename that starts with a mark keeps it, and the start of the
+    // basename never passes the cut (#4651's ship gate: without the clamp
+    // the start underflows).
+    var mark_basename = try encodeTerminalSafePathTail(std.testing.allocator, "aaaa/\u{0301}b", 6);
+    defer mark_basename.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…\u{0301}b", mark_basename.bytes);
+    try std.testing.expectEqualStrings("\u{0301}b", mark_basename.bytes[mark_basename.basename_start..]);
 }
 
 test "prefixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {

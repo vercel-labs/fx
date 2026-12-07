@@ -3061,7 +3061,6 @@ fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?boo
     if (!bundle.capabilities.authoritative_model_catalog) return null;
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
-    if (ctx.capability_resolver.state == .failed) return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.id, model)) return true;
@@ -3088,7 +3087,7 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
     // Only a catalog that answered names the model's levels; a provider with
     // no catalog leaves the resolver idle, and the effort stands.
-    const catalog_read = ctx.capability_resolver.catalogEntries() != null;
+    const catalog_read = ctx.capability_resolver.answered();
     return switch (try model_capabilities.effortVerdict(alloc, capabilities, catalog_read, effort, ctx.model)) {
         .listed, .catalog_unread => null,
         .unlisted => |reason| reason,
@@ -6431,6 +6430,27 @@ test "CLI lifecycle action preserves dynamic MCP availability boundaries" {
     const builtin = dynamicMcpToolAvailable(builtin_tools.registry, "terminal", &.{"shell"}, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
     try std.testing.expect(!builtin);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "a chosen effort stands on a provider with no catalog, which leaves the resolver idle" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var cfg = testConfig();
+    var bundle = test_builtin_gateway.provider_bundle;
+    bundle.model_catalog = null;
+    cfg.provider_set = provider_set.gateway_only(bundle);
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    // No catalog can name the model's levels, so no effort is refused, the
+    // ones its fallback lists or not, and no load starts.
+    inline for (.{ "low", "xhigh", "future-tier" }) |level| {
+        try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal(level)));
+    }
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
 }
 
 test "fx ask's report sink queues a report as its subagent's message" {

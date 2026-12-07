@@ -200,6 +200,9 @@ jobs:
       - name: Check copy before free
         run: ./scripts/check-copy-before-free-boundary.sh
 
+      - name: Check capability resolver boundary
+        run: ./scripts/check-capability-resolver-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 
@@ -1769,6 +1772,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-capability-resolver-boundary.sh
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh

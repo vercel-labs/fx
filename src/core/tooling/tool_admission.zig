@@ -666,10 +666,15 @@ fn preflightPreparedFileMutation(
         .prepared => |value| value,
     };
     if (request.session_permission_state) |state| {
+        // As for any other call, a key lost to out of memory, which a failed
+        // write into memory also is, would skip a saved deny.
         const key = permissionStateKeyForPreparedFileMutation(
             arena,
             authorization.prepared.?,
-        ) catch null;
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => null,
+        };
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
@@ -2985,7 +2990,7 @@ fn defaultRunCommandPermissionOutcome(
 ) Allocator.Error!command_admission.PermissionOutcome {
     const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
         return .{ .decision = .permission_required };
-    return switch (command_admission.defaultForRunCommand(
+    return switch (try command_admission.defaultForRunCommand(
         arena,
         command_ctx,
         permission_mode,
@@ -4713,6 +4718,37 @@ test "admission returns out of memory for a shell call in every mode and never a
             for ([_]Input{ bare, answered }) |template| {
                 var input = template;
                 input.sandbox_policy = sandbox;
+                for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+                    try std.testing.checkAllAllocationFailures(
+                        testing_allocator.no_resize,
+                        checkShellAdmissionAllocationFailures,
+                        .{ input, call, mode },
+                    );
+                    try expectEveryAllocationFailureReturned(input, call, mode);
+                }
+            }
+        }
+    }
+
+    // In auto mode a clean run is planned, and the plan holds git in a
+    // repository whose config names a filter safe git cannot turn off. A plan
+    // lost to out of memory would let `knownReversibleAutoCommand` approve it.
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/config", .data = "[filter \"bad=name\"]\n\tclean = /bin/true\n" });
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const clean_ls: ToolCall = .{ .id = "shell-run-clean", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"profile\":\"clean\"}" };
+    const clean_git: ToolCall = .{ .id = "shell-run-clean-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    for ([_]?*const sandbox_policy.Policy{ null, policy }) |sandbox| {
+        for ([_]Input{ bare, answered }) |template| {
+            var input = template;
+            input.sandbox_policy = sandbox;
+            input.workspace_root = repo;
+            const held = try requestPermissionOutcome(input, arena, clean_git, .auto, &.{});
+            try std.testing.expect(held.execution_authority == null);
+            try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+            for ([_]ToolCall{ clean_ls, clean_git }) |call| {
                 for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
                     try std.testing.checkAllAllocationFailures(
                         testing_allocator.no_resize,
@@ -8760,6 +8796,62 @@ test "prepared session deny blocks local file mutation without setup effects" {
     const denied = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
     try std.testing.expect(denied.execution_authority == null);
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.openFile(io_mod.getIo(), "workspace/blocked.txt", .{}),
+    );
+}
+
+fn checkDeniedWriteAllocationFailures(alloc: Allocator, input: Input, call: ToolCall, mode: PermissionMode) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
+}
+
+test "admission returns out of memory for a write a saved session rule denies and never approves it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    const call = ToolCall{
+        .id = "prepared-file-session-deny-oom",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"blocked.txt\",\"content\":\"blocked\"}",
+    };
+    const identity = try preparePermissionStateAction(input, arena, call);
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = identity.key,
+        .display_identity = identity.display_identity,
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+    defer state.deinit(alloc);
+    input.session_permission_state = &state;
+
+    // A new file is reversible, so in auto mode it runs without review: a key
+    // lost to out of memory would skip the saved deny and approve the write.
+    for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+        try std.testing.checkAllAllocationFailures(
+            testing_allocator.no_resize,
+            checkDeniedWriteAllocationFailures,
+            .{ input, call, mode },
+        );
+        try expectEveryAllocationFailureReturned(input, call, mode);
+    }
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.openFile(io_mod.getIo(), "workspace/blocked.txt", .{}),
