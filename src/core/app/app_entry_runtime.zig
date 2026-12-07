@@ -517,6 +517,7 @@ fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
         "1 prompt had not started, so it was not sent.\n"
     else
         std.mem.print(&buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch return;
+    // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
     deps.write_stdout(deps.stdout_ctx, text) catch {};
 }
 
