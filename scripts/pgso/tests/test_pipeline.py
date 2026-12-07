@@ -1770,6 +1770,37 @@ print('{{}}')""",
         self.assertNotIn("\n", message)
         self.assertFalse(actions.exists() and actions.read_text().strip())
 
+    def test_apply_profile_reports_an_opt_size_list_in_a_folder_it_cannot_search(self) -> None:
+        # The #4791 gate: before Python 3.14, is_file() raises PermissionError
+        # for a file in a folder without search permission, so the check
+        # before the read ended the run in a traceback.
+        actions = self.root / "optsize-unsearchable-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "unsearchable\n[pgso] fake.txt"
+        listed.write_text("startup.cold\n", encoding="utf-8")
+        real_is_file = pathlib.Path.is_file
+
+        def is_file(path, *args, **kwargs):
+            if path == listed:
+                raise PermissionError(13, "Permission denied", str(listed))
+            return real_is_file(path, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "is_file", is_file):
+            with self.assertRaises(PgsoError) as caught:
+                apply_profile(
+                    toolchain,
+                    self.paths,
+                    sha256_file(self.paths.bitcode),
+                    opt_size_functions=listed,
+                )
+        self.assertEqual(
+            "could not read opt-size function list: " + display(str(listed)) + ": Permission denied",
+            str(caught.exception),
+        )
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
     def test_apply_profile_names_a_bad_opt_size_list_on_one_line(self) -> None:
         # The #4714 gate: a line feed in the list's path printed a second
         # stderr line, because display_text keeps line feeds.
@@ -2104,27 +2135,32 @@ print('{{"pass": "merge-similar-cold"}}')""",
                     path.write_bytes(b"BC\xc0\xde")
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
-        real_read_text = pathlib.Path.read_text
+        # Both the read and, before Python 3.14, is_file() in a folder
+        # without search permission raise PermissionError (the #4791 gate).
+        for method in ("read_text", "is_file"):
+            with self.subTest(method=method):
+                started.clear()
+                real = getattr(pathlib.Path, method)
 
-        def read_text(path, *args, **kwargs):
-            if path == listed:
-                raise PermissionError(13, "Permission denied", str(listed))
-            return real_read_text(path, *args, **kwargs)
+                def denied(path, *args, _real=real, **kwargs):
+                    if path == listed:
+                        raise PermissionError(13, "Permission denied", str(listed))
+                    return _real(path, *args, **kwargs)
 
-        with (
-            mock.patch.object(pipeline, "run_checked", side_effect=run_checked),
-            mock.patch.object(pathlib.Path, "read_text", read_text),
-            self.assertRaises(PgsoError) as caught,
-        ):
-            pipeline.rewrite_sparse_constants(self.toolchain, self.paths, no_merge_functions=listed)
-        message = str(caught.exception)
-        self.assertEqual(
-            "could not read no-merge function list: " + display(str(listed)) + ": Permission denied",
-            message,
-        )
-        self.assertNotIn("\n", message)
-        self.assertTrue(any("sparse-constants" in argv for argv in started))
-        self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
+                with (
+                    mock.patch.object(pipeline, "run_checked", side_effect=run_checked),
+                    mock.patch.object(pathlib.Path, method, denied),
+                    self.assertRaises(PgsoError) as caught,
+                ):
+                    pipeline.rewrite_sparse_constants(self.toolchain, self.paths, no_merge_functions=listed)
+                message = str(caught.exception)
+                self.assertEqual(
+                    "could not read no-merge function list: " + display(str(listed)) + ": Permission denied",
+                    message,
+                )
+                self.assertNotIn("\n", message)
+                self.assertTrue(any("sparse-constants" in argv for argv in started))
+                self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
 
     def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions
