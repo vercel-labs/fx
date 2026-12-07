@@ -3630,6 +3630,32 @@ const session_tests = struct {
         try testing.expectEqualStrings("\"last\"", listed.state.title.?);
     }
 
+    test "a session whose ended turns sum to the top takes a turn and its next snapshot still reads (R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        var buffer: [400]u8 = undefined;
+        const snapshot = try std.mem.print(&buffer, "{{\"v\":1,\"seq\":2,\"ts\":5,\"kind\":\"snapshot\",\"covers_seq\":1,\"state\":{{\"open_turn\":null,\"last_turn\":1,\"committed\":{d},\"interrupted\":1,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{std.math.maxInt(u64) - 1});
+        try rewriteLog(&t, id, &.{ snapshot, "{\"v\":1,\"seq\":3,\"ts\":6,\"kind\":\"closed\"" });
+
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        // The snapshot that turn left reads, so the session opens again.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), listed.state.committed);
+        try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
+    }
+
     test "a second writer gets Busy while the first holds the session" {
         var t: TestEnv = undefined;
         t.init(.{ .lock_wait_ms = 30 });
