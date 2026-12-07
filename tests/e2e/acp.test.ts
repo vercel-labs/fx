@@ -1339,6 +1339,73 @@ test("ACP keeps no FX_PROVIDER in a new session's log or with a model the client
   } finally { fixture.close(); }
 }, 45000);
 
+test("ACP keeps FX_PROVIDER's provider once the client picks it, and a model the client picks on it after", async () => {
+  const fixture = createConfiguredProviderFixture();
+  (fixture.settings.providers.remote.model_metadata as Record<string, any>)["remote-other"] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+  fixture.save();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sessionId = created.result.sessionId as string;
+      const savedPrefs = () => {
+        const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+        return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+      };
+      const set = async (configId: string, value: string) => {
+        const answer = await client.request("session/set_config_option", { sessionId, configId, value }) as any;
+        if (answer.error) throw new Error(JSON.stringify(answer));
+      };
+      // The first prompt writes the session's log (D24).
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+      // The client picks the provider FX_PROVIDER already runs: now it is the session's own.
+      await set("provider", "remote");
+      expect(savedPrefs()).toEqual({ provider: "remote", model: "remote-model" });
+      // So a model the client picks on it after is kept with it.
+      await set("model", "remote-other");
+      expect(savedPrefs()).toEqual({ provider: "remote", model: "remote-other" });
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+  } finally { fixture.close(); }
+}, 45000);
+
+test("ACP keeps the settings' model, not FX_MODEL, with FX_PROVIDER's provider once the client picks it", async () => {
+  const fixture = createConfiguredProviderFixture();
+  (fixture.settings.providers.remote.model_metadata as Record<string, any>)["remote-env"] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+  fixture.save();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote", FX_MODEL: "remote-env" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sessionId = created.result.sessionId as string;
+      const savedPrefs = () => {
+        const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+        return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+      };
+      const sent = fixture.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      const picked = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "remote" }) as any;
+      if (picked.error) throw new Error(JSON.stringify(picked));
+      // The provider is the session's own now; FX_MODEL is still this run's.
+      expect(savedPrefs()).toEqual({ provider: "remote", model: "remote-model" });
+      const again = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second" }] }) as any;
+      if (again.error) throw new Error(JSON.stringify(again));
+      const models = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions").map((request) => request.body?.model);
+      expect([...new Set(models)]).toEqual(["remote-env"]);
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+  } finally { fixture.close(); }
+}, 45000);
+
 test("configured provider ACP loads a session that saved no model on its own provider, with the model the settings name for it", async () => {
   const fixture = createConfiguredProviderFixture();
   fixture.settings.provider = "remote";
