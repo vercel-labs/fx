@@ -13184,12 +13184,12 @@ fn processQueuedPromptLoop(
                 try outputLimitNotice(arena, sent_output_limit, ran, raised, lowered_effort != null)
             else
                 try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised, lowered_effort != null);
-            // The notice starts a line of its own when the reply's text came
-            // last and did not end its line: cut text, text before a call the
-            // provider dropped, or text after a cut call's start. A tool
-            // start, or a newline at the text's end, already ended the line,
-            // so no blank line follows them.
-            if (reply_text and stream_ctx.textArrivedLast() and !std.mem.endsWith(u8, partial_assistant, "\n")) try deps.push_text(deps.ctx, .{ .operational = "\n" });
+            // The notice starts a line of its own when the stream's last shown
+            // byte left a line open: cut text, text before a call the provider
+            // dropped, text after a cut call's start, or text before a start
+            // that shows no row. A tool row or a newline at the text's end
+            // already ended the line, so no blank line follows them.
+            if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) try deps.push_text(deps.ctx, .{ .operational = "\n" });
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
             // Tool activity ends an answer the model was continuing: its text

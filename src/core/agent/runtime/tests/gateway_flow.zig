@@ -15622,6 +15622,36 @@ test "processQueuedPrompt adds no line before the notice when the reply's text e
     }
 }
 
+test "processQueuedPrompt starts the notice on a line of its own after text and a cut start of a tool it does not know" {
+    const alloc = std.testing.allocator;
+    // A name outside the registry, as an MCP tool called by its own name: its
+    // start shows no row and ends no line.
+    const cut_start = [_]ToolCall{toolCall("call_cut", "echo_from_server", "{}")};
+    const completions = [_]FakeCompletion{
+        .{
+            .chunks = &.{"Calling the echo tool now."},
+            .content = "Calling the echo tool now.",
+            .streamed_tool_starts = &cut_start,
+            .finish_reason = .length,
+        },
+        .{ .content = "Echoed it." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const notice = for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.startsWith(u8, text, "The reply reached")) break index;
+    } else return error.TestExpectedShownText;
+    const before = try std.mem.concat(alloc, u8, hooks.texts.items[0..notice]);
+    defer alloc.free(before);
+    try std.testing.expect(std.mem.endsWith(u8, before, "Calling the echo tool now.\n"));
+}
+
 test "processQueuedPrompt ends the turn on the third reply in a row cut before any tool call, with every part" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
