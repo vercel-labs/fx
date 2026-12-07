@@ -1165,10 +1165,25 @@ pub fn Runtime(comptime App: type) type {
                     if (agent.worker.expireCompactionActivity(op.id, compaction.revision, now_ms)) app.shell.render_requests.request(.footer);
                 }
             }
+            const waited = advanceWaitBlink(app, agent, now_ms);
             const compaction_active = if (compaction.operation) |op| op.active() and op.visible(now_ms) else false;
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
-                return advanceWaitBlink(app, agent, now_ms) or advanceSubagentWaitBlink(app, agent, now_ms);
+                const subagent_waited = advanceSubagentWaitBlink(app, agent, now_ms);
+                return waited or subagent_waited;
             }
+            const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
+            return waited or animated;
+        }
+
+        /// Asks for the frames of the turn's own row, such as Thinking's
+        /// shimmer and the compaction row's number, at the animation rate.
+        fn advanceTurnAnimation(
+            app: *App,
+            agent: *AppAgent,
+            presenter: activity_runtime.LifecyclePresenter,
+            compaction: @import("../output/compaction_activity.zig").Snapshot,
+            now_ms: i64,
+        ) bool {
             if (agent.approval_prompt.isActive() or
                 agent.question_prompt.isActive() or
                 !app.shell.shimmer_active)
@@ -1188,16 +1203,14 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Keeps frames coming while the agent on screen waits for something
-        /// the activity row names, so the row shows once the wait lasts, and
-        /// its seconds count and its bullet blinks. Reads the same waits as
-        /// the row (`agents.waitsOf`).
+        /// Asks for the frames of the wait row of the agent on screen: when
+        /// its wait changes, and on its beat, so the row shows once the wait
+        /// lasts, its seconds count, and its bullet blinks, with no frame in
+        /// between (`requestWaitRowDue`). Reads the same waits as the row
+        /// (`agents.waitsOf`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            for (agents.waitsOf(agent)) |entry| {
-                if (entry != null) return app.shell.render_requests.requestAnimationDue(now_ms);
-            }
-            return false;
+            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -1973,10 +1986,12 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
-            const changed = agent.stream.phase != update.phase;
             agent.stream.phase = update.phase;
             agent.stream.phase_step_id = update.step_id;
-            if (changed) app.shell.render_requests.request(.footer);
+            // Also when the phase stays: its first update follows the
+            // provider's admission of a request, which ends the turn's wait to
+            // start, so the row says Thinking at once.
+            app.shell.render_requests.request(.footer);
         }
     };
 }

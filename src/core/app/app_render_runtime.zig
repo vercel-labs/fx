@@ -958,6 +958,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
+            const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and std.mem.eql(u8, pendingPickerSpeed(model_query, app.input_runtime.picker.model_picker_fast_index), "ultrafast")
@@ -984,7 +985,8 @@ pub fn Runtime(comptime App: type) type {
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
-                .shown_wait = wait.shown(&agents.waitsOf(agent), now_ms),
+                .shown_wait = wait.shown(&waits, now_ms),
+                .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -2185,7 +2187,9 @@ pub fn Runtime(comptime App: type) type {
             }
             return .{
                 .shadow_state = result.state(),
-                .animation_visible = frame_ctx.activity_result.painted or footer_frame.composed.loading_marker_visible,
+                // A wait row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
+                .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
+                    footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
                 // The committed pending UI permits adoption even when its preview

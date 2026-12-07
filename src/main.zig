@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("core/agents/agents.zig");
+const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
@@ -1772,6 +1773,7 @@ const App = struct {
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
+            .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3162,20 +3164,28 @@ const App = struct {
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         {
-            // The activity row names this wait once it lasts (`wait.shown`).
-            agents.noteModelListWait(&agent.model_list_wait_since_ms, io_mod.milliTimestamp());
-            defer agents.noteModelListWait(&agent.model_list_wait_since_ms, 0);
+            const before = noteModelListWait(self, agent);
+            defer _ = agent.worker.swapTurnWait(before);
             _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         }
         return self.resolvedModelCapabilitiesOf(agent, model);
+    }
+
+    /// While the model cache fetches the list, the turn's wait for it takes
+    /// over the row (`WorkerRuntime.swapTurnWait`) until the caller puts back
+    /// what it returns. A read that does not wait publishes nothing.
+    fn noteModelListWait(self: *App, agent: *agents.Agent) ?wait.Wait {
+        const current = agent.worker.turnWait();
+        if (!self.model_cache.fetchPending()) return current;
+        return agent.worker.swapTurnWait(.{ .name = .loading_models, .started_ms = io_mod.milliTimestamp() });
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
-        agents.noteModelListWait(&agent.model_list_wait_since_ms, io_mod.milliTimestamp());
-        defer agents.noteModelListWait(&agent.model_list_wait_since_ms, 0);
+        const before = noteModelListWait(self, agent);
+        defer _ = agent.worker.swapTurnWait(before);
         const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }

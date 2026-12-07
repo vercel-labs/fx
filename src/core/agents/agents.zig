@@ -62,8 +62,8 @@ pub fn loadTotal(total: *const u64) u64 {
 }
 
 /// What an agent waits for, one slot for each owner: its waiting prompt's
-/// wait, then its worker's wait for the model list. `wait.shown` picks the
-/// one the activity row names.
+/// wait, then its worker's (`WorkerRuntime.turnWait`). `wait.shown` picks
+/// the one the activity row names.
 pub const Waits = [2]?wait.Wait;
 
 /// The waits `agent` publishes now. A queued prompt can wait behind a turn
@@ -76,26 +76,10 @@ pub fn waitsOf(agent: anytype) Waits {
         const turn_runs = if (comptime @hasField(AgentType, "stream")) agent.stream.active else false;
         if (!turn_runs) waits[0] = agent.submission.wait();
     }
-    if (comptime @hasField(AgentType, "model_list_wait_since_ms")) {
-        const since_ms = loadWaitStart(&agent.model_list_wait_since_ms);
-        if (since_ms > 0) waits[1] = .{ .name = .loading_models, .started_ms = since_ms };
+    if (comptime @hasField(AgentType, "worker") and @hasDecl(@FieldType(AgentType, "worker"), "turnWait")) {
+        waits[1] = agent.worker.turnWait();
     }
     return waits;
-}
-
-/// The worker notes when it begins to wait for the model list, and 0 when
-/// the wait ends, while the main loop reads it at any time.
-pub fn noteModelListWait(since: *i64, since_ms: i64) void {
-    if (comptime builtin.single_threaded) {
-        since.* = since_ms;
-        return;
-    }
-    @atomicStore(i64, since, since_ms, .monotonic);
-}
-
-fn loadWaitStart(since: *const i64) i64 {
-    if (comptime builtin.single_threaded) return since.*;
-    return @atomicLoad(i64, since, .monotonic);
 }
 
 /// Asserts, in debug and test builds, that the main loop's own thread is
@@ -122,19 +106,20 @@ test {
     _ = @import("child_run.zig");
 }
 
-test "an agent's waits are its waiting prompt's and its worker's wait for the model list" {
+test "an agent's waits are its waiting prompt's and its worker's" {
     const submission_state = @import("../session/submission_state.zig");
     const FakeAgent = struct {
         submission: submission_state.State = .{},
         stream: struct { active: bool = false } = .{},
-        model_list_wait_since_ms: i64 = 0,
+        worker: struct {
+            published: ?wait.Wait = null,
+            pub fn turnWait(self: *const @This()) ?wait.Wait {
+                return self.published;
+            }
+        } = .{},
     };
     var agent: FakeAgent = .{};
     try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
-
-    noteModelListWait(&agent.model_list_wait_since_ms, 5_000);
-    try std.testing.expectEqual(Waits{ null, .{ .name = .loading_models, .started_ms = 5_000 } }, waitsOf(&agent));
-    noteModelListWait(&agent.model_list_wait_since_ms, 0);
 
     agent.submission.pending = .{
         .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} },
@@ -145,6 +130,12 @@ test "an agent's waits are its waiting prompt's and its worker's wait for the mo
     // A queued prompt behind a turn the worker started first: the turn shows its own row.
     agent.stream.active = true;
     try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
+
+    // The worker's wait, such as its start before the first request, counts while its turn runs.
+    agent.worker.published = .{ .name = .starting_turn, .started_ms = 5_000 };
+    try std.testing.expectEqual(Waits{ null, .{ .name = .starting_turn, .started_ms = 5_000 } }, waitsOf(&agent));
+    agent.stream.active = false;
+    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, .{ .name = .starting_turn, .started_ms = 5_000 } }, waitsOf(&agent));
 }
 
 test "an agent's totals are stored, loaded, and added to saturating" {

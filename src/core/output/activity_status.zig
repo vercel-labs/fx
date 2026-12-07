@@ -179,6 +179,8 @@ pub const activity_clock_ms_per_second: i64 = 2 * activity_blink_half_period_ms;
 comptime {
     // The turn and compaction clocks count seconds in `turn_clock.zig`.
     std.debug.assert(activity_clock_ms_per_second == std.time.ms_per_s);
+    // A wait row repaints only on its beat, which is the blink's.
+    std.debug.assert(wait.row_edge_ms == activity_blink_half_period_ms);
 }
 
 fn turnMarks(stream: StreamState) turn_clock.Marks {

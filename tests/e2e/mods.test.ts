@@ -2018,7 +2018,7 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, and Thinking only once the model runs", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Starting until its turn sends a request, and Thinking only once the model runs", async () => {
     // The activity row names the wait after its grace (`src/core/wait/wait.zig`
     // wait_grace_ms); no model runs yet, so it never says Thinking.
     let release: () => void = () => {};
@@ -2042,11 +2042,18 @@ describe("mods change a running fx", () => {
       expect(later).not.toContain("Thinking");
       expect(f.requests.length).toBe(first);
 
-      // Past the refresh limit the prompt goes, and the model runs.
+      // Past the refresh limit the prompt goes and its turn starts. The turn lists the profiles, which the same
+      // locks hold, so no request goes out yet: the row says Starting, never Thinking.
+      const starting = await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      expect(starting).toMatch(/Starting \(\d+s\)/);
+      expect(starting).not.toContain("Thinking");
+      expect(chatMessagesSince(f, first).length).toBe(0);
+
+      // Once the request goes out, the model runs and the row says Thinking.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
       const running = await waitForPane(held.session, p => p.includes("Thinking"));
       expect(running).toContain("Thinking");
-      expect(running).not.toContain("Loading skills");
+      expect(running).not.toMatch(/Loading skills|Starting/);
       release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
     } finally {

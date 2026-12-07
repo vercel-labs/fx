@@ -54,17 +54,58 @@ pub fn begin(current: ?Wait, name: Name, now_ms: i64) Wait {
     return .{ .name = name, .started_ms = now_ms };
 }
 
+/// The oldest of `waits`, which the activity row is about.
+pub fn oldest(waits: []const ?Wait) ?Wait {
+    var found: ?Wait = null;
+    for (waits) |entry| {
+        const wait = entry orelse continue;
+        if (found == null or wait.started_ms < found.?.started_ms) found = wait;
+    }
+    return found;
+}
+
 /// The wait the activity row shows: the oldest one, once it has lasted
 /// `wait_grace_ms`. Null while no wait has lasted that long.
 pub fn shown(waits: []const ?Wait, now_ms: i64) ?Wait {
-    var oldest: ?Wait = null;
-    for (waits) |entry| {
-        const wait = entry orelse continue;
-        if (oldest == null or wait.started_ms < oldest.?.started_ms) oldest = wait;
-    }
-    const wait = oldest orelse return null;
+    const wait = oldest(waits) orelse return null;
     if (now_ms - wait.started_ms < wait_grace_ms) return null;
     return wait;
+}
+
+/// The beat of a shown wait's row: its bullet blinks on each one, and its
+/// seconds count on every second one, so the row changes only then.
+pub const row_edge_ms: i64 = 500;
+
+/// When the activity row for `waits` next looks different after `now_ms`:
+/// when the oldest wait's grace ends, then on each `row_edge_ms` of its
+/// clock. Null with no wait.
+pub fn nextChangeMs(waits: []const ?Wait, now_ms: i64) ?i64 {
+    const wait = oldest(waits) orelse return null;
+    const grace_end = wait.started_ms + wait_grace_ms;
+    if (now_ms < grace_end) return grace_end;
+    const edges_passed = @divFloor(now_ms - wait.started_ms, row_edge_ms);
+    return wait.started_ms + (edges_passed + 1) * row_edge_ms;
+}
+
+const start_bits = 56;
+const start_mask: u64 = (1 << start_bits) - 1;
+
+/// `wait` in one word, so a worker can publish it and the main loop read it
+/// with one atomic each: the name above the start, and 0 for no wait.
+pub fn pack(wait: ?Wait) u64 {
+    const value = wait orelse return 0;
+    const name_bits: u64 = @as(u64, @backingInt(value.name)) + 1;
+    return (name_bits << start_bits) | (@as(u64, @intCast(@max(0, value.started_ms))) & start_mask);
+}
+
+/// The wait `pack` put in `word`, or null for 0.
+pub fn unpack(word: u64) ?Wait {
+    if (word == 0) return null;
+    const name_bits = word >> start_bits;
+    return .{
+        .name = @fromBackingInt(@intCast(name_bits - 1)),
+        .started_ms = @intCast(word & start_mask),
+    };
 }
 
 /// The whole seconds the wait has lasted at `now_ms`.
@@ -121,4 +162,31 @@ test "every wait has fixed words in sentence case" {
     try std.testing.expectEqualStrings("Loading models", Name.loading_models.words());
     try std.testing.expectEqualStrings("Starting", Name.starting_turn.words());
     try std.testing.expectEqualStrings("Switching provider", Name.switching_provider.words());
+}
+
+test "a wait packs into one word and back, and no wait is zero" {
+    try std.testing.expectEqual(@as(u64, 0), pack(null));
+    try std.testing.expectEqual(@as(?Wait, null), unpack(0));
+    for (std.enums.values(Name)) |name| {
+        const one: Wait = .{ .name = name, .started_ms = 1_796_636_272_411 };
+        try std.testing.expectEqual(@as(?Wait, one), unpack(pack(one)));
+    }
+    // A start of zero still packs to a word that is not zero.
+    try std.testing.expect(pack(.{ .name = .starting_turn, .started_ms = 0 }) != 0);
+}
+
+test "a wait row next changes when its grace ends, then at each blink edge" {
+    const skills: Wait = .{ .name = .loading_skills, .started_ms = 10_000 };
+    try std.testing.expectEqual(@as(?i64, null), nextChangeMs(&.{ null, null }, 10_000));
+    try std.testing.expectEqual(@as(?i64, 10_000 + wait_grace_ms), nextChangeMs(&.{ skills, null }, 10_000));
+    try std.testing.expectEqual(@as(?i64, 10_000 + wait_grace_ms), nextChangeMs(&.{ skills, null }, 10_000 + wait_grace_ms - 1));
+    // Once shown, its bullet and its seconds change only on the blink's beat.
+    try std.testing.expectEqual(@as(?i64, 10_500), nextChangeMs(&.{skills}, 10_000 + wait_grace_ms));
+    try std.testing.expectEqual(@as(?i64, 11_000), nextChangeMs(&.{skills}, 10_500));
+    try std.testing.expectEqual(@as(?i64, 12_500), nextChangeMs(&.{skills}, 12_499));
+    // The oldest wait decides.
+    const newer: Wait = .{ .name = .loading_models, .started_ms = 10_200 };
+    try std.testing.expectEqual(@as(?i64, 11_000), nextChangeMs(&.{ newer, skills }, 10_700));
+    // A clock that moved back waits for the grace from the start.
+    try std.testing.expectEqual(@as(?i64, 10_000 + wait_grace_ms), nextChangeMs(&.{skills}, 9_000));
 }
