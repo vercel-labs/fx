@@ -586,6 +586,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 "src/core/session/js_host_session_store.zig",
                 # Its JsHostSessionStore reaches the wasm host's snapshot store too.
                 "src/core/session/session_persistence.zig",
+                # The wasm host's wait for its journal, which fx-core.wasm's
+                # entry gives as `acp_runner.Config.journal_flush`.
+                "src/core/hosts/js_host_journal.zig",
             ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
             "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
