@@ -416,8 +416,9 @@ def is_zig_text(node: ast.AST, text_names: set[str]) -> bool:
     called = node.func
     if isinstance(called.value, ast.Name) and called.value.id == "zig_text":
         return called.attr in ("read", "decode")
-    # `.text(path)`, with its path given by position or as `path=`.
-    return called.attr == "text" and bool(node.args or any(keyword.arg == "path" for keyword in node.keywords))
+    # `.text(path)`, with its path given by position, as `path=`, or in a
+    # `**` that can carry it.
+    return called.attr == "text" and bool(node.args or any(keyword.arg in ("path", None) for keyword in node.keywords))
 
 
 def scope_body(scope: ast.AST) -> list[ast.AST]:
@@ -685,10 +686,12 @@ class ZigTextTests(unittest.TestCase):
                 tree.text(source).splitlines()
                 tree.text().splitlines()
                 tree.text(encoding="utf-8").splitlines()
+                tree.text(**options).splitlines()
             """
         ).encode()
-        # Only a path counts, not another keyword (the #4880 gate).
-        self.assertEqual(["t.py:3: splitlines", "t.py:4: splitlines"], zig_text_reads(source, "t.py"))
+        # Only a path counts, not another keyword, but a `**` can carry the
+        # path (the #4880 gate).
+        self.assertEqual(["t.py:3: splitlines", "t.py:4: splitlines", "t.py:7: splitlines"], zig_text_reads(source, "t.py"))
 
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
         # The deep review of #4418: reads in a class body or a lambda, and
