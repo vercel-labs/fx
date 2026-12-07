@@ -80,7 +80,7 @@ export interface FxModelCatalogEntry {
 export interface FxListModelsOptions {
   /** The AI Gateway credential. */
   apiKey: string;
-  /** Replaces the global `fetch` for the catalog request. */
+  /** Replaces the global `fetch` for the catalog request. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
 }
 
@@ -1097,6 +1097,7 @@ export interface FxTerminalOptions {
   args?: readonly string[];
   /** Input that aborts host effects. Default Ctrl+C (`"\x03"`). */
   interruptKey?: string;
+  /** Replaces the global `fetch` for the terminal's sign-in, model and usage requests. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   onEvent?: (event: FxTerminalEvent) => void;
   workspace?: FxWorkspace;
