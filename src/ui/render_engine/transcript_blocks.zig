@@ -4458,7 +4458,10 @@ test "a notice row that breaks at a space leaves an opener before it to the next
         .body = text ++ " cc",
     }, .{}, 6);
     defer alloc.free(rendered);
-    try expectRowsLinkTheirOwnText(rendered);
+    expectRowsLinkTheirOwnText(rendered) catch |err| {
+        std.debug.print("rows: {s}\n", .{rendered});
+        return err;
+    };
     const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
     defer alloc.free(fed);
     var grid = try vt_emulator.Grid.init(alloc, 6, 4);
@@ -5042,7 +5045,6 @@ fn expectRowsLinkTheirOwnText(rendered: []const u8) !void {
     const close = "\x1b]8;;\x1b\\";
     var rows = std.mem.splitScalar(u8, rendered, '\n');
     while (rows.next()) |row| {
-        errdefer std.debug.print("row: {s}\n", .{row});
         if (std.mem.findLast(u8, row, opener)) |last| {
             const after = row[last..];
             const opener_end = display_width.ansiSequenceEnd(after, 0);
@@ -5071,7 +5073,10 @@ test "wrapped tool status rows open no empty link and close no link they do not 
         defer alloc.free(wrapped);
         const preview = try formatToolStatusPreview(alloc, case.text, cols);
         defer alloc.free(preview);
-        for ([_][]const u8{ full, wrapped, preview }) |rendered| try expectRowsLinkTheirOwnText(rendered);
+        for ([_][]const u8{ full, wrapped, preview }) |rendered| expectRowsLinkTheirOwnText(rendered) catch |err| {
+            std.debug.print("rows: {s}\n", .{rendered});
+            return err;
+        };
         // The preview links each linked character it draws.
         {
             const fed = try std.mem.replaceOwned(u8, alloc, preview, "\n", "\r\n");
@@ -5112,6 +5117,38 @@ test "wrapped tool status rows open no empty link and close no link they do not 
             try std.testing.expectEqual(case.linked, linked);
         }
     };
+}
+
+test "a wrapped tool status row does not open again a style its text ended before the cut" {
+    // From #4802's ship gate: an end right before a mid-word cut stays on
+    // the row above, and the next row opens again the styles the text still
+    // holds, which missed an off code in a multi-parameter SGR and a reset
+    // with a leading zero.
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\x1b[22;39m", "\x1b[00m", "\x1b[1;22m", "\x1b[0;2m" }) |end| {
+        errdefer std.debug.print("end: {s}\n", .{end[1..]});
+        const text = try std.mem.concat(alloc, u8, &.{ "abcd\x1b[1mefgh", end, "ijkl" });
+        defer alloc.free(text);
+        const wrapped = try wrapFullToolStatus(alloc, text, 8, "");
+        defer alloc.free(wrapped);
+        const fed = try std.mem.replaceOwned(u8, alloc, wrapped, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer grid.deinit();
+        try grid.feed(fed);
+        var plain: usize = 0;
+        var row: u16 = 1;
+        while (row <= 4) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= 8) : (col += 1) {
+                const cell = grid.cellAt(row, col).?;
+                if (cell.codepoint < 'i' or cell.codepoint > 'l') continue;
+                try std.testing.expect(!cell.style.flags.bold);
+                plain += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), plain);
+    }
 }
 
 test "tool status preview leaves the sequences of the text it cuts out of its marker" {
