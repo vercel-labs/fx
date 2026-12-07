@@ -9068,6 +9068,72 @@ describe("cli: models", () => {
     TIMEOUT,
   );
 
+  // The Gateway reads another provider's sign-in as no preference, so the key
+  // it signs in with is the automatic one, which may fall back; only a key the
+  // person chose keeps the refusal.
+  for (const scenario of [
+    { source: "chatgpt_subscription", fallsBack: true },
+    { source: "ai_gateway_api_key", fallsBack: false },
+  ]) {
+    test(
+      `fx models with the Gateway and a ${scenario.source} preference ${scenario.fallsBack ? "falls back to" : "keeps away from"} the public catalog when its key is rejected`,
+      async () => {
+        for (const rejectedStatus of [401, 403]) {
+          const home = createIsolatedTestHome();
+          const tracePath = join(home, "catalog-trace.log");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          writeFileSync(
+            join(home, ".fx", "settings.json"),
+            JSON.stringify({ provider: "gateway", credential_source: scenario.source }),
+          );
+          const gateway = startFakeGateway([], {
+            models(request) {
+              if (request.headers.get("authorization")) {
+                return Response.json({ error: "rejected" }, { status: rejectedStatus });
+              }
+              return [{ id: "public/fallback", type: "language", tags: ["tool-use"] }];
+            },
+          });
+
+          try {
+            const result = await runFx(["models", "--json"], {
+              env: {
+                ...modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`),
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "catalog",
+              },
+            });
+
+            expect(gateway.modelRequests[0]!.headers.get("authorization")).toBe(`Bearer ${SEEDED_GATEWAY_TOKEN}`);
+            if (scenario.fallsBack) {
+              expect(JSON.parse(result.stdout.trim())).toMatchObject({
+                kind: "models",
+                private_models_hidden: true,
+                ids: ["public/fallback"],
+              });
+              expect(result.code).toBe(0);
+              expect(result.stderr).toBe("");
+              expect(gateway.modelRequests).toHaveLength(2);
+              expect(gateway.modelRequests[1]!.headers.get("authorization")).toBeNull();
+              expect(gateway.modelRequests[1]!.headers.get("x-vercel-ai-gateway-team")).toBeNull();
+              const events = catalogTraceEvents(readFileSync(tracePath, "utf8"));
+              expect(events).toHaveLength(1);
+              expect(events[0]).toContain("anonymous_fallback=true outcome=loaded");
+            } else {
+              expect(JSON.parse(result.stdout.trim())).toMatchObject({ kind: "models", code: "AuthenticationRejected" });
+              expect(result.code).toBe(1);
+              expect(gateway.modelRequests).toHaveLength(1);
+            }
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx models --json describes each Gateway model's name, efforts, and speed lanes",
     async () => {
