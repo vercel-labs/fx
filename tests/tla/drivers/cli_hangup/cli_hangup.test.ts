@@ -901,7 +901,8 @@ function countingOAuthOrigin(): { origin: string; requests: () => number; stop: 
 }
 
 // Every CLI sign-in, the gateway device flow included, ends before it writes its address to stdout,
-// asks its origin anything, or opens a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+// asks its origin anything, or opens a browser: each test below checks all three. The quiet exit is
+// `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`.
 const SIGN_INS_ON_HUNG_UP_STDIN: typeof HUNG_UP_STDIN_SIGN_INS = [
   { name: "vercel", argv: ["login", "vercel"], env: (origin) => ({ FX_TEST_OAUTH_ISSUER_URL: origin }) },
   ...HUNG_UP_STDIN_SIGN_INS,

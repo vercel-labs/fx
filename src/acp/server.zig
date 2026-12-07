@@ -77,7 +77,6 @@ const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
-const libfx_journal = @import("../core/session/libfx_journal.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 
@@ -253,20 +252,30 @@ const PendingLegacyUrl = struct {
     }
 };
 
+/// Where an active session's model, effort, Fast, and Ultrafast came from:
+/// what it saved (`.session`), the environment's (`.env`), or a change the
+/// client made in this process (`.flag`), which is the session's own choice.
+pub const RunSources = struct {
+    model: session_codec.ValueSource = .session,
+    effort: session_codec.ValueSource = .session,
+    fast_mode: session_codec.ValueSource = .session,
+    ultrafast_mode: session_codec.ValueSource = .session,
+};
+
 pub const ActiveSessionState = struct {
     observer_hooks: ?@import("libfx_hooks.zig").Config = null,
     session_id: []u8,
-    /// Where the session's facts are kept: the native session log, or none
-    /// on the wasm host, which keeps `wasm_state`, and for a libfx session,
-    /// which keeps `journal`.
+    /// Where the session's facts are kept: the native session log, a libfx
+    /// session's journal, or a wasm host's snapshot of the whole session.
     sink: session_sink.SessionSink = .none,
     /// The home of the session store while workspace captures are on, set
     /// as each prompt starts; null when they are off (D98).
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
-    wasm_state: ?session_codec.DurableSessionState = null,
-    wasm_revision: ?[]u8 = null,
+    /// Where the session's model and speeds came from, so a store that keeps
+    /// the whole session keeps only its own choices (`session_codec.runChoices`).
+    run_sources: RunSources = .{},
     session_write_mutex: std.Io.Mutex = .init,
     /// Input plus output tokens of the latest main-model completion, the
     /// context `usage_update` reports; 0 until a completion reports both.
@@ -413,6 +422,10 @@ pub const ServerState = struct {
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
+    /// Startup's choice of a model for each provider, for a session that
+    /// saved no model (`settingsModelFor`). Owns its lists.
+    settings_models: @import("../core/config/model_preferences.zig").Preferences = .{},
+    settings_default_model: []const u8 = "",
     process_model_override: bool = false,
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_run: ?token_pass_check.Check = null,
@@ -432,6 +445,15 @@ pub const ServerState = struct {
     turn_settings: AgentTurnSettings = .{},
     configured_ultrafast_mode: bool = false,
     process_ultrafast_override: ?bool = null,
+    /// The effort and Fast the settings give, before the environment's
+    /// (`FX_EFFORT`, `FX_FAST`, which fx-core.wasm reads) replace them: what
+    /// a new session keeps.
+    configured_effort: types.ReasoningEffort = .auto,
+    configured_fast_mode: bool = false,
+    /// The environment's effort and Fast, which every session of the process
+    /// runs with and none keeps (`session_codec.RunChoices`).
+    process_effort_override: ?types.ReasoningEffort = null,
+    process_fast_override: ?bool = null,
     context_enabled: bool = true,
     session_titles: bool = true,
     cache_warming: bool = true,
@@ -564,6 +586,7 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
+        self.settings_models.deinit(self.alloc);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -1167,8 +1190,6 @@ fn destroyActiveSession(state: *ServerState) void {
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();
     active.sink.close();
-    if (active.wasm_state) |*wasm_state| wasm_state.deinit(state.alloc);
-    if (active.wasm_revision) |revision| state.alloc.free(revision);
     state.active_session = null;
 }
 
@@ -2358,7 +2379,7 @@ fn handleKernelYield(
     const journaled = journaled: {
         active.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer active.session_write_mutex.unlock(io_mod.getIo());
-        break :journaled active.sink.libfxJournal() != null;
+        break :journaled active.sink.keeps(.checkpoints);
     };
     if (!journaled) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
@@ -2606,7 +2627,7 @@ fn handleKernelRestore(
     };
     defer alloc.free(bytes);
     // A journaled session's history changes only through its journal.
-    if (active.sink.libfxJournal() != null) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.keeps(.checkpoints)) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "A journaled libfx session cannot restore a checkpoint",
     });
@@ -2631,17 +2652,6 @@ fn handleKernelRestore(
     try state.writer.writeResponse(alloc, msg.id, response.written());
 }
 
-/// Makes the journal `opened` the store of `active`, which owns it from now
-/// on: its sink, so every fact the session keeps reaches the journal through
-/// the sink. A session with a store takes no journal: a libfx session has
-/// none until its journal opens, and opens one journal.
-fn installJournal(state: *ServerState, active: *ActiveSessionState, opened: libfx_journal.Journal) !void {
-    if (active.sink != .none) return error.SessionHasStore;
-    const log = try state.alloc.create(libfx_journal.Journal);
-    log.* = opened;
-    active.sink = .{ .journal = .{ .log = log, .alloc = state.alloc, .session_id = active.session_id } };
-}
-
 /// Opens a new libfx session's journal from the events its host stored,
 /// passed as one JSON array attachment. No attachment is an empty journal.
 fn handleKernelJournalOpen(
@@ -2660,7 +2670,7 @@ fn handleKernelJournalOpen(
             .message = "Unknown libfx session",
         });
     // A session opens one journal, and only when no other store keeps it.
-    if (active.sink != .none) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.hasStore()) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "A libfx journal opens only on a session that no store keeps yet",
     });
@@ -2678,7 +2688,7 @@ fn handleKernelJournalOpen(
         const attachment = host_attachments.idFromJson(reference) orelse
             return state.writer.writeError(alloc, msg.id, invalid);
         const store = state.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-        events = store.take(alloc, attachment, libfx_journal.max_load_bytes) catch |err| switch (err) {
+        events = store.take(alloc, attachment, session_sink.max_journal_load_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
             error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
@@ -2700,7 +2710,7 @@ fn handleKernelJournalOpen(
 
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.sink.libfxJournal() != null) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.hasStore()) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "libfx journal is already open",
     });
@@ -2728,9 +2738,10 @@ fn handleKernelJournalOpen(
     });
     var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &active.staged_images };
     defer images.deinit();
-    const journal, const opened = libfx_journal.open(
+    const opened = active.sink.openJournal(
         alloc,
         state.alloc,
+        active.session_id,
         prompt_handler.journalWire(state),
         &active.session_rt,
         events orelse "[]",
@@ -2769,18 +2780,14 @@ fn handleKernelJournalOpen(
             .message = std.fmt.comptimePrint("libfx journal holds more than {d} turns", .{journal_events.max_history_turns}),
         }),
         error.InvalidJournal => return state.writer.writeError(alloc, msg.id, invalid),
+        error.SessionHasStore => return err,
     };
     defer opened.checkpoint_meta.free(alloc);
-    installJournal(state, active, journal) catch |err| {
-        var unused = journal;
-        unused.deinit(state.alloc);
-        return err;
-    };
     // The history holds its own copies of every staged image it named.
     active.staged_images.clear(state.alloc);
     active.staging_needed = .{};
     // The host runs the follow-ups the journal held, after any resume.
-    const follow_ups = active.sink.libfxJournal().?.takeFollowUps();
+    const follow_ups = active.sink.takeHeldFollowUps();
     defer journal_events.freePendingInputs(state.alloc, follow_ups);
     var response: std.Io.Writer.Allocating = .init(alloc);
     defer response.deinit();
@@ -2809,7 +2816,7 @@ fn handleKernelJournalOpen(
     // The calls the open turn left running, which the host may have the
     // resume run again instead of leaving them to the model. A cancelled
     // turn's resume runs none.
-    const running: []const types.ToolCall = if (opened.cancelled) &.{} else active.sink.libfxJournal().?.ambiguousCalls();
+    const running: []const types.ToolCall = if (opened.cancelled) &.{} else active.sink.leftRunningCalls();
     if (running.len > 0) {
         try response.writer.writeAll(",\"runningCalls\":[");
         for (running, 0..) |call, index| {
@@ -2918,7 +2925,7 @@ fn handleKernelJournalImages(
 
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.sink.libfxJournal() != null) return state.writer.writeError(alloc, msg.id, .{
+    if (active.sink.hasStore()) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_request,
         .message = "libfx journal is already open",
     });
@@ -2983,63 +2990,27 @@ fn handleKernelSnapshot(
     const none = "{\"snapshotAttachment\":null}";
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (active.sink.libfxJournal()) |value| value else return state.writer.writeResponse(alloc, msg.id, none);
-    const yielded = journal.yieldedQuiet();
-    if (!journal.quiet() and !yielded) return state.writer.writeResponse(alloc, msg.id, none);
     // A session past a snapshot's bounds gets none until compaction brings it
     // back within them; the host learns why. Images the host stored are
     // named, not held.
-    const stored = journal.storedImages();
-    const encoded = if (stored) |names|
-        active.session_rt.agent.checkpointNamingImages(alloc, meta, names)
-    else
-        active.session_rt.agent.checkpoint(alloc, meta);
-    const checkpoint = encoded catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.CheckpointTooLarge => return writeSnapshotSkipped(state, alloc, msg.id, if (active.session_rt.agent.history.items.len > journal_events.max_history_turns) .too_many_turns else .too_large),
-        else => return writeSnapshotSkipped(state, alloc, msg.id, .invalid),
+    const taken = switch (try active.sink.snapshot(alloc, &active.session_rt, meta)) {
+        .none => return state.writer.writeResponse(alloc, msg.id, none),
+        .skipped => |reason| return writeSnapshotSkipped(state, alloc, msg.id, reason),
+        .taken => |value| value,
     };
-    defer alloc.free(checkpoint);
-    const at_seq = journal.cursor.next_seq - 1;
-    var open_turn: std.Io.Writer.Allocating = .init(alloc);
-    defer open_turn.deinit();
-    var open_turn_names_images = false;
-    if (yielded) {
-        if (stored) |names| {
-            open_turn_names_images = try journal_events.writeOpenTurnNamingImages(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, names, journal.open_crashes);
-        } else {
-            try journal_events.writeOpenTurn(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, journal.open_crashes);
-            // An image the session dropped is written by name even here.
-            open_turn_names_images = session_codec.checkpointNamesImages(journal.pending_resume.?, null, null);
-        }
-    }
-    const snapshot_bytes = if (yielded and session_codec.executionUsesNotesSchema(journal.pending_resume.?.execution))
-        journal_events.encodeSnapshotWithNotes(alloc, at_seq, journal.cursor.turn, journal.last_turn_id.slice(), open_turn.written(), checkpoint)
-    else if (open_turn_names_images)
-        journal_events.encodeSnapshotNamingImages(alloc, at_seq, journal.cursor.turn, journal.last_turn_id.slice(), open_turn.written(), checkpoint)
-    else
-        journal_events.encodeSnapshot(alloc, at_seq, journal.cursor.turn, journal.last_turn_id.slice(), if (yielded) open_turn.written() else null, checkpoint);
-    const bytes = snapshot_bytes catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SnapshotTooLarge => return writeSnapshotSkipped(state, alloc, msg.id, .too_large),
-    };
-    defer alloc.free(bytes);
+    defer alloc.free(taken.bytes);
     // A snapshot travels back as one host attachment.
-    if (bytes.len > journal_events.max_snapshot_bytes) return writeSnapshotSkipped(state, alloc, msg.id, .too_large);
-    const attachment = store.put(bytes) catch |err| switch (err) {
+    const attachment = store.put(taken.bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AttachmentStoreFull => return state.writer.writeResponse(alloc, msg.id, none),
     };
-    if (yielded) journal.noteOpenTurnSnapshot();
-    const written = try alloc.print("{{\"snapshotAttachment\":{d},\"atSeq\":{d}}}", .{ attachment, at_seq });
+    if (taken.yielded) active.sink.snapshotSent();
+    const written = try alloc.print("{{\"snapshotAttachment\":{d},\"atSeq\":{d}}}", .{ attachment, taken.at_seq });
     defer alloc.free(written);
     try state.writer.writeResponse(alloc, msg.id, written);
 }
 
-/// Why a session past a snapshot's bounds gets none.
-const SnapshotSkip = enum { too_large, too_many_turns, invalid };
-
-fn writeSnapshotSkipped(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, reason: SnapshotSkip) !void {
+fn writeSnapshotSkipped(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, reason: session_sink.SnapshotSkip) !void {
     debug_trace.logf("session", "event=libfx_snapshot_skipped reason={s}", .{@tagName(reason)});
     const body = try alloc.print("{{\"snapshotAttachment\":null,\"skipped\":\"{s}\"}}", .{@tagName(reason)});
     defer alloc.free(body);
@@ -4236,6 +4207,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
     state.configured_model = &.{};
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
+    state.settings_models.deinit(state.alloc);
+    state.settings_models = startup.settings_models;
+    startup.settings_models = .{};
+    state.settings_default_model = startup.default_model;
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         // No session exists before `initialize` succeeds, so nothing borrows
@@ -4324,6 +4299,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.turn_settings = turn_settings;
     state.turn_settings.fast_mode = startup.fast_mode and
         (state.cfg.model_override == null or startup.fast_mode_source != .compiled_default);
+    state.configured_effort = state.turn_settings.effort;
+    state.configured_fast_mode = state.turn_settings.fast_mode;
+    state.process_effort_override = null;
+    state.process_fast_override = null;
     configureUltrafastStartup(state, &startup);
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel()) startTokenPassCheck(state, alloc, startup.model_source);
@@ -4494,6 +4473,12 @@ fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
+/// The model a session on `provider` takes when no flag or environment value
+/// names one, as a new session does (`config_runtime.settingsModelFor`).
+pub fn settingsModelFor(state: *const ServerState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
+    return config_runtime.settingsModelFor(state.settings_default_model, &state.settings_models, provider, null);
+}
+
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
 /// reads the catalog: each does only for a value other than its default.
 fn startupChecksReadCatalog(state: *const ServerState) bool {
@@ -4553,6 +4538,7 @@ fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provide
 /// false after writing the rejection response.
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
     state.turn_settings.effort = effort;
+    state.process_effort_override = effort;
     if (!model_capabilities.effortNeedsCatalog(effort)) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -4602,6 +4588,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// accepted. Returns false after writing the rejection response.
 fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, fast: bool) !bool {
     state.turn_settings.fast_mode = fast;
+    state.process_fast_override = fast;
     if (!fast) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -5100,9 +5087,12 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                         .message = "Failed to update session model",
                     });
                 const previous_model = session.model;
+                const previous_source = session.run_sources.model;
                 session.model = next_model;
-                sessions.commitWasmSession(alloc, session) catch {
+                session.run_sources.model = .flag;
+                sessions.commitWasmSession(session) catch {
                     session.model = previous_model;
+                    session.run_sources.model = previous_source;
                     alloc.free(next_model);
                     return state.writer.writeError(alloc, msg.id, .{
                         .code = ErrorCode.internal_error,
@@ -5517,9 +5507,12 @@ fn commitActiveSessionEffort(
 ) !void {
     if (host_target.is_wasm) {
         const previous = session.turn_settings.effort;
+        const previous_source = session.run_sources.effort;
         session.turn_settings.effort = effort;
-        sessions.commitWasmSession(alloc, session) catch |err| {
+        session.run_sources.effort = .flag;
+        sessions.commitWasmSession(session) catch |err| {
             session.turn_settings.effort = previous;
+            session.run_sources.effort = previous_source;
             return err;
         };
         return;
@@ -5592,7 +5585,7 @@ fn storeSessionUltrafast(
     session: *ActiveSessionState,
     ultrafast: bool,
 ) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
+    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
         session.turn_settings.ultrafast_mode = ultrafast;
         return true;
     }
@@ -5654,7 +5647,7 @@ fn storeSessionFast(
     session: *ActiveSessionState,
     fast: bool,
 ) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
+    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
         session.turn_settings.fast_mode = fast;
         return true;
     }
@@ -5671,9 +5664,12 @@ fn storeSessionFast(
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
     if (host_target.is_wasm) {
         const previous = session.turn_settings.fast_mode;
+        const previous_source = session.run_sources.fast_mode;
         session.turn_settings.fast_mode = fast;
-        sessions.commitWasmSession(alloc, session) catch |err| {
+        session.run_sources.fast_mode = .flag;
+        sessions.commitWasmSession(session) catch |err| {
             session.turn_settings.fast_mode = previous;
+            session.run_sources.fast_mode = previous_source;
             return err;
         };
         return;
@@ -5768,7 +5764,6 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     state.cfg.minimal_kernel = true;
     var active: ActiveSessionState = undefined;
     active.sink = .none;
-    active.wasm_state = null;
     active.turn_settings.ultrafast_mode = true;
     var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/set_config_option" };
     try std.testing.expect(try applyActiveSessionUltrafast(&state, std.testing.allocator, &msg, &active, false));
@@ -5805,7 +5800,7 @@ fn commitActiveSessionUltrafast(
     ultrafast: bool,
 ) !void {
     if (comptime host_target.is_wasm) {
-        return sessions.commitWasmUltrafastPreference(alloc, session, ultrafast);
+        return sessions.commitWasmUltrafastPreference(session, ultrafast);
     }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -7361,7 +7356,6 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
-    active.wasm_state = null;
     active.sink = .{ .v2 = v2 };
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
@@ -7709,7 +7703,7 @@ test "an ACP steer on a journaled session queues with no id, and its journal kee
         .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
-    try installJournal(&state, &state.active_session.?, .{ .wire = prompt_handler.journalWire(&state), .inputs_durable = false });
+    try state.active_session.?.sink.openJournalForTest(alloc, state.active_session.?.session_id, prompt_handler.journalWire(&state), false);
     state.active_session.?.steering.open(alloc);
 
     var msg = jsonrpc.Message{
@@ -7763,7 +7757,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
         .pending_prompt_id = null,
     };
     defer destroyActiveSession(&state);
-    try installJournal(&state, &state.active_session.?, .{ .wire = prompt_handler.journalWire(&state) });
+    try state.active_session.?.sink.openJournalForTest(alloc, state.active_session.?.session_id, prompt_handler.journalWire(&state), false);
     state.active_session.?.steering.open(alloc);
     try state.active_session.?.steering.enqueueInput(alloc, "keep until written", "in_1");
 

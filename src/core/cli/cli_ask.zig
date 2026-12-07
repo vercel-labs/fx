@@ -103,6 +103,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -955,6 +956,13 @@ const AskContext = struct {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
+        // A command's end never waits for its `fx mcp call` request, whose
+        // check reads this context: the run's end stops those checks and
+        // waits for the requests before anything goes.
+        if (comptime mcp_call_bridge.supported) {
+            const mcp_call_agent_id = self.mcp_call_agent_id.load(.acquire);
+            if (mcp_call_agent_id != 0) mcp_call_bridge.agentEnded(mcp_call_agent_id);
+        }
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
         if (self.v2_children) |children| {
@@ -2190,10 +2198,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.model = model;
         run_values.model = .{ .value = model, .source = .flag };
     }
-    // A session saved with no model (`session_codec.no_model`) runs only
-    // with one from a flag or FX_MODEL, as a new run with the same settings
-    // does: it stops here, before any request.
-    if (ctx.model.len == 0) return config_runtime.modelNotSelectedError(ctx.provider) orelse error.InvalidSessionFormat;
+    // A session saved with no model (`session_codec.no_model`) keeps its
+    // provider and takes the model a new run takes for it: a flag or
+    // FX_MODEL above, else the settings' model for it, else the not-selected
+    // refusal, here, before any request.
+    if (session_codec.isNoModel(ctx.model)) ctx.model = try startup.settingsModelFor(ctx.provider);
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
         run_values.effort = .{ .value = effort, .source = .flag };
@@ -5580,10 +5589,7 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
 /// named theme records its source so the presentation layer can resolve it
 /// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
-    var configured: ?[]const u8 = settings_theme;
-    if (io_mod.getenv("FX_THEME")) |value| {
-        if (value.len > 0) configured = value;
-    }
+    const configured: ?[]const u8 = themes.envOverride() orelse settings_theme;
     const value = if (configured) |text| themes.parseValue(text) orelse return else return;
     switch (value) {
         inline .light, .dark => |_, tag| {

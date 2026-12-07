@@ -1085,6 +1085,8 @@ test("configured provider ACP names a refused setting and what to do", async () 
 for (const [name, value, rule] of [
   ["FX_PROVIDER_ORDER", ",", "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats"],
   ["FX_PERMISSION_MODE", "sometimes", "FX_PERMISSION_MODE accepts ask, auto, or full-access"],
+  ["FX_MAX_AGENT_STEPS", "many", "FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit"],
+  ["FX_AUTO_COMPACT_PERCENT", "5", "FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80"],
 ] as const) {
   test(`ACP initialize names a refused ${name} and sends no request`, async () => {
     const fixture = createConfiguredProviderFixture();
@@ -1235,6 +1237,61 @@ test("configured provider ACP shows the served-model notice once per session, ac
     } finally { await resumed.close(); }
   } finally { fixture.close(); }
 }, 45000);
+
+test("configured provider ACP loads a session that saved no model on its own provider, with the model the settings name for it", async () => {
+  const fixture = createConfiguredProviderFixture();
+  fixture.settings.provider = "remote";
+  delete (fixture.settings.models as Record<string, string>).remote;
+  fixture.save();
+  try {
+    // FX_MODEL is this run's: the new session keeps remote and no model.
+    const made = await runFx(["ask", "--auto", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    expect(made.code).toBe(0);
+    const [sessionId] = savedSessionIds(fixture.home);
+    const savedPrefs = () => {
+      const prefs = endedLogLines(fixture.home, sessionId!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+      return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+    };
+    expect(savedPrefs()).toEqual({ provider: "remote", model: "(no model selected)" });
+    // As fx says: save a model for remote. The default moves to local too,
+    // which must not move the session.
+    (fixture.settings.models as Record<string, string>).remote = "remote-model";
+    fixture.settings.provider = "local";
+    fixture.save();
+    const sent = fixture.requests.length;
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (loaded.error) throw new Error(JSON.stringify(loaded));
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
+      expect(turn.length).toBeGreaterThan(0);
+      for (const request of turn) {
+        expect({ model: request.body?.model, authorization: request.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      }
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    expect(savedPrefs()).toEqual({ provider: "remote", model: "(no model selected)" });
+
+    // With no model for remote anywhere, the load refuses and sends nothing.
+    delete (fixture.settings.models as Record<string, string>).remote;
+    fixture.save();
+    const before = fixture.requests.length;
+    const refused = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await refused.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const loaded = await refused.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      expect(loaded.error?.code).toBe(-32600);
+      expect(loaded.error?.message).toContain("no model is selected for this connection");
+      refused.endStdin();
+      expect(await refused.waitForExit()).toBe(0);
+    } finally { await refused.close(); }
+    expect(fixture.requests.filter((request) => request.path === "/v1/chat/completions").length).toBe(fixture.requests.slice(0, before).filter((request) => request.path === "/v1/chat/completions").length);
+  } finally { fixture.close(); }
+}, 60000);
 
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
@@ -2684,30 +2741,38 @@ describe("acp: model-independent", () => {
     { id: LATE_CATALOG_MODEL, type: "language", tags: ["tool-use"] },
   ];
 
-  // How long a cancel of a request that waits for the catalog may take to be
-  // answered. The answers take a few ms; the catalog stays held or never
-  // answers. A ThreadSanitizer build runs several times slower.
-  function cancelReplyMs(): number {
-    return readFileSync(FX_BIN).includes("__tsan_init") ? 1_000 : 200;
-  }
-
   // A gateway whose model list answers `delayMs` late, fails with `status`, or
-  // waits for `release()` while `held` is set.
+  // waits for `release()` while `held` is set. `open` counts the catalog
+  // requests fx still holds open with no answer, and `answered` the ones it
+  // answered, so a test can tell that a reply came before the catalog did.
   function startLateCatalogGateway(text: string) {
     let releases: Array<() => void> = [];
     const control = {
       delayMs: 0,
       status: undefined as number | undefined,
       held: false,
+      open: 0,
+      answered: 0,
       release() {
         for (const release of releases) release();
         releases = [];
       },
     };
     const gateway = startDynamicFakeGateway(_raw => finalText(text), {
-      models: async () => {
+      models: async (req: Request) => {
+        control.open++;
+        let closed = false;
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          control.open--;
+        };
+        // fx closed the request: it no longer waits for this catalog.
+        req.signal.addEventListener("abort", close, { once: true });
         if (control.held) await new Promise<void>((resolve) => { releases.push(resolve); });
         if (control.delayMs > 0) await Bun.sleep(control.delayMs);
+        close();
+        control.answered++;
         if (control.status !== undefined) return Response.json({ error: { message: "model list unavailable" } }, { status: control.status });
         return lateCatalog;
       },
@@ -2807,10 +2872,11 @@ describe("acp: model-independent", () => {
           // The first prompt waits for the catalog the reply did not wait for.
           sendPrompt(client, 3, "Wait for the catalog.");
           await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
-          const sentAt = Date.now();
           client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
           const cancelled = await readResponse(client, 3, 8_000);
-          expect([catalog, Date.now() - sentAt < cancelReplyMs()]).toEqual([catalog, true]);
+          // The reply did not wait for the catalog: fx's one catalog request
+          // was still open, with no answer, when the cancel ended the prompt.
+          expect([catalog, late.open, late.answered]).toEqual([catalog, 1, 0]);
           expect([catalog, cancelled.error, cancelled.result?.stopReason]).toEqual([catalog, undefined, "cancelled"]);
           expect([catalog, trace().includes("input watch: the waiting request was cancelled")]).toEqual([catalog, true]);
           expect([catalog, late.gateway.requests.length]).toEqual([catalog, 0]);
@@ -2824,11 +2890,13 @@ describe("acp: model-independent", () => {
             expect((await readResponse(client, 4, 8_000)).result.stopReason).toBe("end_turn");
             expect(late.gateway.requests.length).toBe(1);
           }
-          // EOF still ends fx at once.
-          const closedAt = Date.now();
+          // EOF still ends fx, and a hung catalog does not hold it: fx's
+          // request for it is still open, and fx would wait for that request
+          // until its 30 s fetch deadline, so an exit within the 8 s guard
+          // did not wait for it.
+          if (catalog === "hung") expect([catalog, late.open]).toEqual([catalog, 1]);
           client.endStdin();
           expect([catalog, await client.waitForExit(8_000)]).toEqual([catalog, 0]);
-          expect([catalog, Date.now() - closedAt < catalogWaitReplyMs()]).toEqual([catalog, true]);
           expect([catalog, client.stderr]).toEqual([catalog, ""]);
         } finally {
           await client?.close();
@@ -2863,10 +2931,12 @@ describe("acp: model-independent", () => {
           const requestId = id++;
           client.send({ jsonrpc: "2.0", id: requestId, method: "session/set_config_option", params: { configId, value } });
           await waitForCondition(`${configId}: the change to wait for the catalog`, () => waits() > waitsBefore);
-          const sentAt = Date.now();
+          // The wait can start before its request reaches the gateway.
+          await waitForCondition(`${configId}: the catalog request`, () => late.open === 1);
           client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
           const answered = await readResponse(client, requestId, 8_000);
-          expect([configId, Date.now() - sentAt < cancelReplyMs()]).toEqual([configId, true]);
+          // The answer did not wait for the catalog, which is still out.
+          expect([configId, late.open, late.answered]).toEqual([configId, 1, 0]);
           expect([configId, answered.error]).toEqual([configId, { code: -32800, message: "Request cancelled" }]);
         }
         // Nothing changed, and the same changes work once the catalog lands.

@@ -35,6 +35,11 @@ const wide_ranges = packRanges(&unicode_data.wide_ranges);
 const emoji_presentation_ranges = packRanges(&unicode_data.emoji_presentation_ranges);
 const emoji_modifier_ranges = packRanges(&unicode_data.emoji_modifier_ranges);
 const variation_bases = packRanges(&unicode_data.variation_bases);
+// The packed ranges reach U+3FFFF; the Ambiguous ranges above it (the
+// variation selectors supplement and the private use planes) are the last
+// three, checked as they are.
+const ambiguous_high_ranges = 3;
+const ambiguous_ranges = packRanges(unicode_data.ambiguous_ranges[0 .. unicode_data.ambiguous_ranges.len - ambiguous_high_ranges]);
 
 const RgiNode = packed struct(u32) {
     edge_start: u13,
@@ -566,6 +571,7 @@ fn isCombining(codepoint: u21) bool {
 fn isZeroWidthContinuation(codepoint: u21) bool {
     return isCombining(codepoint) or
         isInRanges(codepoint, &emoji_modifier_ranges) or
+        codepoint == 0x061c or
         codepoint == 0x200c or
         codepoint == 0x200d or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
@@ -596,6 +602,15 @@ pub fn joinsPrevious(text: []const u8, index: usize) bool {
 
 pub fn isRegionalIndicator(codepoint: u21) bool {
     return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
+}
+
+/// East Asian Ambiguous width: one cell or two, by the terminal's own
+/// setting, so fx cannot know how wide the terminal draws it.
+pub fn isAmbiguousWidth(codepoint: u21) bool {
+    for (unicode_data.ambiguous_ranges[unicode_data.ambiguous_ranges.len - ambiguous_high_ranges ..]) |range| {
+        if (codepoint >= range.first and codepoint <= range.last) return true;
+    }
+    return isInRanges(codepoint, &ambiguous_ranges);
 }
 
 fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
@@ -755,6 +770,7 @@ test "packed display ranges preserve every scalar classification" {
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.emoji_presentation_ranges), isInRanges(codepoint, &emoji_presentation_ranges));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.emoji_modifier_ranges), isInRanges(codepoint, &emoji_modifier_ranges));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.variation_bases), isInRanges(codepoint, &variation_bases));
+        try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.ambiguous_ranges), isAmbiguousWidth(codepoint));
     }
 }
 
@@ -801,6 +817,15 @@ test "a suffix cut by width leaves out the marks of the character it leaves out"
 
 test "visibleWidth counts emoji as two cells" {
     try std.testing.expectEqual(@as(usize, 4), visibleWidth("a\xf0\x9f\x98\x80b"));
+}
+
+test "visibleWidth counts the Arabic letter mark as no cell, like the other bidi marks" {
+    // The deep review of #4645: U+061C took a cell, so text after it was
+    // measured one column too wide.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{061c}b"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{200e}b"));
+    // Its neighbours are Arabic punctuation, which takes a cell.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{061b}\u{061d}"));
 }
 
 test "visibleWidthIgnoringAnsi skips CSI sequences" {
@@ -858,6 +883,26 @@ test "cutPrefixIgnoringAnsi leaves out the sequences of the unit that does not f
     // A text that fits keeps its end.
     try std.testing.expectEqualStrings("ab\x1b[0m", cutPrefixIgnoringAnsi("ab\x1b[0m", 2));
     try std.testing.expectEqualStrings("", cutPrefixIgnoringAnsi("\x1b[31mhello", 0));
+}
+
+test "cutPrefixIgnoringAnsi reads a bare ESC and an unterminated sequence as the width scan does" {
+    // A bare ESC before a character's lead byte is a sequence of its own, and
+    // the character after it is drawn.
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("a\x1b\xc3\xa9b", 1));
+    try std.testing.expectEqualStrings("a\x1b\xc3\xa9", cutPrefixIgnoringAnsi("a\x1b\xc3\xa9b", 2));
+    // A bare ESC at the end stays with a text that fits, and goes with the
+    // unit a cut leaves out.
+    try std.testing.expectEqualStrings("ab\x1b", cutPrefixIgnoringAnsi("ab\x1b", 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("ab\x1b", 1));
+    // A two-byte escape before the unit that does not fit goes with it.
+    try std.testing.expectEqualStrings("ab", cutPrefixIgnoringAnsi("ab\x1bMcd", 2));
+    // An unterminated CSI or OSC runs to the end, so nothing after it draws.
+    try std.testing.expectEqualStrings("ab\x1b[31", cutPrefixIgnoringAnsi("ab\x1b[31", 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("ab\x1b[31", 1));
+    const open_link = "ab\x1b]8;;file:///x cd";
+    try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(open_link));
+    try std.testing.expectEqualStrings(open_link, cutPrefixIgnoringAnsi(open_link, 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi(open_link, 1));
 }
 
 test "withoutTrailingSequences leaves out the sequences after the last drawn unit" {
@@ -1187,6 +1232,11 @@ test "fuzz display unit boundaries" {
             "\u{2600}\u{FE0E}\u{2600}\u{FE0F}",
             "\u{1F44D}\u{1F3FD}\u{1F1FA}\u{1F1F8}",
             "#\u{FE0F}\u{20E3}\u{1F469}\u{200D}\u{1F4BB}",
+            "ab\x1b[1m\u{0301}cd\x1b[0m",
+            "\x1b]8;;file:///x\x1b\\ab\x1b]8;;\x1b\\c",
+            "a\x1b\xc3\xa9b\x1bMc",
+            "ab\x1b[31",
+            "a\x1b]8;;file:///unterminated cd",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1226,6 +1276,20 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(isDisplayUnitBoundary(text, text.len - suffix.len));
         try std.testing.expect(visibleWidth(prefix) <= budget);
         try std.testing.expect(visibleWidth(suffix) <= budget);
+    }
+
+    // A cut that a marker follows draws the same columns as the plain prefix
+    // and leaves out only sequences and zero-width marks; a text that fits
+    // stays whole.
+    const ansi_width = visibleWidthIgnoringAnsi(text);
+    const cut_budgets = [_]usize{ 0, 1, ansi_width / 2, ansi_width -| 1, ansi_width, ansi_width +| 1 };
+    for (cut_budgets) |budget| {
+        const cut = cutPrefixIgnoringAnsi(text, budget);
+        const prefix = prefixByWidthIgnoringAnsi(text, budget);
+        try std.testing.expect(cut.len <= prefix.len);
+        try std.testing.expect(visibleWidthIgnoringAnsi(cut) <= budget);
+        try std.testing.expectEqual(visibleWidthIgnoringAnsi(prefix), visibleWidthIgnoringAnsi(cut));
+        if (budget > 0 and ansi_width <= budget) try std.testing.expectEqualStrings(text, cut);
     }
 }
 

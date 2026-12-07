@@ -1,6 +1,7 @@
 // Grok (xAI subscription) credentials for libfx agents: the Grok endpoints,
 // how a Grok plan's credentials are checked and refreshed, and the headers
 // that carry them. `subscription.js` adds them at the fetch edge.
+import { hostFetch } from "./oauth.js";
 import { normalizeCredentials } from "./subscription.js";
 
 export const grokIssuer = "https://auth.x.ai";
@@ -46,8 +47,7 @@ function grokError(code, message, status) {
 
 /** The xAI account an access token belongs to: the `sub` of its userinfo. */
 export async function grokAccountId(accessToken, { fetch, signal } = {}) {
-  const doFetch = fetch ?? globalThis.fetch?.bind(globalThis);
-  const response = await doFetch(`${grokIssuer}/oauth2/userinfo`, {
+  const response = await hostFetch(fetch)(`${grokIssuer}/oauth2/userinfo`, {
     headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" },
     signal,
   });
@@ -69,8 +69,7 @@ export async function grokAccountId(accessToken, { fetch, signal } = {}) {
  */
 export async function refreshGrokCredentials(credentials, { fetch, signal } = {}) {
   if (credentials.refreshToken === undefined) throw new TypeError("Grok credentials have no refreshToken");
-  const doFetch = fetch ?? globalThis.fetch?.bind(globalThis);
-  const response = await doFetch(`${grokIssuer}/oauth2/token`, {
+  const response = await hostFetch(fetch)(`${grokIssuer}/oauth2/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
     body: new URLSearchParams({ grant_type: "refresh_token", client_id: grokClientId, refresh_token: credentials.refreshToken }).toString(),

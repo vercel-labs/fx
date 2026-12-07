@@ -2772,9 +2772,10 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
     // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
-    var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202e}d\u{2066}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
+    // The deep review of #4645: all 14, not 9 of them.
+    var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
     defer encoded.deinit(alloc);
-    try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202e}d\\u{2066}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
+    try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
     // Its neighbours are Arabic punctuation and letters, which stay.
     var neighbours = try encodeTerminalSafeInline(alloc, "\u{061b}\u{061d}", std.math.maxInt(usize));
     defer neighbours.deinit(alloc);
@@ -4580,6 +4581,16 @@ test "terminal-safe suffix cuts leave out the marks of the character they cut" {
     defer encoded.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("…/b", encoded.bytes);
     try std.testing.expectEqualStrings("b", encoded.bytes[encoded.basename_start..]);
+
+    // A cut that leaves out only marks leaves an empty end.
+    try std.testing.expectEqualStrings("", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}\u{0302}", 1));
+    // A basename that starts with a mark keeps it, and the start of the
+    // basename never passes the cut (#4651's ship gate: without the clamp
+    // the start underflows).
+    var mark_basename = try encodeTerminalSafePathTail(std.testing.allocator, "aaaa/\u{0301}b", 6);
+    defer mark_basename.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…\u{0301}b", mark_basename.bytes);
+    try std.testing.expectEqualStrings("\u{0301}b", mark_basename.bytes[mark_basename.basename_start..]);
 }
 
 test "prefixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {

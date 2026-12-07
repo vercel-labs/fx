@@ -34,6 +34,9 @@ const Environ = std.process.Environ;
 const capture_timeout_ms: i64 = 10_000;
 /// Largest captured payload accepted; larger states fall back to full startup.
 const max_capture_bytes: usize = 8 * 1024 * 1024;
+/// Longest command word, without its quotes, that the name check compares;
+/// a longer word counts as a redefined name.
+const max_checked_word_bytes: usize = 1024;
 
 const wait_poll_ns: u64 = 2 * std.time.ns_per_ms;
 const read_poll_ms: i64 = 100;
@@ -367,6 +370,45 @@ const WaitControl = struct {
 
 const AcquireError = error{ Cancelled, TimeoutExpired };
 
+/// What `Owner.checkNames` found.
+pub const NameCheck = union(enum) {
+    /// The startup files define none of the command's words, in the
+    /// snapshot of this approval epoch.
+    clear: u64,
+    /// An alias or function redefines one of the command's words.
+    redefined,
+    /// fx cannot tell: the capture failed, or the wait was cancelled or
+    /// timed out.
+    unknown,
+};
+
+/// Whether any word of `command` names an alias or function of
+/// `generation`. A word counts both split at quotes and with its quotes and
+/// backslashes removed, as the shell reads it, so `'ll'`, `\\ll`, and
+/// `l""l` all name `ll`: quoting stops an alias but never a function. A word
+/// too long to check counts as a name, so the command goes to review.
+fn definesAnyWord(generation: *const Generation, command: []const u8) bool {
+    var pieces = std.mem.tokenizeAny(u8, command, " \t\r\n;|&()<>'\"`$\\{}!");
+    while (pieces.next()) |piece| {
+        if (generation.defines(piece)) return true;
+    }
+    var words = std.mem.tokenizeAny(u8, command, " \t\r\n;|&()<>`${}!");
+    var unquoted: [max_checked_word_bytes]u8 = undefined;
+    while (words.next()) |word| {
+        var len: usize = 0;
+        for (word) |byte| switch (byte) {
+            '\'', '"', '\\' => {},
+            else => {
+                if (len == unquoted.len) return true;
+                unquoted[len] = byte;
+                len += 1;
+            },
+        };
+        if (len > 0 and generation.defines(unquoted[0..len])) return true;
+    }
+    return false;
+}
+
 pub const Lease = struct {
     owner: *Owner,
     generation: *Generation,
@@ -501,15 +543,6 @@ pub const Owner = struct {
         }
     }
 
-    /// Reports whether fx fell back to full startup after a failed capture,
-    /// so it cannot tell which names the startup files redefine.
-    pub fn startupNamesUnknown(self: *Owner) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.state == .failed;
-    }
-
     /// What `/trace` shows of the snapshot: its state, why its capture failed,
     /// and which common commands the startup files redefine. It copies no
     /// alias or function body.
@@ -532,18 +565,34 @@ pub const Owner = struct {
         return view;
     }
 
-    /// Reports whether any word of `command` names an alias or function in
-    /// the current snapshot, so routine-command checks can defer to review.
-    pub fn definesAnyWord(self: *Owner, command: []const u8) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const generation = self.active orelse return false;
-        var words = std.mem.tokenizeAny(u8, command, " \t\r\n;|&()<>'\"`$\\{}!");
-        while (words.next()) |word| {
-            if (generation.defines(word)) return true;
-        }
-        return false;
+    /// Checks the words of `command` against the aliases and functions of
+    /// the snapshot the command will run with, for a routine command that
+    /// skips review unless the startup files redefine one of its words. It
+    /// starts or waits for the capture as `acquire` does, so the first
+    /// command and the first after a startup file changed see real names.
+    /// A `.clear` decision holds only under its epoch: the runner refuses the
+    /// command when the snapshot it runs with has another
+    /// (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
+    pub fn checkNames(
+        self: *Owner,
+        shell_path: []const u8,
+        cwd: []const u8,
+        control: WaitControl,
+        command: []const u8,
+    ) NameCheck {
+        const acquired = self.acquire(shell_path, cwd, control) catch |err| {
+            debug_trace.logf("core", "shell snapshot name check gave up err={s}", .{@errorName(err)});
+            return .unknown;
+        };
+        const lease = switch (acquired) {
+            .snapshot => |value| value,
+            // The startup files run in full, so fx cannot tell which names
+            // they define.
+            .full_startup => return .unknown,
+        };
+        defer lease.release();
+        if (definesAnyWord(lease.generation, command)) return .redefined;
+        return .{ .clear = lease.generation.epoch };
     }
 
     /// Takes the pending fallback notice for a user-facing surface. The
@@ -1174,19 +1223,63 @@ test "snapshot owner moves the approval epoch on refresh, once per pending refre
     try testing.expectEqual(@as(u64, 1), owner.approvalEpoch());
 }
 
-test "snapshot owner reports aliases and functions named in a command" {
+test "a name check waits for the first capture, so the first command sees the startup files' names" {
+    FakeCapture.reset(20, false);
+    var owner: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer owner.deinit();
+
+    // Nothing is captured yet: the check starts the capture and waits for it.
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "ll -a") == .redefined);
+    try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "git status && ll") == .redefined);
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "echo $(ll)") == .redefined);
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "llama --help"));
+    // One capture served every check, and no lease is left.
+    try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 0), owner.active.?.leases);
+}
+
+test "a name check reads a word as the shell does, with its quotes and backslashes removed" {
     FakeCapture.reset(0, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
-    try testing.expect(!owner.definesAnyWord("ll -a"));
-    const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
-    defer lease.release();
-    try testing.expect(owner.definesAnyWord("ll -a"));
-    try testing.expect(owner.definesAnyWord("git status && ll"));
-    try testing.expect(owner.definesAnyWord("echo $(ll)"));
-    try testing.expect(!owner.definesAnyWord("ls -l"));
-    try testing.expect(!owner.definesAnyWord("llama --help"));
+    // Quoting stops an alias but never a function, so each of these runs `ll`.
+    for ([_][]const u8{ "l\"\"l -a", "l''l", "'ll'", "\"ll\"", "\\ll", "l\\l", "git status && 'l'l" }) |command| {
+        try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, command) == .redefined);
+    }
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "'l l'"));
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "lll"));
+    // Any number of quotes between the letters is still the name.
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "l" ++ text_utils.repeat("\"\"", 600) ++ "l") == .redefined);
+    // A word too long to check goes to review.
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, text_utils.repeat("a", max_checked_word_bytes + 1)) == .redefined);
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, text_utils.repeat("a", max_checked_word_bytes)));
+}
+
+test "a name check cannot tell after a failed capture or a cancelled wait" {
+    FakeCapture.reset(0, true);
+    var failed: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer failed.deinit();
+    try testing.expect(failed.checkNames("/bin/zsh", "/tmp", .{}, "ls -l") == .unknown);
+
+    FakeCapture.reset(200, false);
+    var slow: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer slow.deinit();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expect(slow.checkNames("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }, "ls -l") == .unknown);
+}
+
+test "a name check after a refresh checks the new snapshot's names under its new epoch" {
+    FakeCapture.reset(0, false);
+    var owner: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer owner.deinit();
+
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
+    owner.markDirty(.user_reload);
+    try testing.expectEqual(NameCheck{ .clear = 1 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
+    try testing.expectEqual(@as(u32, 2), FakeCapture.calls.load(.seq_cst));
 }
 
 const TraceCapture = struct {

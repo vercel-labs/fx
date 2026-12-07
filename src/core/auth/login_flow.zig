@@ -1533,7 +1533,7 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
     try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
@@ -2163,8 +2163,8 @@ const BrowserOpenPrompt = struct {
         return initFromStdin(url, std.Io.File.stdin());
     }
 
-    /// A stdin that hung up ends the sign-in quietly before a browser can open
-    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    /// A stdin that hung up ends the sign-in before a browser can open (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts`
+    /// "fx login vercel with stdin hung up and stdout captured prints no address and makes no request", which asserts that no browser opens).
     fn initFromStdin(url: []const u8, stdin: std.Io.File) !BrowserOpenPrompt {
         if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
         const stdin_is_tty = try stdin.isTty(io_mod.getIo());
