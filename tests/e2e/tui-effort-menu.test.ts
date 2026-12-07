@@ -1250,6 +1250,8 @@ function savedFastMode(current: Shell): boolean | undefined {
   return (JSON.parse(readFileSync(join(current.home, ".fx", "settings.json"), "utf8")) as { fast_mode?: boolean }).fast_mode;
 }
 
+/// The Fast step starts on the session's normal speed, so each flow presses
+/// Down there to choose fast.
 /// Runs a /model acme/quick pick with a saved xhigh: types `typed` and waits
 /// for `opened`, presses each step's key and waits for its pane, then presses
 /// Enter on the Fast step. Returns the saved effort and Fast mode once the
@@ -1282,6 +1284,7 @@ test.skipIf(!tmuxAvailable())("Tab on the Fast step and Left back to the effort 
       steps: [
         { key: "Enter", until: onQuickEffortStep },
         { key: "Enter", until: onQuickFastStep("high") },
+        { key: "Down", until: onQuickFastStep("high") },
         { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) },
       ],
     },
@@ -1292,6 +1295,7 @@ test.skipIf(!tmuxAvailable())("Tab on the Fast step and Left back to the effort 
         { key: "Enter", until: onQuickFastStep("high") },
         { key: "Left", until: onQuickEffortStep },
         { key: "Enter", until: onQuickFastStep("high") },
+        { key: "Down", until: onQuickFastStep("high") },
       ],
     },
   ];
@@ -1307,7 +1311,10 @@ test.skipIf(!tmuxAvailable())("a typed or changed /model effort is saved through
       name: "typed level, Tab on Fast",
       typed: `${quickCommand} high `,
       opened: onQuickFastStep("high"),
-      steps: [{ key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) }],
+      steps: [
+        { key: "Down", until: onQuickFastStep("high") },
+        { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) },
+      ],
       level: "high",
     },
     {
@@ -1317,6 +1324,7 @@ test.skipIf(!tmuxAvailable())("a typed or changed /model effort is saved through
       steps: [
         { key: "Left", until: onQuickEffortStep },
         { key: "Enter", until: onQuickFastStep("high") },
+        { key: "Down", until: onQuickFastStep("high") },
       ],
       level: "high",
     },
@@ -1328,6 +1336,7 @@ test.skipIf(!tmuxAvailable())("a typed or changed /model effort is saved through
         { key: "Enter", until: onQuickEffortStep },
         { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high`) && !pane.includes("normal") },
         { key: "Space", until: onQuickFastStep("high") },
+        { key: "Down", until: onQuickFastStep("high") },
         { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) },
       ],
       level: "high",
@@ -1343,6 +1352,7 @@ test.skipIf(!tmuxAvailable())("a typed or changed /model effort is saved through
         // Up moves from high to low; the Fast step that Enter opens shows it.
         { key: "Up", until: onQuickEffortStep },
         { key: "Enter", until: onQuickFastStep("low") },
+        { key: "Down", until: onQuickFastStep("low") },
       ],
       level: "low",
     },
