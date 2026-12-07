@@ -2207,6 +2207,38 @@ sys.stderr.write('optimizer warning')""",
                 sha256_file(self.paths.bitcode),
             )
 
+    def test_profile_use_allows_only_llvm_return_path_warnings(self) -> None:
+        # LLVM drops part of one function's profile when the function has no
+        # return path; the v0.0.19 release stopped on this warning alone.
+        warning = (
+            "warning: /home/runner/work/_temp/fx-pgso-candidate/ir/pgso/fx.bc: "
+            "Profile in core.cli.cli_surface.runNonInteractiveWithDeps partially ignored, "
+            "possibly due to the lack of a return path.\n"
+        )
+        for stderr, allowed in ((warning, True), (warning * 2, True), (warning + "optimizer warning\n", False)):
+            with self.subTest(allowed=allowed, lines=stderr.count("\n")):
+                opt = self.write_executable(
+                    f"return-path-opt-{allowed}-{stderr.count(chr(10))}",
+                    f"""import pathlib,sys
+output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+output.write_bytes(b'profile-use bitcode')
+sys.stderr.write({stderr!r})""",
+                )
+                toolchain = dataclasses.replace(self.toolchain, opt=opt)
+                self.paths.bitcode.write_bytes(b"same bitcode")
+                self.paths.merged_profile.write_bytes(b"profile")
+                if allowed:
+                    # Later steps need tools this test does not fake; profile use
+                    # itself must pass and write its bitcode.
+                    try:
+                        apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode))
+                    except PgsoError as error:
+                        self.assertNotIn("unexpected stderr", str(error))
+                    self.assertEqual(b"profile-use bitcode", self.paths.profile_use_base_bitcode.read_bytes())
+                else:
+                    with self.assertRaisesRegex(PgsoError, "profile use wrote unexpected stderr: optimizer warning"):
+                        apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode))
+
     def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
         actions = self.root / "skip-actions"
         ir_size = self.write_executable(

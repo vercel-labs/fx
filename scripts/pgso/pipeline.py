@@ -20,6 +20,26 @@ from scripts.pgso.model import (
     size_gate,
 )
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
+
+# LLVM drops part of a function's profile when the function has no return path,
+# such as a loop that only exits by returning an error. It warns and goes on, so
+# profile use allows exactly this warning; any other stderr still stops the build.
+_RETURN_PATH_WARNING = re.compile(
+    r"warning: \S+: Profile in \S+ partially ignored, possibly due to the lack of a return path\."
+)
+
+
+def check_profile_use_stderr(stderr: str) -> None:
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _RETURN_PATH_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"profile use wrote unexpected stderr: {unexpected[0]}")
+    for line in stderr.splitlines():
+        if line.strip():
+            emit_progress(f"profile use: {line.strip()}")
 from scripts.pgso.toolchain import DEFAULT_TARGET, IR_MERGE_SIMILAR_SCRIPT, Toolchain
 from scripts.zig_imports import display
 
@@ -1282,14 +1302,14 @@ def exempt_cold_startup_functions(
         raise PgsoError("startup profiles executed no functions")
 
     probe = paths.candidate / f"{paths.binary_name}.startup-probe.bc"
-    run_checked(
+    probe_result = run_checked(
         profile_use_argv(toolchain, paths, paths.merged_profile, output=probe),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "startup-probe-profile-use.json",
-        require_empty_stderr=True,
     )
+    check_profile_use_stderr(probe_result.stderr)
     _require_bitcode_header(probe)
     attributes_path = paths.logs / "startup-probe-attributes.json"
     run_checked(
@@ -1510,7 +1530,7 @@ def apply_profile(
             _require_bitcode_header(staged_opt_size)
             profile_use_input = staged_opt_size
     try:
-        run_checked(
+        profile_use = run_checked(
             profile_use_argv(
                 toolchain,
                 paths,
@@ -1522,8 +1542,8 @@ def apply_profile(
             env=os.environ.copy(),
             timeout_s=900,
             log_path=paths.logs / "profile-use.json",
-            require_empty_stderr=True,
         )
+        check_profile_use_stderr(profile_use.stderr)
     finally:
         if staged_opt_size is not None and staged_opt_size.exists():
             staged_opt_size.unlink()
