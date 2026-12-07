@@ -340,17 +340,10 @@ pub const State = struct {
         return lease.host.catalog.toolIdentity(alloc, name);
     }
 
-    /// Every configured server's status, copied into `alloc`; null when
-    /// there is no host.
-    pub fn hostStatuses(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
-        const lease = self.leaseHost() orelse return null;
-        defer lease.deinit();
-        return try lease.host.runtime.statuses(alloc);
-    }
-
-    /// `hostStatuses` without waiting for saved logins to be read, for
-    /// startup, which must not wait for the Keychain: until they are, every
-    /// server reads as signed out.
+    /// Every configured server's status, copied into `alloc`, without
+    /// waiting for saved logins to be read, for startup and `/trace`, which
+    /// must not wait for the Keychain: until they are, every server reads as
+    /// signed out. Null when there is no host.
     pub fn hostStatusesNow(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
         const lease = self.leaseHost() orelse return null;
         defer lease.deinit();

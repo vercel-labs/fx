@@ -48,11 +48,11 @@
 //!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`; `auth`
 //!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
 //!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
-//!   `memory_lines` with the `ps` output when it has another shape. A crash
-//!   report writes `memory` as {`status`: `unavailable`} and runs no `ps`}; `worker`
-//!   {`processing`, `queued`, `cancel_requested`, `pending_permission`
-//!   (masked)}, or {`status`: `unavailable`} in a crash report whose worker lock
-//!   was busy; `pending_questions` {`count`, `questions`: the first 3 as
+//!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
+//!   2 seconds. A crash report writes `memory` as {`status`: `unavailable`}
+//!   and runs no `ps`}; `worker` {`processing`, `queued`, `cancel_requested`,
+//!   `pending_permission` (masked)}, or {`status`: `unavailable`} while
+//!   another thread held the worker lock; `pending_questions` {`count`, `questions`: the first 3 as
 //!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
 //!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
@@ -79,7 +79,7 @@
 //!   `detail`}, for the newest 3 failures; `sign_in` {`at`, `event`,
 //!   `detail`}, for the newest 3 failed `sign_in_event` records;
 //!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
-//!   in a crash report whose worker lock was busy.
+//!   while another thread held the worker lock.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
@@ -114,9 +114,11 @@
 //! - `subagents`: `open`, the open subagents; `turns_retained` and
 //!   `turns_total`, the subagent turns the bounded ring holds and the ones
 //!   started this session; `registry_error`, when a host's registry could
-//!   not be read; `registry` {`status`: `skipped`, `reason`: `crash_report`}
-//!   in a crash report, which reads no registry, so each `activity` and
-//!   `last_outcome` is `unknown`; `unmatched_subagent_ids`, the
+//!   not be read; `registry` {`status`: `unavailable`, `reason`:
+//!   `lock_busy`} while another thread held a host's locks, or {`status`:
+//!   `skipped`, `reason`: `crash_report`} in a crash report, which reads no
+//!   registry, and then each `activity` and `last_outcome` that the registry
+//!   would say is `unknown`; `unmatched_subagent_ids`, the
 //!   `subagent_id`s in the tool-call window whose turn the ring no longer
 //!   holds. Then a `subagent`
 //!   per open subagent, in the order they started, and per other subagent
@@ -124,8 +126,8 @@
 //!   out for a one-off), `session_id`, the name of its folder in the session
 //!   store, `profile`, `state` (what the agent list says: `needs_approval`,
 //!   `has_question`, `needs_you`, `working`, `finished`, `failed`,
-//!   `stopped`, or `idle`; `unavailable` in a crash report while its worker
-//!   lock was busy),
+//!   `stopped`, or `idle`; `unavailable` while another thread held its worker
+//!   lock),
 //!   `activity` (its host's work phase: `idle`, `running`,
 //!   `awaiting_approval`, `interrupted`, `finished`, `closing`, or `unknown`
 //!   when its host's registry has no entry for it), `last_outcome`
@@ -275,9 +277,9 @@
 //!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
 //!   arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target` (masked). A crash report whose authority lock was busy writes
-//!   `status` (`unavailable`) and `reason` (`lock_busy`) in place of `grants`,
-//!   and no `permission_grant`.
+//!   `target` (masked). A report whose authority lock another thread held
+//!   writes `status` (`unavailable`) and `reason` (`lock_busy`) in place of
+//!   `grants`, and no `permission_grant`.
 //! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
 //!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
 //!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
@@ -332,8 +334,8 @@
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
 //!   unset), `tmux`, `cmux`, `mcp_servers`; then an `mcp_server` per server:
 //!   `name`, `state`, `transport`, `tools`, `signed_in`, `needs_login`,
-//!   `error` (masked). A crash report does not wait for fx to read the saved
-//!   MCP logins, so before it has, `signed_in` is false for every server; the
+//!   `error` (masked). A report does not wait for fx to read the saved MCP
+//!   logins, so before it has, `signed_in` is false for every server; the
 //!   `mcp_server` problems read the statuses the same way.
 //! - `mcp_sign_ins`: `retained`, `dropped`, and `capacity`: how MCP sign-ins
 //!   ended in this process, kept in a bounded ring that drops the oldest event
@@ -622,6 +624,19 @@ const Records = struct {
         self.count += 1;
     }
 
+    /// Starts an object written on its own, as the value in a place that a
+    /// snapshot left for it. `endObject` ends it.
+    noinline fn beginValue(self: *Records) !void {
+        self.json = .{ .writer = self.out };
+        try self.json.beginObject();
+    }
+
+    /// The bytes written so far, which is where the next byte goes: the
+    /// report's writer keeps every byte (`std.Io.Writer.Allocating`).
+    fn offset(self: *const Records) usize {
+        return self.out.end;
+    }
+
     noinline fn beginObject(self: *Records, name: []const u8) !void {
         try self.json.objectField(name);
         try self.json.beginObject();
@@ -889,24 +904,120 @@ const BuiltTrace = struct {
     crash: ?IncludedCrash,
 };
 
-/// Returns the trace as JSONL bytes that the caller owns, with the crash report
-/// it includes, if any.
-pub fn build(app: anytype) !BuiltTrace {
-    return buildReport(app, null);
+/// A trace as the terminal's thread writes it, with reads that never wait
+/// (`RULES.md` R2.1), and without the two parts that start a child process:
+/// the `process` object, whose `memory` comes from `ps`, and the `git`
+/// record. `finish` adds them off that thread, and a crash report adds them
+/// without a child process.
+pub const Snapshot = struct {
+    /// The report with a `null` in place of the `process` object and no
+    /// `git` record. Owned.
+    bytes: []u8,
+    /// The `null` the `process` object replaces.
+    process_at: Span,
+    /// The start of the line where the `git` record goes. The `end` record
+    /// already counts it.
+    git_at: usize,
+    /// The workspace that git runs in. Owned.
+    workspace_root: []u8,
+    /// The saved crash report that the trace includes, if any.
+    crash: ?IncludedCrash,
+
+    pub const Span = struct { start: usize, end: usize };
+
+    pub fn deinit(self: *Snapshot, alloc: std.mem.Allocator) void {
+        alloc.free(self.bytes);
+        alloc.free(self.workspace_root);
+        self.* = undefined;
+    }
+
+    /// A snapshot of `bytes` with no parts to add, for a test whose `finish`
+    /// is a fake.
+    pub fn initForTest(alloc: std.mem.Allocator, bytes: []const u8) !Snapshot {
+        if (comptime !builtin.is_test) @compileError("initForTest is test-only");
+        const owned = try alloc.dupe(u8, bytes);
+        errdefer alloc.free(owned);
+        return .{
+            .bytes = owned,
+            .process_at = .{ .start = 0, .end = 0 },
+            .git_at = 0,
+            .workspace_root = try alloc.dupe(u8, ""),
+            .crash = null,
+        };
+    }
+};
+
+/// Takes `/trace`'s snapshot of `app` on the terminal's thread. Every read
+/// is one that never waits: a busy lock or a saved login fx has not read yet
+/// is written as unavailable. `alloc` owns the snapshot.
+pub fn snapshot(alloc: std.mem.Allocator, app: anytype) !Snapshot {
+    return takeSnapshot(alloc, app, null);
+}
+
+/// The finished trace: `taken` with `ps` and git run now, for a `/trace`
+/// job off the terminal's thread. Returns error.Canceled once `cancel` is
+/// set: before each child process, or while git runs, which the cancel
+/// ends. The caller owns the bytes.
+pub fn finish(alloc: std.mem.Allocator, taken: *const Snapshot, cancel: *std.atomic.Value(bool)) ![]u8 {
+    return fill(alloc, taken, .{ .run_children = cancel });
+}
+
+/// How `fill` writes the parts a snapshot leaves out.
+const Fill = union(enum) {
+    /// Runs `ps` and git, as `/trace` does, unless the flag says the job was
+    /// cancelled.
+    run_children: *std.atomic.Value(bool),
+    /// Runs no child process, as a crash report does: it saves while the
+    /// terminal is still raw, and is written before the terminal is released.
+    crash_report,
+};
+
+/// `taken` with the `process` object and the `git` record in their places.
+/// The caller owns the bytes.
+fn fill(alloc: std.mem.Allocator, taken: *const Snapshot, how: Fill) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var records = Records.init(&out.writer, arena_state.allocator());
+    try out.writer.writeAll(taken.bytes[0..taken.process_at.start]);
+    try stopIfCancelled(how);
+    try writeProcess(&records, how);
+    try out.writer.writeAll(taken.bytes[taken.process_at.end..taken.git_at]);
+    try stopIfCancelled(how);
+    try writeGit(&records, taken.workspace_root, how);
+    try out.writer.writeAll(taken.bytes[taken.git_at..]);
+    return out.toOwnedSlice();
+}
+
+/// error.Canceled once a cancelled `/trace` job would start a child process.
+fn stopIfCancelled(how: Fill) error{Canceled}!void {
+    switch (how) {
+        .run_children => |cancel| if (cancel.load(.acquire)) return error.Canceled,
+        .crash_report => {},
+    }
 }
 
 /// Returns the trace as JSONL bytes that the caller owns. With `fatal`, the
-/// report also holds a `fatal_error` record right after the header, which
-/// names the error that ended the session.
-fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
+/// report is a crash report, which also holds a `fatal_error` record right
+/// after the header, naming the error that ended the session.
+fn buildCrashReport(app: anytype, fatal: anyerror) !BuiltTrace {
+    var taken = try takeSnapshot(app.alloc, app, fatal);
+    defer taken.deinit(app.alloc);
+    return .{ .bytes = try fill(app.alloc, &taken, .crash_report), .crash = taken.crash };
+}
+
+/// The snapshot `snapshot` takes, and with `fatal` the one a crash report
+/// takes. `alloc` owns it.
+fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snapshot {
     const App = @TypeOf(app.*);
     // Read once, so every age check in this trace uses the same time.
     const now_ms = io_mod.milliTimestamp();
-    var arena_state = std.heap.ArenaAllocator.init(app.alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var out: std.Io.Writer.Allocating = .init(app.alloc);
+    var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     var records = Records.init(&out.writer, arena);
     const r = &records;
@@ -915,7 +1026,7 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
-    const permission_grants = try grantsForReport(app, agent, arena, fatal != null);
+    const permission_grants = try grantsForReport(app, agent, arena);
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
@@ -923,25 +1034,27 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     try writeHeader(r, App.app_version, io_mod.milliTimestamp());
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
-    try writeCurrentState(r, app, fatal != null);
-    try writeProblems(r, app, fatal != null);
+    const process_at = try writeCurrentState(r, app);
+    try writeProblems(r, app);
     try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReport(arena));
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) try writeLastCrashRead(r, readLastCrashReport(arena), now_ms);
     try writeCompaction(r);
     try writeInterruptedTurn(r, history);
     try writeSessionTitle(r, app);
-    try writeSubagents(r, app, fatal != null);
+    try writeSubagents(r, app, if (fatal == null) .read_when_free else .skip);
     try writeNetwork(r);
     try writeModelCatalog(r, app);
     try writeSignIn(r);
     try writeToolCalls(r, history, shell_view);
     try writePermissions(r, permission_grants);
     try writeAutoReviews(r);
-    try writeGit(r, app.workspace_root, fatal != null);
+    // `fill` writes the git record here.
+    const git_at = r.offset();
+    r.count += 1;
     try writeSettings(r, app.workspace_root);
     try writeSkills(r, app);
-    try writeRuntimeContext(r, app, fatal != null);
+    try writeRuntimeContext(r, app);
     try writeMcpSignIns(r, app);
     try writeShell(r, shell_view, shell_resolver.configuredLoginShellInto(try arena.alloc(u8, std.Io.Dir.max_path_bytes)));
     // Prepared first: masking the transcript collects the secrets the visible rows need.
@@ -959,7 +1072,15 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
         try writeTraceLog(r, path);
     }
     try writeEnd(r);
-    return .{ .bytes = try out.toOwnedSlice(), .crash = records.included_crash };
+    const workspace_root = try alloc.dupe(u8, app.workspace_root);
+    errdefer alloc.free(workspace_root);
+    return .{
+        .bytes = try out.toOwnedSlice(),
+        .process_at = process_at,
+        .git_at = git_at,
+        .workspace_root = workspace_root,
+        .crash = records.included_crash,
+    };
 }
 
 /// The trace log path a report names: only a path that a trace actually opened.
@@ -1015,25 +1136,23 @@ fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
     });
 }
 
-/// The worker's state for the report. A crash report reads it only while the
-/// worker lock is free, so the save never waits on a worker (`RULES.md` R2.3).
-/// Null means the state is unavailable.
-fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.StateSnapshot {
-    if (crash_report) return worker.trySnapshotState(alloc) catch null;
-    return worker.snapshotState(alloc) catch null;
+/// The worker's state for the report, read only while the worker lock is
+/// free, so a trace never waits on a worker (`RULES.md` R2.1, R2.3). Null
+/// means the state is unavailable.
+fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator) ?worker_runtime.StateSnapshot {
+    return worker.trySnapshotState(alloc) catch null;
 }
 
 /// The worker's pending questions for the report, read the same way.
-fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.PendingQuestionBatchSnapshot {
-    if (crash_report) return worker.trySnapshotPendingQuestionBatch(alloc) catch null;
-    return worker.snapshotPendingQuestionBatch(alloc) catch null;
+fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator) ?worker_runtime.PendingQuestionBatchSnapshot {
+    return worker.trySnapshotPendingQuestionBatch(alloc) catch null;
 }
 
 /// Writes the `worker` and `pending_questions` objects of `current_state`. A
-/// crash report whose worker lock is busy writes `worker` as unavailable and
-/// leaves the questions out.
-fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_report: bool) !void {
-    if (workerStateForReport(worker, r.arena, crash_report)) |state| {
+/// report whose worker lock is busy writes `worker` as unavailable and leaves
+/// the questions out.
+fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime) !void {
+    if (workerStateForReport(worker, r.arena)) |state| {
         defer state.deinit(r.arena);
         try r.writeObject("worker", .{
             .processing = state.processing,
@@ -1041,10 +1160,10 @@ fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_re
             .cancel_requested = state.cancel_requested,
             .pending_permission = maybeMasked(if (state.pending_permission_request) |req| req.label else null),
         });
-    } else if (crash_report) {
+    } else {
         try r.writeObject("worker", .{ .status = textVal("unavailable") });
     }
-    if (pendingQuestionsForReport(worker, r.arena, crash_report)) |questions| {
+    if (pendingQuestionsForReport(worker, r.arena)) |questions| {
         defer questions.deinit(r.arena);
         try r.beginObject("pending_questions");
         try r.number("count", questions.entries.len);
@@ -1060,7 +1179,9 @@ fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_re
     }
 }
 
-noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !void {
+/// Writes `current_state` with a `null` in place of its `process` object,
+/// and returns where that `null` is, for `fill`.
+noinline fn writeCurrentState(r: *Records, app: anytype) !Snapshot.Span {
     const App = @TypeOf(app.*);
     const agent = agents.screenAgentOf(app);
     try r.begin("current_state");
@@ -1079,8 +1200,11 @@ noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !vo
         try r.number("web_search_requests", agents.loadTotal(&agent.total_web_search_requests));
     }
     try writeAuthState(r, app);
-    try writeProcess(r, crash_report);
-    if (comptime agents.hasAgentField(App, "worker")) try writeWorkerState(r, &agent.worker, crash_report);
+    try r.json.objectField("process");
+    try r.json.write(null);
+    const process_end = r.offset();
+    const process_at: Snapshot.Span = .{ .start = process_end - "null".len, .end = process_end };
+    if (comptime agents.hasAgentField(App, "worker")) try writeWorkerState(r, &agent.worker);
     if (comptime agents.hasAgentField(App, "pending_images")) {
         const images = agent.pending_images.items;
         if (images.len > 0) {
@@ -1133,6 +1257,7 @@ noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !vo
         .stream_chunks = app.metrics.stream_chunks,
     });
     try r.end();
+    return process_at;
 }
 
 fn envTruthy(name: []const u8) bool {
@@ -1156,15 +1281,16 @@ fn writeAuthState(r: *Records, app: anytype) !void {
     });
 }
 
-fn writeProcess(r: *Records, crash_report: bool) !void {
+/// Writes the `process` object on its own, for the place a snapshot left in
+/// `current_state`. A crash report runs no `ps` and records the memory as
+/// unavailable, the object with a `status` that `/trace` gives a section it
+/// cannot read.
+fn writeProcess(r: *Records, how: Fill) !void {
     const pid = std.c.getpid();
-    try r.beginObject("process");
+    try r.beginValue();
     try r.number("pid", pid);
     if (countOpenFileDescriptors()) |fd_count| try r.number("open_fds", fd_count);
-    // A crash report saves while the terminal is still raw, and nothing bounds
-    // `ps`, so it runs no `ps` and records the memory as unavailable, the object
-    // with a `status` that `/trace` gives a section it cannot read.
-    if (crash_report) {
+    if (how == .crash_report) {
         try r.writeObject("memory", .{ .status = textVal("unavailable") });
     } else if (processMemorySnapshot(r.arena, pid) catch null) |ps_output| {
         try writeProcessMemory(r, ps_output);
@@ -1238,11 +1364,16 @@ fn countOpenFileDescriptors() ?usize {
     return count;
 }
 
+/// How long a `/trace` job waits for `ps`, so exit, which awaits the job,
+/// waits for it at most this long.
+const ps_budget_ms: u32 = 2_000;
+
 fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
     const pid_text = try alloc.print("{d}", .{pid});
     defer alloc.free(pid_text);
     const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "ps", "-o", "pid,ppid,rss,vsz,etime,stat", "-p", pid_text },
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ps_budget_ms), .clock = .awake } },
     });
     defer alloc.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
@@ -1253,17 +1384,17 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 }
 
 /// Writes the `problems` record and a `problem` record for each problem.
-noinline fn writeProblems(r: *Records, app: anytype, crash_report: bool) !void {
+noinline fn writeProblems(r: *Records, app: anytype) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
-    try writeActiveTurnProblem(p, app, crash_report);
+    try writeActiveTurnProblem(p, app);
     try writeInterruptedTurnProblem(p, agents.screenAgentOf(app).session.agent.history.items);
     try writeSessionTitleProblem(p, app);
     try writeNetworkProblems(p);
     try writeOsErrorProblems(p);
     try writeToolProblems(p);
     try writeCompactionProblems(p);
-    try writeMcpHostProblems(p, app, crash_report);
+    try writeMcpHostProblems(p, app);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
@@ -1277,23 +1408,23 @@ noinline fn beginProblem(p: *Records, kind: []const u8) !void {
     try p.text("kind", kind);
 }
 
-/// A crash report whose worker lock is busy says so, in place of the active turn.
+/// A report whose worker lock is busy says so, in place of the active turn.
 fn writeWorkerUnavailableProblem(p: *Records) !void {
     try p.writeProblem("worker_unavailable", .{ .reason = textVal("lock_busy") });
 }
 
-fn writeActiveTurnProblem(p: *Records, app: anytype, crash_report: bool) !void {
+fn writeActiveTurnProblem(p: *Records, app: anytype) !void {
     const agent = agents.screenAgentOf(app);
-    const snapshot = workerStateForReport(&agent.worker, p.arena, crash_report) orelse {
-        if (crash_report) try writeWorkerUnavailableProblem(p);
+    const state = workerStateForReport(&agent.worker, p.arena) orelse {
+        try writeWorkerUnavailableProblem(p);
         return;
     };
-    defer snapshot.deinit(p.arena);
-    if (!snapshot.processing and !agent.stream.active) return;
+    defer state.deinit(p.arena);
+    if (!state.processing and !agent.stream.active) return;
     try p.writeProblem("active_turn", .{
-        .processing = snapshot.processing,
+        .processing = state.processing,
         .stream_active = agent.stream.active,
-        .queued = snapshot.queued_count,
+        .queued = state.queued_count,
     });
 }
 
@@ -1398,21 +1529,19 @@ fn writeCompactionProblems(p: *Records) !void {
     }
 }
 
-/// The MCP servers' statuses for the report, or null with no MCP host. A
-/// crash report does not wait for the saved logins to be read, which can wait
-/// on the Keychain, so until they are read every server reads as not signed
-/// in (`RULES.md` R2.3). It reads none from an app without that read.
-fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator, crash_report: bool) @TypeOf(app.mcpHostStatuses(alloc)) {
-    if (!crash_report) return app.mcpHostStatuses(alloc);
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return null;
+/// The MCP servers' statuses for the report, or null with no MCP host. It
+/// does not wait for the saved logins to be read, which can wait on the
+/// Keychain, so until they are read every server reads as not signed in
+/// (`RULES.md` R2.1, R2.3).
+fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesNow(alloc)) {
     return app.mcpHostStatusesNow(alloc);
 }
 
 /// The MCP servers that need someone to act: down, retrying, missing a
 /// variable, or waiting for a login.
-fn writeMcpHostProblems(p: *Records, app: anytype, crash_report: bool) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) return;
-    const statuses = (try mcpStatusesForReport(app, p.arena, crash_report)) orelse return;
+fn writeMcpHostProblems(p: *Records, app: anytype) !void {
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return;
+    const statuses = (try mcpStatusesForReport(app, p.arena)) orelse return;
     for (statuses) |s| {
         const issue: McpIssue = switch (s.state) {
             .failed => .failed,
@@ -1861,8 +1990,8 @@ const SubagentsInput = struct {
     registry: []const subagent_tool_host.Runtime.TraceChild = &.{},
     /// Set when a host's registry could not be read.
     registry_error: ?anyerror = null,
-    /// Set in a crash report, which reads no registry.
-    registry_skipped: bool = false,
+    /// Whether every host's registry was read.
+    registry_read: RegistryResult = .read,
     /// The retained subagent turns, oldest first.
     turns: []const diagnostics.SubagentTurn = &.{},
     turns_total: u64 = 0,
@@ -1870,34 +1999,50 @@ const SubagentsInput = struct {
     calls: []const diagnostics.ToolCallMetric = &.{},
 };
 
+/// How a report reads its hosts' subagent registries.
+const RegistryRead = enum {
+    /// Each one, unless another thread holds its locks (`/trace`).
+    read_when_free,
+    /// None: a crash report reads no registry, which can be in the middle of
+    /// a save while the crash report saves.
+    skip,
+};
+
+/// What a report wrote of its hosts' registries.
+const RegistryResult = enum { read, skipped, busy };
+
 /// Each subagent with what the agent list and its host's registry say of
 /// it, and its newest turns, so the `subagent_id` of a tool or network call
-/// names one subagent. A crash report reads no host's registry: its locks
-/// guard a disk read that another thread can hold while the save waits
-/// (`RULES.md` R2.3).
-fn writeSubagents(r: *Records, app: anytype, crash_report: bool) !void {
+/// names one subagent. No read waits: a busy subagent worker reads as
+/// unavailable, and so do the registries while another thread holds a host's
+/// locks (`RULES.md` R2.1, R2.3).
+fn writeSubagents(r: *Records, app: anytype, how: RegistryRead) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
     if (comptime @hasField(App, "child_agents")) {
         var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
-        try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows, crash_report);
+        try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows);
         input.rows = rows.items;
-        if (crash_report) {
-            input.registry_skipped = true;
-        } else {
-            var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
-            var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
-            for (rows.items) |row| {
-                const host = row.host orelse continue;
-                if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
-                try hosts.append(r.arena, host);
-                const listing = host.traceChildren(r.arena) catch |err| {
-                    input.registry_error = err;
-                    continue;
-                };
-                try registry.appendSlice(r.arena, listing);
-            }
-            input.registry = registry.items;
+        switch (how) {
+            .skip => input.registry_read = .skipped,
+            .read_when_free => {
+                var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
+                var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
+                for (rows.items) |row| {
+                    const host = row.host orelse continue;
+                    if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
+                    try hosts.append(r.arena, host);
+                    const listing = host.tryTraceChildren(r.arena) catch |err| {
+                        input.registry_error = err;
+                        continue;
+                    } orelse {
+                        input.registry_read = .busy;
+                        continue;
+                    };
+                    try registry.appendSlice(r.arena, listing);
+                }
+                input.registry = registry.items;
+            },
         }
     }
     const turns = try r.arena.alloc(diagnostics.SubagentTurn, diagnostics.subagent_turn_capacity);
@@ -1916,11 +2061,16 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         .turns_total = input.turns_total,
         .registry_error = maybeText(if (input.registry_error) |err| @errorName(err) else null),
     });
-    if (input.registry_skipped) {
-        try r.writeObject("registry", .{
+    switch (input.registry_read) {
+        .read => {},
+        .skipped => try r.writeObject("registry", .{
             .status = textVal("skipped"),
             .reason = textVal("crash_report"),
-        });
+        }),
+        .busy => try r.writeObject("registry", .{
+            .status = textVal("unavailable"),
+            .reason = textVal("lock_busy"),
+        }),
     }
     var unmatched = false;
     for (input.calls, 0..) |call, index| {
@@ -2196,19 +2346,19 @@ fn writeModelCatalog(r: *Records, app: anytype) !void {
 
     try r.begin("model_catalog");
     if (comptime @hasField(App, "model_cache")) {
-        const snapshot = app.model_cache.snapshotForTrace();
+        const cache_state = app.model_cache.snapshotForTrace();
         try r.beginObject("cache");
         try r.writeFields(.{
-            .state = snapshot.state,
-            .entries = snapshot.entries,
-            .last_attempt_age_ms = optI64(if (snapshot.last_attempt_age_ms) |age_ms| @max(age_ms, 0) else null),
+            .state = cache_state.state,
+            .entries = cache_state.entries,
+            .last_attempt_age_ms = optI64(if (cache_state.last_attempt_age_ms) |age_ms| @max(age_ms, 0) else null),
         });
-        if (snapshot.failure_category) |category| {
+        if (cache_state.failure_category) |category| {
             try r.writeFields(.{
                 .failure = category,
-                .retryable = snapshot.failure_retryable,
-                .http_status = optU64(if (snapshot.failure_http_status) |status| @as(u64, @backingInt(status)) else null),
-                .anonymous_fallback = snapshot.anonymous_fallback,
+                .retryable = cache_state.failure_retryable,
+                .http_status = optU64(if (cache_state.failure_http_status) |status| @as(u64, @backingInt(status)) else null),
+                .anonymous_fallback = cache_state.anonymous_fallback,
             });
         }
         try r.endObject();
@@ -2228,7 +2378,7 @@ fn writeModelCatalog(r: *Records, app: anytype) !void {
     try r.writeFields(.{
         .events = count,
         .kept_failures = kept_count,
-        // Read after the snapshot, so it is never less than `kept_failures`.
+        // Read after the cache state, so it is never less than `kept_failures`.
         .session_failures = diagnostics.modelCatalogFailureCount(),
     });
     try r.end();
@@ -2678,17 +2828,15 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
 }
 
 /// A copy of `agent`'s session approvals for the report, since a subagent's
-/// worker can add one while the report is built. A crash report copies them
-/// only while the authority lock is free, so the save never waits on it
-/// (`RULES.md` R2.3). Null means they are unavailable.
-fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator, crash_report: bool) !?[]types.PermissionGrant {
-    const Permission = app_permission_runtime.Runtime(@TypeOf(app.*));
-    if (crash_report) return Permission.tryCopyGrants(app, agent, arena);
-    return try Permission.copyGrants(app, agent, arena);
+/// worker can add one while the report is built. It copies them only while
+/// the authority lock is free, so a trace never waits on it (`RULES.md`
+/// R2.1, R2.3). Null means they are unavailable.
+fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator) !?[]types.PermissionGrant {
+    return app_permission_runtime.Runtime(@TypeOf(app.*)).tryCopyGrants(app, agent, arena);
 }
 
 /// Writes the `permissions` record and a `permission_grant` per grant. Null
-/// grants, from a crash report whose authority lock was busy, are written as
+/// grants, from a report whose authority lock was busy, are written as
 /// unavailable.
 fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     const listed = grants orelse {
@@ -2797,8 +2945,8 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
 const setup_line_max_bytes: usize = 400;
 const git_status_max_lines: usize = 60;
 const git_stat_max_lines: usize = 30;
-/// How long `/trace`, which runs on the terminal's thread, waits for git in
-/// all.
+/// How long a `/trace` job waits for git in all, so exit, which awaits the
+/// job, waits for it at most this long.
 const git_budget_ms: u32 = 3_000;
 const settings_shown_max: usize = 200;
 const skills_shown_max: usize = 400;
@@ -2812,18 +2960,21 @@ fn setupLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return arena.print("{s} ... ({d} bytes)", .{ kept, masked.len });
 }
 
-fn writeGit(r: *Records, workspace_root: []const u8, crash_report: bool) !void {
-    // A crash report runs no git: git may use its whole budget while the terminal
-    // is still raw, and the report is written before the terminal is released.
-    if (crash_report) {
-        return r.writeRecord("git", .{
+fn writeGit(r: *Records, workspace_root: []const u8, how: Fill) !void {
+    switch (how) {
+        // A crash report runs no git: git may use its whole budget while the
+        // terminal is still raw, and the report is written before the terminal
+        // is released.
+        .crash_report => return r.writeRecord("git", .{
             .status = textVal("skipped"),
             .reason = textVal("crash_report"),
-        });
+        }),
+        .run_children => {},
     }
     // The arena owns the parts.
-    const parts = git_context.queryParts(r.arena, workspace_root, git_budget_ms) catch |err| {
-        return r.writeRecord("git", .{ .@"error" = @errorName(err) });
+    const parts = git_context.queryParts(r.arena, workspace_root, git_budget_ms, how.run_children) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.OutOfMemory => return r.writeRecord("git", .{ .@"error" = @errorName(err) }),
     };
     try writeGitParts(r, parts);
 }
@@ -2993,9 +3144,9 @@ fn writeSkillRecords(
     }
 }
 
-fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
-    const statuses = if (comptime @hasDecl(@TypeOf(app.*), "mcpHostStatuses"))
-        (try mcpStatusesForReport(app, r.arena, crash_report)) orelse &.{}
+fn writeRuntimeContext(r: *Records, app: anytype) !void {
+    const statuses = if (comptime @hasDecl(@TypeOf(app.*), "mcpHostStatusesNow"))
+        (try mcpStatusesForReport(app, r.arena)) orelse &.{}
     else
         &.{};
     try r.writeRecord("runtime_context", .{
@@ -3006,7 +3157,7 @@ fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
         .cmux = io_mod.getenv("CMUX_WORKSPACE_ID") != null,
         .mcp_servers = u64Val(statuses.len),
     });
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) return;
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return;
     for (statuses) |s| {
         try r.writeRecord("mcp_server", .{
             .name = s.name,
@@ -3654,6 +3805,10 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
             else => return err,
         };
         defer file.close(io_mod.getIo());
+        // A write that fails, or that a cancelled job's task stops, leaves no
+        // part of a trace behind.
+        errdefer std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |delete_err|
+            debug_trace.logf("core", "partial trace file left err={s}", .{@errorName(delete_err)});
         try file.writeStreamingAll(io_mod.getIo(), contents);
         try file.sync(io_mod.getIo());
 
@@ -3689,7 +3844,7 @@ fn writeCrashReportInner(app: anytype, err: anyerror) !SavedCrashReport {
     const path = try profile_paths.lastCrashReportPath(alloc, home);
     errdefer alloc.free(path);
 
-    const built = try buildReport(app, err);
+    const built = try buildCrashReport(app, err);
     defer alloc.free(built.bytes);
     const report = try capCrashReportBytes(alloc, built.bytes, last_crash_max_bytes);
     defer alloc.free(report);
@@ -4823,29 +4978,29 @@ test "trace process memory reads ps output and keeps other shapes as lines" {
     try expectAbsent(process, "memory");
 }
 
+/// The `process` object `writeProcess` writes on its own, parsed in `w`'s arena.
+fn testProcessObject(w: *TestWriter, how: Fill) !std.json.ObjectMap {
+    try writeProcess(&w.records, how);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, w.arena.allocator(), w.out.written(), .{});
+    return parsed.object;
+}
+
 test "trace crash report marks process memory as unavailable instead of running ps" {
     const w = try TestWriter.create();
     defer w.destroy();
-    try w.records.begin("current_state");
-    try writeProcess(&w.records, true);
-    try w.records.end();
-    var trace = try w.trace();
-    defer trace.deinit();
-    const process = try testObject(try trace.one("current_state"), "process");
+    const process = try testProcessObject(w, .crash_report);
+    _ = try testInt(process, "pid");
     const memory = try testObject(process, "memory");
     try std.testing.expectEqualStrings("unavailable", try testString(memory, "status"));
     try expectAbsent(memory, "pid");
 }
 
-test "trace process memory still runs ps outside a crash report" {
+test "a trace job's process memory runs ps" {
     const w = try TestWriter.create();
     defer w.destroy();
-    try w.records.begin("current_state");
-    try writeProcess(&w.records, false);
-    try w.records.end();
-    var trace = try w.trace();
-    defer trace.deinit();
-    const process = try testObject(try trace.one("current_state"), "process");
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const process = try testProcessObject(w, .{ .run_children = &cancel });
+    _ = try testInt(process, "pid");
     if (process.get("memory")) |memory| try std.testing.expect(memory != .string);
 }
 
@@ -5628,7 +5783,7 @@ test "trace model catalog records events and its problems" {
 test "trace model catalog records cache state and failure detail" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    const Snapshot = struct {
+    const CacheSnapshot = struct {
         state: []const u8,
         entries: usize,
         last_attempt_age_ms: ?i64,
@@ -5638,8 +5793,8 @@ test "trace model catalog records cache state and failure detail" {
         anonymous_fallback: bool,
     };
     const CacheStub = struct {
-        snapshot: Snapshot,
-        fn snapshotForTrace(self: *@This()) Snapshot {
+        snapshot: CacheSnapshot,
+        fn snapshotForTrace(self: *@This()) CacheSnapshot {
             return self.snapshot;
         }
     };
@@ -6114,7 +6269,7 @@ test "trace subagent records read the turn ring and the tool-call window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeSubagents(&w.records, &struct {}{}, false);
+    try writeSubagents(&w.records, &struct {}{}, .read_when_free);
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -7662,9 +7817,6 @@ test "trace permissions and MCP servers become records with errors masked" {
     };
     const StubApp = struct {
         statuses: []const Status,
-        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
-            return self.statuses;
-        }
         pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
             return self.statuses;
         }
@@ -7682,8 +7834,8 @@ test "trace permissions and MCP servers become records with errors masked" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writePermissions(&w.records, &grants);
-    try writeRuntimeContext(&w.records, &stub, false);
-    try writeMcpHostProblems(&w.records, &stub, false);
+    try writeRuntimeContext(&w.records, &stub);
+    try writeMcpHostProblems(&w.records, &stub);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -7723,7 +7875,7 @@ test "trace permissions and MCP servers become records with errors masked" {
     var no_host: NoHost = .{};
     const bare = try TestWriter.create();
     defer bare.destroy();
-    try writeRuntimeContext(&bare.records, &no_host, false);
+    try writeRuntimeContext(&bare.records, &no_host);
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
@@ -7764,9 +7916,6 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     const StubApp = struct {
         statuses: []const Status,
         events: sign_in_events.Snapshot,
-        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
-            return self.statuses;
-        }
         pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
             return self.statuses;
         }
@@ -7793,7 +7942,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     const w = try TestWriter.create();
     defer w.destroy();
     try writeMcpSignIns(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub, false);
+    try writeMcpHostProblems(&w.records, &stub);
     try std.testing.expect(std.mem.find(u8, w.out.written(), "\x1b") == null);
     var trace = try w.trace();
     defer trace.deinit();
@@ -8585,7 +8734,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app, false);
+    try writeProblems(&w.records, &app);
     try writeCompaction(&w.records);
     try writeNetwork(&w.records);
     try writeModelCatalog(&w.records, &struct {}{});
@@ -8673,9 +8822,9 @@ test "crash-mode problems do not wait while a worker holds its lock" {
 
         fn run(self: *@This(), r: *Records) !void {
             try r.begin("current_state");
-            try writeWorkerState(r, &self.app.main_agent.worker, true);
+            try writeWorkerState(r, &self.app.main_agent.worker);
             try r.end();
-            try writeProblems(r, self.app, true);
+            try writeProblems(r, self.app);
         }
     };
     const w = try TestWriter.create();
@@ -8703,7 +8852,7 @@ test "crash-mode problems do not wait while a worker holds its lock" {
     try std.testing.expectEqualStrings("lock_busy", try testString(busy, "reason"));
 }
 
-test "crash-mode MCP records do not wait for saved logins to be read, and /trace still does" {
+test "MCP records do not wait for saved logins to be read" {
     const Status = struct {
         name: []const u8,
         state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
@@ -8734,7 +8883,8 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
             return &self.main_agent;
         }
 
-        /// Waits for the saved logins, as `mcp_host.Runtime.statuses` does.
+        /// Waits for the saved logins, as `mcp_host.Runtime.statuses` does. No
+        /// report calls it.
         pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
             _ = self.waiting_reads.fetchAdd(1, .monotonic);
             self.credentials_restored.waitUncancelable(io_mod.getIo());
@@ -8757,11 +8907,11 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
         fn report(self: *@This()) void {
             defer self.finished.set(io_mod.getIo());
             const r = &self.records.records;
-            writeProblems(r, self.app, true) catch |err| {
+            writeProblems(r, self.app) catch |err| {
                 self.failure = err;
                 return;
             };
-            writeRuntimeContext(r, self.app, true) catch |err| {
+            writeRuntimeContext(r, self.app) catch |err| {
                 self.failure = err;
             };
         }
@@ -8785,17 +8935,9 @@ test "crash-mode MCP records do not wait for saved logins to be read, and /trace
     const down = problemOfKind(&trace, "mcp_server") orelse return error.TestExpectedMcpProblem;
     try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
     try std.testing.expectEqualStrings("down", try testString(down, "name"));
-
-    // `/trace` waits for the saved logins, so `signed_in` is settled.
-    const traced = try TestWriter.create();
-    defer traced.destroy();
-    try writeProblems(&traced.records, &app, false);
-    try writeRuntimeContext(&traced.records, &app, false);
-    try std.testing.expectEqual(@as(u32, 2), app.waiting_reads.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
 }
 
-test "MCP records build for an app with only the status read that waits, and a crash report reads none" {
+test "a report lists no MCP server for an app with only the status read that waits" {
     const Status = struct {
         name: []const u8,
         state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
@@ -8806,7 +8948,7 @@ test "MCP records build for an app with only the status read that waits, and a c
         last_error: ?[]const u8 = null,
         missing: ?[]const u8 = null,
     };
-    // A `/trace`-only stub: it has no `mcpHostStatusesNow`.
+    // An app with no `mcpHostStatusesNow`: every report needs the read that never waits.
     const StubApp = struct {
         statuses: []const Status,
         reads: usize = 0,
@@ -8819,34 +8961,22 @@ test "MCP records build for an app with only the status read that waits, and a c
     var stub: StubApp = .{ .statuses = &.{
         .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
     } };
-    const traced = try TestWriter.create();
-    defer traced.destroy();
-    try writeRuntimeContext(&traced.records, &stub, false);
-    try writeMcpHostProblems(&traced.records, &stub, false);
-    var trace = try traced.trace();
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeRuntimeContext(&w.records, &stub);
+    try writeMcpHostProblems(&w.records, &stub);
+    var trace = try w.trace();
     defer trace.deinit();
-    try std.testing.expectEqual(@as(i64, 1), try testInt(try trace.one("runtime_context"), "mcp_servers"));
-    try std.testing.expectEqualStrings("down", try testString(try trace.one("mcp_server"), "name"));
-    try std.testing.expectEqualStrings("failed", try testString(try trace.one("problem"), "issue"));
-    try std.testing.expectEqual(@as(usize, 2), stub.reads);
-
-    // A crash report never calls the read that waits, so it lists no server.
-    const crashed = try TestWriter.create();
-    defer crashed.destroy();
-    try writeRuntimeContext(&crashed.records, &stub, true);
-    try writeMcpHostProblems(&crashed.records, &stub, true);
-    var crash_trace = try crashed.trace();
-    defer crash_trace.deinit();
-    try std.testing.expectEqual(@as(i64, 0), try testInt(try crash_trace.one("runtime_context"), "mcp_servers"));
-    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("mcp_server"));
-    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("problem"));
-    try std.testing.expectEqual(@as(usize, 2), stub.reads);
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("mcp_server"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+    try std.testing.expectEqual(@as(usize, 0), stub.reads);
 }
 
 test "crash-mode git record is skipped and runs no git" {
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeGit(&w.records, "/nonexistent-fx-2172", true);
+    try writeGit(&w.records, "/nonexistent-fx-2172", .crash_report);
     var trace = try w.trace();
     defer trace.deinit();
     const git = try trace.one("git");
@@ -9099,7 +9229,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     const turns = [_]diagnostics.SubagentTurn{testSubagentTurn(1, "sess-1", "done", "do work")};
     try writeSubagentRecords(r, .{
         .rows = &rows,
-        .registry_skipped = true,
+        .registry_read = .skipped,
         .turns = &turns,
         .turns_total = 1,
     });
@@ -9149,12 +9279,12 @@ test "golden byte-exact JSONL for trace_report record emitters" {
 }
 
 test "the process snapshot holds at the process door once a close saved" {
-    const Snapshot = struct {
+    const ProcessRead = struct {
         fn run() void {
             // Only whether the start held counts; ps may be missing.
             const out = processMemorySnapshot(std.testing.allocator, std.c.getpid()) catch return;
             std.testing.allocator.free(out);
         }
     };
-    try std.testing.expect(try testing_close_hold.heldAfterSave(Snapshot.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(ProcessRead.run, .{}));
 }

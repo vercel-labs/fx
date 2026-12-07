@@ -598,6 +598,11 @@ pub const Store = struct {
         return self.children.load(alloc);
     }
 
+    /// `load` without the lock, as `V2Children.tryLoad` reads it.
+    pub fn tryLoad(self: Store, alloc: Allocator) !?Registry {
+        return self.children.tryLoad(alloc);
+    }
+
     pub fn save(self: Store, alloc: Allocator, registry: Registry) !void {
         if (!std.mem.eql(u8, registry.parent_id, self.parent_id)) {
             return error.InvalidParentId;
@@ -718,6 +723,15 @@ pub const V2Children = struct {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
         return (try self.currentLocked()).clone(alloc);
+    }
+
+    /// `load` that never waits: null while a save or a close holds `state`,
+    /// so a reader that must not wait, such as `/trace` on the terminal's
+    /// thread, never waits on another thread's disk write.
+    fn tryLoad(self: *V2Children, alloc: Allocator) !?Registry {
+        if (!self.state.tryLock()) return null;
+        defer self.state.unlock(io_mod.getIo());
+        return try (try self.currentLocked()).clone(alloc);
     }
 
     fn save(self: *V2Children, alloc: Allocator, next: Registry) !void {

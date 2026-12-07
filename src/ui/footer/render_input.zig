@@ -529,6 +529,8 @@ pub const RenderContext = struct {
     mcp_status: []const u8 = "",
     /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
     hook_status: []const u8 = "",
+    /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
+    trace_status: []const u8 = "",
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the

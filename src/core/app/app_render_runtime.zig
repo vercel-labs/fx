@@ -1123,6 +1123,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
+                .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
