@@ -30,7 +30,6 @@ const session_adapter = @import("../core/session/session_adapter.zig");
 const resume_folder = @import("../core/session/resume_folder.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
-const js_host_session_store = @import("../core/session/js_host_session_store.zig");
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -202,27 +201,29 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     const session_id = try alloc.dupe(u8, durable.id);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model = try alloc.dupe(u8, durable.preferences.model);
+    // The session runs with the run's pair, which may be the environment's;
+    // its first snapshot keeps the settings' pair (`freshAcpState`).
+    const model = try alloc.dupe(u8, state.configured_model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
-    const revision = js_host_session_store.commit(alloc, durable, null) catch
+    const provider = state.provider;
+    const sink = session_sink.SessionSink.createSnapshot(alloc, state.cfg.snapshot_door, durable) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to create session",
         });
-    var revision_owned = true;
-    defer if (revision_owned) alloc.free(revision);
+    durable_owned = false;
 
     const start = server.loadStartingMode(state, alloc);
     state.active_session = .{
         .session_id = session_id,
-        .wasm_state = durable,
-        .wasm_revision = revision,
+        .sink = sink,
+        .run_sources = startingRunSources(state),
         .model = model,
-        .provider = durable.preferences.provider,
+        .provider = provider,
         .mode = start.id,
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
@@ -237,8 +238,6 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    durable_owned = false;
-    revision_owned = false;
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -246,86 +245,62 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     try writeNewSessionResponse(state, alloc, msg, session_id, observer_hooks);
 }
 
-pub fn commitWasmSessionLocked(alloc: Allocator, session: *server.ActiveSessionState) !void {
-    const base = if (session.wasm_state) |*value| value else return error.SessionPersistenceUnavailable;
-    var next = try base.dupe(alloc);
-    var next_owned = true;
-    defer if (next_owned) next.deinit(alloc);
-    const history = try session.session_rt.snapshotHistory(alloc);
-    types.freeHistoryTurnSlice(alloc, next.history);
-    next.history = history;
-    const permission_state = try session.session_rt.snapshotPermissionState(alloc);
-    next.permission_state.deinit(alloc);
-    next.permission_state = permission_state;
-    next.context_history_start = 0;
-    next.conversation_language = session.session_rt.languageSnapshot();
-    next.updated_at_ms = io_mod.milliTimestamp();
-    const model = try alloc.dupe(u8, session.model);
-    alloc.free(next.preferences.model);
-    next.preferences.model = model;
-    next.preferences.provider = session.provider;
-    next.preferences.effort = session.turn_settings.effort;
-    next.preferences.fast_mode = session.turn_settings.fast_mode;
-    // Ultrafast keeps its durable baseline, not the process-local request.
-
-    const revision = try js_host_session_store.commit(alloc, next, session.wasm_revision);
-    if (session.wasm_revision) |old| alloc.free(old);
-    session.wasm_revision = revision;
-    base.deinit(alloc);
-    session.wasm_state = next;
-    next_owned = false;
-}
-
-pub fn commitWasmSession(alloc: Allocator, session: *server.ActiveSessionState) !void {
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    try commitWasmSessionLocked(alloc, session);
-}
-
-pub fn commitWasmUltrafastPreference(alloc: Allocator, session: *server.ActiveSessionState, ultrafast: bool) !void {
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    const durable = if (session.wasm_state) |*value| value else return error.SessionPersistenceUnavailable;
-    const previous = durable.preferences.ultrafast_mode;
-    durable.preferences.ultrafast_mode = ultrafast;
-    commitWasmSessionLocked(alloc, session) catch |err| {
-        durable.preferences.ultrafast_mode = previous;
-        return err;
+/// What a save of the whole session takes from `session` beside its history:
+/// its model and speeds, each with where it came from, so the save keeps
+/// only the session's own choices.
+pub fn liveSession(session: *const server.ActiveSessionState) session_sink.LiveSession {
+    return .{
+        .provider = .{ .value = session.provider, .source = session.run_sources.provider },
+        .model = .{ .value = session.model, .source = session.run_sources.model },
+        .effort = .{ .value = session.turn_settings.effort, .source = session.run_sources.effort },
+        .fast_mode = .{ .value = session.turn_settings.fast_mode, .source = session.run_sources.fast_mode },
+        .ultrafast_mode = .{ .value = session.turn_settings.ultrafast_mode, .source = session.run_sources.ultrafast_mode },
+        .now_ms = io_mod.milliTimestamp(),
     };
-    session.turn_settings.ultrafast_mode = ultrafast;
+}
+
+/// Where a wasm session's provider, model, and speeds come from as it
+/// starts: the environment's, where the process has one, else what the
+/// session keeps.
+fn startingRunSources(state: *const server.ServerState) server.RunSources {
+    return .{
+        .provider = if (state.process_provider_override) .env else .session,
+        .model = if (state.process_model_override) .env else .session,
+        .effort = if (state.process_effort_override != null) .env else .session,
+        .fast_mode = if (state.process_fast_override != null) .env else .session,
+        .ultrafast_mode = if (state.process_ultrafast_override != null) .env else .session,
+    };
+}
+
+/// Saves the whole session to a wasm host's snapshot store
+/// (`SessionSink.wholeSessionChanged`). The caller holds the session's write
+/// lock.
+pub fn commitWasmSessionLocked(session: *server.ActiveSessionState) !void {
+    try session.sink.wholeSessionChanged(&session.session_rt, liveSession(session));
 }
 
 test "ACP ultrafast WASM saves preserve baselines and failed preference writes roll back" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const commitWasmSession = struct {
+        fn commit(session: *server.ActiveSessionState) !void {
+            session.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer session.session_write_mutex.unlock(io_mod.getIo());
+            try commitWasmSessionLocked(session);
+        }
+    }.commit;
     const Host = struct {
         var status: i32 = 0;
         var stored_ultrafast: bool = false;
         var expected_revision_matched: bool = false;
 
-        fn commit(
-            _: [*]const u8,
-            _: usize,
-            bytes: [*]const u8,
-            length: usize,
-            expected: [*]const u8,
-            expected_len: usize,
-            revision: [*]u8,
-            capacity: usize,
-            revision_len: *usize,
-        ) callconv(.c) i32 {
-            expected_revision_matched = std.mem.eql(u8, expected[0..expected_len], "next");
-            if (status != 0) return status;
-            var reader = std.Io.Reader.fixed(bytes[0..length]);
-            var saved = session_codec.decodeState(std.testing.allocator, &reader, .{}) catch return -1;
-            defer saved.deinit(std.testing.allocator);
+        fn commit(alloc: Allocator, saved: session_codec.DurableSessionState, expected: ?[]const u8) anyerror![]u8 {
+            expected_revision_matched = std.mem.eql(u8, expected orelse "", "next");
+            if (status == -2) return error.SessionRevisionConflict;
+            if (status != 0) return error.SessionStoreUnavailable;
             stored_ultrafast = saved.preferences.ultrafast_mode;
-            if (capacity < 4) return -1;
-            @memcpy(revision[0..4], "next");
-            revision_len.* = 4;
-            return 0;
+            return alloc.dupe(u8, "next");
         }
     };
-    @export(&Host.commit, .{ .name = "fx_session_commit" });
     Host.status = 0;
     Host.stored_ultrafast = false;
     Host.expected_revision_matched = false;
@@ -335,11 +310,17 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cfg = acpSessionTestConfig(),
         .writer = jsonrpc.Writer.init(),
         .configured_model = @constCast("openai/test"),
+        .seed_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
+    };
+    var fresh = try freshAcpState(&state, alloc, "/workspace");
+    const sink = session_sink.SessionSink.snapshotForTest(alloc, session_sink.snapshotDoorForTest(Host.commit), fresh) catch |err| {
+        fresh.deinit(alloc);
+        return err;
     };
     var active = server.ActiveSessionState{
         .session_id = @constCast("wasm-test"),
-        .wasm_state = try freshAcpState(&state, alloc, "/workspace"),
+        .sink = sink,
         .model = @constCast("openai/test"),
         .mode = "default",
         .workspace_root = "/workspace",
@@ -353,40 +334,57 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .pending_prompt_id = null,
     };
     defer active.session_rt.deinit(alloc);
-    defer active.wasm_state.?.deinit(alloc);
-    defer if (active.wasm_revision) |revision| alloc.free(revision);
-    try commitWasmSession(alloc, &active);
+    defer active.sink.close();
+    try commitWasmSession(&active);
     try std.testing.expect(Host.stored_ultrafast);
-    try std.testing.expect(active.wasm_state.?.preferences.ultrafast_mode);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
     try std.testing.expect(!active.turn_settings.ultrafast_mode);
-    try commitWasmUltrafastPreference(alloc, &active, false);
+    try server.commitActiveSessionUltrafast(std.testing.allocator, &active, false);
     try std.testing.expect(!Host.stored_ultrafast);
-    try std.testing.expect(!active.wasm_state.?.preferences.ultrafast_mode);
+    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.ultrafast_mode);
     for ([_]i32{ -2, -1 }) |status| {
         Host.status = status;
         try std.testing.expectError(
             if (status == -2) error.SessionRevisionConflict else error.SessionStoreUnavailable,
-            commitWasmUltrafastPreference(alloc, &active, true),
+            server.commitActiveSessionUltrafast(std.testing.allocator, &active, true),
         );
         try std.testing.expect(!active.turn_settings.ultrafast_mode);
-        try std.testing.expect(!active.wasm_state.?.preferences.ultrafast_mode);
+        try std.testing.expect(!active.sink.savedSnapshot().?.preferences.ultrafast_mode);
         try std.testing.expect(!Host.stored_ultrafast);
         try std.testing.expect(Host.expected_revision_matched);
-        try std.testing.expectEqualStrings("next", active.wasm_revision.?);
     }
     Host.status = 0;
-    try commitWasmUltrafastPreference(alloc, &active, true);
+    try server.commitActiveSessionUltrafast(std.testing.allocator, &active, true);
+    // A refused save keeps the revision of the last save that landed.
+    try std.testing.expect(Host.expected_revision_matched);
     try std.testing.expect(active.turn_settings.ultrafast_mode);
-    try std.testing.expect(active.wasm_state.?.preferences.ultrafast_mode);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
     Host.status = -2;
-    try std.testing.expectError(error.SessionRevisionConflict, commitWasmUltrafastPreference(alloc, &active, false));
+    try std.testing.expectError(error.SessionRevisionConflict, server.commitActiveSessionUltrafast(std.testing.allocator, &active, false));
     try std.testing.expect(active.turn_settings.ultrafast_mode);
-    try std.testing.expect(active.wasm_state.?.preferences.ultrafast_mode);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
     try std.testing.expect(Host.stored_ultrafast);
     Host.status = 0;
+    // The environment's Ultrafast applies to the run, and no save keeps it,
+    // a compaction's neither (FXC-3397).
     active.turn_settings.ultrafast_mode = false;
-    try commitWasmSession(alloc, &active);
+    active.run_sources.ultrafast_mode = .env;
+    try commitWasmSession(&active);
     try std.testing.expect(Host.stored_ultrafast);
+    try active.sink.wholeSessionCompacted(&active.session_rt, &.{}, liveSession(&active));
+    try std.testing.expect(Host.stored_ultrafast);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
+    // The same for effort and Fast; a value the client chose is kept.
+    active.turn_settings.effort = .literal("high");
+    active.run_sources.effort = .env;
+    active.turn_settings.fast_mode = true;
+    active.run_sources.fast_mode = .env;
+    try commitWasmSession(&active);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.auto));
+    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.fast_mode);
+    active.run_sources.effort = .flag;
+    try commitWasmSession(&active);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.literal("high")));
 }
 
 pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -497,7 +495,7 @@ fn startV2Session(
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
     try server.awaitTokenPassForNewSession(state);
-    const sink: session_sink.SessionSink = .{ .v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
+    const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
             .model = state.configured_model,
@@ -508,7 +506,7 @@ fn startV2Session(
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
     }) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" }) };
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" });
     var sink_owned = true;
     defer if (sink_owned) sink.close();
     if (start.client_system_prompt.*) |text| {
@@ -630,21 +628,28 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         }
     }
 
-    var loaded = (js_host_session_store.load(alloc, session_id) catch
+    const sink = (session_sink.SessionSink.loadSnapshot(alloc, state.cfg.snapshot_door, session_id) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Session could not be loaded" })) orelse
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Session not found" });
-    var loaded_owned = true;
-    defer if (loaded_owned) loaded.deinit(alloc);
-    const sid_copy = try alloc.dupe(u8, loaded.state.id);
+    var sink_owned = true;
+    defer if (sink_owned) sink.close();
+    const saved = sink.savedSnapshot().?;
+    const sid_copy = try alloc.dupe(u8, saved.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    if (loaded.state.preferences.provider != .gateway) {
+    if (saved.preferences.provider != .gateway) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const model_copy = try alloc.dupe(u8, loaded.state.preferences.model);
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = saved.preferences.model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -652,19 +657,19 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     defer if (session_rt_owned) session_rt.deinit(alloc);
     try session_rt.restoreWithPermissionState(
         alloc,
-        loaded.state.conversation_language,
-        loaded.state.history,
-        loaded.state.permission_state,
+        saved.conversation_language,
+        saved.history,
+        saved.permission_state,
     );
 
     try server.releaseActiveSession(state);
     const start = server.loadStartingMode(state, alloc);
     state.active_session = .{
         .session_id = sid_copy,
-        .wasm_state = loaded.state,
-        .wasm_revision = loaded.revision,
+        .sink = sink,
+        .run_sources = startingRunSources(state),
         .model = model_copy,
-        .provider = loaded.state.preferences.provider,
+        .provider = run_pair.provider,
         .mode = start.id,
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
@@ -672,18 +677,14 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .turn_settings = sessionTurnSettings(state, .{
-            .fast_mode = loaded.state.preferences.fast_mode,
-            .ultrafast_mode = restoredUltrafastMode(state, loaded.state.preferences.ultrafast_mode),
-            .effort = loaded.state.preferences.effort,
-        }),
+        .turn_settings = sessionTurnSettings(state, restoredRunSettings(state, saved.preferences)),
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    loaded_owned = false;
+    sink_owned = false;
     sid_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -696,7 +697,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
 }
 
 pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
-    const entries = js_host_session_store.list(alloc) catch
+    const entries = session_sink.SessionSink.listSnapshots(alloc, state.cfg.snapshot_door) catch
         return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
     defer {
         for (entries) |*entry| entry.deinit(alloc);
@@ -729,7 +730,7 @@ pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg
     defer parsed.deinit();
     const value = if (parsed.value == .object) parsed.value.object.get("sessionId") else null;
     const session_id = if (value) |id| if (id == .string) id.string else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" }) else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
-    js_host_session_store.remove(session_id) catch return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to remove session" });
+    session_sink.SessionSink.removeSnapshot(state.cfg.snapshot_door, session_id) catch return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to remove session" });
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) try server.releaseActiveSession(state);
     }
@@ -883,7 +884,7 @@ fn handleRestoreSession(
         // then close a log that never opened.
         // One try of the writer lock, so a session open in another fx is
         // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
-        const log = session_adapter.Session.resumeSessionWithoutWaiting(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err| {
+        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err| {
             // A session that is not saved is refused for its cwd, as before.
             if (gone_cwd != null and namesNoSavedSession(err)) return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_params,
@@ -891,7 +892,6 @@ fn handleRestoreSession(
             });
             return handleLoadFailure(state, alloc, msg, session_id, err);
         };
-        sink = .{ .v2 = log };
         v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
     }
@@ -900,18 +900,12 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    const effective_provider = if (state.process_provider_override)
-        state.provider
-    else
-        durable.preferences.provider;
     // A session saved with no model (`session_codec.no_model`) keeps its
     // provider and takes the model a new session takes for it: a flag or
     // FX_MODEL, else the settings' model for it, else the not-selected
     // refusal, before the session loads.
-    const effective_model = if (state.process_model_override or state.process_provider_override)
-        state.selected_model
-    else if (session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, effective_provider) catch |missing| {
+    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
+        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = config_runtime.modelNotSelectedMessage(missing).?,
@@ -919,6 +913,14 @@ fn handleRestoreSession(
         }
     else
         durable.preferences.model;
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const effective_provider = run_pair.provider;
+    const effective_model = run_pair.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
@@ -1336,7 +1338,9 @@ fn freshAcpState(
     errdefer alloc.free(origin);
     const workspace = try alloc.dupe(u8, workspace_root);
     errdefer alloc.free(workspace);
-    const model = try alloc.dupe(u8, state.configured_model);
+    // The settings' pair, or fx's default: the environment's applies to every
+    // run of the process, and a session never keeps it (R4.7).
+    const model = try alloc.dupe(u8, state.seed_model);
     errdefer alloc.free(model);
     const history = try alloc.alloc(types.HistoryTurn, 0);
     errdefer alloc.free(history);
@@ -1348,10 +1352,12 @@ fn freshAcpState(
         .updated_at_ms = now,
         .conversation_language = session_runtime.ConversationLanguage.default(),
         .preferences = .{
-            .provider = state.provider,
+            .provider = state.seed_provider,
             .model = model,
-            .effort = state.turn_settings.effort,
-            .fast_mode = state.turn_settings.fast_mode,
+            // The settings' values: the environment's apply to every run of
+            // the process, and a session never keeps them.
+            .effort = state.configured_effort,
+            .fast_mode = state.configured_fast_mode,
             .ultrafast_mode = state.configured_ultrafast_mode,
         },
         .history = history,
@@ -1362,6 +1368,23 @@ fn freshAcpState(
 
 fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
     return state.process_ultrafast_override orelse preference;
+}
+
+/// A loaded wasm session's effort, Fast, and Ultrafast: the environment's
+/// where the process has one, else what the session saved. Fast and
+/// Ultrafast exclude each other, so the one the environment set wins over a
+/// saved one.
+fn restoredRunSettings(state: *const server.ServerState, saved: session_codec.DurableSessionPreferences) SavedTurnSettings {
+    var fast = state.process_fast_override orelse saved.fast_mode;
+    var ultrafast = restoredUltrafastMode(state, saved.ultrafast_mode);
+    if (fast and ultrafast) {
+        if (state.process_fast_override == null) fast = false else if (state.process_ultrafast_override == null) ultrafast = false;
+    }
+    return .{
+        .fast_mode = fast,
+        .ultrafast_mode = ultrafast,
+        .effort = state.process_effort_override orelse saved.effort,
+    };
 }
 
 /// What a saved session keeps of its own turn settings.
@@ -2232,7 +2255,6 @@ fn notifyPendingAcceptedInputs(
     alloc: Allocator,
     session_id: []const u8,
 ) !void {
-    if (comptime !server.has_v2_session_store) return;
     const active = if (state.active_session) |*value| value else return;
     var reader = active.sink.pendingInputsReader() orelse return;
     defer reader.deinit();
@@ -2320,8 +2342,8 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         metadata.deinit(alloc);
         metadata = .{ .present = true, .title = title };
     };
-    const updated_at_ms = if (active.wasm_state) |durable|
-        durable.updated_at_ms
+    const updated_at_ms = if (active.sink.wholeSessionSavedMs()) |saved_ms|
+        saved_ms
     else if (v2_info) |info|
         // Not saved yet: a new session has no line before its first prompt.
         if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp()

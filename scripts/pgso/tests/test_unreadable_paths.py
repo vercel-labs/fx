@@ -1,0 +1,152 @@
+"""A path that a PGSO command is given and cannot read is a PgsoError that
+names it, not a traceback. Before Python 3.14, `Path.is_file()` itself
+raises PermissionError for a file in a folder without search permission,
+and the PGSO workflows run the runner's python3 (the #4791 gate). The tests
+make the check fail the way that Python does, for the one path, because the
+sandbox user can read every file."""
+
+from __future__ import annotations
+
+import contextlib
+import pathlib
+import tempfile
+import unittest
+from collections.abc import Iterator
+from unittest import mock
+
+from scripts.pgso import __main__ as pgso_main
+from scripts.pgso import corpus, distributed, pipeline, repository_copy
+from scripts.pgso.model import PgsoError
+from scripts.zig_imports import display
+
+
+@contextlib.contextmanager
+def denied(method: str, target: pathlib.Path) -> Iterator[None]:
+    """`pathlib.Path.<method>` raises PermissionError for `target` only."""
+    real = getattr(pathlib.Path, method)
+
+    def fake(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real(path, *args, **kwargs)
+
+    with mock.patch.object(pathlib.Path, method, fake):
+        yield
+
+
+class UnreadablePathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-")
+        self.root = pathlib.Path(self.temporary_directory.name).resolve()
+
+    def tearDown(self) -> None:
+        self.temporary_directory.cleanup()
+
+    def assert_named_error(self, raised: PgsoError, path: pathlib.Path) -> None:
+        message = str(raised)
+        self.assertIn(display(str(path)), message)
+        self.assertIn("Permission denied", message)
+        self.assertNotIn("\n", message)
+
+    def test_a_required_file_that_cannot_be_checked(self) -> None:
+        listed = self.root / "unsearchable\n[pgso] no-outline.txt"
+        listed.write_text("main\n", encoding="utf-8")
+        for method in ("is_file", "stat"):
+            with self.subTest(method=method), denied(method, listed), self.assertRaises(PgsoError) as caught:
+                pipeline._require_nonempty_file(listed, "no-outline function list")
+            self.assertTrue(str(caught.exception).startswith("could not read no-outline function list: "))
+            self.assert_named_error(caught.exception, listed)
+
+    def test_an_output_directory_that_cannot_be_listed(self) -> None:
+        output = self.root / "out"
+        output.mkdir()
+        for method in ("exists", "is_dir", "iterdir"):
+            with self.subTest(method=method), denied(method, output), self.assertRaises(PgsoError) as caught:
+                pgso_main.ensure_fresh_output(output)
+            self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
+            self.assert_named_error(caught.exception, output)
+
+    def test_a_report_manifest_that_cannot_be_checked(self) -> None:
+        manifest = self.root / "manifest.json"
+        manifest.write_text("{}", encoding="utf-8")
+        with denied("is_file", manifest), self.assertRaises(PgsoError) as caught:
+            pgso_main.load_read_only_manifest(self.root)
+        self.assertTrue(str(caught.exception).startswith("could not read PGSO manifest: "))
+
+    def test_a_corpus_manifest_that_cannot_be_checked(self) -> None:
+        manifest = self.root / "corpus.json"
+        manifest.write_text("{}", encoding="utf-8")
+        with denied("is_file", manifest), self.assertRaises(PgsoError) as caught:
+            corpus.load_corpus(manifest)
+        self.assertTrue(str(caught.exception).startswith("could not read corpus manifest: "))
+
+    def test_a_distributed_manifest_that_cannot_be_checked(self) -> None:
+        manifest = self.root / "seed.json"
+        manifest.write_text("{}", encoding="utf-8")
+        with denied("is_file", manifest), self.assertRaises(PgsoError) as caught:
+            distributed._read_json(manifest, "seed manifest")
+        self.assertTrue(str(caught.exception).startswith("could not read seed manifest: "))
+
+    def test_a_file_to_place_in_a_snapshot_that_cannot_be_checked(self) -> None:
+        source = self.root / "unsearchable\n[pgso] control"
+        source.write_bytes(b"binary")
+        for method in ("is_file", "stat"):
+            with self.subTest(method=method), denied(method, source), self.assertRaises(PgsoError) as caught:
+                with repository_copy.repository_copy(self.root, "test", {"zig-out/bin/fx": source}):
+                    self.fail("the snapshot must not be made")
+            self.assertTrue(str(caught.exception).startswith("could not read the file to place at zig-out/bin/fx: "))
+            self.assert_named_error(caught.exception, source)
+
+
+class CommandSafetyNetTests(unittest.TestCase):
+    """An OSError that no step turned into a PgsoError ends each PGSO command
+    with one escaped error line, not a traceback (the #4801 gate: a seed
+    folder that cannot be searched failed in PipelinePaths.open, before any
+    step's own handler)."""
+
+    def run_command(self, label: str, patch: contextlib.AbstractContextManager, run) -> str:
+        import io
+
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with patch, contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            self.assertEqual(1, run())
+        return stderr.getvalue() + stdout.getvalue()
+
+    def assert_one_entry(self, label: str, shown: str) -> None:
+        lines = shown.splitlines()
+        self.assertTrue(lines[0].startswith(label), shown)
+        self.assertIn("Permission denied", shown)
+        self.assertNotIn("Traceback", shown)
+        for line in lines[1:]:
+            self.assertTrue(line.startswith(("     | ", label)), shown)
+
+    def test_every_command_ends_an_os_error_with_one_entry(self) -> None:
+        from scripts.pgso import addon
+
+        error = PermissionError(13, "Permission denied", "/runner/temp/seed\n[pgso] fake")
+        cases = (
+            ("PGSO failed: ", mock.patch.object(pgso_main, "parse_args", side_effect=error), lambda: pgso_main.main([])),
+            ("PGSO corpus failed: ", mock.patch.object(corpus, "load_corpus", side_effect=error), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
+            ("Distributed PGSO failed: ", mock.patch.object(distributed, "run_plan", side_effect=error), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("[pgso] error: ", mock.patch.object(addon, "_run_command", side_effect=error), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
+        )
+        for label, patch, run in cases:
+            with self.subTest(label=label):
+                self.assert_one_entry(label, self.run_command(label, patch, run))
+
+    def test_a_distributed_failure_record_that_cannot_be_written_still_prints_the_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:
+            seed = pathlib.Path(tmp) / "seed"
+            arguments = ["train-shard", "--seed-dir", str(seed), "--output-dir", str(pathlib.Path(tmp) / "out"), "--shard-id", "1", "--scenarios", "a", "--llvm-bin", "/x"]
+            patches = contextlib.ExitStack()
+            patches.enter_context(mock.patch.object(distributed, "run_training_shard", side_effect=PgsoError("seed manifest does not exist")))
+            patches.enter_context(mock.patch.object(distributed, "_write_json", side_effect=PermissionError(13, "Permission denied", "failure.json")))
+            shown = self.run_command("Distributed PGSO", patches, lambda: distributed.main(arguments))
+        self.assertIn("Distributed PGSO could not write failure.json: ", shown)
+        self.assertIn("Distributed PGSO failed: seed manifest does not exist", shown)
+        self.assertNotIn("Traceback", shown)
+
+
+if __name__ == "__main__":
+    unittest.main()

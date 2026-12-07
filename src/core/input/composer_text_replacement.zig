@@ -160,14 +160,7 @@ const Fixture = struct {
         defer prepared.deinit(alloc);
         self.history.commit(alloc, &prepared);
 
-        try self.picker.beginModelPickerFlow(
-            alloc,
-            "provider/model",
-            2,
-            true,
-            false,
-            .effort,
-        );
+        self.picker.beginModelPickerColumns(2, true, false);
         self.picker.slash_completion_index = 4;
         self.picker.slash_completion_window_start = 2;
         self.picker.dismissInlinePicker(.file);
@@ -224,7 +217,7 @@ test "whole composer replacement owns semantic cleanup and cursor state" {
     try std.testing.expect(fixture.edit.selectionRange() == null);
     try std.testing.expect(fixture.history.peekUndo() == null);
     try std.testing.expect(fixture.history.peekRedo() == null);
-    try std.testing.expect(!fixture.picker.hasPendingModelPickerSelection());
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_picker_effort_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_window_start);
     try std.testing.expect(!fixture.picker.isInlinePickerDismissed(.file));
@@ -264,7 +257,7 @@ test "whole composer replacement preserves all state when staging fails" {
         fixture.edit.selectionRange().?,
     );
     try std.testing.expect(fixture.history.peekUndo() != null);
-    try std.testing.expect(fixture.picker.hasPendingModelPickerSelection());
+    try std.testing.expectEqual(@as(usize, 2), fixture.picker.model_picker_effort_index);
     try std.testing.expectEqual(@as(usize, 4), fixture.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 2), fixture.picker.slash_completion_window_start);
     try std.testing.expect(fixture.picker.isInlinePickerDismissed(.file));

@@ -881,6 +881,10 @@ const AskContext = struct {
     response_restart_pending: bool = false,
     raw_trailing_newlines: u8 = 0,
     raw_has_output: bool = false,
+    /// The answer on stdout was written last and did not end its line. A
+    /// pipe can merge stdout and stderr, so runtime text on stderr starts a
+    /// line of its own then.
+    answer_line_open: bool = false,
     has_model_output: bool = false,
     command_output_line_open: bool = false,
     assistant_output: std.ArrayList(u8) = .empty,
@@ -1283,8 +1287,7 @@ const AskContext = struct {
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = self.turn_settings.max_tool_result_bytes,
-            .auto_compact_percent = self.turn_settings.auto_compact_percent,
+            .agent_settings = self.turn_settings,
             .api_key = self.api_key,
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
@@ -1295,17 +1298,10 @@ const AskContext = struct {
             .oauth_transport = self.cfg.gateway_provider.oauth_transport,
             .secret_store = self.cfg.secret_store,
             .model = self.model,
-            .reviewer_model = self.turn_settings.review_model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
             .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
-            .fast_mode = self.turn_settings.fast_mode,
-            .ultrafast_mode = self.turn_settings.ultrafast_mode,
-            .effort = self.turn_settings.effort,
-            .provider_order = self.turn_settings.provider_order,
-            .provider_strict = self.turn_settings.provider_strict,
-            .first_call_tool_choice = self.turn_settings.first_call_tool_choice,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
@@ -1440,6 +1436,7 @@ const AskContext = struct {
 
     fn writeStderr(self: *AskContext, text: []const u8) !void {
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
+        if (text.len > 0) self.answer_line_open = false;
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -2277,14 +2274,18 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.initialize_session_stores(&ctx);
         try ctx.checkCancellation();
         // A --provider flag or FX_PROVIDER pins the provider over a resumed
-        // session's, with the model startup resolved for that provider.
-        if (options.provider_override != null or config_runtime.providerEnvOverride() != null) {
-            ctx.provider = startup.provider;
-            ctx.model = startup.selected_model;
-        }
-        if (startup.model_source == .process_override) {
-            ctx.model = startup.selected_model;
-        } else if (ctx.requested_resume != null) {
+        // session's, with the model startup resolved for that provider, and
+        // --model or FX_MODEL the model (`session_codec.resumedRunPair`).
+        const pair = session_codec.resumedRunPair(.{ .provider = ctx.provider, .model = ctx.model }, .{
+            .provider = if (options.provider_override != null or config_runtime.providerEnvOverride() != null)
+                .{ .provider = startup.provider, .model = startup.selected_model }
+            else
+                null,
+            .model = if (startup.model_source == .process_override) startup.selected_model else null,
+        });
+        ctx.provider = pair.provider;
+        ctx.model = pair.model;
+        if (startup.model_source != .process_override and ctx.requested_resume != null) {
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }
@@ -2639,16 +2640,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
-        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
-        .auto_compact_percent = ctx.turn_settings.auto_compact_percent,
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
-        .fast_mode = ctx.turn_settings.fast_mode,
-        .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
-        .effort = ctx.turn_settings.effort,
-        .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
-        .first_call_tool_choice = ctx.turn_settings.first_call_tool_choice,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -3694,7 +3688,7 @@ fn executeToolCallAuthorized(
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     tool_ctx.session_grants = request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-    tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    tool_ctx.agent_settings = request.agent_settings;
     const result = tool_runtime.executeToolCallAuthorized(
         tool_ctx,
         request,
@@ -4205,7 +4199,12 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
+            .quiet, .json, .stream_events, .raw => {
+                // No tool row ends the answer's line here, as it does in
+                // the terminal, so a cut tool start leaves it open.
+                if (ctx.answer_line_open and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
+                try ctx.writeStderr(text);
+            },
         },
     }
 }
@@ -4255,6 +4254,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
+    if (ctx.output_mode == .raw) ctx.answer_line_open = text[text.len - 1] != '\n';
     ctx.raw_has_output = true;
     var trailing: usize = 0;
     while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
@@ -5710,12 +5710,7 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
 /// named theme records its source so the presentation layer can resolve it
 /// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
-    var configured: ?[]const u8 = settings_theme;
-    if (io_mod.getenv("FX_THEME")) |value| {
-        if (value.len > 0) configured = value;
-    }
-    const value = if (configured) |text| themes.parseValue(text) orelse return else return;
-    switch (value) {
+    switch (themes.configured(settings_theme).value) {
         inline .light, .dark => |_, tag| {
             shared_theme.setSource(null, if (tag == .light) .light else .dark);
             ui_render.initTheme(tag == .light, null);
@@ -6744,7 +6739,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes },
     });
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -9343,25 +9338,17 @@ fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
     try std.testing.expectEqual(types.ToolChoice.required, settings.first_call_tool_choice);
 }
 
-fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
+fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
     // The job carries the run's settings, as the terminal's and fx acp's
-    // jobs do, and the turn's config is built from the same value. fx ask
-    // sets no recovery checkpoint, so the loop does not read them here.
+    // jobs do: the loop reads them only there.
     try expectRunTurnSettings(job.agent_settings);
-    try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
-    try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
-    try std.testing.expectEqual(job.agent_settings.ultrafast_mode, cfg.ultrafast_mode);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.gateway_routing.order);
-    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.gateway_routing.strict);
-    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, cfg.max_tool_result_bytes);
-    try std.testing.expectEqual(job.agent_settings.auto_compact_percent, cfg.auto_compact_percent);
-    try std.testing.expectEqual(job.agent_settings.first_call_tool_choice, cfg.first_call_tool_choice);
-    // So is the context its tools and its safety review get.
+    // The context its tools and its safety review get is built from the
+    // same value.
     const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
     const tools = ctx.toolContext();
-    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.reviewer_model);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.provider_order);
-    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.max_tool_result_bytes);
+    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.agent_settings.review_model);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.agent_settings.provider_order);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.agent_settings.max_tool_result_bytes);
     try testPushAssistantText(deps, "assistant text");
 }
 
@@ -10372,7 +10359,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 4096,
+        .agent_settings = .{ .max_tool_result_bytes = 4096 },
     }, error.ExecutionNotFound);
 
     const records = try takeToolCallRecords(&ctx, alloc);
@@ -10419,7 +10406,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 4096,
+        .agent_settings = .{ .max_tool_result_bytes = 4096 },
     }, error.ExecutionNotFound);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10619,7 +10606,7 @@ test "fx ask JSON captures parallel tool results without corrupting records" {
                     .authority = .ordinary,
                     .session_grants = &.{},
                     .advertised_dynamic_tool_names = &.{},
-                    .max_tool_result_bytes = 4096,
+                    .agent_settings = .{ .max_tool_result_bytes = 4096 },
                 }) catch {
                     self.failed.store(true, .seq_cst);
                     arena_state.deinit();
@@ -11161,6 +11148,61 @@ test "fx ask raw output still propagates prompt failure" {
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
+test "piped fx ask starts a notice on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    const Case = struct { answer: []const u8, notices: []const []const u8, stderr: []const u8 };
+    const cases = [_]Case{
+        // Text, then a cut tool start: no tool row ends the line in piped output.
+        .{ .answer = "Writing numbers.txt now.", .notices = &.{ "The reply reached the limit.", "\n" }, .stderr = "\nThe reply reached the limit.\n" },
+        // The runtime already ended the line, so no blank line follows.
+        .{ .answer = "I'll write it in one call.", .notices = &.{ "\n", "The reply reached the limit.", "\n" }, .stderr = "\nThe reply reached the limit.\n" },
+        .{ .answer = "Plan:\n", .notices = &.{ "The reply reached the limit.", "\n" }, .stderr = "The reply reached the limit.\n" },
+    };
+    for (cases) |case| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = case.answer });
+        for (case.notices) |notice| try deps.push_text(deps.ctx, .{ .operational = notice });
+
+        try std.testing.expectEqualStrings(case.answer, stdout_capture.bytes.items);
+        try std.testing.expectEqualStrings(case.stderr, stderr_capture.bytes.items);
+    }
+}
+
+test "fx ask --json keeps a notice as it is after unended answer text" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+    try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+
+    try std.testing.expectEqualStrings("The reply reached the limit.", stderr_capture.bytes.items);
+}
+
 test "CLI tagged stream routes source output rendering and diagnostics by mode" {
     const alloc = std.testing.allocator;
     const source_spans = [_][]const u8{
@@ -11296,7 +11338,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
                 .authority = .ordinary,
                 .session_grants = &.{},
                 .advertised_dynamic_tool_names = &.{},
-                .max_tool_result_bytes = 4096,
+                .agent_settings = .{ .max_tool_result_bytes = 4096 },
             });
             try deps.push_text(deps.ctx, .{ .assistant_source = "Done after the question." });
 

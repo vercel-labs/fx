@@ -12,12 +12,6 @@ const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
-const runtime_profile = @import("../core/hosts/runtime_profile.zig");
-
-/// Only hosts with `durable_sessions` enabled open an fx v2 session store.
-/// Every wasm surface sets `.durable_sessions = false`, so v2 accepted-input
-/// records and notices compile out of all wasm builds under that shared rule.
-pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
 const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
@@ -252,20 +246,31 @@ const PendingLegacyUrl = struct {
     }
 };
 
+/// Where an active session's provider, model, effort, Fast, and Ultrafast came from:
+/// what it saved (`.session`), the environment's (`.env`), or a change the
+/// client made in this process (`.flag`), which is the session's own choice.
+pub const RunSources = struct {
+    provider: session_codec.ValueSource = .session,
+    model: session_codec.ValueSource = .session,
+    effort: session_codec.ValueSource = .session,
+    fast_mode: session_codec.ValueSource = .session,
+    ultrafast_mode: session_codec.ValueSource = .session,
+};
+
 pub const ActiveSessionState = struct {
     observer_hooks: ?@import("libfx_hooks.zig").Config = null,
     session_id: []u8,
-    /// Where the session's facts are kept: the native session log, or none
-    /// on the wasm host, which keeps `wasm_state`, and for a libfx session,
-    /// which keeps `journal`.
+    /// Where the session's facts are kept: the native session log, a libfx
+    /// session's journal, or a wasm host's snapshot of the whole session.
     sink: session_sink.SessionSink = .none,
     /// The home of the session store while workspace captures are on, set
     /// as each prompt starts; null when they are off (D98).
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
-    wasm_state: ?session_codec.DurableSessionState = null,
-    wasm_revision: ?[]u8 = null,
+    /// Where the session's model and speeds came from, so a store that keeps
+    /// the whole session keeps only its own choices (`session_codec.runChoices`).
+    run_sources: RunSources = .{},
     session_write_mutex: std.Io.Mutex = .init,
     /// Input plus output tokens of the latest main-model completion, the
     /// context `usage_update` reports; 0 until a completion reports both.
@@ -417,6 +422,10 @@ pub const ServerState = struct {
     settings_models: @import("../core/config/model_preferences.zig").Preferences = .{},
     settings_default_model: []const u8 = "",
     process_model_override: bool = false,
+    /// The provider and model a new session keeps, from the settings and
+    /// fx's default alone, never the environment's (`StartupState.seed_model`).
+    seed_provider: model_provider.ProviderId = .gateway,
+    seed_model: []u8 = &.{},
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_run: ?token_pass_check.Check = null,
     /// The profile's speeds, kept while nothing chose the model, so new
@@ -435,6 +444,15 @@ pub const ServerState = struct {
     turn_settings: AgentTurnSettings = .{},
     configured_ultrafast_mode: bool = false,
     process_ultrafast_override: ?bool = null,
+    /// The effort and Fast the settings give, before the environment's
+    /// (`FX_EFFORT`, `FX_FAST`, which fx-core.wasm reads) replace them: what
+    /// a new session keeps.
+    configured_effort: types.ReasoningEffort = .auto,
+    configured_fast_mode: bool = false,
+    /// The environment's effort and Fast, which every session of the process
+    /// runs with and none keeps (`session_codec.RunChoices`).
+    process_effort_override: ?types.ReasoningEffort = null,
+    process_fast_override: ?bool = null,
     context_enabled: bool = true,
     session_titles: bool = true,
     cache_warming: bool = true,
@@ -567,6 +585,7 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
+        if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
         self.settings_models.deinit(self.alloc);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
@@ -1171,8 +1190,6 @@ fn destroyActiveSession(state: *ServerState) void {
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();
     active.sink.close();
-    if (active.wasm_state) |*wasm_state| wasm_state.deinit(state.alloc);
-    if (active.wasm_revision) |revision| state.alloc.free(revision);
     state.active_session = null;
 }
 
@@ -1180,18 +1197,18 @@ pub fn enableSubagentHost(state: *ServerState) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
-    const log = active.sink.childLog() orelse return;
-    enableSubagentHostV2(state, active, log);
+    const children = subagent_child_state.V2Children.forSink(state.alloc, active.sink, active.workspace_root) orelse return;
+    enableSubagentHostV2(state, active, children);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *session_adapter.Session) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
     };
-    children.* = subagent_child_state.V2Children.init(state.alloc, log, active.workspace_root);
+    children.* = children_value;
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
@@ -1211,10 +1228,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *
     // notice of a subagent the host left out is held until the open sends
     // it after the history it replays (`prompt.sendHeldStoreNotices`).
     state.clearStoreNotices();
-    const kept = log.store.notice;
-    if (kept == null) log.store.notice = .{ .context = state, .emit = holdStoreNotice };
-    defer log.store.notice = kept;
-    state.subagent_host.?.resumeReports(log);
+    state.subagent_host.?.resumeReportsWithNotice(children, .{ .context = state, .emit = holdStoreNotice });
 }
 
 /// Keeps a store notice in `ServerState.store_notices` until the open sends
@@ -1431,16 +1445,9 @@ fn serve(
         .lifecycle_view = lifecycle_view,
     };
     defer state.deinit();
-    // The wasm host keeps its sessions in the JS host's store (D63).
-    if (comptime !host_target.is_wasm) {
-        state.sessions_v2 = (if (cfg.home_override) |home|
-            session_adapter.Store.open(alloc, home)
-        else
-            session_adapter.Store.openFromEnv(alloc)) catch |err| blk: {
-            debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
-            break :blk null;
-        };
-    }
+    // The wasm host keeps its sessions in the JS host's store (D63), and
+    // has no session log store.
+    state.sessions_v2 = session_sink.openLogStore(alloc, cfg.home_override);
 
     var reader = reader_value;
     // Frees a buffer a read ahead grew when the input ends before its lines
@@ -2213,13 +2220,11 @@ fn handleRequestCancellation(
             debug_trace.logf("acp", "event=cancel_steering_not_queued", .{});
             break :withdrawn false;
         };
-        if (comptime has_v2_session_store) {
-            if (queued.v2_input_id) |input_id| {
-                session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
-                    break :withdrawn false;
-                };
-            }
+        if (queued.v2_input_id) |input_id| {
+            session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
+                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
+                break :withdrawn false;
+            };
         }
         if (!session.steering.withdrawRequest(state.alloc, requested)) {
             debug_trace.logf("acp", "event=cancel_steering_not_queued", .{});
@@ -2463,7 +2468,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const accepted_id: ?u64 = if (comptime !has_v2_session_store) null else accept_blk: {
+        const accepted_id: ?u64 = accept_blk: {
             // The session log numbers the steer; a journal keeps only the
             // inputs its host names (`libfx/steer`).
             if (session.sink.keeps(.inputs)) {
@@ -2475,13 +2480,11 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             break :accept_blk null;
         };
         session.steering.enqueueRequestWithV2Id(state.alloc, text, msg.id, accepted_id) catch |err| {
-            if (comptime has_v2_session_store) {
-                if (err != error.SteeringNotActive) {
-                    if (accepted_id) |id| {
-                        session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
-                            debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
-                        };
-                    }
+            if (err != error.SteeringNotActive) {
+                if (accepted_id) |id| {
+                    session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
+                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
+                    };
                 }
             }
             break :blk .{ .err = err, .accepted_id = accepted_id };
@@ -2496,7 +2499,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
                 state,
                 alloc,
                 msg,
-                if (comptime has_v2_session_store) enqueue_result.accepted_id else null,
+                enqueue_result.accepted_id,
             );
         },
         else => return writeSteeringEnqueueError(state, alloc, msg.id, err),
@@ -3102,16 +3105,14 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (comptime has_v2_session_store) {
-        if (unused_v2_input_id) |id| {
-            if (state.active_session) |*active_session| {
-                if (active_session.sink.keeps(.inputs)) {
-                    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                    defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                    };
-                }
+    errdefer if (unused_v2_input_id) |id| {
+        if (state.active_session) |*active_session| {
+            if (active_session.sink.keeps(.inputs)) {
+                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
+                defer active_session.session_write_mutex.unlock(io_mod.getIo());
+                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+                };
             }
         }
     };
@@ -3131,7 +3132,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
-        .v2_input_id = if (comptime has_v2_session_store) unused_v2_input_id else null,
+        .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
@@ -3240,7 +3241,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.mode,
         active.permission_mode,
         &active.usage,
-        if (comptime has_v2_session_store) active.v2_input_id else null,
+        active.v2_input_id,
         !active.accepts_steering,
     ) catch |err| .{
         .rpc_error = .{
@@ -3255,17 +3256,15 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     const finished_steering: ?libfx_steering.Finished = if (active.state.active_session) |*session| blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        if (comptime has_v2_session_store) {
-            if (session.sink.keeps(.inputs)) {
-                var chunk_buf: [32]u64 = undefined;
-                var cursor: usize = 0;
-                while (true) {
-                    const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
-                    if (ids.len == 0) break;
-                    session.sink.inputsWithdrawn(ids) catch |err| {
-                        debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
-                    };
-                }
+        if (session.sink.keeps(.inputs)) {
+            var chunk_buf: [32]u64 = undefined;
+            var cursor: usize = 0;
+            while (true) {
+                const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
+                if (ids.len == 0) break;
+                session.sink.inputsWithdrawn(ids) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
+                };
             }
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
@@ -4038,6 +4037,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !star
             alloc,
             state.cfg.workspace_root_override orelse "/",
             state.cfg.model_override orelse state.cfg.default_model,
+            state.cfg.default_model,
             state.cfg.default_agent_step_limit,
         );
         errdefer startup.deinit(alloc);
@@ -4190,6 +4190,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
     state.configured_model = &.{};
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
+    if (state.seed_model.len > 0) state.alloc.free(state.seed_model);
+    state.seed_model = &.{};
+    state.seed_model = try alloc.dupe(u8, startup.seed_model);
+    state.seed_provider = startup.seed_provider;
     state.settings_models.deinit(state.alloc);
     state.settings_models = startup.settings_models;
     startup.settings_models = .{};
@@ -4282,6 +4286,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.turn_settings = turn_settings;
     state.turn_settings.fast_mode = startup.fast_mode and
         (state.cfg.model_override == null or startup.fast_mode_source != .compiled_default);
+    state.configured_effort = state.turn_settings.effort;
+    state.configured_fast_mode = state.turn_settings.fast_mode;
+    state.process_effort_override = null;
+    state.process_fast_override = null;
     configureUltrafastStartup(state, &startup);
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel()) startTokenPassCheck(state, alloc, startup.model_source);
@@ -4517,6 +4525,7 @@ fn holdsServerCatalog(state: *const ServerState, provider: model_catalog.Provide
 /// false after writing the rejection response.
 fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, effort: types.ReasoningEffort) !bool {
     state.turn_settings.effort = effort;
+    state.process_effort_override = effort;
     if (!model_capabilities.effortNeedsCatalog(effort)) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -4566,6 +4575,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// accepted. Returns false after writing the rejection response.
 fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message, fast: bool) !bool {
     state.turn_settings.fast_mode = fast;
+    state.process_fast_override = fast;
     if (!fast) return true;
 
     const bundle = state.cfg.provider_set.select(state.provider);
@@ -5057,24 +5067,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         const speeds_kept: anyerror!bool = blk: {
             state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
             defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-            if (host_target.is_wasm) {
-                const next_model = alloc.dupe(u8, value) catch
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.internal_error,
-                        .message = "Failed to update session model",
-                    });
-                const previous_model = session.model;
-                session.model = next_model;
-                sessions.commitWasmSession(alloc, session) catch {
-                    session.model = previous_model;
-                    alloc.free(next_model);
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.internal_error,
-                        .message = "Failed to persist session model",
-                    });
-                };
-                alloc.free(previous_model);
-            } else commitActiveSessionModel(
+            commitActiveSessionModel(
                 alloc,
                 session,
                 value,
@@ -5429,31 +5422,10 @@ fn commitActiveSessionProvider(
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const staged_model = try alloc.dupe(u8, model);
     errdefer alloc.free(staged_model);
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, provider, model, session.turn_settings.effort);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .provider = .{ .id = provider, .model = model } });
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
-}
-
-/// The store keeps a session's preferences as one value, so every change
-/// writes the whole set.
-fn setStoredPreferences(
-    alloc: Allocator,
-    session: *const ActiveSessionState,
-    provider: model_provider.ProviderId,
-    model: []const u8,
-    effort: types.ReasoningEffort,
-) !void {
-    var durable = try session.sink.currentPreferences(alloc);
-    defer durable.deinit(alloc);
-    try session.sink.preferencesChanged(.{
-        .provider = provider,
-        .model = @constCast(model),
-        .effort = effort,
-        .fast_mode = session.turn_settings.fast_mode,
-        .ultrafast_mode = durable.ultrafast_mode,
-    });
 }
 
 fn commitActiveSessionModel(
@@ -5463,15 +5435,12 @@ fn commitActiveSessionModel(
 ) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (session.sink.keeps(.preferences)) {
-        const staged_model = try alloc.dupe(u8, value);
-        errdefer alloc.free(staged_model);
-        try setStoredPreferences(alloc, session, session.provider, value, session.turn_settings.effort);
-        alloc.free(session.model);
-        session.model = staged_model;
-        return;
-    }
-    return error.SessionPersistenceUnavailable;
+    const staged_model = try alloc.dupe(u8, value);
+    errdefer alloc.free(staged_model);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .model = value });
+    alloc.free(session.model);
+    session.model = staged_model;
+    session.run_sources.model = .flag;
 }
 
 fn commitActiveSessionEffort(
@@ -5479,20 +5448,11 @@ fn commitActiveSessionEffort(
     session: *ActiveSessionState,
     effort: types.ReasoningEffort,
 ) !void {
-    if (host_target.is_wasm) {
-        const previous = session.turn_settings.effort;
-        session.turn_settings.effort = effort;
-        sessions.commitWasmSession(alloc, session) catch |err| {
-            session.turn_settings.effort = previous;
-            return err;
-        };
-        return;
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, session.provider, session.model, effort);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .effort = effort });
     session.turn_settings.effort = effort;
+    session.run_sources.effort = .flag;
 }
 
 fn parseConfigBool(value: []const u8) ?bool {
@@ -5556,7 +5516,7 @@ fn storeSessionUltrafast(
     session: *ActiveSessionState,
     ultrafast: bool,
 ) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
+    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
         session.turn_settings.ultrafast_mode = ultrafast;
         return true;
     }
@@ -5618,7 +5578,7 @@ fn storeSessionFast(
     session: *ActiveSessionState,
     fast: bool,
 ) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
+    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
         session.turn_settings.fast_mode = fast;
         return true;
     }
@@ -5633,23 +5593,11 @@ fn storeSessionFast(
 }
 
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
-    if (host_target.is_wasm) {
-        const previous = session.turn_settings.fast_mode;
-        session.turn_settings.fast_mode = fast;
-        sessions.commitWasmSession(alloc, session) catch |err| {
-            session.turn_settings.fast_mode = previous;
-            return err;
-        };
-        return;
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    var preferences = try session.sink.currentPreferences(alloc);
-    defer preferences.deinit(alloc);
-    preferences.fast_mode = fast;
-    try session.sink.preferencesChanged(preferences);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .fast_mode = fast });
     session.turn_settings.fast_mode = fast;
+    session.run_sources.fast_mode = .flag;
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
@@ -5732,7 +5680,6 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     state.cfg.minimal_kernel = true;
     var active: ActiveSessionState = undefined;
     active.sink = .none;
-    active.wasm_state = null;
     active.turn_settings.ultrafast_mode = true;
     var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/set_config_option" };
     try std.testing.expect(try applyActiveSessionUltrafast(&state, std.testing.allocator, &msg, &active, false));
@@ -5763,22 +5710,16 @@ test "ACP effort changes send the TUI's ConfigChange fields" {
     try std.testing.expectEqualStrings("high", fields.new_value);
 }
 
-fn commitActiveSessionUltrafast(
+pub fn commitActiveSessionUltrafast(
     alloc: Allocator,
     session: *ActiveSessionState,
     ultrafast: bool,
 ) !void {
-    if (comptime host_target.is_wasm) {
-        return sessions.commitWasmUltrafastPreference(alloc, session, ultrafast);
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    var preferences = try session.sink.currentPreferences(alloc);
-    defer preferences.deinit(alloc);
-    preferences.ultrafast_mode = ultrafast;
-    try session.sink.preferencesChanged(preferences);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .ultrafast_mode = ultrafast });
     session.turn_settings.ultrafast_mode = ultrafast;
+    session.run_sources.ultrafast_mode = .flag;
 }
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in
@@ -7325,7 +7266,6 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
-    active.wasm_state = null;
     active.sink = .{ .v2 = v2 };
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);

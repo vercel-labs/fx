@@ -7073,3 +7073,128 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     TEST_TIMEOUT,
   );
 });
+
+describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
+  const pickedModel = "anthropic/claude-opus-4.8";
+  const columnModels = [
+    {
+      id: pickedModel,
+      type: "language",
+      released: 400,
+      tags: ["reasoning", "tool-use"],
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh"] }],
+      fast_options: [{ type: "toggle" }],
+      context_window: 1_000_000,
+    },
+    { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
+  ];
+
+  const hasRow = (pane: string, label: string) => pane.split("\n").some((line) => line.trim() === label);
+  const statusRow = (pane: string) =>
+    pane.split("\n").find((line) => line.startsWith("auto · ")) ?? "";
+
+  async function openColumns(): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
+    const fixture = createModelsMenuFixture();
+    gateway = startFakeGateway([], { models: columnModels });
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "fake-model-columns-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: pickedModel,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 110,
+      height: 30,
+      stderrPath: fixture.stderrPath,
+    });
+    await session.waitForComposer(10_000);
+    await session.sendLiteralText("/model opus");
+    await session.waitForPane((pane) => hasRow(pane, pickedModel), 5_000);
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) => composerContains(pane, `/model ${pickedModel}`) && hasRow(pane, "xhigh"),
+      5_000,
+    );
+    return { fixture, session };
+  }
+
+  async function quit(open: TmuxSession, fixture: ReturnType<typeof createModelsMenuFixture>) {
+    expect(open.isAlive()).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    await open.sendKeys("Escape");
+    await open.sendKeys("C-u");
+    await open.waitForPane(hasEmptyComposer, 5_000);
+    await open.sendText("/quit");
+    expect(await open.waitForSessionEnd(TIMEOUT)).toBe(true);
+    session = null;
+  }
+
+  test(
+    "erasing from the speed column shows the effort column with the typed level",
+    async () => {
+      const { fixture, session: open } = await openColumns();
+      await open.sendLiteralText("high");
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) => composerContains(pane, `/model ${pickedModel} high`) && hasRow(pane, "normal") && hasRow(pane, "fast"),
+        5_000,
+      );
+
+      await open.sendKeys("BSpace");
+      let pane = await open.waitForPane((current) => hasRow(current, "high") && !hasRow(current, "normal"), 5_000);
+      expect(pane).not.toContain("no matching models");
+      expect(hasRow(pane, pickedModel)).toBe(false);
+
+      await open.sendKeys("BSpace");
+      pane = await open.waitForPane(
+        (current) => composerContains(current, `/model ${pickedModel} hig`) && hasRow(current, "high"),
+        5_000,
+      );
+      expect(pane).not.toContain("no matching models");
+
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (current) => composerContains(current, `/model ${pickedModel} high`) && hasRow(current, "normal"),
+        5_000,
+      );
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a word deletion in the effort column keeps the effort column",
+    async () => {
+      const { fixture, session: open } = await openColumns();
+      for (const key of ["C-w", "M-BSpace"]) {
+        await open.sendLiteralText("me");
+        await open.waitForPane((pane) => hasRow(pane, "medium") && !hasRow(pane, "xhigh"), 5_000);
+        await open.sendKeys(key);
+        const pane = await open.waitForPane((current) => hasRow(current, "xhigh"), 5_000);
+        expect(hasRow(pane, pickedModel)).toBe(false);
+      }
+      await open.sendLiteralText("h");
+      const pane = await open.waitForPane((current) => hasRow(current, "high") && !hasRow(current, "low"), 5_000);
+      expect(hasRow(pane, pickedModel)).toBe(false);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the status line shows no pending pick once Esc hides the effort column",
+    async () => {
+      const { fixture, session: open } = await openColumns();
+      await open.sendKeys("Escape");
+      const pane = await open.waitForPane((current) => !hasRow(current, "xhigh"), 5_000);
+      expect(statusRow(pane)).not.toContain("⚡");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+});

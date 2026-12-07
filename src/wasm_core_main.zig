@@ -15,8 +15,12 @@ const provider_set = @import("core/gateway/provider_set.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const host = @import("core/hosts/host.zig");
 const js_host_attachments = @import("core/hosts/js_host_attachments.zig");
+const js_host_session_store = @import("core/session/js_host_session_store.zig");
+const js_host_journal = @import("core/hosts/js_host_journal.zig");
+const session_sink = @import("core/session/session_sink.zig");
 const io_mod = @import("core/shared/io.zig");
 const types = @import("core/shared/types.zig");
+const config_runtime = @import("core/config/config_runtime.zig");
 const model_catalog = @import("core/gateway/model_catalog.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -53,6 +57,13 @@ pub fn main(init: std.process.Init) !void {
         providers.configured_fn = host_chat_completions.bundle;
         providers.configured_context = &custom_context.?;
     }
+    // The CLI's reader, which startup refuses an invalid value of, as it
+    // refuses an FX_PROVIDER this core does not know.
+    const ultrafast_override: ?bool = switch (config_runtime.ultrafastModeEnvOverride()) {
+        .value => |enabled| enabled,
+        .unset => null,
+        .invalid => return types.RefusedEnvOverride.ultrafast_mode.startupError(),
+    };
     try acp_server.run(alloc, .{
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = agent_steps.default_max_agent_steps,
@@ -74,16 +85,19 @@ pub fn main(init: std.process.Init) !void {
         .context_registry = .{ .default_provider = context_contract.empty_provider },
         .mode_registry = builtin_modes.registry,
         .credential_override = io_mod.getenv("AI_GATEWAY_API_KEY"),
-        .provider_override = try providerOverrideFromEnv(io_mod.getenv("FX_PROVIDER"), if (custom_context) |*context| context else null),
+        // The CLI's readers: trimmed, and a blank value is unset.
+        .provider_override = try providerOverrideFromEnv(config_runtime.providerEnvOverride(), if (custom_context) |*context| context else null),
         // The JS host adds provider credentials at its fetch edge.
         .provider_auth_mode = .host_managed,
         .configured_providers_json = configured_providers,
-        .model_override = io_mod.getenv("FX_MODEL"),
+        .model_override = config_runtime.modelEnvOverride(),
         .effort_override = io_mod.getenv("FX_EFFORT"),
         .fast_override = fastOverrideFromEnv(io_mod.getenv("FX_FAST")),
-        .ultrafast_override = fastOverrideFromEnv(io_mod.getenv("FX_ULTRAFAST")),
+        .ultrafast_override = ultrafast_override,
         .workspace_root_override = "/",
         .host_attachments = js_host_attachments.store,
+        .snapshot_door = session_sink.snapshotDoor(&js_host_session_store.wire),
+        .journal_flush = js_host_journal.flush,
     });
 }
 
@@ -187,10 +201,9 @@ fn fetchCredits(
     return .{};
 }
 
-/// Reads an FX_FAST or FX_ULTRAFAST host toggle with the CLI's words
-/// (`types.parseEnvBool`). Blank text and any other text leave the default in
-/// place: the SDK writes only "true" or "false", and the settings loader,
-/// which reads FX_ULTRAFAST as well, refuses other text at ACP initialize.
+/// Reads the FX_FAST host toggle with the CLI's words (`types.parseEnvBool`).
+/// Blank text and any other text leave the default in place: the SDK writes
+/// only "true" or "false".
 fn fastOverrideFromEnv(value: ?[]const u8) ?bool {
     const raw = value orelse return null;
     return types.parseEnvBool(std.mem.trim(u8, raw, " \t\r\n"));

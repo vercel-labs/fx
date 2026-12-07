@@ -257,9 +257,10 @@ fn fetchLiveCatalog(
         var response = try fetchPage(alloc, url, auth, cancel_flag, deadline);
         defer response.deinit(alloc);
         if (response.status != .ok) {
+            var status_buf: [max_refusal_status_bytes]u8 = undefined;
             debug_trace.logf("catalog", "google_model_list_status status={d} google_status={s}", .{
                 @backingInt(response.status),
-                refusalStatus(arena, response.body),
+                refusalStatus(alloc, response.body, &status_buf),
             });
             return error.GoogleModelListRefused;
         }
@@ -290,16 +291,23 @@ const max_refusal_status_bytes: usize = 64;
 
 /// Google's error status, such as `PERMISSION_DENIED`, from a refusal body;
 /// "unknown" when the body has none fx can trace. Only an upper-case enum
-/// name passes, so no text from the body reaches the trace.
-fn refusalStatus(arena: Allocator, body: []const u8) []const u8 {
+/// name passes, so no text from the body reaches the trace. Returns a slice
+/// of `out` or static text.
+fn refusalStatus(alloc: Allocator, body: []const u8, out: *[max_refusal_status_bytes]u8) []const u8 {
+    // The body can quote the key, and the parse decodes escaped field names
+    // and the status into its arena, so the arena goes back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer arena_state.deinit();
     const Refusal = struct { @"error": struct { status: []const u8 = "" } };
-    const parsed = json_decode.parseFromSliceLeaky(Refusal, arena, body, .{ .ignore_unknown_fields = true }) catch return "unknown";
+    const parsed = json_decode.parseFromSliceLeaky(Refusal, arena_state.allocator(), body, .{ .ignore_unknown_fields = true }) catch return "unknown";
     const status = parsed.@"error".status;
     if (status.len == 0 or status.len > max_refusal_status_bytes) return "unknown";
     for (status) |byte| {
         if (!std.ascii.isUpper(byte) and byte != '_') return "unknown";
     }
-    return status;
+    @memcpy(out[0..status.len], status);
+    return out[0..status.len];
 }
 
 /// Every string in the page is a copy in `arena`.
@@ -706,14 +714,13 @@ test "the live list leads with Neon, Carbon, Hydrogen and keeps the rest in Goog
 }
 
 test "a refused list traces only Google's upper-case error status" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("PERMISSION_DENIED", refusalStatus(arena,
+    const alloc = std.testing.allocator;
+    var out: [max_refusal_status_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("PERMISSION_DENIED", refusalStatus(alloc,
         \\{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED"}}
-    ));
-    try std.testing.expectEqualStrings("unknown", refusalStatus(arena, "{\"error\":{\"status\":\"secret ya29.x\"}}"));
-    try std.testing.expectEqualStrings("unknown", refusalStatus(arena, "not json"));
+    , &out));
+    try std.testing.expectEqualStrings("unknown", refusalStatus(alloc, "{\"error\":{\"status\":\"secret ya29.x\"}}", &out));
+    try std.testing.expectEqualStrings("unknown", refusalStatus(alloc, "not json", &out));
 }
 
 test "a model fx knows keeps its table name and thinking levels" {
@@ -797,13 +804,16 @@ test "a live list with no text chat model is refused" {
     try std.testing.expectError(error.GoogleModelListMalformed, catalogFromBody(alloc, "{\"models\":7}"));
 }
 
+/// The most bytes of an input that `fuzzLiveList` reads. A saved input past it
+/// reads as empty.
+const google_model_list_buffer_bytes = 4096;
+
 fn fuzzLiveList(_: void, smith: *std.testing.Smith) !void {
-    var body_buf: [4096]u8 = undefined;
+    var body_buf: [google_model_list_buffer_bytes]u8 = undefined;
     const body = body_buf[0..smith.slice(&body_buf)];
     {
-        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena_state.deinit();
-        const status = refusalStatus(arena_state.allocator(), body);
+        var out: [max_refusal_status_bytes]u8 = undefined;
+        const status = refusalStatus(std.testing.allocator, body, &out);
         try std.testing.expect(status.len > 0 and status.len <= max_refusal_status_bytes);
         if (!std.mem.eql(u8, status, "unknown")) {
             for (status) |byte| try std.testing.expect(std.ascii.isUpper(byte) or byte == '_');
@@ -826,8 +836,8 @@ test "google model list parses or refuses fuzzed list bytes cleanly" {
     });
 }
 
-test "every saved input of the google_model_list fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_model_list);
+test "every saved input of the google_model_list fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_model_list, google_model_list_buffer_bytes);
 }
 
 /// Serves one raw HTTP answer for each request, in order, and keeps the head
@@ -997,28 +1007,56 @@ test "a refused or unreadable live list falls back to the fixed table" {
     }
 }
 
-test "a refused live list wipes every block that held its body, which quotes the key" {
+/// Lists models with the key `SECRET_MARK` from a server that refuses with
+/// `body`, and checks that fx falls back to the fixed table and gives back
+/// no block that still holds the key.
+fn expectRefusedListWiped(body: []const u8) !void {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const answer = try raw_answer_testing.httpAnswer(std.testing.allocator, "400 Bad Request", body);
+    defer std.testing.allocator.free(answer);
+    var server = try ListServer.init(&.{answer});
+    defer server.deinit();
+    const env = try installBaseUrl(&server);
+    defer env.deinit();
+    try server.start();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var catalog = try expectCatalog(try model_catalog_provider.fetch(scan.allocator(), .{
+        .access = credentials.catalogAccessForCredential(.gemini_api_key, "SECRET_MARK", null),
+        .endpoint = "",
+    }));
+    try expectIds(catalog.items, &fixed_table_ids);
+    model_catalog.freeModelCatalog(scan.allocator(), &catalog);
+    try scan.expectWiped();
+}
+
+test "a refused live list wipes every block that held its body, which quotes the key" {
     for ([_]usize{ 64, 16 * 1024 }) |pad| {
         const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
         defer std.testing.allocator.free(body);
-        const answer = try raw_answer_testing.httpAnswer(std.testing.allocator, "400 Bad Request", body);
-        defer std.testing.allocator.free(answer);
-        var server = try ListServer.init(&.{answer});
-        defer server.deinit();
-        const env = try installBaseUrl(&server);
-        defer env.deinit();
-        try server.start();
-
-        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-        var catalog = try expectCatalog(try model_catalog_provider.fetch(scan.allocator(), .{
-            .access = credentials.catalogAccessForCredential(.gemini_api_key, "SECRET_MARK", null),
-            .endpoint = "",
-        }));
-        try expectIds(catalog.items, &fixed_table_ids);
-        model_catalog.freeModelCatalog(scan.allocator(), &catalog);
-        try scan.expectWiped();
+        try expectRefusedListWiped(body);
     }
+}
+
+// In the escaped bodies below the key never appears as it is, so only the
+// copies the refusal's parse decodes can hold it.
+
+test "a refused live list wipes the key its parse decodes from an escaped error.status" {
+    try expectRefusedListWiped("{\"error\":{\"status\":\"invalid \\u0053ECRET_MARK\",\"message\":\"refused\"}}");
+}
+
+test "a refused live list wipes the key its parse decodes from an escaped field name" {
+    try expectRefusedListWiped("{\"error\":{\"\\u0053ECRET_MARK\":\"refused\",\"status\":\"PERMISSION_DENIED\"}}");
+    try expectRefusedListWiped("{\"\\u0053ECRET_MARK\":{},\"error\":{\"status\":\"PERMISSION_DENIED\"}}");
+}
+
+test "a refused live list over the status or the body limit wipes every copy of the key" {
+    const long_status = "\\u0053ECRET_MARK_" ++ @as([max_refusal_status_bytes]u8, @splat('A'));
+    try expectRefusedListWiped("{\"error\":{\"status\":\"" ++ long_status ++ "\"}}");
+    // A body over the list limit is never parsed; its read buffer still held it.
+    const over_limit = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", max_list_bytes);
+    defer std.testing.allocator.free(over_limit);
+    try expectRefusedListWiped(over_limit);
 }
 
 /// A 200 answer with `body`. Caller owns it.

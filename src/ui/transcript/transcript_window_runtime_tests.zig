@@ -151,6 +151,7 @@ fn transcriptFrame(
     defer prepared.deinit(alloc);
     var transition: runtime_mod.TranscriptTransition = .{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
