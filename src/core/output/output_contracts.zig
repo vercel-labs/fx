@@ -1761,6 +1761,163 @@ fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Va
     }
 }
 
+/// One theme `fx theme list` shows.
+pub const ThemeEntrySnapshot = struct {
+    name: []const u8,
+    /// `reserved`, `shipped`, `file`, or `mod`.
+    source: []const u8,
+    /// `light`, `dark`, `both`, or null for a file that does not load.
+    mode: ?[]const u8,
+    /// What `/theme` says about it.
+    about: []const u8,
+    file: ?[]const u8 = null,
+    mod: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+    current: bool = false,
+};
+
+pub const ThemeListSnapshot = struct {
+    themes: []const ThemeEntrySnapshot,
+
+    pub fn render(self: ThemeListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var name_width: usize = 0;
+        for (self.themes) |theme| name_width = @max(name_width, text_utils.terminalSafeVisibleWidth(theme.name));
+        for (self.themes) |theme| {
+            try out.writer.writeAll(if (theme.current) "* " else "  ");
+            try writeSafeInline(&out.writer, arena, theme.name, 128);
+            try out.writer.splatByteAll(' ', name_width - text_utils.terminalSafeVisibleWidth(theme.name) + 2);
+            try writeSafeInline(&out.writer, arena, theme.about, 240);
+            try out.writer.writeByte('\n');
+        }
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{ .kind = strVal("theme_list"), .count = self.themes.len });
+        try j.beginArrayField("themes");
+        for (self.themes, 0..) |theme, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.obj(.{
+                .name = theme.name,
+                .source = theme.source,
+                .mode = theme.mode,
+                .about = theme.about,
+                .file = theme.file,
+                .mod = theme.mod,
+                .problem = theme.problem,
+                .current = theme.current,
+            });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+/// The theme a run uses, as `fx theme show` reports it.
+pub const ThemeShowSnapshot = struct {
+    /// The theme value: `fx`, `off`, `light`, `dark`, or a name.
+    value: []const u8,
+    /// `env` (FX_THEME), `settings`, or `default`.
+    origin: []const u8,
+    /// The value whose colors show: `value`, or `fx` when it does not load.
+    shown: []const u8,
+    /// `reserved`, `shipped`, `file`, or `mod`, for `shown`.
+    source: []const u8,
+    file: ?[]const u8 = null,
+    mod: ?[]const u8 = null,
+    /// `light` or `dark`: the mode of the colors fx shows.
+    mode: []const u8,
+    /// `pin`, `colorfgbg`, or `assumed`.
+    mode_from: []const u8,
+    /// Why `value` does not show, when it does not.
+    problem: ?[]const u8 = null,
+
+    pub fn render(self: ThemeShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &out.writer;
+        try w.writeAll("theme    ");
+        try writeSafeInline(w, arena, self.value, 128);
+        try w.writeAll(if (std.mem.eql(u8, self.origin, "env"))
+            ", from FX_THEME\n"
+        else if (std.mem.eql(u8, self.origin, "settings"))
+            ", from settings.json\n"
+        else
+            ", the default\n");
+        try w.writeAll("shows    ");
+        try writeSafeInline(w, arena, self.shown, 128);
+        if (self.file) |file| {
+            try w.writeAll(", ");
+            try writeSafeInline(w, arena, file, 1024);
+        } else if (self.mod) |mod| {
+            try w.writeAll(", from mod ");
+            try writeSafeInline(w, arena, mod, 128);
+        }
+        try w.writeAll("\nmode     ");
+        try w.writeAll(self.mode);
+        try w.writeAll(if (std.mem.eql(u8, self.mode_from, "pin"))
+            ", set by the theme value\n"
+        else if (std.mem.eql(u8, self.mode_from, "colorfgbg"))
+            ", from COLORFGBG\n"
+        else
+            ", assumed: nothing says whether the terminal is light or dark\n");
+        if (self.problem) |problem| {
+            try w.writeAll("problem  ");
+            try writeSafeInline(w, arena, problem, 1024);
+            try w.writeByte('\n');
+        }
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{
+            .kind = strVal("theme"),
+            .value = self.value,
+            .origin = self.origin,
+            .shown = self.shown,
+            .source = self.source,
+            .file = self.file,
+            .mod = self.mod,
+            .mode = self.mode,
+            .mode_from = self.mode_from,
+            .problem = self.problem,
+        });
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
 pub const WorkspaceSnapshot = struct {
     primary_directory: []const u8,
     saved_suppressed: bool,

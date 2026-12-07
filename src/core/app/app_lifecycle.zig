@@ -298,17 +298,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         io_mod.getenv("TERM_PROGRAM"),
     );
     ui_render.setTruecolorSupport(truecolor);
-    // Theme selection: FX_THEME wins over the settings "theme" key; an empty
-    // FX_THEME counts as unset per the codebase convention. light, dark, and
-    // off pin their theme and skip the OSC 11 probe; fx follows the terminal;
-    // any other value names a theme.
-    var configured_theme: ?[]const u8 = state.theme;
-    var theme_origin: themes.Origin = .settings;
-    if (startup_state.themeEnvOverride()) |value| {
-        configured_theme = value;
-        theme_origin = .env;
-    }
-    const theme_value: themes.Value = if (configured_theme) |text| themes.parseValue(text) orelse .fx else .fx;
+    // light, dark, and off pin their theme and skip the OSC 11 probe; fx
+    // follows the terminal; any other value names a theme.
+    const configured_theme = themes.configured(state.theme);
+    const theme_value = configured_theme.value;
+    const theme_origin = configured_theme.origin orelse .settings;
     switch (theme_value) {
         .light, .dark => {
             // Any configured pin locks live theme updates out.

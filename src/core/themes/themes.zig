@@ -7,6 +7,7 @@ const shared_theme = @import("../shared/theme.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const source = @import("source.zig");
 const catalog = @import("catalog.zig");
 
@@ -19,6 +20,7 @@ pub const resolveNamed = source.resolveNamed;
 pub const Check = source.Check;
 pub const check = source.check;
 pub const validThemeName = source.validThemeName;
+pub const siblingName = source.siblingName;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
 pub const EntryKind = catalog.Kind;
@@ -143,6 +145,72 @@ pub fn shownValue(gpa: std.mem.Allocator, terminal_light: bool) error{OutOfMemor
 
 /// Where a configured theme name came from.
 pub const Origin = enum { settings, env };
+
+/// The theme value a run uses, and where it came from.
+pub const Configured = struct {
+    value: Value,
+    /// Null when neither `FX_THEME` nor the setting names one, so the value
+    /// is the default, `fx`.
+    origin: ?Origin,
+};
+
+/// The theme value a run uses: `FX_THEME` when it is set and not empty, then
+/// the `theme` setting, then `fx`.
+pub fn configured(setting: ?[]const u8) Configured {
+    if (envValue()) |text| return .{ .value = parseValue(text).?, .origin = .env };
+    if (setting) |text| {
+        if (parseValue(text)) |value| return .{ .value = value, .origin = .settings };
+    }
+    return .{ .value = .fx, .origin = null };
+}
+
+/// `FX_THEME`, or null when it is unset or empty.
+pub fn envValue() ?[]const u8 {
+    const text = io_mod.getenv("FX_THEME") orelse return null;
+    return if (text.len > 0) text else null;
+}
+
+/// How fx knows which mode's colors it shows.
+pub const ModeFrom = enum {
+    /// The theme value is `light` or `dark`.
+    pin,
+    /// `COLORFGBG` names the terminal's background.
+    colorfgbg,
+    /// Nothing says, so fx shows dark colors, as it does at startup when the
+    /// terminal does not answer.
+    assumed,
+};
+
+pub const Mode = struct {
+    light: bool,
+    from: ModeFrom,
+
+    pub fn text(self: Mode) []const u8 {
+        return if (self.light) "light" else "dark";
+    }
+};
+
+/// The mode of the colors fx shows for `value` on a terminal whose mode is
+/// `terminal`, or null when that is not known.
+pub fn shownMode(value: Value, terminal: ?Mode) Mode {
+    return switch (value) {
+        .light => .{ .light = true, .from = .pin },
+        .dark => .{ .light = false, .from = .pin },
+        .off, .fx, .named => terminal orelse .{ .light = false, .from = .assumed },
+    };
+}
+
+/// The terminal's mode as this process's environment gives it, or null.
+pub fn terminalModeFromEnv() ?Mode {
+    const light = terminal_env.colorFgBgLightFromEnv() orelse return null;
+    return .{ .light = light, .from = .colorfgbg };
+}
+
+/// Writes why fx shows its own colors for `name` on a terminal in `mode`,
+/// when the theme has no file for that mode.
+pub fn writeOtherModeNotice(writer: *std.Io.Writer, name: []const u8, mode: Mode) std.Io.Writer.Error!void {
+    try writer.print("{f} has no {s} theme, so fx uses its own colors", .{ text_utils.terminalSafe(name), mode.text() });
+}
 
 /// Writes why fx does not show the theme `origin` names, with how to fix
 /// it: at startup fx shows its own colors, and a running fx keeps the theme

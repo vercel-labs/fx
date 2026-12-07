@@ -944,8 +944,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
 
 /// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
 pub fn themeEnvOverride() ?[]const u8 {
-    const value = io_mod.getenv("FX_THEME") orelse return null;
-    return if (value.len > 0) value else null;
+    return themes.envValue();
 }
 
 const StartupFastMode = struct {
