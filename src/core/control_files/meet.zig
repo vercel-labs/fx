@@ -103,8 +103,9 @@ fn keyNarrower(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]
         const both = (try narrows.rulesStrictest(arena, a, b)) orelse return .{ .value = null, .blocks = true };
         return .{ .value = both };
     }
-    const a_text = a orelse return if (narrows.keyAddedNarrows(key, b.?)) .{ .keep_b = true } else .{ .value = try stricterMode(key, b.?) };
-    const b_text = b orelse return if (try narrows.keyRemovedNarrows(arena, key, a_text)) .{ .keep_b = true } else .{ .value = try stricterMode(key, a_text) };
+    if (std.mem.eql(u8, key, "permission_mode")) return modeNarrower(arena, a, b);
+    const a_text = a orelse return if (narrows.keyAddedNarrows(key, b.?)) .{ .keep_b = true } else .{ .value = null };
+    const b_text = b orelse return if (try narrows.keyRemovedNarrows(arena, key, a_text)) .{ .keep_b = true } else .{ .value = null };
     if (try narrows.keyNarrows(arena, key, a_text, b_text)) return .{ .keep_b = true };
     if (try narrows.keyNarrows(arena, key, b_text, a_text)) return .{ .value = a_text };
     return .{ .value = null };
@@ -116,10 +117,11 @@ fn valueOf(entries: []const keys.Entry, workspace: ?[]const u8, key: []const u8)
 
 /// What a workspace sets for an inherited key that neither side's value can stand for. Taking it out would let the
 /// workspace inherit the combined top level, which can allow what one side's workspace value does not, so it says
-/// nothing explicitly: every `experimental` flag either side names turned off, and no extra skill folders. Other keys go
-/// (null): the combined top level then decides.
+/// nothing explicitly: every `experimental` flag either side names turned off, no extra skill folders, and no full
+/// access acknowledged. The provider keys go (null): the combined top level then decides.
 fn workspaceNothing(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, key, "skill_symlink_authorities")) return "[]";
+    if (std.mem.eql(u8, key, "yolo_acknowledged")) return "false";
     if (!std.mem.eql(u8, key, "experimental")) return null;
     var flags: std.json.ObjectMap = .empty;
     for ([_]?[]const u8{ a, b }) |maybe| {
@@ -131,10 +133,16 @@ fn workspaceNothing(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b
     return try keys.canonical(arena, .{ .object = flags });
 }
 
-/// A permission mode that only narrows where it is set stays; anything else goes.
-fn stricterMode(key: []const u8, value: []const u8) std.mem.Allocator.Error!?[]const u8 {
-    if (std.mem.eql(u8, key, "permission_mode") and narrows.keyAddedNarrows(key, value)) return value;
-    return null;
+/// The stricter of two permission modes, either absent. When fx cannot order them (a side has no mode, so the default
+/// or a wider top level would apply, or a mode fx does not read), ask: taking the key out could fall through to a wider
+/// mode.
+fn modeNarrower(arena: std.mem.Allocator, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!KeyChoice {
+    if (a != null and b != null) {
+        if (try narrows.keyNarrows(arena, "permission_mode", a.?, b.?)) return .{ .keep_b = true };
+        if (try narrows.keyNarrows(arena, "permission_mode", b.?, a.?)) return .{ .value = a.? };
+    }
+    if (b) |text| if (narrows.modeIsAsk(arena, text)) return .{ .keep_b = true };
+    return .{ .value = "\"ask\"" };
 }
 
 /// The bytes of a single-file state (`{}` for none), or null for anything else.
@@ -242,4 +250,29 @@ test "a workspace's rules on one side are combined with the other side's top lev
     const switched = try narrower(arena, .settings, &off_here, &on);
     try testing.expect(switched.blocks);
     try testing.expect(!(try workspaceValue(arena, switched.entries[0].bytes, "experimental")).?.object.get("hooks").?.bool);
+}
+
+test "permission modes are ranked by every name fx reads, and two it cannot order give ask, never no mode" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A record without the disk's workspace ask, under the "full access" spelling: the workspace still asks.
+    const record_file = file("{\"permission_mode\":\"full access\"}");
+    const disk = file("{\"permission_mode\":\"full access\",\"workspaces\":{\"/w\":{\"permission_mode\":\"ask\"}}}");
+    for ([_][2][]const Entry{ .{ &record_file, &disk }, .{ &disk, &record_file } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
+        try testing.expectEqualStrings("ask", (try workspaceValue(arena, result.entries[0].bytes, "permission_mode")).?.string);
+    }
+    // A mode fx does not read, or none on one side, gives ask.
+    for ([_][2][]const u8{
+        .{ "{\"permission_mode\":\"bogus\"}", "{\"permission_mode\":\"full-access\"}" },
+        .{ "{\"permission_mode\":\"auto\"}", "{}" },
+        .{ "{}", "{\"permission_mode\":\"auto\"}" },
+    }) |pair| {
+        const a = file(pair[0]);
+        const b = file(pair[1]);
+        const result = try narrower(arena, .settings, &a, &b);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.entries[0].bytes, .{});
+        try testing.expectEqualStrings("ask", parsed.object.get("permission_mode").?.string);
+    }
 }

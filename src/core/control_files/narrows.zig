@@ -170,13 +170,20 @@ fn parse(arena: std.mem.Allocator, text: []const u8) ?Value {
     return std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch null;
 }
 
+/// A permission mode's rank, read as fx's loader reads it (`types.PermissionMode.parse`): ask, auto, then full access
+/// by any of its names.
 fn modeRank(value: Value) ?u2 {
     if (value != .string) return null;
     const text = value.string;
     if (std.ascii.eqlIgnoreCase(text, "ask")) return 0;
     if (std.ascii.eqlIgnoreCase(text, "auto")) return 1;
-    if (std.ascii.eqlIgnoreCase(text, "full-access") or std.ascii.eqlIgnoreCase(text, "yolo")) return 2;
+    if (std.ascii.eqlIgnoreCase(text, "full-access") or std.ascii.eqlIgnoreCase(text, "full access") or std.ascii.eqlIgnoreCase(text, "yolo")) return 2;
     return null;
+}
+
+/// Whether the permission mode `text` is ask, the strictest, by any spelling fx reads.
+pub fn modeIsAsk(arena: std.mem.Allocator, text: []const u8) bool {
+    return (modeRank(parse(arena, text) orelse return false) orelse return false) == 0;
 }
 
 /// Whether every element of the array `small` is also in the array `big`.
@@ -421,6 +428,8 @@ test "permission rules are read as fx's loader reads them: bare actions, spaces 
     try testing.expect(try keyNarrows(arena, "permission", "{\"read\":{\"*\":\"allow\"}}", "{\" read \":{\" * \":\"Deny\"}}"));
     try testing.expect(!try keyNarrows(arena, "permission", "{\"read\":\"deny\"}", "{\"read\":{\"*\":\"allow\"}}"));
     try testing.expect(try keyNarrows(arena, "permission", "\"allow\"", "\"ask\""));
+    try testing.expect(try keyNarrows(arena, "permission_mode", "\"full access\"", "\"auto\""));
+    try testing.expect(!try keyNarrows(arena, "permission_mode", "\"ask\"", "\"Full Access\""));
     // Rules fx's loader refuses, or two rules it cannot tell apart, never narrow.
     try testing.expect(!try keyNarrows(arena, "permission", "{}", "{\"read\":{\"*\":\"maybe\"}}"));
     try testing.expect(!try keyNarrows(arena, "permission", "{}", "{\"read\":{\"a\":\"deny\",\" a\":\"deny\"}}"));
