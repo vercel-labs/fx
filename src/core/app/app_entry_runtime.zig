@@ -684,6 +684,9 @@ fn terminalWriteMessage(err: anyerror) ?[]const u8 {
         // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
         // of a full redraw, such as a resize's or a theme change's.
         error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
+        // `terminal_diff.recoverPartialFrame`: fx could not follow what a
+        // busy terminal took of a frame.
+        error.TerminalCutShadowLost => "a busy terminal took part of a frame that fx could not follow, so fx stopped",
         else => null,
     };
 }
@@ -1998,6 +2001,16 @@ test "app entry says a busy terminal could not take a full redraw" {
 
     try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
+}
+
+test "app entry says fx could not follow what a busy terminal took" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TerminalCutShadowLost;
+
+    try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
 }
 
 test "app entry preserves run errors when fatal formatting fails" {

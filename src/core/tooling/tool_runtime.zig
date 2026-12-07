@@ -1124,6 +1124,13 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_ca
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    // The agent's end stops the check's review and prompt; a call reads its
+    // own cancel (`runBridgeCall`). A review the agent set up holds the
+    // turn's cancel, which no request follows.
+    if (opening.cancel) |cancel| {
+        state.runtime.cancel_flag = cancel;
+        state.runtime.auto_classifier.provider_input.cancel_flag = cancel;
+    }
     return state.capability();
 }
 

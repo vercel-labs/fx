@@ -304,7 +304,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // any other value names a theme.
     var configured_theme: ?[]const u8 = state.theme;
     var theme_origin: themes.Origin = .settings;
-    if (startup_state.themeEnvOverride()) |value| {
+    if (themes.envOverride()) |value| {
         configured_theme = value;
         theme_origin = .env;
     }
