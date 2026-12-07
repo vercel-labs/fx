@@ -304,19 +304,21 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # (`session_sink.zig`): src/acp reaches a session's store through the sink,
 # never past it. A journal's file and its handle: `libfx_journal`,
 # `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
-# built: a `.journal` field read after a name, `)` or `]`, however the sink
-# was named first (`sink.journal`, `store.journal`, `.journal.log`), a
-# `.journal =>` prong, a `.journal = .{` literal, `@field` of it, and a
-# switch over the sink itself, whose `inline else` takes any case. No site
-# may keep any of these.
+# built: a `.journal` field read after a name, `)`, `]`, `.*` or `.?`,
+# however the sink was named first (`sink.journal`, `store.journal`,
+# `ptr.*.journal`, `maybe.?.journal`, `.journal.log`), a `.journal =>` prong,
+# a `.journal = .{` literal, the case's name as a string, which `@field` takes
+# (`"journal"`), and a switch over the sink itself, whose `inline else` takes
+# any case. No site may keep any of these.
 SESSION_JOURNAL_NAMES = (
     r"\blibfx_?[jJ]ournal\b",
     r"\bJournaled\b",
-    r"(?<=[\w)\]])\s*\.\s*journal\b(?!\s*\()",
+    r"(?<=[\w)\]*?])\s*\.\s*journal\b(?!\s*\()",
     r"\.\s*journal\s*\.\s*log\b",
     r"\.journal\s*=>",
     r"\.journal\s*=\s*\.\{",
     r"@field\s*\([^,]*,\s*\"(?:journal|v2)\"",
+    r"(?<!\\)\"journal\"",
     r"\bswitch\s*\([^()]*\bsink\s*\)",
 )
 

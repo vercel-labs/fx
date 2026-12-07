@@ -1029,6 +1029,14 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |payload| _ = payload,\n"
                     "    }\n"
                     "}\n"
+                    "fn indirect(session: anytype) void {\n"
+                    "    const ptr = &session.sink;\n"
+                    "    _ = ptr.*.journal;\n"
+                    "    const maybe: ?@TypeOf(session.sink) = session.sink;\n"
+                    "    _ = maybe.?.journal;\n"
+                    '    const field_name = "journal";\n'
+                    "    _ = @field(session.sink, field_name);\n"
+                    "}\n"
                 ),
                 # A listed site keeps only the snapshot store's names: a
                 # journal reach there is found too.
@@ -1044,7 +1052,7 @@ class SessionStoreTests(unittest.TestCase):
         result = repo.check("session-store")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
-        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33):
+        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33, 39, 41, 42):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertIn(f"{listed_path}:3: ".encode(), result.stderr)
         # A comment, a string that only reads like a name, another .journal,
