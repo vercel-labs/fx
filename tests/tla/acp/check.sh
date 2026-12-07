@@ -409,6 +409,13 @@ AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline-others -
 AcpCatalogLoad AcpCatalogLoad-witness-inline-joiner WitnessInlineJoiner
 AcpCatalogLoad AcpCatalogLoad-any-list-answers NoEarlyCold
 AcpCatalogLoad AcpCatalogLoad-any-list-answers-others -
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-others -
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-shared NoInheritedSharedEnd
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-host NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-host-others -
+AcpCatalogLoad AcpCatalogLoad-witness-shared-end WitnessSharedEnd
+AcpCatalogLoad AcpCatalogLoad-witness-shared-end-host WitnessSharedEnd
 MCAcpTuiClient MCAcpTuiClient -
 MCAcpTuiClient AcpTuiClient-protocol -
 MCAcpTuiClient AcpTuiClientToday SameMessages
