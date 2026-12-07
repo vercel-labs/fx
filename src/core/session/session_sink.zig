@@ -9,13 +9,14 @@
 //! The sink has the native session log, the libfx journal, and a wasm host's
 //! snapshot store, and each keeps its own format
 //! (`tests/tla/session_manager/system-design.md` D63). `src/acp` reaches the
-//! session log only through here, and writes the facts below to a journal
-//! only through here (the tests at the end of this file). It never holds a
-//! store: what only a journal keeps, such as the turn a stop left, the
-//! turn's clock, image names, snapshots, and where inputs go, and the whole
-//! session a snapshot store saves, are reached through calls here too, and
-//! `scripts/check-session-store-boundary.sh` refuses a store's file, field,
-//! or case in `src/acp`.
+//! session log only through here (the tests at the end of this file). It
+//! never holds a store: what only a journal keeps, such as the turn a stop
+//! left, the turn's clock, image names, snapshots, and where inputs go, and
+//! the whole session a snapshot store saves, are reached through calls here
+//! too. The journal's and the snapshot store's cases are opaque handles that
+//! only this file opens, so code elsewhere that takes one can do nothing
+//! with it, and `scripts/check-session-store-boundary.sh` refuses an import
+//! of either store's file in `src/acp`.
 
 const std = @import("std");
 const types = @import("../shared/types.zig");
@@ -76,13 +77,39 @@ pub const Unstored = union(enum) {
 };
 
 /// A libfx session's journal, with what its facts need from the session.
-pub const Journaled = struct {
-    /// Owned by the sink: `close` frees it.
-    log: *libfx_journal.Journal,
-    /// The session's allocator, which owns the journal and its state.
+/// Only this file names it: the sink's case holds a `JournalHandle`.
+const Journaled = struct {
+    log: libfx_journal.Journal,
+    /// The session's allocator, which owns this, the journal, and its state.
     alloc: Allocator,
     /// The session's id, which the session keeps as long as the journal.
     session_id: []const u8,
+};
+
+/// The sink's journal case: a pointer with no fields, whose methods only
+/// this file can call, so code elsewhere that takes the case can do nothing
+/// with it. A cast needs `Journaled` or the journal's type, and `src/acp`
+/// can import neither (`scripts/check-session-store-boundary.sh`).
+const JournalHandle = opaque {
+    fn journaled(self: *JournalHandle) *Journaled {
+        return @ptrCast(@alignCast(self));
+    }
+
+    fn log(self: *JournalHandle) *libfx_journal.Journal {
+        return &self.journaled().log;
+    }
+
+    fn alloc(self: *JournalHandle) Allocator {
+        return self.journaled().alloc;
+    }
+
+    fn sessionId(self: *JournalHandle) []const u8 {
+        return self.journaled().session_id;
+    }
+
+    fn of(journaled_value: *Journaled) *JournalHandle {
+        return @ptrCast(journaled_value);
+    }
 };
 
 /// An input's id in its store: the session log numbers the inputs it keeps,
@@ -132,14 +159,26 @@ pub const Fact = enum {
 
 /// A session that a wasm host keeps as one snapshot, with the revision its
 /// last save returned. Each save names that revision, so a host whose copy
-/// is newer refuses it.
-pub const SnapshotStored = struct {
+/// is newer refuses it. Only this file names it: the sink's case holds a
+/// `SnapshotHandle`.
+const SnapshotStored = struct {
     /// The session as its last save wrote it.
     state: session_codec.DurableSessionState,
     /// Null only before a test session's first save.
     revision: ?[]u8,
     /// Owns `state`, `revision`, and this struct.
     alloc: Allocator,
+};
+
+/// The sink's snapshot store case, opaque as `JournalHandle` is.
+const SnapshotHandle = opaque {
+    fn stored(self: *SnapshotHandle) *SnapshotStored {
+        return @ptrCast(@alignCast(self));
+    }
+
+    fn of(stored_value: *SnapshotStored) *SnapshotHandle {
+        return @ptrCast(stored_value);
+    }
 };
 
 /// What a save of the whole session takes from the live session beside its
@@ -168,10 +207,10 @@ pub const SessionSink = union(enum) {
     /// The native session log. The sink owns it: `close` closes it.
     v2: *Session,
     /// The libfx journal a host keeps. The sink owns it: `close` frees it.
-    journal: Journaled,
+    journal: *JournalHandle,
     /// The snapshot a wasm host keeps of the whole session (`fx-core.wasm`'s
     /// `session/*`). The sink owns it: `close` frees it.
-    snapshot_store: *SnapshotStored,
+    snapshot_store: *SnapshotHandle,
 
     /// Whether the store keeps facts of `fact`'s kind. A fact of a kind it
     /// does not keep is not written.
@@ -214,8 +253,8 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => "none",
             .v2 => |log| log.id(),
-            .journal => |journaled| journaled.session_id,
-            .snapshot_store => |stored| stored.state.id,
+            .journal => |journaled| journaled.sessionId(),
+            .snapshot_store => |handle| handle.stored().state.id,
         };
     }
 
@@ -225,10 +264,12 @@ pub const SessionSink = union(enum) {
             .none => {},
             .v2 => |log| log.close(),
             .journal => |journaled| {
-                journaled.log.deinit(journaled.alloc);
-                journaled.alloc.destroy(journaled.log);
+                const alloc = journaled.alloc();
+                journaled.log().deinit(alloc);
+                alloc.destroy(journaled.journaled());
             },
-            .snapshot_store => |stored| {
+            .snapshot_store => |handle| {
+                const stored = handle.stored();
                 const alloc = stored.alloc;
                 stored.state.deinit(alloc);
                 if (stored.revision) |revision| alloc.free(revision);
@@ -243,7 +284,7 @@ pub const SessionSink = union(enum) {
         switch (mark) {
             .stored => {},
             .journal => |seq| switch (self) {
-                .journal => |journaled| try journaled.log.store(journaled.alloc, journaled.session_id, seq),
+                .journal => |journaled| try journaled.log().store(journaled.alloc(), journaled.sessionId(), seq),
                 // Only a journal makes a journal mark.
                 .none, .snapshot_store, .v2 => unreachable,
             },
@@ -259,7 +300,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.beginTurn(),
-            .journal => |journaled| journaled.log.startTurn(),
+            .journal => |journaled| journaled.log().startTurn(),
         }
     }
 
@@ -293,10 +334,10 @@ pub const SessionSink = union(enum) {
                 if (running.calls.len == 0) return .stored;
                 const intent: journal_events.Event = .{ .tool_intent = running.calls };
                 if (!running.waits) {
-                    try journaled.log.append(journaled.alloc, journaled.session_id, intent);
+                    try journaled.log().append(journaled.alloc(), journaled.sessionId(), intent);
                     return .stored;
                 }
-                return journaled.log.appendBarrier(journaled.alloc, journaled.session_id, intent);
+                return journaled.log().appendBarrier(journaled.alloc(), journaled.sessionId(), intent);
             },
         }
         return .stored;
@@ -327,8 +368,8 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return .{},
             .journal => |journaled| {
-                const log = journaled.log;
-                const progress_mark = try log.appendProgress(journaled.alloc, journaled.alloc, journaled.session_id, checkpoint, model);
+                const log = journaled.log();
+                const progress_mark = try log.appendProgress(journaled.alloc(), journaled.alloc(), journaled.sessionId(), checkpoint, model);
                 // Only the save right before a request can yield; a
                 // compaction or a paused retry finishes where it is.
                 const kind: libfx_journal.QuiesceKind = if (!checkpoint.outstanding_reservation)
@@ -338,7 +379,7 @@ pub const SessionSink = union(enum) {
                 else
                     .request;
                 if (!log.yieldsAt(now_ms, kind, stop_requested)) return .{ .mark = progress_mark };
-                const yielded = try log.appendBarrier(journaled.alloc, journaled.session_id, .turn_yielded);
+                const yielded = try log.appendBarrier(journaled.alloc(), journaled.sessionId(), .turn_yielded);
                 return .{ .mark = Unstored.later(progress_mark, yielded), .yields = true };
             },
         }
@@ -350,7 +391,7 @@ pub const SessionSink = union(enum) {
     pub fn checkpointCancelled(self: SessionSink, checkpoint: session_codec.RecoveryCheckpoint) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.keepCancelledProgress(journaled.alloc, checkpoint),
+            .journal => |journaled| try journaled.log().keepCancelledProgress(journaled.alloc(), checkpoint),
         }
     }
 
@@ -360,7 +401,7 @@ pub const SessionSink = union(enum) {
     pub fn turnYielded(self: SessionSink, checkpoint: session_codec.RecoveryCheckpoint) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.keepYielded(journaled.alloc, checkpoint),
+            .journal => |journaled| try journaled.log().keepYielded(journaled.alloc(), checkpoint),
         }
     }
 
@@ -371,7 +412,7 @@ pub const SessionSink = union(enum) {
     pub fn toolResult(self: SessionSink, result: journal_events.ToolResult) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.recordToolResult(journaled.alloc, journaled.session_id, result),
+            .journal => |journaled| try journaled.log().recordToolResult(journaled.alloc(), journaled.sessionId(), result),
         }
     }
 
@@ -392,7 +433,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| log.setContinuesYielded(base, crashes),
-            .journal => |journaled| return journaled.log.noteResumed(journaled.alloc, journaled.session_id, crashes),
+            .journal => |journaled| return journaled.log().noteResumed(journaled.alloc(), journaled.sessionId(), crashes),
         }
         return .stored;
     }
@@ -408,7 +449,7 @@ pub const SessionSink = union(enum) {
     pub fn turnCancelling(self: SessionSink) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => session_adapter.wakeCancelMarker(),
-            .journal => |journaled| try journaled.log.noteCancelling(journaled.alloc, journaled.session_id),
+            .journal => |journaled| try journaled.log().noteCancelling(journaled.alloc(), journaled.sessionId()),
         }
     }
 
@@ -434,7 +475,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.commitTurn(turn, language),
-            .journal => |journaled| try journaled.log.append(journaled.alloc, journaled.session_id, .{ .turn_committed = turn }),
+            .journal => |journaled| try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .turn_committed = turn }),
         }
     }
 
@@ -469,7 +510,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.commitCompaction(summary, active_prefix, retained_from),
-            .journal => |journaled| try journaled.log.append(journaled.alloc, journaled.session_id, .{ .history_replaced = history }),
+            .journal => |journaled| try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .history_replaced = history }),
         }
     }
 
@@ -479,7 +520,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.dropOpenTurn(reason),
-            .journal => |journaled| try journaled.log.clearProgress(journaled.alloc, journaled.session_id),
+            .journal => |journaled| try journaled.log().clearProgress(journaled.alloc(), journaled.sessionId()),
         }
     }
 
@@ -582,7 +623,7 @@ pub const SessionSink = union(enum) {
             .v2 => |log| if (name != null) null else try log.recordInputAccepted(text),
             .journal => |journaled| accepted: {
                 const input_name = name orelse break :accepted null;
-                try journaled.log.append(journaled.alloc, journaled.session_id, .{ .input_accepted = .{ .id = input_name, .text = text, .kind = kind } });
+                try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .input_accepted = .{ .id = input_name, .text = text, .kind = kind } });
                 break :accepted null;
             },
         };
@@ -599,7 +640,7 @@ pub const SessionSink = union(enum) {
             },
             .journal => |journaled| switch (input_id) {
                 .numbered => {},
-                .named => |name| try journaled.log.append(journaled.alloc, journaled.session_id, .{ .input_withdrawn = name }),
+                .named => |name| try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .input_withdrawn = name }),
             },
         }
     }
@@ -626,7 +667,7 @@ pub const SessionSink = union(enum) {
     pub fn inputsPlaced(self: SessionSink, ids: []const []const u8) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.notePlaced(journaled.alloc, ids),
+            .journal => |journaled| try journaled.log().notePlaced(journaled.alloc(), ids),
         }
     }
 
@@ -635,7 +676,7 @@ pub const SessionSink = union(enum) {
     pub fn followUpPlaced(self: SessionSink, name: []const u8) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.placeFollowUp(journaled.alloc, name),
+            .journal => |journaled| try journaled.log().placeFollowUp(journaled.alloc(), name),
         }
     }
 
@@ -645,7 +686,7 @@ pub const SessionSink = union(enum) {
     pub fn unplacedInputsEnd(self: SessionSink, alloc: Allocator) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.endUnplaced(alloc, journaled.alloc, journaled.session_id),
+            .journal => |journaled| try journaled.log().endUnplaced(alloc, journaled.alloc(), journaled.sessionId()),
         }
     }
 
@@ -654,7 +695,7 @@ pub const SessionSink = union(enum) {
     pub fn takeHeldFollowUps(self: SessionSink) []journal_events.PendingInput {
         return switch (self) {
             .none, .snapshot_store, .v2 => &.{},
-            .journal => |journaled| journaled.log.takeFollowUps(),
+            .journal => |journaled| journaled.log().takeFollowUps(),
         };
     }
 
@@ -669,7 +710,7 @@ pub const SessionSink = union(enum) {
     pub fn leftTurn(self: SessionSink) ?types.HistoryTurn {
         return switch (self) {
             .none, .snapshot_store, .v2 => null,
-            .journal => |journaled| if (journaled.log.pending_resume) |pending| pending.interruptedTurn() else null,
+            .journal => |journaled| if (journaled.log().pending_resume) |pending| pending.interruptedTurn() else null,
         };
     }
 
@@ -678,7 +719,7 @@ pub const SessionSink = union(enum) {
     pub fn leftTurnCancelled(self: SessionSink) bool {
         return switch (self) {
             .none, .snapshot_store, .v2 => false,
-            .journal => |journaled| journaled.log.cancel_marked,
+            .journal => |journaled| journaled.log().cancel_marked,
         };
     }
 
@@ -697,7 +738,7 @@ pub const SessionSink = union(enum) {
     pub fn leftRunningCalls(self: SessionSink) []const types.ToolCall {
         return switch (self) {
             .none, .snapshot_store, .v2 => &.{},
-            .journal => |journaled| journaled.log.ambiguousCalls(),
+            .journal => |journaled| journaled.log().ambiguousCalls(),
         };
     }
 
@@ -722,16 +763,16 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return null,
             .journal => |journaled| {
-                const log = journaled.log;
+                const log = journaled.log();
                 const pending = log.pending_resume orelse return null;
                 const inputs = log.takePendingInputs();
-                defer journal_events.freePendingInputs(journaled.alloc, inputs);
+                defer journal_events.freePendingInputs(journaled.alloc(), inputs);
                 var checkpoint = try libfx_journal.resumeCheckpoint(alloc, pending, inputs, log.pending_resume_yielded);
                 errdefer checkpoint.deinit(alloc);
                 const ids = try alloc.alloc([]const u8, inputs.len);
                 defer alloc.free(ids);
                 for (inputs, ids) |input, *name| name.* = input.id;
-                try log.notePlaced(journaled.alloc, ids);
+                try log.notePlaced(journaled.alloc(), ids);
                 return .{
                     .checkpoint = checkpoint,
                     .answered_step = log.pending_resume_answered,
@@ -748,7 +789,7 @@ pub const SessionSink = union(enum) {
     pub fn resumeStoreRefused(self: SessionSink) void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| journaled.log.storeResumedWithNextProgress(),
+            .journal => |journaled| journaled.log().storeResumedWithNextProgress(),
         }
     }
 
@@ -759,8 +800,8 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return 0,
             .journal => |journaled| {
-                const inputs = journaled.log.takePendingInputs();
-                defer journal_events.freePendingInputs(journaled.alloc, inputs);
+                const inputs = journaled.log().takePendingInputs();
+                defer journal_events.freePendingInputs(journaled.alloc(), inputs);
                 for (inputs) |input| try self.inputWithdrawn(.{ .named = input.id });
                 return inputs.len;
             },
@@ -772,7 +813,7 @@ pub const SessionSink = union(enum) {
     pub fn dropLeftTurn(self: SessionSink) void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| journaled.log.dropPendingResume(journaled.alloc),
+            .journal => |journaled| journaled.log().dropPendingResume(journaled.alloc()),
         }
     }
 
@@ -785,8 +826,8 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
             .journal => |journaled| {
-                journaled.log.startYieldClock(yield_at_ms);
-                journaled.log.nameNextTurn(turn_id);
+                journaled.log().startYieldClock(yield_at_ms);
+                journaled.log().nameNextTurn(turn_id);
             },
         }
     }
@@ -795,7 +836,7 @@ pub const SessionSink = union(enum) {
     pub fn openTurnId(self: SessionSink) ?[]const u8 {
         return switch (self) {
             .none, .snapshot_store, .v2 => null,
-            .journal => |journaled| journaled.log.open_turn_id.slice(),
+            .journal => |journaled| journaled.log().open_turn_id.slice(),
         };
     }
 
@@ -807,15 +848,15 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
             .journal => |journaled| {
-                const log = journaled.log;
+                const log = journaled.log();
                 if (log.progress_open) {
                     debug_trace.logf("session", "event=libfx_journal_turn_closed reason=ended_without_commit", .{});
                     try self.dropOpenTurn("ended_without_commit");
                 }
-                try log.endUnplaced(alloc, journaled.alloc, journaled.session_id);
+                try log.endUnplaced(alloc, journaled.alloc(), journaled.sessionId());
                 if (log.takeCancelledProgress()) |checkpoint| {
                     var unused = checkpoint;
-                    unused.deinit(journaled.alloc);
+                    unused.deinit(journaled.alloc());
                 }
             },
         }
@@ -828,9 +869,9 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return null,
             .journal => |journaled| {
-                var checkpoint = journaled.log.takeCancelledProgress() orelse return null;
-                if (!journaled.log.progress_open) {
-                    checkpoint.deinit(journaled.alloc);
+                var checkpoint = journaled.log().takeCancelledProgress() orelse return null;
+                if (!journaled.log().progress_open) {
+                    checkpoint.deinit(journaled.alloc());
                     return null;
                 }
                 return checkpoint;
@@ -843,7 +884,7 @@ pub const SessionSink = union(enum) {
     pub fn promptImageStored(self: SessionSink, image: types.ImageAttachment, name: session_codec.ImageName) Allocator.Error!void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.noteStoredImage(journaled.alloc, image, name),
+            .journal => |journaled| try journaled.log().noteStoredImage(journaled.alloc(), image, name),
         }
     }
 
@@ -852,7 +893,7 @@ pub const SessionSink = union(enum) {
     pub fn historyWindowMoved(self: SessionSink, alloc: Allocator, history: []types.HistoryTurn) Allocator.Error!void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.dropOutsideWindow(alloc, alloc, history),
+            .journal => |journaled| try journaled.log().dropOutsideWindow(alloc, alloc, history),
         }
     }
 
@@ -862,7 +903,7 @@ pub const SessionSink = union(enum) {
     pub fn snapshot(self: SessionSink, alloc: Allocator, runtime: *const session_runtime.SessionRuntime, meta: checkpoint_codec.Meta) !Snapshot {
         return switch (self) {
             .none, .snapshot_store, .v2 => .none,
-            .journal => |journaled| try journaled.log.snapshot(alloc, runtime, meta),
+            .journal => |journaled| try journaled.log().snapshot(alloc, runtime, meta),
         };
     }
 
@@ -871,7 +912,7 @@ pub const SessionSink = union(enum) {
     pub fn snapshotSent(self: SessionSink) void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| journaled.log.noteOpenTurnSnapshot(),
+            .journal => |journaled| journaled.log().noteOpenTurnSnapshot(),
         }
     }
 
@@ -897,13 +938,13 @@ pub const SessionSink = union(enum) {
     ) !JournalOpened {
         if (self.hasStore()) return error.SessionHasStore;
         var opened_journal, const opened = try libfx_journal.open(alloc, session_alloc, wire, runtime, events_json, snapshot_json, inputs_durable, images, image_store, window);
-        const log = session_alloc.create(libfx_journal.Journal) catch |err| {
+        const journaled = session_alloc.create(Journaled) catch |err| {
             opened_journal.deinit(session_alloc);
             opened.checkpoint_meta.free(alloc);
             return err;
         };
-        log.* = opened_journal;
-        self.* = .{ .journal = .{ .log = log, .alloc = session_alloc, .session_id = session_id } };
+        journaled.* = .{ .log = opened_journal, .alloc = session_alloc, .session_id = session_id };
+        self.* = .{ .journal = JournalHandle.of(journaled) };
         return opened;
     }
 
@@ -911,9 +952,19 @@ pub const SessionSink = union(enum) {
     /// the host connection's tests.
     pub fn openJournalForTest(self: *SessionSink, session_alloc: Allocator, session_id: []const u8, wire: JournalWire, inputs_durable: bool) !void {
         if (self.hasStore()) return error.SessionHasStore;
-        const log = try session_alloc.create(libfx_journal.Journal);
-        log.* = .{ .wire = wire, .inputs_durable = inputs_durable };
-        self.* = .{ .journal = .{ .log = log, .alloc = session_alloc, .session_id = session_id } };
+        const journaled = try session_alloc.create(Journaled);
+        journaled.* = .{ .log = .{ .wire = wire, .inputs_durable = inputs_durable }, .alloc = session_alloc, .session_id = session_id };
+        self.* = .{ .journal = JournalHandle.of(journaled) };
+    }
+
+    /// The journal of a journal case, untyped, for a test host in `src/core`
+    /// that checks the journal's own state: only a file that imports
+    /// `libfx_journal.zig` can use it.
+    pub fn journalForTest(self: SessionSink) *anyopaque {
+        return switch (self) {
+            .journal => |journaled| journaled.log(),
+            .none, .v2, .snapshot_store => unreachable,
+        };
     }
 
     // -- the whole session ----------------------------------------------------
@@ -931,7 +982,7 @@ pub const SessionSink = union(enum) {
         errdefer alloc.destroy(stored);
         const revision = try js_host_session_store.commit(alloc, state, null);
         stored.* = .{ .state = state, .revision = revision, .alloc = alloc };
-        return .{ .snapshot_store = stored };
+        return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// The session `session_id` from a wasm host's snapshot store, as its
@@ -941,7 +992,7 @@ pub const SessionSink = union(enum) {
         errdefer loaded.deinit(alloc);
         const stored = try alloc.create(SnapshotStored);
         stored.* = .{ .state = loaded.state, .revision = loaded.revision, .alloc = alloc };
-        return .{ .snapshot_store = stored };
+        return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// A session in a wasm host's snapshot store that no save wrote yet, as
@@ -950,7 +1001,7 @@ pub const SessionSink = union(enum) {
     pub fn snapshotForTest(alloc: Allocator, state: session_codec.DurableSessionState) !SessionSink {
         const stored = try alloc.create(SnapshotStored);
         stored.* = .{ .state = state, .revision = null, .alloc = alloc };
-        return .{ .snapshot_store = stored };
+        return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// The sessions a wasm host's snapshot store keeps, owned by `alloc`.
@@ -968,7 +1019,7 @@ pub const SessionSink = union(enum) {
     pub fn savedSnapshot(self: SessionSink) ?*const session_codec.DurableSessionState {
         return switch (self) {
             .none, .v2, .journal => null,
-            .snapshot_store => |stored| &stored.state,
+            .snapshot_store => |handle| &handle.stored().state,
         };
     }
 
@@ -977,7 +1028,7 @@ pub const SessionSink = union(enum) {
     pub fn wholeSessionSavedMs(self: SessionSink) ?i64 {
         return switch (self) {
             .none, .v2, .journal => null,
-            .snapshot_store => |stored| stored.state.updated_at_ms,
+            .snapshot_store => |handle| handle.stored().state.updated_at_ms,
         };
     }
 
@@ -988,7 +1039,7 @@ pub const SessionSink = union(enum) {
     pub fn wholeSessionChanged(self: SessionSink, runtime: *session_runtime.SessionRuntime, live: LiveSession) !void {
         const stored = switch (self) {
             .none, .v2, .journal => return error.SessionPersistenceUnavailable,
-            .snapshot_store => |stored| stored,
+            .snapshot_store => |handle| handle.stored(),
         };
         const alloc = stored.alloc;
         var next = try stored.state.dupe(alloc);
@@ -1014,7 +1065,7 @@ pub const SessionSink = union(enum) {
     ) !void {
         const stored = switch (self) {
             .none, .v2, .journal => return,
-            .snapshot_store => |stored| stored,
+            .snapshot_store => |handle| handle.stored(),
         };
         const alloc = stored.alloc;
         var next = try stored.state.dupe(alloc);
@@ -1171,9 +1222,9 @@ const TestWire = struct {
 };
 
 fn testJournalSink(alloc: Allocator, wire: *TestWire) !SessionSink {
-    const log = try alloc.create(libfx_journal.Journal);
-    log.* = .{ .wire = wire.wire() };
-    return .{ .journal = .{ .log = log, .alloc = alloc, .session_id = "session-1" } };
+    const journaled = try alloc.create(Journaled);
+    journaled.* = .{ .log = .{ .wire = wire.wire() }, .alloc = alloc, .session_id = "session-1" };
+    return .{ .journal = JournalHandle.of(journaled) };
 }
 
 test "a journal sink keeps turns, their calls and checkpoints, and inputs and their places, and gives no id of its own" {
@@ -1231,7 +1282,7 @@ test "a journal sink writes each fact as its journal event, and its store waits 
     defer wire.appended.deinit(alloc);
     const sink = try testJournalSink(alloc, &wire);
     defer sink.close();
-    const journal = sink.journal.log;
+    const journal = sink.journal.log();
 
     // Inputs: the host's names, and nothing for an input with none.
     try std.testing.expectEqual(@as(?u64, null), try sink.inputAccepted("steer", "in-1", .steer));
@@ -1388,105 +1439,9 @@ test "src/acp reaches the session log only through the sink" {
     try std.testing.expect(checked > 10);
 }
 
-/// The journal events that carry the sink's facts, and the journal calls
-/// that write them: only the sink's journal case writes them.
-const journal_facts = [_][]const u8{ "turn_committed", "history_replaced", "input_accepted", "input_withdrawn", "turn_cancelling", "turn_resumed", "turn_progress_cleared", "tool_intent", "turn_yielded" };
-const journal_fact_calls = [_][]const u8{ "noteCancelling", "noteResumed", "clearProgress", "appendProgress", "recordToolResult", "keepYielded", "keepCancelledProgress" };
-
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
     return false;
-}
-
-/// The lines of `source` above its top-level tests that write one of the
-/// sink's facts to a journal: a call of `journal_fact_calls`, or an
-/// `append` or `appendBarrier` whose arguments name one of `journal_facts`.
-/// Zig's own tokenizer reads the file, so a comment or a string is never
-/// counted.
-fn journalFactWrites(alloc: Allocator, source: [:0]const u8, found: *std.ArrayList(usize)) !void {
-    var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
-    defer tree.deinit(alloc);
-    for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) continue;
-        var token = tree.firstToken(decl);
-        const last = tree.lastToken(decl);
-        while (token + 2 <= last) : (token += 1) {
-            if (tree.tokenTag(token) != .period or tree.tokenTag(token + 1) != .identifier or tree.tokenTag(token + 2) != .l_paren) continue;
-            const name = tree.tokenSlice(token + 1);
-            const line = tree.tokenLocation(0, token).line + 1;
-            if (isOneOf(name, &journal_fact_calls)) {
-                try found.append(alloc, line);
-                continue;
-            }
-            if (!std.mem.eql(u8, name, "append") and !std.mem.eql(u8, name, "appendBarrier")) continue;
-            var depth: usize = 0;
-            var argument = token + 2;
-            while (argument <= last) : (argument += 1) {
-                switch (tree.tokenTag(argument)) {
-                    .l_paren => depth += 1,
-                    .r_paren => {
-                        depth -= 1;
-                        if (depth == 0) break;
-                    },
-                    .period => if (tree.tokenTag(argument + 1) == .identifier and isOneOf(tree.tokenSlice(argument + 1), &journal_facts)) {
-                        try found.append(alloc, line);
-                        break;
-                    },
-                    else => {},
-                }
-            }
-        }
-    }
-}
-
-test "a journal fact write is found above the tests, but not in a comment, a string, or another append" {
-    const alloc = std.testing.allocator;
-    var found: std.ArrayList(usize) = .empty;
-    defer found.deinit(alloc);
-    try journalFactWrites(alloc,
-        \\fn a(j: anytype, s: anytype) !void {
-        \\    try j.append(s.alloc, s.id, .{ .turn_committed = s.turn });
-        \\    // try j.append(s.alloc, s.id, .turn_progress_cleared);
-        \\    try j.append(s.alloc, s.id, .{ .tool_result = s.result });
-        \\    const text = "j.noteCancelling(a, b)";
-        \\    _ = text;
-        \\    try list.append(s.alloc, .{ .turn = 1 });
-        \\    try j.noteCancelling(s.alloc, s.id);
-        \\}
-        \\test "x" {
-        \\    try j.append(s.alloc, s.id, .{ .input_accepted = s.input });
-        \\}
-        \\fn b(j: anytype, s: anytype) !void {
-        \\    const mark = try j.appendBarrier(
-        \\        s.alloc,
-        \\        s.id,
-        \\        .{ .turn_resumed = 2 },
-        \\    );
-        \\    _ = mark;
-        \\    try j.clearProgress(s.alloc, s.id);
-        \\}
-    , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 8, 14, 20 }, found.items);
-}
-
-const JournalFactCheck = struct {
-    alloc: Allocator,
-    found: *std.ArrayList(usize),
-
-    fn visit(self: JournalFactCheck, path: []const u8, source: [:0]const u8) !void {
-        self.found.clearRetainingCapacity();
-        try journalFactWrites(self.alloc, source, self.found);
-        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} writes a session fact to the journal past the sink; call SessionSink instead\n", .{ path, line });
-        if (self.found.items.len != 0) return error.BoundaryViolation;
-    }
-};
-
-test "src/acp writes the sink's facts to a journal only through the sink" {
-    const alloc = std.testing.allocator;
-    var found: std.ArrayList(usize) = .empty;
-    defer found.deinit(alloc);
-    const checked = try visitSources(alloc, "acp", JournalFactCheck{ .alloc = alloc, .found = &found }, JournalFactCheck.visit);
-    try std.testing.expect(checked > 10);
 }
 
 /// The calls that return an `Unstored` mark.
