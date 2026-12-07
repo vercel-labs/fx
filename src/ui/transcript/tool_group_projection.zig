@@ -7408,7 +7408,8 @@ fn shownLine(line: []const u8) ?ShownLine {
 /// The words before a heading's colon. Null for a line that heads no list.
 fn headingWords(line: []const u8, shown: ShownLine) ?[]const u8 {
     if (line[shown.last] != ':' or shown.indented or shown.code_like) return null;
-    const words = std.mem.trimEnd(u8, line[0..shown.last], " \t");
+    // The spaces go, but not a space or a tab that ends a sequence.
+    const words = display_width.withoutSpacesAtEnd(line[0..shown.last]);
     return if (shownLine(words) == null) null else words;
 }
 
@@ -7432,6 +7433,15 @@ const tracked_paths_output_for_test =
     \\src/core/workspace_trust/workspace_trust.zig:256:    try expectCover(.special_folder, coverFor("/Users/example/.fx", "/Users/example/.fx", .session_only, home_places));
     \\
 ;
+
+test "a list heading keeps whole a sequence before its colon that ends in a tab" {
+    // From #4805's review: the heading's spaces were trimmed byte by byte,
+    // which took the tab off `ESC` and a tab and left the words inside the
+    // sequence.
+    const words = verdictLine("Missing\x1b\t:\na.zig\nb.zig", &.{}).?;
+    try std.testing.expectEqualStrings("Missing\x1b\t", words);
+    try std.testing.expectEqualStrings("Unused files", verdictLine("Unused files \t:\na.zig\nb.zig", &.{}).?);
+}
 
 test "a failed command that reports no error says the heading of the list it printed" {
     const programs = [_][]const u8{ "git", "echo", "check-public-surface.sh" };
