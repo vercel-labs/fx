@@ -235,6 +235,54 @@
       "find": "                 [] d = \"deny\" ->\n                      /\\ entries' = SetStage(i, \"answering\")\n                      /\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"denied\"]}",
       "replace": "                 [] d = \"deny\" ->\n                      /\\ entries' = SetStage(i, \"awaiting_turn\")\n                      /\\ out' = {}",
       "expect": "WaitOnlyWithoutTurn"
+    },
+    {
+      "id": "S34",
+      "breaks": "A context request goes through a request's checks, load too, so it is refused busy while the table is full.",
+      "find": "LET reason == FirstRefusal(t, v) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
+      "replace": "FirstRefusal(t, v)",
+      "expect": "ContextNeverWaits",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S35",
+      "breaks": "An answer names the session of the bridge's own owner, so a command in a second session of the process hears about the first.",
+      "find": "session |-> SessionOf(o)",
+      "replace": "session |-> SessionOf(\"main\")",
+      "expect": "ContextNamesOwnSession",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S36",
+      "breaks": "A status goes to the permission check as an act request would.",
+      "find": "/\\ out' = {[kind |-> \"answer\", op |-> op, owner |-> o, session |-> SessionOf(o), agent |-> AgentOf(o)]}",
+      "replace": "/\\ out' = IF op = \"status\" THEN {[kind |-> \"authorize\", id |-> next, owner |-> o]} ELSE {[kind |-> \"answer\", op |-> op, owner |-> o, session |-> SessionOf(o), agent |-> AgentOf(o)]}",
+      "expect": "ContextNeverActs",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S37",
+      "breaks": "Each status is added to the ones before instead of replacing them.",
+      "find": "[statuses EXCEPT ![o] = 1]",
+      "replace": "[statuses EXCEPT ![o] = @ + 1]",
+      "expect": "StatusBounded",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S38",
+      "breaks": "A command's end keeps its status.",
+      "find": "/\\ statuses' = [statuses EXCEPT ![o] = 0]",
+      "replace": "/\\ UNCHANGED statuses",
+      "expect": "StatusBounded",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S39",
+      "breaks": "A status is set before the checks, so a refused one, such as a forged token's, lands on the bridge's own owner.",
+      "find": "            /\\ UNCHANGED statuses\n       ELSE LET o == TokenOwner(t) IN",
+      "replace": "            /\\ statuses' = IF op = \"status\" THEN [statuses EXCEPT ![TokenOwner(t)] = 1] ELSE statuses\n       ELSE LET o == TokenOwner(t) IN",
+      "expect": "RefusedContextChangesNothing",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [
