@@ -4679,7 +4679,7 @@ test "resized question cancellation keeps the footer in place through a repaint 
     try expectExactlyOneBlankRowBetween(&h, cancelled_row, footer_row);
     const footer_before_edit = h.shell.committed_frame_layout.footer_area;
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -4825,7 +4825,7 @@ fn checkQuestionCancelKeepsTranscriptInPlace(resize: QuestionCancelResize) !void
     try std.testing.expectEqualStrings(expected_screen, repainted_screen);
     try std.testing.expectEqual(footer_after_cancel, h.shell.committed_frame_layout.footer_area);
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -6937,7 +6937,6 @@ test "slash picker dismissal releases reserved picker rows" {
     try std.testing.expect(input.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -6983,7 +6982,6 @@ test "slash picker dismissal releases reserved picker rows" {
     try std.testing.expect(tall_input.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     tall.frame_redraw = true;
     try renderTestFooter(&tall, &tall_input, &tall_approval, &tall.frame_redraw);
@@ -7066,7 +7064,7 @@ test "a footer surface closed after transcript growth leaves the composer on the
     try h.flush();
 
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7149,7 +7147,7 @@ fn driveFooterCloseReset(h: *Harness, drop_states: bool) !FooterCloseBytes {
     };
     const states_before_close = keptPresentationStates(h);
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     try renderTestFooter(h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7246,7 +7244,7 @@ test "a footer close reset of a long transcript feeds its replay through the che
     try h.flush();
 
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     const fed_before = vt_emulator.test_fed_bytes;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -7302,7 +7300,7 @@ test "a footer close reset of a transcript with background colors leaves the sha
     try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(h.vt));
 
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7385,7 +7383,7 @@ test "a reprint skipped for an opening surface is paid by the first plain compos
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     const opening_offset = try h.file.length(io_mod.getIo());
     h.footer_surface_opening = true;
     h.frame_redraw = true;
@@ -7469,7 +7467,7 @@ test "slash picker dismissal resolves transcript extent before layout convergenc
         try countGridOccurrences(&h, "ATOMIC_RENDER_LINE_081"),
     );
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7594,7 +7592,7 @@ test "footer reservation release and cleanup invalidation keep the held transcri
     try h.flush();
     const released_footer_top = h.shell.committed_frame_layout.footer_area.top;
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -11508,7 +11506,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
         }});
         switch (step) {
             3 => if (live.typed.items.len < @min(cols - 8, 24)) {
-                try input.insertionState().insertByte(alloc, 'k', .clear);
+                try input.insertionState().insertByte(alloc, 'k');
                 try live.typed.append(alloc, 'k');
                 typed = true;
             },
@@ -12091,7 +12089,7 @@ fn setupPickerClosePastToolFloor(
     try renderTestFooter(h, input, approval, &h.frame_redraw);
     try capturePhysicalFrame(h, probe);
 
-    _ = input.deletionState(null).delete(alloc, .character_left, .clear);
+    _ = input.deletionState(null).delete(alloc, .character_left);
     const group = types.ToolPresentationGroupId{ .turn_id = 99, .anchor_step_id = 1 };
     for (1..item_count + 1) |i| {
         var call_buf: [24]u8 = undefined;

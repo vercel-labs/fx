@@ -7910,8 +7910,8 @@ test "undo after a hidden agent's failed prompt comes back does not bring back a
     const viewer = try addTestChildAgent(&app, "viewer-id");
 
     // Main types a typo and deletes it, so its undo stack holds both edits.
-    try app.input_runtime.insertionState().insertSlice(alloc, "TYPO", .preserve);
-    for (0..4) |_| _ = app.input_runtime.deletionState(null).delete(alloc, .character_left, .clear);
+    try app.input_runtime.insertionState().insertSlice(alloc, "TYPO");
+    for (0..4) |_| _ = app.input_runtime.deletionState(null).delete(alloc, .character_left);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     try failPromptWhileMainIsHidden(&app, viewer, "main failed prompt");
@@ -7961,7 +7961,7 @@ test "a hidden agent's failed prompt leaves a draft its history browsing set asi
     // Main types a draft, recalls a past prompt over it, and clears that, so
     // history browsing holds the draft while the composer looks empty.
     try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
-    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft", .preserve);
+    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft");
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, -1);
     try app.input_runtime.textReplacementState().replace(alloc, "");
 
@@ -8030,7 +8030,7 @@ test "main's failed prompt on screen leaves a draft its history browsing set asi
     // Main types a draft, recalls a past prompt over it, and clears that, so
     // history browsing holds the draft while the composer looks empty.
     try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
-    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft", .preserve);
+    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft");
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, -1);
     try app.input_runtime.textReplacementState().replace(alloc, "");
 
@@ -8056,7 +8056,7 @@ test "main's failed prompt over /usage leaves a draft its history browsing set a
     defer app.input_runtime.deinit(alloc);
 
     try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
-    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft", .preserve);
+    try app.input_runtime.insertionState().insertSlice(alloc, "kept draft");
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, -1);
     try app.input_runtime.textReplacementState().replace(alloc, "");
     // A personal shortcut opens /usage over the empty composer.
@@ -14893,14 +14893,14 @@ test "wait card: the Enter after Change model reaches the /model picker the card
     // The card's "Change model" opened the picker: the Enter that picks a row
     // there is the picker's, not the draft's the card hid.
     try app.openModelPickerFor(&refuser.agent);
-    try std.testing.expect(app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) != null);
+    try std.testing.expect(app.input_runtime.picker.activeModelCommand(&app.input_runtime.edit_state) != null);
     app.wait_card_enter_guard.arm();
     const with_picker = App.InputAppRuntime.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r');
     try std.testing.expectEqual(false, with_picker);
 
     // With no picker open, the same Enter is the draft's, and stays dropped.
     try app.input_runtime.textReplacementState().replace(alloc, "keep me");
-    try std.testing.expect(app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) == null);
+    try std.testing.expect(app.input_runtime.picker.activeModelCommand(&app.input_runtime.edit_state) == null);
     app.wait_card_enter_guard.arm();
     const without_picker = App.InputAppRuntime.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r');
     try std.testing.expectEqual(true, without_picker);

@@ -2395,7 +2395,7 @@ pub fn Runtime(comptime App: type) type {
                         _ = app.input_runtime.edit_state.setCursor(existing_len);
                         const suffix = try std.mem.concat(app.alloc, u8, &.{ "\n\n", combined_text.items });
                         defer app.alloc.free(suffix);
-                        try app.input_runtime.insertionState().insertSlice(app.alloc, suffix, .preserve);
+                        try app.input_runtime.insertionState().insertSlice(app.alloc, suffix);
                     }
                     if (has_images_owner) {
                         for (staged_tokens.items) |token| {
@@ -15602,7 +15602,7 @@ test "eb03-b4d: restore arriving after user typed appends after blank line" {
     try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.input_runtime.insertionState().insertSlice(alloc, "typed meanwhile", .preserve);
+    try app.input_runtime.insertionState().insertSlice(alloc, "typed meanwhile");
     try eb03DrainPendingInputRestore(&app, (&app).agent());
 
     try std.testing.expectEqualStrings("typed meanwhile\n\nrestored prompt", app.input_runtime.edit_state.input.items);

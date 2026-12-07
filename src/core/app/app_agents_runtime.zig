@@ -1602,7 +1602,7 @@ pub fn Runtime(comptime App: type) type {
         fn modelPickerHolds(app: *App) bool {
             if (comptime !@hasField(App, "input_runtime")) return false;
             const input = &app.input_runtime;
-            return input.picker.activeModelPickerQuery(&input.edit_state) != null;
+            return input.picker.activeModelCommand(&input.edit_state) != null;
         }
 
         /// Whether the view holds the `/model` picker for a subagent's wait.
