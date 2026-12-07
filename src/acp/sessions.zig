@@ -278,14 +278,15 @@ pub fn commitWasmSessionLocked(session: *server.ActiveSessionState) !void {
     try session.sink.wholeSessionChanged(&session.session_rt, liveSession(session));
 }
 
-pub fn commitWasmSession(session: *server.ActiveSessionState) !void {
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    try commitWasmSessionLocked(session);
-}
-
 test "ACP ultrafast WASM saves preserve baselines and failed preference writes roll back" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const commitWasmSession = struct {
+        fn commit(session: *server.ActiveSessionState) !void {
+            session.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer session.session_write_mutex.unlock(io_mod.getIo());
+            try commitWasmSessionLocked(session);
+        }
+    }.commit;
     const Host = struct {
         var status: i32 = 0;
         var stored_ultrafast: bool = false;

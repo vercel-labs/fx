@@ -19,10 +19,6 @@ const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
 else
     struct {};
-const js_host_journal = if (host_target.is_wasm)
-    @import("../core/hosts/js_host_journal.zig")
-else
-    struct {};
 const js_host_steering = if (host_target.is_wasm)
     @import("../core/hosts/js_host_steering.zig")
 else
@@ -4843,9 +4839,11 @@ fn flushJournalWire(context: *anyopaque, alloc: Allocator, session_id: []const u
     try flushJournal(@ptrCast(@alignCast(context)), alloc, session_id);
 }
 
-/// Waits until the host holds every journal event sent so far.
+/// Waits until the host holds every journal event sent so far: through the
+/// host's own flush where it gives one (`acp_runner.Config.journal_flush`),
+/// else with a `libfx/journal_flush` request.
 fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
-    if (comptime host_target.is_wasm) return js_host_journal.flush();
+    if (state.cfg.journal_flush) |flush| return flush();
     if (server.outboundClosedOrCancelled(state)) return error.Cancelled;
     const outbound_id = (server.beginOutboundRequest(state, .journal) catch
         return error.JournalFlushFailed) orelse
