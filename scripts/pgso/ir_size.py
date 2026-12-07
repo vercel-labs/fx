@@ -188,6 +188,7 @@ OVERLAY_PTR_BLOB = b"pgso.overlaid_ptr_constants"
 OVERLAY_PTR_MIN_BYTES = 16
 OVERLAY_PTR_MIN_UNDEF_BYTES = 16
 OVERLAY_PTR_MAX_FILL_BYTES = 512
+OVERLAY_PTR_MAX_PROBES = 64
 OVERLAY_PTR_RESERVED_NAMES = ("__zig_error_name_table",)
 INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
 COMPRESS_MIN_SAVINGS_BYTES = 128
@@ -1072,6 +1073,212 @@ def _used_by_hot_code_transitive(llvm: Llvm, value, minsize: int) -> bool:
     return False
 
 
+def _prepare_pointer_checks(slots: list) -> tuple[list[tuple[int, tuple]], list[tuple[int, int]], int, int]:
+    """Split a slot image into 8-byte pointer checks, byte checks (nonzero
+    ahead of zeros so conflicts reject early), and the longest contiguous run
+    of defined 8-byte qwords `(run_start_q, run_len_q)`."""
+    ptr_checks: list[tuple[int, tuple]] = []
+    nonzero_bytes: list[tuple[int, int]] = []
+    zero_bytes: list[tuple[int, int]] = []
+    size = len(slots)
+    n_q = (size + 7) // 8
+    q_def = bytearray(n_q)
+    offset = 0
+    while offset < size:
+        item = slots[offset]
+        if item is None:
+            offset += 1
+        elif isinstance(item, tuple):
+            ptr_checks.append((offset, item))
+            q_def[offset >> 3] = 1
+            offset += 8
+        elif item:
+            nonzero_bytes.append((offset, item))
+            q_def[offset >> 3] = 1
+            offset += 1
+        else:
+            zero_bytes.append((offset, item))
+            q_def[offset >> 3] = 1
+            offset += 1
+    best_start, best_len = ptr_checks[0][0] >> 3, 1
+    cur_start, cur_len = 0, 0
+    for q, is_def in enumerate(q_def):
+        if is_def:
+            if cur_len == 0:
+                cur_start = q
+            cur_len += 1
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+        else:
+            cur_len = 0
+    return ptr_checks, nonzero_bytes + zero_bytes, best_start, best_len
+
+
+def _pack_pointer_members(
+    sparse_members: list[tuple],
+    dense_members: list[tuple],
+) -> tuple[list, list[tuple], int, int]:
+    """Pack sparse pointer constants using an 8-byte occupancy bytearray and a
+    pointer-value index, then fill remaining empty holes with dense constants."""
+    blob: list = []
+    occ8 = bytearray()
+    ptr_index: dict[int, list[int]] = {}
+    placed: list[tuple] = []
+    max_align = 8
+
+    def fits(base: int, ptr_checks: list, byte_checks: list) -> bool:
+        end = len(blob)
+        for offset, pval in ptr_checks:
+            pos = base + offset
+            if pos < end and occ8[pos >> 3] and blob[pos] != pval:
+                return False
+        for offset, byte in byte_checks:
+            pos = base + offset
+            if pos < end and blob[pos] is not None and blob[pos] != byte:
+                return False
+        return True
+
+    def place(base: int, size: int, ptr_checks: list, byte_checks: list) -> None:
+        end = base + size
+        if end > len(blob):
+            blob.extend([None] * (end - len(blob)))
+            need_q = (end + 7) // 8
+            if need_q > len(occ8):
+                occ8.extend(bytes(need_q - len(occ8)))
+        for offset, pval in ptr_checks:
+            pos = base + offset
+            q = pos >> 3
+            if blob[pos] != pval:
+                ptr_val = pval[1]
+                for sub in range(8):
+                    blob[pos + sub] = ("ptr", ptr_val, sub)
+                occ8[q] = 1
+                ptr_index.setdefault(ptr_val, []).append(q)
+        for offset, byte in byte_checks:
+            pos = base + offset
+            blob[pos] = byte
+            occ8[pos >> 3] = 1
+
+    def find_aligned_run(needle: bytes, step_q: int, start_q: int, max_base: int) -> int:
+        q = start_q
+        while True:
+            found = occ8.find(needle, q)
+            if found == -1 or found * 8 > max_base:
+                return -1
+            if found % step_q == 0:
+                return found
+            q = found + 1
+
+    sparse_members.sort(key=lambda m: (-m[0], -m[1], -m[2]))
+    sparse_cursor: dict[tuple[int, int, int], int] = {}
+    for _, size, align, slots, glob in sparse_members:
+        step = max(align, 8)
+        step_q = step >> 3
+        ptr_checks, byte_checks, run_q, run_len = _prepare_pointer_checks(slots)
+        a_off, a_pval = ptr_checks[0]
+        a_q = a_off >> 3
+        a_val = a_pval[1]
+        chosen = -1
+
+        for q in ptr_index.get(a_val, ())[:OVERLAY_PTR_MAX_PROBES]:
+            cand = (q - a_q) * 8
+            if cand >= 0 and cand % step == 0 and fits(cand, ptr_checks, byte_checks):
+                chosen = cand
+                break
+
+        if chosen == -1:
+            needle = b"\x00" * run_len
+            key = (run_q, run_len, step_q)
+            q = max(run_q, sparse_cursor.get(key, run_q))
+            probes = 0
+            first_miss_q = q
+            while probes < OVERLAY_PTR_MAX_PROBES:
+                found = occ8.find(needle, q)
+                if found == -1:
+                    break
+                cand = (found - run_q) * 8
+                if cand % step == 0:
+                    probes += 1
+                    if fits(cand, ptr_checks, byte_checks):
+                        chosen = cand
+                        break
+                    if probes == 1:
+                        first_miss_q = found
+                q = found + 1
+            if chosen == -1 and probes == 0:
+                sparse_cursor[key] = max(run_q, len(occ8) - run_len + 1)
+            elif chosen != -1 and probes > 1:
+                sparse_cursor[key] = first_miss_q
+
+        if chosen == -1:
+            tail_q = max(a_q, len(occ8) - 256)
+            q = tail_q
+            probes = 0
+            while probes < OVERLAY_PTR_MAX_PROBES:
+                found = occ8.find(0, q)
+                if found == -1:
+                    break
+                cand = (found - a_q) * 8
+                if cand % step == 0:
+                    probes += 1
+                    if fits(cand, ptr_checks, byte_checks):
+                        chosen = cand
+                        break
+                q = found + 1
+
+        if chosen == -1:
+            chosen = ((len(blob) + step - 1) // step) * step
+
+        place(chosen, size, ptr_checks, byte_checks)
+        max_align = max(max_align, step)
+        placed.append((glob, chosen, size))
+
+    dense_members.sort(key=lambda m: (-m[0], -m[1]))
+    hole_filled = 0
+    max_free_q = len(occ8)
+    hole_start: dict[tuple[int, int], int] = {}
+    blob_len = len(blob)
+    for size, align, slots, glob in dense_members:
+        limit = blob_len - size
+        if limit < 0:
+            continue
+        step = max(align, 8)
+        step_q = step >> 3
+        ptr_checks, byte_checks, _, _ = _prepare_pointer_checks(slots)
+        a_off, a_pval = ptr_checks[0]
+        a_q = a_off >> 3
+        a_val = a_pval[1]
+        chosen = -1
+
+        for q in ptr_index.get(a_val, ())[:16]:
+            cand = (q - a_q) * 8
+            if 0 <= cand <= limit and cand % step == 0 and fits(cand, ptr_checks, byte_checks):
+                chosen = cand
+                break
+
+        if chosen == -1:
+            n_q = (size + 7) // 8
+            if n_q <= max_free_q:
+                key = (n_q, step_q)
+                start_q = hole_start.get(key, 0)
+                run_q = find_aligned_run(b"\x00" * n_q, step_q, start_q, limit)
+                if run_q != -1:
+                    chosen = run_q * 8
+                    hole_start[key] = run_q + n_q
+                else:
+                    if step_q == 1:
+                        max_free_q = min(max_free_q, n_q - 1)
+                    hole_start[key] = len(occ8)
+
+        if chosen != -1:
+            place(chosen, size, ptr_checks, byte_checks)
+            max_align = max(max_align, step)
+            placed.append((glob, chosen, size))
+            hole_filled += 1
+
+    return blob, placed, hole_filled, max_align
+
+
 def overlay_pointer_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     """Packs cold read-only `unnamed_addr` constants that hold relocated pointers
     into one shared constant struct by overlaying `undef` holes, then filling
@@ -1140,61 +1347,29 @@ def overlay_pointer_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.
             pass
         glob = llvm.NextGlobal(glob)
 
-    sparse_members.sort(key=lambda m: (-m[0], -m[1], -m[2]))
-    blob: list = []
-    placed: list[tuple] = []
-    max_align = 8
-    for _, size, align, slots, glob in sparse_members:
-        step = max(align, 8)
-        leaves = [(offset, item) for offset, item in enumerate(slots) if item is not None]
-        base = 0
-        while True:
-            end = len(blob)
-            if all(base + offset >= end or blob[base + offset] is None or blob[base + offset] == item for offset, item in leaves):
-                break
-            base += step
-        if base + size > len(blob):
-            blob.extend([None] * (base + size - len(blob)))
-        for offset, item in leaves:
-            blob[base + offset] = item
-        max_align = max(max_align, step)
-        placed.append((glob, base, size))
-
-    dense_members.sort(key=lambda m: (-m[0], -m[1]))
-    hole_filled = 0
-    for size, align, slots, glob in dense_members:
-        step = max(align, 8)
-        leaves = [(offset, item) for offset, item in enumerate(slots) if item is not None]
-        for base in range(0, len(blob) - size + 1, step):
-            if all(blob[base + offset] is None or blob[base + offset] == item for offset, item in leaves):
-                for offset, item in leaves:
-                    blob[base + offset] = item
-                max_align = max(max_align, step)
-                placed.append((glob, base, size))
-                hole_filled += 1
-                break
+    blob, placed, hole_filled, max_align = _pack_pointer_members(sparse_members, dense_members)
 
     member_bytes = sum(item[2] for item in placed)
     if len(placed) >= 2 and len(blob) < member_bytes:
         elems = []
         elem_tys = []
-        cursor = 0
+        pos = 0
         blob_len = len(blob)
-        while cursor < blob_len:
-            slot = blob[cursor]
+        while pos < blob_len:
+            slot = blob[pos]
             if isinstance(slot, tuple) and slot[0] == "ptr":
                 elems.append(slot[1])
                 elem_tys.append(ptr_ty)
-                cursor += 8
+                pos += 8
             else:
-                end = cursor
+                end = pos
                 raw = bytearray()
                 while end < blob_len and not (isinstance(blob[end], tuple) and blob[end][0] == "ptr"):
                     raw.append(0 if blob[end] is None else blob[end])
                     end += 1
                 elems.append(llvm.ConstString(ctx, bytes(raw), len(raw), 1))
                 elem_tys.append(llvm.ArrayType2(i8, len(raw)))
-                cursor = end
+                pos = end
         struct_ty = llvm.StructType(ctx, (P * len(elem_tys))(*elem_tys), len(elem_tys), 1)
         struct_val = llvm.ConstStruct(ctx, (P * len(elems))(*elems), len(elems), 1)
         packed_glob = llvm.AddGlobal(mod, struct_ty, OVERLAY_PTR_BLOB)

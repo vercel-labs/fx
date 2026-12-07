@@ -3267,6 +3267,47 @@ class OverlayPointerConstantsTests(LlvmCase):
         self.assertNotIn("@pgso.overlaid_ptr_constants", cleaned)
         self.assertIn("@only_one = internal unnamed_addr constant", cleaned)
 
+    def test_large_pointer_constant_module_packs_quickly_without_quadratic_blowup(self) -> None:
+        import time
+
+        n_sparse = 800
+        n_dense = 1600
+        parts = ["declare void @sink(ptr)\n"]
+        for i in range(n_sparse):
+            parts.append(f'@t_{i} = private unnamed_addr constant [4 x i8] c"a{i % 10}b\\00", align 1\n')
+            parts.append(
+                f'@sp_{i} = internal unnamed_addr constant {{ ptr, i64, [112 x i8], [256 x i8], i64 }} '
+                f'{{ ptr @t_{i}, i64 {i + 1}, [112 x i8] zeroinitializer, [256 x i8] undef, i64 {i + 1000} }}, align 8\n'
+            )
+        for j in range(n_dense):
+            parts.append(
+                f'@dn_{j} = internal unnamed_addr constant {{ ptr, i64, ptr, i64 }} '
+                f'{{ ptr @t_{j % n_sparse}, i64 {j + 1}, ptr @t_{(j + 1) % n_sparse}, i64 {j + 2} }}, align 8\n'
+            )
+        parts.append("define void @cold_all() minsize {\n")
+        for i in range(n_sparse):
+            parts.append(f"  call void @sink(ptr @sp_{i})\n")
+        for j in range(n_dense):
+            parts.append(f"  call void @sink(ptr @dn_{j})\n")
+        parts.append("  ret void\n}\n")
+        source = self.assemble("ptr_overlay_scale", "".join(parts))
+
+        t0 = time.monotonic()
+        result, output = self.run_pass("overlay-pointer-constants", source)
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertGreaterEqual(summary["members"], n_sparse + n_dense // 2, summary)
+        self.assertGreaterEqual(summary["hole_filled"], n_dense // 2, summary)
+        self.assertGreater(summary["saved_bytes"], 100_000, summary)
+        self.assertLess(elapsed, 3.0, f"overlay-pointer-constants took {elapsed:.2f}s (expected <3.0s)")
+        subprocess.run(
+            [str(LLVM_BIN / "opt"), "-passes=globaldce,verify", str(output), "-o", str(self.root / "scale_clean.bc")],
+            check=True,
+        )
+
 
 class IrSizeJsonOutputTests(unittest.TestCase):
     def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
