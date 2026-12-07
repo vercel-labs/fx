@@ -21,6 +21,7 @@ const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 
 pub const max_image_bytes: usize = 20 * 1024 * 1024;
 /// The most images, and image bytes together, one libfx prompt holds: the
@@ -1822,24 +1823,34 @@ pub fn discardImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []type
     types.freeImageAttachmentSlice(alloc, attachments);
 }
 
+/// The image's `file://` address, percent-encoded, in `buf`. Null when its
+/// link would not fit the terminal engine (`vt_emulator.linkFits`), so the
+/// badge draws unlinked: every grid that reads the badge's bytes keeps them.
+fn imageLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, abs_path: []const u8) ?[]const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    out.writeAll("file://") catch return null;
+    writePercentEncodedPath(&out, abs_path) catch return null;
+    const address = out.buffered();
+    return if (vt_emulator.linkFits("", address)) address else null;
+}
+
 pub fn writeImageBadge(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8) !void {
-    try writer.writeAll("\x1b]8;;file://");
-    try writePercentEncodedPath(writer, abs_path);
-    try writer.print("\x1b\\[Image {d}]\x1b]8;;\x1b\\", .{image_id});
+    try writeImageBadgeLabel(writer, image_id, abs_path, std.math.maxInt(usize));
 }
 
 pub fn writeImageBadgeClipped(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8, max_cells: usize) !void {
     if (max_cells == 0) return;
+    try writeImageBadgeLabel(writer, image_id, abs_path, max_cells);
+}
 
+fn writeImageBadgeLabel(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8, max_cells: usize) !void {
     var label_buf: [64]u8 = undefined;
     const label = try std.mem.print(&label_buf, "[Image {d}]", .{image_id});
-    const clipped_label = display_width.prefixByWidth(label, max_cells);
-
-    try writer.writeAll("\x1b]8;;file://");
-    try writePercentEncodedPath(writer, abs_path);
-    try writer.writeAll("\x1b\\");
-    try writer.writeAll(clipped_label);
-    try writer.writeAll("\x1b]8;;\x1b\\");
+    var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
+    const address = imageLinkAddress(&address_buf, abs_path);
+    if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
+    try writer.writeAll(display_width.prefixByWidth(label, max_cells));
+    if (address != null) try writer.writeAll("\x1b]8;;\x1b\\");
 }
 
 pub fn imageBadgeVisibleWidth(image_id: usize) usize {
@@ -2593,6 +2604,52 @@ test "writeImageBadge percent-encodes URI-reserved characters" {
         "\x1b]8;;file:///tmp/a%23b%3Fc%25d.png\x1b\\[Image 1]\x1b]8;;\x1b\\",
         out.written(),
     );
+}
+
+test "an image badge links its file only while the terminal engine reads the link" {
+    const alloc = std.testing.allocator;
+    // The engine reads `8;;file://` and the encoded path as one payload.
+    const longest_encoded = vt_emulator.max_string_bytes - "8;;file://".len;
+    const Case = struct { body: u8, len: usize, linked: bool };
+    for ([_]Case{
+        .{ .body = 'a', .len = longest_encoded, .linked = true },
+        .{ .body = 'a', .len = longest_encoded + 1, .linked = false },
+        // A space takes three bytes in the address, so a short path can be
+        // too long to link.
+        .{ .body = ' ', .len = 1400, .linked = false },
+        .{ .body = 'a', .len = 9000, .linked = false },
+    }) |case| {
+        const path = try alloc.alloc(u8, case.len);
+        defer alloc.free(path);
+        path[0] = '/';
+        @memset(path[1..], case.body);
+        for ([_]?usize{ null, 4, 1 }) |max_cells| {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            if (max_cells) |cells| {
+                try writeImageBadgeClipped(&out.writer, 3, path, cells);
+            } else {
+                try writeImageBadge(&out.writer, 3, path);
+            }
+            const label = display_width.prefixByWidth("[Image 3]", max_cells orelse 9);
+            if (case.linked) {
+                const head = "\x1b]8;;file:///aaa";
+                const tail = "\x1b]8;;\x1b\\";
+                try std.testing.expect(std.mem.startsWith(u8, out.written(), head));
+                try std.testing.expect(std.mem.endsWith(u8, out.written(), tail));
+                try std.testing.expect(std.mem.endsWith(u8, out.written()[0 .. out.written().len - tail.len], label));
+            } else {
+                try std.testing.expectEqualStrings(label, out.written());
+            }
+            // Each badge reaches a grid that fails on a payload it cannot read.
+            var grid = try vt_emulator.Grid.init(alloc, 20, 1);
+            defer grid.deinit();
+            try grid.feed(out.written());
+            const link_id = grid.cellAt(1, 1).?.style.hyperlink_id;
+            try std.testing.expectEqual(case.linked, link_id != 0);
+            if (case.linked) try std.testing.expectEqual(path.len + "file://".len, grid.hyperlinkUrl(link_id).?.len);
+        }
+    }
 }
 
 test "imageBadgeVisibleWidth uses the rendered visual ordinal" {

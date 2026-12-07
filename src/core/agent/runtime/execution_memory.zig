@@ -328,8 +328,8 @@ test "rebuilt tool results keep the times their messages carry" {
     });
 }
 
-test "every saved input of the stable_tool_result_stamps fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stable_tool_result_stamps);
+test "every saved input of the stable_tool_result_stamps fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stable_tool_result_stamps, stable_tool_result_stamps_buffer_bytes);
 }
 
 /// The fuzz input read as a plan, a byte at a time, and as zeros once it
@@ -363,6 +363,10 @@ const FuzzPlan = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzStableStamps` reads. A saved input past it
+/// reads as empty.
+const stable_tool_result_stamps_buffer_bytes = 512;
+
 /// Builds a turn of fuzzed tool steps whose results carry fuzzed stamps,
 /// some missing or not a time, and requires each of two rebuilds, and the
 /// rebuild of the turn resumed from its own execution as a checkpoint
@@ -373,7 +377,7 @@ fn fuzzStableStamps(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var input: [512]u8 = undefined;
+    var input: [stable_tool_result_stamps_buffer_bytes]u8 = undefined;
     var plan: FuzzPlan = .{ .bytes = input[0..smith.slice(&input)] };
 
     var messages: std.ArrayList(ChatMessage) = .empty;

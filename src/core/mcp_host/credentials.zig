@@ -5,7 +5,8 @@
 //! and rewritten, so two fx processes don't overwrite each other's entries.
 //! A store this fx can't read, damaged or saved by a newer fx, is never
 //! written over. One fx refreshes a login at a time, under that login's
-//! refresh lock.
+//! refresh lock. Why a login was dropped is kept beside the store, under the
+//! same lock, while no login is saved under its key (`dropped_logins.zig`).
 //!
 //! Older stores are never read or taken over: v1's `credentials.json`, and
 //! `credentials-v2.json` (Keychain item `FX_MCP_OAUTH_CREDENTIALS_V2`). Builds
@@ -32,6 +33,8 @@ const native_keychain = @import("../hosts/native_keychain.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
 const secret = @import("../auth/secret.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const dropped_logins = @import("dropped_logins.zig");
+const login_words = @import("login_words.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -143,7 +146,28 @@ pub const Store = struct {
     pub fn snapshot(s: Store, alloc: Allocator) !Snapshot {
         var locked = try s.lock();
         defer locked.release();
-        return .{ .doc = try s.read(alloc, &locked) };
+        var doc = try s.read(alloc, &locked);
+        errdefer doc.deinit(alloc);
+        return .{ .doc = doc, .dropped = readDroppedOrEmpty(alloc, &locked.dir) };
+    }
+
+    /// The record of why the last login saved under `key` was dropped, or
+    /// null; also when the records can't be read. It reads only the records
+    /// file, under the store's lock, never the credentials (on macOS a
+    /// Keychain call): the caller has just seen that no login is saved under
+    /// `key`, so a record is the store's word on why. The record holds its own
+    /// words. Paths that read every credential anyway use
+    /// `Snapshot.droppedReason`.
+    pub fn droppedRecord(s: Store, alloc: Allocator, key: Key) ?dropped_logins.Record {
+        var locked = s.lock() catch |err| {
+            debug_trace.logf("mcp", "MCP dropped login not read err={s}", .{@errorName(err)});
+            return null;
+        };
+        defer locked.release();
+        var doc = readDroppedOrEmpty(alloc, &locked.dir);
+        defer doc.deinit(alloc);
+        const record = doc.find(dropped_logins.keyHex(keyDigest(key))) orelse return null;
+        return record.*;
     }
 
     /// Fails with `error.CredentialStoreUnreadable` when the store can't be
@@ -172,6 +196,7 @@ pub const Store = struct {
             doc.entries.appendAssumeCapacity(try Entry.of(alloc, key, credential));
         }
         try s.write(alloc, &locked, doc);
+        clearDropped(alloc, &locked.dir, key);
     }
 
     /// Deletes the credential saved under `key`; false when there was none.
@@ -181,6 +206,8 @@ pub const Store = struct {
         defer locked.release();
         var doc = try s.read(alloc, &locked);
         defer doc.deinit(alloc);
+        // A logout or a removed server ends the story of the last login too.
+        clearDropped(alloc, &locked.dir, key);
         const i = doc.find(key) orelse return false;
         var entry = doc.entries.orderedRemove(i);
         entry.deinit(alloc);
@@ -190,18 +217,26 @@ pub const Store = struct {
 
     /// Deletes the credential saved under `key` only if it is `own`, the
     /// digest of the one this process had, so one another fx saved since
-    /// stays. False when none was deleted.
-    pub fn removeIfSame(s: Store, alloc: Allocator, key: Key, own: [32]u8) !bool {
+    /// stays. False when none was deleted. When no login is saved under
+    /// `key` after it, `why` the login was dropped is recorded in the same
+    /// step (`dropped_logins`, `tests/tla/mcp_host/SharedLogins.tla`
+    /// `DroppedOnlyWhileNoLogin`); a reason that drops no login records
+    /// nothing.
+    pub fn removeIfSame(s: Store, alloc: Allocator, key: Key, own: [32]u8, why: login_words.Reason) !bool {
         var locked = try s.lock();
         defer locked.release();
         var doc = try s.read(alloc, &locked);
         defer doc.deinit(alloc);
-        const i = doc.find(key) orelse return false;
-        if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
-        var entry = doc.entries.orderedRemove(i);
-        entry.deinit(alloc);
-        try s.write(alloc, &locked, doc);
-        return true;
+        var removed = false;
+        if (doc.find(key)) |i| {
+            if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
+            var entry = doc.entries.orderedRemove(i);
+            entry.deinit(alloc);
+            try s.write(alloc, &locked, doc);
+            removed = true;
+        }
+        if (dropped_logins.Record.of(dropped_logins.keyHex(keyDigest(key)), why)) |record| recordDropped(alloc, &locked.dir, record);
+        return removed;
     }
 
     /// The refresh lock of the login saved under `key`, or null while another
@@ -359,8 +394,9 @@ const refresh_lock_prefix = "refresh-v3-";
 const refresh_lock_suffix = ".lock";
 const RefreshLockName = [refresh_lock_prefix.len + 16 + refresh_lock_suffix.len]u8;
 
-/// The prefix and 16 hex digits of the key's digest: one file per login.
-fn refreshLockName(key: Key) RefreshLockName {
+/// What names one login in files beside the store, without its name or
+/// address: its refresh lock, and the record of why it was dropped.
+pub fn keyDigest(key: Key) [32]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
     for ([_][]const u8{ key.name, key.url, key.workspace orelse "" }) |part| {
         h.update(part);
@@ -372,6 +408,12 @@ fn refreshLockName(key: Key) RefreshLockName {
     }
     var d: [32]u8 = undefined;
     h.final(&d);
+    return d;
+}
+
+/// The prefix and 16 hex digits of the key's digest: one file per login.
+fn refreshLockName(key: Key) RefreshLockName {
+    const d = keyDigest(key);
     var name: RefreshLockName = undefined;
     @memcpy(name[0..refresh_lock_prefix.len], refresh_lock_prefix);
     @memcpy(name[refresh_lock_prefix.len..][0..16], &std.fmt.bytesToHex(d[0..8].*, .lower));
@@ -382,6 +424,7 @@ fn refreshLockName(key: Key) RefreshLockName {
 /// The saved credentials as one read of the store found them.
 pub const Snapshot = struct {
     doc: Doc,
+    dropped: dropped_logins.Doc = .{},
 
     /// The credential saved under `key`, or null. Borrowed from the
     /// snapshot until `deinit`.
@@ -390,12 +433,75 @@ pub const Snapshot = struct {
         return s.doc.entries.items[i].credential;
     }
 
+    /// Why the last login saved under `key` was dropped, while none is saved
+    /// there; null otherwise. Borrowed from the snapshot until `deinit`.
+    pub fn droppedReason(s: *const Snapshot, key: Key) ?login_words.Reason {
+        if (s.get(key) != null) return null;
+        const record = s.dropped.find(dropped_logins.keyHex(keyDigest(key))) orelse return null;
+        return record.reason();
+    }
+
     /// Zeroes the credentials and frees them.
     pub fn deinit(s: *Snapshot, alloc: Allocator) void {
         s.doc.deinit(alloc);
+        s.dropped.deinit(alloc);
         s.* = undefined;
     }
 };
+
+/// The records of dropped logins in the store's directory: none when there is
+/// no file, `error.DroppedLoginsUnreadable` for one this fx can't read, which
+/// is then never written over (R3.5).
+fn readDropped(alloc: Allocator, dir: *io_mod.VerifiedDir) !dropped_logins.Doc {
+    var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, dropped_logins.file_name, .no_follow) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        error.DurablePathUnsafe => return error.DroppedLoginsUnreadable,
+        else => return err,
+    };
+    defer file.close(io_mod.getIo());
+    const bytes = io_mod.readFileToEnd(alloc, &file, dropped_logins.max_file_bytes) catch |err| switch (err) {
+        error.StreamTooLong => return error.DroppedLoginsUnreadable,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    return dropped_logins.Doc.parse(alloc, bytes);
+}
+
+/// `readDropped`, with none when the file can't be read: the records only
+/// say why a login went, so a status without them is still true.
+fn readDroppedOrEmpty(alloc: Allocator, dir: *io_mod.VerifiedDir) dropped_logins.Doc {
+    return readDropped(alloc, dir) catch |err| {
+        debug_trace.logf("mcp", "MCP dropped logins not read err={s}", .{@errorName(err)});
+        return .{};
+    };
+}
+
+/// Records why the login under `record.key` was dropped. A failure loses only
+/// those words, so it is logged, not returned.
+fn recordDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, record: dropped_logins.Record) void {
+    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+    defer doc.deinit(alloc);
+    doc.put(alloc, record) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+}
+
+/// Forgets why the last login under `key` was dropped. A record that stays
+/// after a failure says nothing while a login is saved under its key
+/// (`Snapshot.droppedReason`), so a failure is logged, not returned.
+fn clearDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, key: Key) void {
+    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not cleared err={s}", .{@errorName(err)});
+    defer doc.deinit(alloc);
+    if (!doc.clear(dropped_logins.keyHex(keyDigest(key)))) return;
+    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not cleared err={s}", .{@errorName(err)});
+}
+
+/// Replaces the file atomically, private to the user like the store's.
+fn writeDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, doc: *const dropped_logins.Doc) !void {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try doc.encode(&out.writer);
+    try io_mod.durableReplaceVerified(alloc, dir, dropped_logins.file_name, out.written());
+}
 
 /// The store file's bytes, or null when there is none. A path that isn't a
 /// regular file, such as a fifo, fails with `error.CredentialStoreUnreadable`
@@ -594,7 +700,7 @@ test "a workspace server's credential is its workspace's own, apart from the pro
 
     // Removing under one key leaves the others.
     try testing.expect(!try store.remove(testing.allocator, repo_b));
-    try testing.expect(!try store.removeIfSame(testing.allocator, repo_b, digest("{\"access\":\"a\"}")));
+    try testing.expect(!try store.removeIfSame(testing.allocator, repo_b, digest("{\"access\":\"a\"}"), .{}));
     try testing.expect(try store.remove(testing.allocator, repo_a));
     const still = (try store.get(testing.allocator, profile)).?;
     defer secret.zeroAndFree(testing.allocator, still);
@@ -974,6 +1080,112 @@ test "a refresh lock's waiter goes ahead 2 s after both the holder's step and th
 
 const test_path = ".fx/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name;
 
+const dropped_test_path = ".fx/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ dropped_logins.file_name;
+
+test "a dropped login's reason is kept in a private file while no login is saved, and a save, a logout or a remove clears it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer alloc.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    const key: Key = .{ .name = "datadog", .url = "https://mcp.datadoghq.com/mcp" };
+    const other: Key = .{ .name = "plain", .url = "https://mcp.plain.com/mcp" };
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_000_000_000 };
+    const credential = "{\"access\":\"secret-access\",\"refresh\":\"secret-refresh\"}";
+
+    try store.put(alloc, key, credential);
+    try store.put(alloc, other, "{\"access\":\"p1\"}");
+    // This fx's own login is dropped: it goes, and why it went is kept in the same step.
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
+    const stat = try tmp.dir.statFile(testing.io, dropped_test_path, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, dropped_test_path, alloc, .limited(dropped_logins.max_file_bytes));
+    defer alloc.free(bytes);
+    // No token, name, or address goes in: the record names its login by the key's digest.
+    for ([_][]const u8{ "secret", "datadog", "mcp.datadoghq.com" }) |word| try testing.expect(std.mem.find(u8, bytes, word) == null);
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        const why = saved.droppedReason(key).?;
+        try testing.expectEqual(login_words.Reason.Kind.refresh_refused, why.kind);
+        try testing.expectEqualStrings("invalid_grant", why.code.?);
+        try testing.expectEqual(@as(u16, 400), why.status);
+        try testing.expectEqual(refused.at_ms, why.at_ms);
+        try testing.expect(saved.droppedReason(other) == null);
+    }
+    // A new login clears it.
+    try store.put(alloc, key, "{\"access\":\"new\"}");
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.droppedReason(key) == null);
+        try testing.expect(saved.dropped.find(dropped_logins.keyHex(keyDigest(key))) == null);
+    }
+    // A drop whose login another fx replaced since leaves that login and records nothing.
+    try testing.expect(!try store.removeIfSame(alloc, key, digest(credential), refused));
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.dropped.find(dropped_logins.keyHex(keyDigest(key))) == null);
+    }
+    // With none saved, a drop records why; a logout or a removed server clears it, saved login or not.
+    _ = try store.remove(alloc, key);
+    try testing.expect(!try store.removeIfSame(alloc, key, digest(credential), refused));
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.droppedReason(key) != null);
+    }
+    try testing.expect(!try store.remove(alloc, key));
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.droppedReason(key) == null);
+    }
+    // One read of the record, for a fx that has just seen no login saved: the credentials aren't read,
+    // so a store that can't be read doesn't hide the record.
+    _ = try store.removeIfSame(alloc, key, digest(credential), refused);
+    const stored = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
+    defer alloc.free(stored);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json" });
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, store.droppedRecord(alloc, key).?.reason().kind);
+    try testing.expect(store.droppedRecord(alloc, other) == null);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored });
+    _ = try store.remove(alloc, key);
+    // A reason that drops no login records nothing.
+    _ = try store.removeIfSame(alloc, key, digest(credential), .{ .kind = .more_scopes, .at_ms = 1 });
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.droppedReason(key) == null);
+    }
+}
+
+test "a records file this fx can't read is never written over, and the logins still work" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer alloc.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    const key: Key = .{ .name = "datadog", .url = "https://mcp.datadoghq.com/mcp" };
+    try store.put(alloc, key, "{\"access\":\"a\"}");
+    for ([_][]const u8{ "not json", "{\"version\":2,\"dropped\":[]}" }) |unreadable| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = dropped_test_path, .data = unreadable });
+        try testing.expect(try store.removeIfSame(alloc, key, digest("{\"access\":\"a\"}"), .{ .kind = .refresh_refused, .at_ms = 1 }));
+        try store.put(alloc, key, "{\"access\":\"a\"}");
+        _ = try store.remove(alloc, key);
+        try store.put(alloc, key, "{\"access\":\"a\"}");
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("{\"access\":\"a\"}", saved.get(key).?);
+        const left = try tmp.dir.readFileAlloc(testing.io, dropped_test_path, alloc, .limited(1024));
+        defer alloc.free(left);
+        try testing.expectEqualStrings(unreadable, left);
+    }
+}
+
 test "the credential file is private, and one this fx can't read is never written over" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1037,11 +1249,11 @@ test "a refused login removes only its own: one another fx saved since stays" {
     const mine = digest("{\"access\":\"mine\"}");
     // Another fx signs in and saves its own.
     try store.put(testing.allocator, .{ .name = "linear", .url = url }, "{\"access\":\"theirs\"}");
-    try testing.expect(!try store.removeIfSame(testing.allocator, .{ .name = "linear", .url = url }, mine));
+    try testing.expect(!try store.removeIfSame(testing.allocator, .{ .name = "linear", .url = url }, mine, .{}));
     const kept = (try store.get(testing.allocator, .{ .name = "linear", .url = url })).?;
     defer secret.zeroAndFree(testing.allocator, kept);
     try testing.expectEqualStrings("{\"access\":\"theirs\"}", kept);
-    try testing.expect(try store.removeIfSame(testing.allocator, .{ .name = "linear", .url = url }, digest("{\"access\":\"theirs\"}")));
+    try testing.expect(try store.removeIfSame(testing.allocator, .{ .name = "linear", .url = url }, digest("{\"access\":\"theirs\"}"), .{}));
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, .{ .name = "linear", .url = url }));
 }
 

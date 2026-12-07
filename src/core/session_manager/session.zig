@@ -1661,8 +1661,12 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         // With no continuation types named, no turn continues another.
         if (!decoded.counts_continued and env.options.continuation_types.len > 0) {
             const counted = try countContinued(env, file, line1_end, snap.end);
-            state.continued = counted.continued;
-            state.open_turn_continues = counted.open_turn_continues;
+            // The snapshot's own counts are what fx writes back, so a count
+            // from lines that disagree with it stays within them: past them,
+            // the next snapshot would be one `decodeSnapshotState` refuses
+            // (R3.1).
+            state.continued = @min(counted.continued, state.committed +| state.interrupted);
+            state.open_turn_continues = state.open_turn != null and counted.open_turn_continues;
         }
         // A snapshot copied from a fork's source carries the source's children.
         if (snap.seq <= fork_seq) state.clearChildren(gpa);
@@ -3654,6 +3658,51 @@ const session_tests = struct {
         defer listed.deinit(gpa);
         try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), listed.state.committed);
         try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
+    }
+
+    test "an older snapshot that disagrees with its lines on the continued count still writes snapshots that read (D111, R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const continued: fold.Event = .{ .item = .{ .type = "turn_continued", .data = "{}" } };
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, continued, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, continued, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        // The newest snapshot, written again as an older fx with no continued
+        // count, and with ended counts that disagree with the lines before it.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const payload = try log_mod.checkFrame(bytes[last_start..]);
+        try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+        const without = try std.mem.replaceOwned(u8, gpa, payload, ",\"continued\":2", "");
+        defer gpa.free(without);
+        const older = try std.mem.replaceOwned(u8, gpa, without, "\"committed\":2,", "\"committed\":0,");
+        defer gpa.free(older);
+        try testing.expect(older.len + ",\"continued\":2".len == payload.len);
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..last_start]);
+        try log_mod.appendFramed(gpa, &rewritten, older);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        // A turn writes the next snapshot from what the open read.
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        // That snapshot reads, so the session opens again.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expect(listed.state.continued <= listed.state.committed + listed.state.interrupted);
     }
 
     test "a second writer gets Busy while the first holds the session" {

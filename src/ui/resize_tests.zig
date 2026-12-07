@@ -6,6 +6,7 @@ const std = @import("std");
 const question_prompt = @import("../core/agent/question_prompt.zig");
 const wait_card = @import("../core/agent/wait_card.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -12464,6 +12465,9 @@ const FillStepAt = struct {
     raw_rows: usize = 0,
     /// The terminal's new width, applied before the frame as a resize is.
     resize_cols: ?u16 = null,
+    /// Esc's lines: "Cancelling…" lands as the replaceable last row, and
+    /// "Cancelled" replaces it in place.
+    cancel: enum { none, cancelling, cancelled } = .none,
     cut: ?PartialFrameSink = null,
 };
 
@@ -12513,6 +12517,11 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 try screen.grid.resize(cols, 12);
                 try h.vt.resize(cols, 12);
                 try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, 12, 4), true);
+            }
+            switch (step.cancel) {
+                .none => {},
+                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
+                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
             }
             cut = step.cut;
         };
@@ -12719,6 +12728,40 @@ test "a resize between a cut after the last history slice and its recovery, then
         .{ .frame = 3, .resize_cols = 52, .raw_rows = 1 },
         .{ .frame = 4, .live_rows = 2 },
     });
+}
+
+test "Esc's Cancelling row replaced in the middle of a resumed fill keeps every owed row owed" {
+    // "Cancelled" replaces the live "Cancelling…" row while history rows are
+    // still owed above the view. Only the live view changes, so the debt
+    // stays and every history row still lands once
+    // (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace).
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .cancel = .cancelled },
+    });
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cancel = .cancelling },
+        .{ .frame = 3, .cancel = .cancelled, .live_rows = 1 },
+        .{ .frame = 4, .live_rows = 2 },
+    });
+}
+
+test "the /trace report shows that a rewrite kept the rows owed behind the view" {
+    // From #4724's review: a preserve and a reset each left a breadcrumb in
+    // the report, and the keep left none.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .cancel = .cancelled },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    const count = diagnostics.snapshotRenderEvents(&events);
+    var kept: usize = 0;
+    for (events[0..count]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
 }
 
 test "a frame cut inside its history append keeps every owed row owed" {
