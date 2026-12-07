@@ -3,6 +3,7 @@ const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const experiments = @import("../core/config/experiments.zig");
+const doctor_areas = @import("../core/cli/doctor_areas.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -99,10 +100,30 @@ const usage_option_docs = [_]command_specs.OptionDoc{
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
 const doctor_option_docs = [_]command_specs.OptionDoc{
+    .{ .flag = "--all", .description = "Check every area" },
     json_option,
-    .{ .flag = "--fix", .description = "Remove old terminal and side folders whose session is gone" },
-    .{ .flag = "--deep", .description = "Read every saved file of each session checked, with no time limit; slower" },
+    .{ .flag = "--fix", .description = "Check sessions, and remove old terminal and side folders whose session is gone" },
+    .{ .flag = "--deep", .description = "Check sessions, reading every saved file of each one, with no time limit; slower" },
 };
+
+/// The areas `fx doctor` checks, from the table its parser reads.
+const doctor_area_docs = blk: {
+    const areas = std.enums.values(doctor_areas.Area);
+    var docs: [areas.len]command_specs.SubcommandDoc = undefined;
+    for (areas, &docs) |area, *doc| doc.* = .{ .usage = @tagName(area), .description = capitalized(area.summary()), .options = &doctor_option_docs };
+    const final = docs;
+    break :blk final;
+};
+
+/// `text` with its first letter in capitals, as help writes each description.
+fn capitalized(comptime text: []const u8) []const u8 {
+    comptime {
+        var out: [text.len]u8 = text[0..text.len].*;
+        out[0] = std.ascii.toUpper(out[0]);
+        const final = out;
+        return &final;
+    }
+}
 
 const upgrade_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--channel <stable|dev>", .description = "Select and remember the release channel" },
@@ -203,8 +224,11 @@ const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .de
 /// `fx hook test` options.
 const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
 
+/// How many recent runs `fx hook log` shows when `--limit` is not given. Its
+/// help and its parser read it from here.
+pub const hook_log_default_limit = 20;
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
-const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
+const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
 /// `fx hook log` options.
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
@@ -492,9 +516,14 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .doctor,
         .token = "doctor",
-        .usage = "doctor [--json] [--fix] [--deep]",
+        .usage = "doctor <area...|--all> [--json] [--fix] [--deep]",
         .summary = "Check that fx can work here, with a fix for each problem",
+        .subcommands = &doctor_area_docs,
         .options = &doctor_option_docs,
+        .details = &.{
+            "Doctor checks only the areas you name, so it waits only on what you asked about:",
+            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+        },
     },
     .{
         .kind = .teams,
@@ -669,7 +698,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
     } },
     .{ .entries = &.{
         .{ .kind = .status, .usage = "status" },
-        .{ .kind = .doctor, .usage = "doctor" },
+        .{ .kind = .doctor, .usage = "doctor <area...|--all>" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },

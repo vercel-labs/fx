@@ -2955,7 +2955,8 @@ try:
     stream = bytearray()
     for _ in range(20):
         at = len(trace())
-        select.select([master], [], [], 15.0)
+        if not select.select([master], [], [], 15.0)[0]:
+            raise TimeoutError("fx wrote nothing to read for 15 s")
         stream += os.read(master, 4096)
         wait_trace(at, cut, "a paint into the room one read made")
         if re.search(cut, trace()[at:]).group(1) != "0": break

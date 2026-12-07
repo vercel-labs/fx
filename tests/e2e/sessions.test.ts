@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -46,6 +46,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -218,7 +219,7 @@ async function waitForSettledChild(fixture: Fixture, id: string, children: numbe
 }
 
 function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.workspace) {
-  const child = spawn(FX_BIN, ["ask", "--json", "--auto", ...args], {
+  const child = spawnFx(["ask", "--json", "--auto", ...args], {
     cwd,
     env: fxChildEnv({ ...env(fixture, gateway), FX_SOUND: "0" }) as Record<string, string>,
     stdio: "ignore",
@@ -624,7 +625,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
     return new Promise<Response>(() => {});
   });
   try {
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "Before the kill."], {
+    const child = spawnFx(["ask", "--json", "--auto", "Before the kill."], {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release }) as Record<string, string>,
       stdio: "ignore",
@@ -1537,7 +1538,7 @@ test("fx ask killed in the middle of a turn resumes with that turn interrupted",
     expect(created.code).toBe(0);
     const id = JSON.parse(created.stdout).session_id;
 
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
+    const child = spawnFx(["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
       cwd: fixture.workspace,
       env: fxChildEnv(env(fixture, gateway)) as Record<string, string>,
       stdio: "ignore",
@@ -1829,7 +1830,7 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     await until(() => resumed.session.recordedExitStatus() !== null, "the app to exit");
     await resumed.session.kill();
     expect(readFileSync(resumed.stderrPath, "utf8")).toBe(
-      "fx: saved session is unreadable. Run `fx doctor`; if it is recoverable, use `fx session recover <id>`.\n",
+      "fx: saved session is unreadable. Run `fx doctor sessions`; if it is recoverable, use `fx session recover <id>`.\n",
     );
 
     // An ACP client hears the session couldn't be loaded, not that it is missing.
@@ -2835,7 +2836,7 @@ test("a session's time is its newest message: a later turn with no message moves
     // A log fx cannot read keeps its old entry (D107), which would pass the
     // first check for the wrong reason: the edited log must read whole.
     const undamaged = async () => {
-      const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+      const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
       expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
     };
     const later = Math.max(older.updated, newer.updated) + 60_000;
@@ -2883,7 +2884,7 @@ test("a turn a crash cut off and fx sent again counts once in fx sessions (D111)
       { v: 1, seq: 0, ts: ts + 2, kind: "turn_committed", turn: turn + 1 },
     ]);
     // A log fx cannot read keeps its old entry (D107): the edit must read whole.
-    const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+    const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
     expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
     expect(await listed()).toEqual([{ id, turns: 2 }]);
   } finally {
@@ -2904,7 +2905,7 @@ test("a whole session with turn lines and no message lists at its created time (
     rebuildLog(fixture.home, id, (line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)
       ? { ...line, type: "note", ts: created + 60_000 }
       : line);
-    const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+    const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
     expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
     const result = await command(fixture, gateway, ["sessions", "--json"]);
     expect(result.code).toBe(0);
@@ -4149,14 +4150,14 @@ class AcpRpc {
 
   constructor(fixture: Fixture, gateway: any, extraEnv: Record<string, string | undefined> = {}, limitBlocks?: number) {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
-    const [command, args] = limitBlocks === undefined
-      ? [FX_BIN, ["acp"]]
-      : ["/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"]];
-    this.proc = spawn(command, args, {
+    const options = {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    } satisfies SpawnOptions;
+    this.proc = limitBlocks === undefined
+      ? spawnFx(["acp"], options)
+      : spawn("/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"], options);
     this.exited = new Promise((resolve) => this.proc.on("exit", (code) => resolve(code)));
     this.proc.stdout!.on("data", (chunk: Buffer) => {
       this.buffer += chunk.toString();
@@ -7153,7 +7154,7 @@ test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted
       if (key !== null) {
         expect(JSON.parse(shown.stdout)).toMatchObject({
           code: "InvalidSessionFormat",
-          error: `session ${id} can't be read: session.json InvalidSessionMetadata; run \`fx doctor\``,
+          error: `session ${id} can't be read: session.json InvalidSessionMetadata; run \`fx doctor sessions\``,
         });
       }
       const resumed = await ask(fixture, gateway, ["--resume", id!, "again"]);
@@ -7574,7 +7575,7 @@ test("fx doctor names a converted subagent's left-out file only when its v1 sour
       writeFileSync(join(v2, "log.jsonl"), lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { mode: 0o600 });
       // Seals each line as fx does.
       rebuildLog(fixture.home, childId, (line) => line);
-      const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+      const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
       expect(doctor.signal).toBeNull();
       expect(doctor.code).toBe(0);
       const check = JSON.parse(doctor.stdout).checks.find((entry: any) => typeof entry.detail === "string" && entry.detail.includes(childId));
@@ -7617,7 +7618,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
 
     const named = (checks: any[], name: string) => checks.filter((check) => check.name === name).map((check) => `${check.status}: ${check.detail}`);
     // Without --fix, doctor names the old folders and removes nothing.
-    const looked = JSON.parse((await command(fixture, gateway, ["doctor", "--json"])).stdout).checks;
+    const looked = JSON.parse((await command(fixture, gateway, ["doctor", "sessions", "--json"])).stdout).checks;
     expect(named(looked, "session")).toEqual([
       `warn: session ${damaged} has a damaged log; \`fx session recover ${damaged}\` copies its good turns`,
       "warn: 2 old terminal or side folder(s) whose session is gone can be removed",
@@ -7625,7 +7626,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
     expect(existsSync(old)).toBe(true);
     expect(existsSync(oldTerminal)).toBe(true);
 
-    const result = await command(fixture, gateway, ["doctor", "--json", "--fix"]);
+    const result = await command(fixture, gateway, ["doctor", "sessions", "--json", "--fix"]);
     const checks: any[] = JSON.parse(result.stdout).checks;
     expect(named(checks, "state")).toEqual(["ok: sessions ready"]);
     expect(named(checks, "session")).toEqual([
@@ -7639,7 +7640,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
     expect(existsSync(keptTerminal)).toBe(true);
     // Doctor reports damage and repairs nothing.
     expect(readFileSync(path)).toEqual(before);
-    const again = JSON.parse((await command(fixture, gateway, ["doctor", "--json", "--fix"])).stdout).checks;
+    const again = JSON.parse((await command(fixture, gateway, ["doctor", "sessions", "--json", "--fix"])).stdout).checks;
     expect(again.filter((check: any) => check.detail.includes("removed"))).toEqual([]);
 
   } finally {
@@ -7667,7 +7668,7 @@ test("doctor reports a session whose blob went missing, and recover copies the t
     const before = readFileSync(logPath);
 
     // The log is intact, but a turn it holds is not: doctor says so.
-    const checks = JSON.parse((await command(fixture, gateway, ["doctor", "--json"])).stdout).checks;
+    const checks = JSON.parse((await command(fixture, gateway, ["doctor", "sessions", "--json"])).stdout).checks;
     expect(checks.filter((check: any) => check.name === "session").map((check: any) => `${check.status}: ${check.detail}`)).toEqual([
       `warn: session ${id} has a damaged log; \`fx session recover ${id}\` copies its good turns`,
     ]);
@@ -7713,10 +7714,10 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
     const damaged = `warn: session ${id} has a damaged log; \`fx session recover ${id}\` copies its good turns`;
     const named = (checks: any[], name: string) => checks.filter((check) => check.name === name).map((check) => `${check.status}: ${check.detail}`);
 
-    const plain = await command(fixture, gateway, ["doctor", "--json"]);
+    const plain = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
     expect(plain.stderr).toBe("");
     expect(named(JSON.parse(plain.stdout).checks, "session")).toEqual([]);
-    const deep = await command(fixture, gateway, ["doctor", "--json", "--deep"]);
+    const deep = await command(fixture, gateway, ["doctor", "sessions", "--json", "--deep"]);
     expect(deep.stderr).toBe("");
     expect(named(JSON.parse(deep.stdout).checks, "session")).toEqual([damaged]);
 
@@ -7724,10 +7725,10 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
     // doctor says what it did not check, and --deep, which has no limit,
     // still checks it.
     const limited = { cwd: fixture.workspace, env: { ...env(fixture, gateway), FX_TEST_DOCTOR_DEADLINE_MS: "0" }, timeoutMs: TIMEOUT };
-    const cut = JSON.parse((await runFx(["doctor", "--json"], limited)).stdout).checks;
-    expect(named(cut, "sessions")).toContain("ok: 1 of 1 session(s) were not checked to the end in doctor's 0 s limit; fx doctor --deep checks them all");
+    const cut = JSON.parse((await runFx(["doctor", "sessions", "--json"], limited)).stdout).checks;
+    expect(named(cut, "sessions")).toContain("ok: 1 of 1 session(s) were not checked to the end in doctor's 0 s limit; fx doctor sessions --deep checks them all");
     expect(named(cut, "session")).toEqual([]);
-    const whole = JSON.parse((await runFx(["doctor", "--json", "--deep"], limited)).stdout).checks;
+    const whole = JSON.parse((await runFx(["doctor", "sessions", "--json", "--deep"], limited)).stdout).checks;
     expect(named(whole, "sessions").filter((line) => line.includes("not checked"))).toEqual([]);
     expect(named(whole, "session")).toEqual([damaged]);
   } finally {

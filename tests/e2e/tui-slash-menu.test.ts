@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -36,6 +35,7 @@ import {
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
+import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -96,7 +96,7 @@ function captureViewportEscapes(session: TmuxSession): string {
 }
 
 function runningBinaryTitle(workspace: string): string {
-  const version = execFileSync(FX_BIN, ["--version"], { encoding: "utf8" }).trim();
+  const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
   expect(version).toMatch(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/);
   return `fx v${version} | ${basename(workspace)}`;
 }
@@ -2471,7 +2471,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(closeFrame).toMatch(/full_repaint=true invalidation=external_clear/);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
 
-      const replayOutput = execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replayOutput = execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       });
       writeFileSync(join(workDir, "replay.json"), replayOutput);
@@ -2833,7 +2833,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "Escape closes slash picker until the slash trigger restarts",
+    "Escape closes the slash picker until the next edit",
     async () => {
       const workDir = mkdtempSync(join(tmpdir(), "fx-slash-escape-e2e-"));
       workDirs.push(workDir);
@@ -2867,9 +2867,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
+      // The next edit shows the list again.
       await session.sendLiteralText("d");
       await session.waitForPane(
-        (pane) => composerContains(pane, "/mod") && !pane.includes(description),
+        (pane) => composerContains(pane, "/mod") && pane.includes(description),
         5_000,
       );
 
@@ -3990,7 +3991,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       session = null;
       expect(existsSync(fixture.tapePath)).toBe(true);
       const replay = JSON.parse(
-        execFileSync(FX_BIN, ["replay", fixture.tapePath, "--json"], { encoding: "utf8" }),
+        execFxSync(["replay", fixture.tapePath, "--json"], { encoding: "utf8" }),
       ) as { frame_count: number; stdout_bytes: number };
       expect(replay.frame_count).toBeGreaterThan(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
@@ -4669,8 +4670,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
-      // A Token Pass model starts its speed stage on Fast, as any model
-      // that offers Fast mode does, with no warning.
+      // A Token Pass model offers Fast mode in its speed column, as any
+      // model that offers it does, with no warning. The column starts on
+      // the session's normal speed, so Down picks Fast.
       await session.sendKeys("C-p");
       await waitForModelsMenu(session, 4);
       await session.sendLiteralText("glm");
@@ -4679,6 +4681,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane((pane) => composerContains(pane, "/model zai/glm-5.3") && pane.includes("high"), 5_000);
       await session.sendKeys("Enter");
       await session.waitForPane((pane) => pane.includes("normal") && pane.includes("fast"), 5_000);
+      await session.sendKeys("Down");
       await session.sendKeys("Enter");
       await session.waitForText("Switched to zai/glm-5.3 (effort: default, speed: fast)", 5_000);
 
@@ -7087,14 +7090,52 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       context_window: 1_000_000,
     },
     { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
+    // No levels: one model offers Fast mode, the other only Ultrafast mode.
+    { id: "provider/fast-only", type: "language", released: 200, tags: ["tool-use"], fast_options: [{ type: "toggle" }], context_window: 128_000 },
+    // Ultrafast goes only to OpenAI models with a priced Ultrafast tier.
+    {
+      id: "openai/ultra-only",
+      type: "language",
+      owned_by: "openai",
+      released: 190,
+      tags: ["tool-use"],
+      pricing: { service_tiers: { ultrafast: { input: "0.00006", output: "0.0003" } } },
+      context_window: 128_000,
+    },
   ];
 
   const hasRow = (pane: string, label: string) => pane.split("\n").some((line) => line.trim() === label);
   const statusRow = (pane: string) =>
     pane.split("\n").find((line) => line.startsWith("auto · ")) ?? "";
+  const levelRows = ["default", "low", "medium", "high", "xhigh"];
+  const speedRows = ["normal", "fast"];
 
-  async function openColumns(): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
+  /// The row of `labels` that the picker draws highlighted, or "" for none.
+  function highlightedRow(escapes: string, labels: readonly string[]): string {
+    for (const line of escapes.split("\n")) {
+      if (!line.includes(SELECTED_COMPLETION_SGR)) continue;
+      const label = labels.find((candidate) => stripAnsi(line).trim() === candidate);
+      if (label) return label;
+    }
+    return "";
+  }
+
+  async function waitForHighlight(open: TmuxSession, labels: readonly string[], expected: string) {
+    const deadline = Date.now() + 5_000;
+    let last = "";
+    while (Date.now() < deadline) {
+      last = highlightedRow(await open.capturePaneEscapes(), labels);
+      if (last === expected) return;
+      await Bun.sleep(25);
+    }
+    throw new Error(`expected the highlight on "${expected}", found "${last}"\n${await open.capturePane()}`);
+  }
+
+  async function startColumns(
+    profile: Record<string, unknown> = {},
+  ): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
     const fixture = createModelsMenuFixture();
+    writeFileSync(fixture.settingsPath, `${JSON.stringify(profile)}\n`);
     gateway = startFakeGateway([], { models: columnModels });
     session = await TmuxSession.create({
       cwd: fixture.workspace,
@@ -7113,6 +7154,13 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       stderrPath: fixture.stderrPath,
     });
     await session.waitForComposer(10_000);
+    return { fixture, session };
+  }
+
+  async function openColumns(
+    profile: Record<string, unknown> = {},
+  ): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
+    const { fixture, session } = await startColumns(profile);
     await session.sendLiteralText("/model opus");
     await session.waitForPane((pane) => hasRow(pane, pickedModel), 5_000);
     await session.sendKeys("Enter");
@@ -7193,6 +7241,228 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       await open.sendKeys("Escape");
       const pane = await open.waitForPane((current) => !hasRow(current, "xhigh"), 5_000);
       expect(statusRow(pane)).not.toContain("⚡");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the effort highlight stays on its level while a filter shows it and goes back to the session's level",
+    async () => {
+      const { fixture, session: open } = await openColumns({ effort: "medium" });
+      await waitForHighlight(open, levelRows, "medium");
+
+      // A filter that hides the level, then erased, shows the session's level again.
+      await open.sendLiteralText("x");
+      await open.waitForPane((pane) => hasRow(pane, "xhigh") && !hasRow(pane, "medium"), 5_000);
+      await open.sendKeys("BSpace");
+      await open.waitForPane((pane) => hasRow(pane, "medium") && hasRow(pane, "low"), 5_000);
+      await waitForHighlight(open, levelRows, "medium");
+
+      // A level the arrows chose stays highlighted while the filter shows it.
+      await open.sendKeys("Down");
+      await waitForHighlight(open, levelRows, "high");
+      await open.sendKeys("Down");
+      await waitForHighlight(open, levelRows, "xhigh");
+      await open.sendLiteralText("h");
+      await open.waitForPane((pane) => hasRow(pane, "high") && !hasRow(pane, "low"), 5_000);
+      await waitForHighlight(open, levelRows, "xhigh");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const fast of [false, true]) {
+    test(
+      `Enter on every column keeps the session's level and ${fast ? "fast" : "normal"} speed`,
+      async () => {
+        const { fixture, session: open } = await openColumns({ effort: "medium", fast_mode: fast });
+        await waitForHighlight(open, levelRows, "medium");
+        await open.sendKeys("Enter");
+        await open.waitForPane(
+          (pane) => composerContains(pane, `/model ${pickedModel} medium`) && hasRow(pane, "normal"),
+          5_000,
+        );
+        await waitForHighlight(open, speedRows, fast ? "fast" : "normal");
+
+        await open.sendKeys("Enter");
+        const pane = await open.waitForPane(
+          (current) => hasEmptyComposer(current) && statusRow(current).includes("medium"),
+          5_000,
+        );
+        expect(statusRow(pane).includes("⚡")).toBe(fast);
+        await quit(open, fixture);
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "Tab after a typed level highlights the level it wrote",
+    async () => {
+      const { fixture, session: open } = await openColumns();
+      await open.sendLiteralText("hi");
+      await open.waitForPane((pane) => hasRow(pane, "xhigh") && hasRow(pane, "high") && !hasRow(pane, "low"), 5_000);
+      await open.sendKeys("Tab");
+      await open.waitForPane((pane) => composerContains(pane, `/model ${pickedModel} high`), 5_000);
+      await waitForHighlight(open, levelRows, "high");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const speedModel of [
+    { id: "provider/fast-only", speed: "fast" },
+    { id: "openai/ultra-only", speed: "ultrafast" },
+  ]) {
+    test(
+      `Space and Enter on default or auto take ${speedModel.id}, which has no levels, to its speed column`,
+      async () => {
+        const { fixture, session: open } = await startColumns();
+        const speedColumn = (pane: string) =>
+          composerContains(pane, `/model ${speedModel.id} default`) && hasRow(pane, "normal") && hasRow(pane, speedModel.speed);
+        // Picking the model writes its only level, `default`, and opens the speed column.
+        await open.sendLiteralText(`/model ${speedModel.id}`);
+        await open.waitForPane((pane) => hasRow(pane, speedModel.id), 5_000);
+        await open.sendKeys("Enter");
+        await open.waitForPane(speedColumn, 5_000);
+
+        // Backspace into `default` shows the effort column, and Space goes back.
+        await open.sendKeys("BSpace");
+        await open.waitForPane((pane) => hasRow(pane, "default") && !hasRow(pane, "normal"), 5_000);
+        await open.sendKeys("Space");
+        await open.waitForPane(speedColumn, 5_000);
+
+        // Enter goes back too, on `default` and on `auto`, which also names it.
+        for (const word of ["default", "auto"]) {
+          for (let erased = 0; erased < "default ".length; erased += 1) await open.sendKeys("BSpace");
+          await open.waitForPane((pane) => composerContains(pane, `/model ${speedModel.id}`) && !composerContains(pane, "default"), 5_000);
+          await open.sendLiteralText(word);
+          await open.waitForPane((pane) => composerContains(pane, `/model ${speedModel.id} ${word}`) && !hasRow(pane, "normal"), 5_000);
+          await open.sendKeys("Enter");
+          await open.waitForPane(speedColumn, 5_000);
+        }
+        await quit(open, fixture);
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "typed fast on openai/ultra-only highlights ultrafast, and Tab and Enter take it",
+    async () => {
+      const { fixture, session: open } = await startColumns();
+      const typedFast = `/model openai/ultra-only default fast`;
+      await open.sendLiteralText("/model openai/ultra-only");
+      await open.waitForPane((pane) => hasRow(pane, "openai/ultra-only"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForPane((pane) => composerContains(pane, "/model openai/ultra-only default") && hasRow(pane, "ultrafast"), 5_000);
+      await open.sendLiteralText("fast");
+      await open.waitForPane((pane) => composerContains(pane, typedFast) && hasRow(pane, "ultrafast") && !hasRow(pane, "normal"), 5_000);
+      await waitForHighlight(open, ["ultrafast"], "ultrafast");
+
+      await open.sendKeys("Tab");
+      await open.waitForPane((pane) => composerContains(pane, "/model openai/ultra-only default ultrafast"), 5_000);
+
+      for (let erased = 0; erased < "ultrafast".length; erased += 1) await open.sendKeys("BSpace");
+      await open.sendLiteralText("fast");
+      await open.waitForPane((pane) => composerContains(pane, typedFast) && hasRow(pane, "ultrafast"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForText("Switched to openai/ultra-only (effort: default, speed: ultrafast)", 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a typed /effort starts on the session's level, as Tab on /effort does",
+    async () => {
+      const { fixture, session: open } = await startColumns({ effort: "medium" });
+      await open.sendLiteralText("/effort ");
+      await open.waitForPane((pane) => hasRow(pane, "xhigh"), 5_000);
+      await waitForHighlight(open, levelRows, "medium");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => {
+  const listRow = (pane: string, text: string) =>
+    pane.split("\n").some((line) => !isComposerLine(line) && line.includes(text));
+  const escModels = [
+    { id: "anthropic/claude-opus-4.8", type: "language", released: 400, tags: ["tool-use"], context_window: 1_000_000 },
+    { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
+  ];
+
+  async function start(withGateway: boolean) {
+    const fixture = createSkillRankingFixture();
+    writeFileSync(join(fixture.workspace, "notes-alpha.md"), "alpha\n");
+    const env: Record<string, string | undefined> = {
+      HOME: fixture.home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_AUTO_UPGRADE: "0",
+    };
+    if (withGateway) {
+      gateway = startFakeGateway([], { models: escModels });
+      Object.assign(env, {
+        AI_GATEWAY_API_KEY: "fake-esc-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: "anthropic/claude-opus-4.8",
+      });
+    }
+    session = await TmuxSession.create({ cwd: fixture.workspace, env, width: 120, height: 32, stderrPath: fixture.stderrPath });
+    await session.waitForComposer(10_000);
+    return { fixture, open: session };
+  }
+
+  async function quit(open: TmuxSession, fixture: ReturnType<typeof createSkillRankingFixture>) {
+    expect(open.isAlive()).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    await open.sendKeys("C-u");
+    await open.waitForPane(hasEmptyComposer, 5_000);
+    await open.sendText("/quit");
+    expect(await open.waitForSessionEnd(TIMEOUT)).toBe(true);
+    session = null;
+  }
+
+  const cases = [
+    { name: "slash", gateway: false, typed: "/mo", row: "/model", edit: "d" },
+    { name: "/model", gateway: true, typed: "/model gp", row: "openai/gpt-5.4", edit: "BSpace" },
+    { name: "@ file", gateway: false, typed: "@notes", row: "notes-alpha.md", edit: "BSpace" },
+    { name: "$ skill", gateway: false, typed: "$zig", row: "zig-best-practices", edit: "BSpace" },
+  ];
+  for (const c of cases) {
+    test(
+      `the ${c.name} list comes back on the next edit after Esc`,
+      async () => {
+        const { fixture, open } = await start(c.gateway);
+        await open.sendLiteralText(c.typed);
+        await open.waitForPane((pane) => listRow(pane, c.row), 5_000);
+        await open.sendKeys("Escape");
+        await open.waitForPane((pane) => !listRow(pane, c.row), 5_000);
+        if (c.edit === "BSpace") await open.sendKeys("BSpace");
+        else await open.sendLiteralText(c.edit);
+        await open.waitForPane((pane) => listRow(pane, c.row), 5_000);
+        await quit(open, fixture);
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "the $ skill list comes back when Backspace returns into its word",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendLiteralText(" ");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("BSpace");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
       await quit(open, fixture);
     },
     TEST_TIMEOUT,

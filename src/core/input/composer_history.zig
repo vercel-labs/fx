@@ -663,8 +663,6 @@ fn replaceActiveComposer(
     );
     previous_text.deinit(alloc);
 
-    active.picker.model_completion_index = 0;
-    active.picker.model_completion_window_start = 0;
     active.picker.resetFilePickerIndex();
     active.input_limit_rejection.* = input_limit_rejection.clear();
 }
@@ -838,19 +836,19 @@ test "history recall suppresses slash queries until edit and restores draft elig
         try state.navigate(alloc, -1, active, 1, 4096),
     );
     try std.testing.expectEqualStrings("/hel", edit.input.items);
-    try std.testing.expect(picker.isInlinePickerSuppressed(.slash));
-    try std.testing.expect(!picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(picker.isInlinePickerHidden(&edit));
+    try std.testing.expect(!picker.isInlinePickerDismissed(&edit));
 
     try edit.setText(alloc, "/he");
     picker.reconcileInlinePickerAfterEdit(&edit);
-    try std.testing.expect(!picker.isInlinePickerSuppressed(.slash));
+    try std.testing.expect(!picker.isInlinePickerHidden(&edit));
 
     try std.testing.expectEqual(
         NavigationResult{ .moved = 0 },
         try state.navigate(alloc, 1, active, 1, 4096),
     );
     try std.testing.expectEqualStrings("/he", edit.input.items);
-    try std.testing.expect(!picker.isInlinePickerSuppressed(.slash));
+    try std.testing.expect(!picker.isInlinePickerHidden(&edit));
 }
 
 test "oversized recall leaves active composer and history position unchanged" {

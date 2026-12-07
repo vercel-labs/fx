@@ -2,6 +2,7 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
+const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -14,6 +15,7 @@ const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const env_settings = @import("../config/env_settings.zig");
 const picker_state = @import("../input/picker_state.zig");
+const effort_menu = @import("../input/effort_menu.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const model_cache_runtime = @import("model_cache_runtime.zig");
@@ -305,8 +307,7 @@ fn hookStatusText(app: anytype) []const u8 {
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
-    // A held prompt shows its own state: the credential or the hook check's working line.
-    return pending.phase != .awaiting_auth and pending.phase != .awaiting_hook_check;
+    return !pending.showsOwnState();
 }
 
 fn buildPendingSteeringCardProjection(
@@ -745,9 +746,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         var model_completions_buf: [32][]const u8 = undefined;
-        var effort_picker_values_buf: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = undefined;
+        // The frame's columns: the footer borrows their labels until the next frame.
+        var effort_picker_column: input_completion_runtime.CompletionRuntime(App).EffortColumn = .{};
         var effort_picker_labels_buf: [types.ReasoningEffort.max_options + 1][]const u8 = undefined;
-        var fast_picker_labels_buf: [3][]const u8 = undefined;
+        var speed_picker_column: input_completion_runtime.CompletionRuntime(App).SpeedColumn = .{};
         var provider_picker_column: provider_picker_runtime.ColumnBuffer = .{};
         noinline fn footerContext(
             app: *App,
@@ -789,43 +791,34 @@ pub fn Runtime(comptime App: type) type {
             if (model_query) |picker_query| {
                 model_picker_stage = picker_query.stage;
                 picker_anchor = picker_query.token_start;
+                const columns = input_completion_runtime.CompletionRuntime(App);
                 switch (picker_query.stage) {
                     .model => {
-                        const count = input_completion_runtime.CompletionRuntime(App).modelPickerCompletions(app, picker_query.query, &model_completions_buf);
-                        picker_items = model_completions_buf[0..count];
-                        picker_index = input_completion_runtime.CompletionRuntime(App).modelPickerIndex(app, picker_items);
-                        picker_window_start = input_completion_runtime.CompletionRuntime(App).modelPickerWindowStart(app, count, picker_index);
+                        const column = columns.modelColumn(app, picker_query.query, &model_completions_buf);
+                        picker_items = column.rows;
+                        picker_index = column.index;
+                        picker_window_start = column.window_start;
                     },
                     .effort => {
-                        const effort_count = input_completion_runtime.CompletionRuntime(App).effortColumnLevels(
-                            picker_query.command,
-                            visible_capabilities,
-                            &effort_picker_values_buf,
-                        );
-                        effort_command_without_levels = effort_command and effort_count == 0;
-                        for (effort_picker_values_buf[0..effort_count], 0..) |*level, i| {
+                        var levels: [effort_menu.max_options]types.ReasoningEffort = undefined;
+                        const level_count = columns.effortColumnLevels(picker_query.command, visible_capabilities, &levels);
+                        effort_command_without_levels = effort_command and level_count == 0;
+                        effort_picker_column = columns.effortColumnFrom(app, picker_query, visible_capabilities);
+                        for (effort_picker_column.values[0..effort_picker_column.count], 0..) |*level, i| {
                             effort_picker_labels_buf[i] = level.displayLabel();
                         }
-                        const count = picker_state.filterCompletionLabels(picker_query.query, effort_picker_labels_buf[0..effort_count], effort_picker_labels_buf[0..]);
-                        picker_items = effort_picker_labels_buf[0..count];
-                        picker_index = app.input_runtime.picker.model_picker_effort_index;
-                        picker_window_start = app.input_runtime.picker.model_picker_effort_window_start;
-                        if (effort_command and count > 0) {
-                            effort_command_preview = types.ReasoningEffort.parseDisplayLabel(picker_items[picker_index % count]);
+                        picker_items = effort_picker_labels_buf[0..effort_picker_column.count];
+                        picker_index = effort_picker_column.index;
+                        picker_window_start = effort_picker_column.window_start;
+                        if (effort_command) {
+                            effort_command_preview = columns.selectedEffortCompletionFrom(app, picker_query, visible_capabilities);
                         }
                     },
                     .fast => {
-                        const count = input_completion_runtime.CompletionRuntime(App).speedPickerLabelsFrom(
-                            visible_capabilities,
-                            picker_query.query,
-                            &fast_picker_labels_buf,
-                        );
-                        picker_items = fast_picker_labels_buf[0..count];
-                        picker_index = input_completion_runtime.CompletionRuntime(App).speedPickerIndex(
-                            app,
-                            picker_items,
-                        );
-                        picker_window_start = app.input_runtime.picker.model_picker_fast_window_start;
+                        speed_picker_column = columns.speedColumn(app, picker_query, visible_capabilities);
+                        picker_items = speed_picker_column.rows();
+                        picker_index = speed_picker_column.index;
+                        picker_window_start = speed_picker_column.window_start;
                     },
                 }
             }
@@ -912,7 +905,7 @@ pub fn Runtime(comptime App: type) type {
             const visible_effort = if (effort_command_preview) |effort|
                 effort
             else if (pending_model != null and model_supports_effort)
-                pendingPickerEffort(visible_capabilities, model_query, app.input_runtime.picker.model_picker_effort_index)
+                pickerEffortPreview(app, model_query.?, visible_capabilities) orelse model_capabilities.effectiveEffort(visible_capabilities, agent.effort)
             else if (active_capabilities_pending)
                 agent.effort
             else
@@ -923,7 +916,7 @@ pub fn Runtime(comptime App: type) type {
                 true;
             const fast_indicator_active = if (pending_model != null)
                 visible_capabilities.intrinsic_fast or
-                    (model_supports_fast and pendingPickerFastMode(model_query, app.input_runtime.picker.model_picker_fast_index))
+                    (model_supports_fast and pickerSpeedPreview(app, model_query.?, visible_capabilities).fast_mode)
             else
                 visible_capabilities.intrinsic_fast or
                     (session_commands.Commands(App).fastModeOf(app, agent) and active_fast_mode_model_bound);
@@ -968,9 +961,10 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
+            const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
-                visible_capabilities.supports_ultrafast_mode and std.mem.eql(u8, pendingPickerSpeed(model_query, app.input_runtime.picker.model_picker_fast_index), "ultrafast")
+                visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
             else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
                 agent.worker.ultrafastMode()
             else
@@ -994,6 +988,8 @@ pub fn Runtime(comptime App: type) type {
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
+                .shown_wait = wait.shown(&waits, now_ms),
+                .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1149,17 +1145,11 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn pendingPickerEffort(capabilities: model_capabilities.Capabilities, query: ?picker_state.ModelPickerQuery, effort_index: usize) types.ReasoningEffort {
-            if (query) |picker_query| {
-                if (picker_query.stage == .fast) return picker_query.effort;
-                if (picker_query.stage == .effort) {
-                    const typed = std.mem.trim(u8, picker_query.query, " \t");
-                    if (types.ReasoningEffort.parseDisplayLabel(typed)) |effort| {
-                        if (model_capabilities.reasoningEffortSupported(capabilities, effort)) return effort;
-                    }
-                }
-            }
-            return model_capabilities.reasoningEffortAtIndex(capabilities, effort_index);
+        /// The level the open `/model` column previews: the one the text
+        /// picked, or the one Enter would pick in the effort column.
+        fn pickerEffortPreview(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
+            if (query.stage == .fast) return query.effort;
+            return input_completion_runtime.CompletionRuntime(App).selectedEffortCompletionFrom(app, query, capabilities);
         }
 
         fn buildStatuslineItems(
@@ -1193,20 +1183,18 @@ pub fn Runtime(comptime App: type) type {
             return items;
         }
 
-        fn pendingPickerSpeed(query: ?picker_state.ModelPickerQuery, speed_index: usize) []const u8 {
-            if (query) |picker_query| {
-                if (picker_query.stage == .fast) {
-                    const typed = std.mem.trim(u8, picker_query.query, " \t");
-                    for (picker_state.model_picker_speed_options) |speed| {
-                        if (std.ascii.eqlIgnoreCase(typed, speed)) return speed;
-                    }
-                }
+        /// The speed the open `/model` column previews: the one Enter would
+        /// pick in the speed column, else the speed in use.
+        fn pickerSpeedPreview(
+            app: *App,
+            query: picker_state.ModelPickerQuery,
+            capabilities: model_capabilities.Capabilities,
+        ) input_completion_runtime.CompletionRuntime(App).SpeedSelection {
+            const columns = input_completion_runtime.CompletionRuntime(App);
+            if (query.stage == .fast) {
+                if (columns.selectedSpeedCompletion(app, query, capabilities)) |speed| return speed;
             }
-            return picker_state.model_picker_speed_options[speed_index % picker_state.model_picker_speed_options.len];
-        }
-
-        fn pendingPickerFastMode(query: ?picker_state.ModelPickerQuery, speed_index: usize) bool {
-            return std.mem.eql(u8, pendingPickerSpeed(query, speed_index), "fast");
+            return columns.speedSelection(columns.speedInUse(app)).?;
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
@@ -2195,7 +2183,9 @@ pub fn Runtime(comptime App: type) type {
             }
             return .{
                 .shadow_state = result.state(),
-                .animation_visible = frame_ctx.activity_result.painted or footer_frame.composed.loading_marker_visible,
+                // A wait row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
+                .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
+                    footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
                 // The committed pending UI permits adoption even when its preview
@@ -3887,12 +3877,22 @@ fn expectPendingCardFramesAfter(
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..text_utils.utf8BackwardBoundary(message, 40)]));
 }
 
+/// The activity row under a pending card: a submitted prompt that waits to
+/// start shows only its bullet until its wait has lasted the grace
+/// (`wait.wait_grace_ms`), and steering joins a turn whose model runs.
+inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
+    return switch (kind) {
+        .submitted_prompt => "•",
+        .steering => "• Thinking",
+    };
+}
+
 test "a pending card keeps the blank row above the thinking row" {
     const message = "it's really nice now . were u able to animate favicon?";
     const summary = "  6m 25s (↑14 ↓30k)\n";
     const card = "┃ it's really nice now . were u able to animate favicon?\n";
-    const activity_and_footer = "• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        const activity_and_footer = pendingCardActivityRow(kind) ++ "\n\n┃\n\nrun /login · ask · test-model\n";
         // Eight rows leave the card no row between the summary's separator and
         // the gap, so the card waits for the transcript instead of touching
         // the thinking row.
@@ -3915,39 +3915,39 @@ test "a pending card keeps the blank row above the thinking row" {
 
 test "a pending card on an empty transcript keeps the blank row above the thinking row" {
     const message = "the first prompt of the session";
-    // The card starts at the top row, with no separator above it, and the
-    // transcript writes it at the same rows.
-    const frame = "┃ the first prompt of the session\n" ++
-        "\n" ++
-        "• Thinking\n" ++
-        "\n" ++
-        "┃\n" ++
-        "\n" ++
-        "run /login · ask · test-model\n" ++
-        text_utils.repeat("\n", 17);
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        // The card starts at the top row, with no separator above it, and the
+        // transcript writes it at the same rows.
+        const frame = "┃ the first prompt of the session\n" ++
+            "\n" ++
+            pendingCardActivityRow(kind) ++ "\n" ++
+            "\n" ++
+            "┃\n" ++
+            "\n" ++
+            "run /login · ask · test-model\n" ++
+            text_utils.repeat("\n", 17);
         try expectPendingCardFramesAfter(.empty, kind, 24, message, frame, frame);
     }
 }
 
 test "a wrapped pending card keeps its rows when the transcript writes it" {
     const message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
-    const card_to_footer =
-        "  6m 25s (↑14 ↓30k)\n" ++
-        "\n" ++
-        "┃ let's take it further though, and have astra implement it. have it be super\n" ++
-        "┃ careful, with lots of tests\n" ++
-        "\n" ++
-        "• Thinking\n" ++
-        "\n" ++
-        "┃\n" ++
-        "\n" ++
-        "run /login · ask · test-model\n";
-    // A full pane: the frame scrolls the transcript up to fit both card rows.
-    const full = "previous answer\n" ++ "\n" ++ card_to_footer;
-    // A pane with room below the summary: nothing scrolls.
-    const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        const card_to_footer =
+            "  6m 25s (↑14 ↓30k)\n" ++
+            "\n" ++
+            "┃ let's take it further though, and have astra implement it. have it be super\n" ++
+            "┃ careful, with lots of tests\n" ++
+            "\n" ++
+            pendingCardActivityRow(kind) ++ "\n" ++
+            "\n" ++
+            "┃\n" ++
+            "\n" ++
+            "run /login · ask · test-model\n";
+        // A full pane: the frame scrolls the transcript up to fit both card rows.
+        const full = "previous answer\n" ++ "\n" ++ card_to_footer;
+        // A pane with room below the summary: nothing scrolls.
+        const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
         // The frame before the transcript writes the card and the frame after
         // it hold the same rows, so nothing above the composer moves.
         try expectPendingCardFrames(kind, 12, message, full, full);
@@ -3956,18 +3956,18 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
     // Wide characters and an emoji: the card wraps by display width, and the
     // transcript check cuts the message on a character boundary.
     const wide = "日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みますので、ちゃんと二行になります。";
-    const wide_frame = "previous answer\n" ++ "\n" ++
-        "  6m 25s (↑14 ↓30k)\n" ++
-        "\n" ++
-        "┃ 日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みます\n" ++
-        "┃ ので、ちゃんと二行になります。\n" ++
-        "\n" ++
-        "• Thinking\n" ++
-        "\n" ++
-        "┃\n" ++
-        "\n" ++
-        "run /login · ask · test-model\n";
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        const wide_frame = "previous answer\n" ++ "\n" ++
+            "  6m 25s (↑14 ↓30k)\n" ++
+            "\n" ++
+            "┃ 日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みます\n" ++
+            "┃ ので、ちゃんと二行になります。\n" ++
+            "\n" ++
+            pendingCardActivityRow(kind) ++ "\n" ++
+            "\n" ++
+            "┃\n" ++
+            "\n" ++
+            "run /login · ask · test-model\n";
         try expectPendingCardFrames(kind, 12, wide, wide_frame, wide_frame);
     }
 }
@@ -6226,7 +6226,6 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 ");
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     var upgrade_status_buf: [64]u8 = undefined;
     var waiting_note_buf: [128]u8 = undefined;
@@ -6255,7 +6254,6 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 high ");
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     var upgrade_status_buf: [64]u8 = undefined;
     var waiting_note_buf: [128]u8 = undefined;
@@ -6283,7 +6281,6 @@ test "core.app_render_runtime keeps the screen model's fast support in the setti
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model zai/glm-5.3 ");
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     var upgrade_status_buf: [64]u8 = undefined;
     var waiting_note_buf: [128]u8 = undefined;

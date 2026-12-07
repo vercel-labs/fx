@@ -23,6 +23,7 @@ import {
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { bunSpawnFxSync } from "./fx-spawn";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -424,7 +425,7 @@ function lastRecoveryRecords(home: string) {
 
 // Every frame of the tape at `path`, as text.
 function tapeFrames(path: string): string {
-  const replay = Bun.spawnSync([FX_BIN, "replay", path, "--frames"], { stdout: "pipe", stderr: "pipe" });
+  const replay = bunSpawnFxSync(["replay", path, "--frames"], { stdout: "pipe", stderr: "pipe" });
   expect(replay.exitCode).toBe(0);
   return new TextDecoder().decode(replay.stdout);
 }
@@ -1078,6 +1079,98 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       } finally {
         mainTurn1Done.release();
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a session command after an image is refused on a subagent's screen, and the image stays in its composer",
+    async () => {
+      let mainCalls = 0;
+      await withFx((body) => {
+        if (!isMainRequest(body)) return text("child_answer", "SWITCH_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
+          });
+        }
+        return text("main_final", "SWITCH_MAIN_FINAL");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_ANSWER") && pane.includes("reviewer \u00b7 "), 15_000);
+
+        // On the subagent's screen, /clear typed after an image would replace its saved conversation.
+        const image = join(workspace, "refused-draft.png");
+        copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+        await session.sendText(`/image ${image}`);
+        await session.waitForText("attached image: refused-draft.png", 15_000);
+        await session.sendLiteralText("/clear");
+        await session.waitForPane((pane) => pane.includes("Image 1") && pane.includes("/clear"), 15_000);
+        await session.sendKeys("Enter");
+
+        // It does not run there: the subagent's conversation stays, and its image stays in the composer.
+        const refused = await session.waitForText("/clear works on main's screen", 15_000);
+        expect(refused).toContain("SWITCH_CHILD_ANSWER");
+        expect(refused).toContain("Image 1");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a session command typed before an image is refused on a subagent's screen, and the image leaves the composer with it",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx((body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          return text("child_answer", "SWITCH_CHILD_ANSWER");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "SWITCH_TASK look for nothing" },
+          });
+        }
+        return text("main_final", "SWITCH_MAIN_FINAL");
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_FINAL") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await showAgent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("SWITCH_CHILD_ANSWER") && pane.includes("reviewer \u00b7 done \u2193"), 15_000);
+        expect(childCalls).toBe(1);
+
+        // The command goes before the image's placeholder: `/clear [Image #1]`.
+        const image = join(workspace, "refused-before.png");
+        copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+        await session.sendText(`/image ${image}`);
+        await session.waitForText("attached image: refused-before.png", 15_000);
+        await session.sendKeys("Home");
+        await session.sendLiteralText("/clear ");
+        await session.waitForPane((pane) => /\/clear .*Image 1/.test(pane), 15_000);
+        await session.sendKeys("Enter");
+
+        // The command and the placeholder after it leave the composer, and
+        // the image goes with them, so the composer is empty and idle again.
+        const refused = await session.waitForText("/clear works on main's screen", 15_000);
+        expect(refused).toContain("SWITCH_CHILD_ANSWER");
+        const idle = await session.waitForPane((pane) => pane.includes("reviewer \u00b7 done \u2193"), 10_000);
+        expect(idle).not.toContain("Image 1");
+        expect(hasEmptyComposer(idle)).toBe(true);
+
+        // An Enter there sends nothing, and Down then opens the agent list.
+        await session.sendKeys("Enter");
+        await session.sendKeys("Down");
+        const list = await session.waitForText(LIST_HINT, 10_000);
+        expect(list).toMatch(subagentRow("reviewer"));
+        expect(list).not.toMatch(subagentRow("reviewer", "failed"));
+        expect(list).not.toContain("invalid conversation event");
+        expect(childCalls).toBe(1);
+      });
     },
     TIMEOUT,
   );

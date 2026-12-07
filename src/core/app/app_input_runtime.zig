@@ -191,6 +191,22 @@ fn modelPickerStageForTest(app_ref: anytype) picker_state.ModelPickerStage {
     return query.stage;
 }
 
+/// The `/model` column the composer text is in, as the footer draws it.
+fn modelColumnForTest(app: *RoutingFakeApp) input_completion_runtime.CompletionRuntime(RoutingFakeApp).ModelColumn {
+    const Columns = struct {
+        var buf: [32][]const u8 = undefined;
+    };
+    const query = modelPickerQueryForTest(app).?;
+    return input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelColumn(app, query.query, &Columns.buf);
+}
+
+/// The speed the open `/model` speed column highlights.
+fn speedHighlightForTest(app: *RoutingFakeApp) []const u8 {
+    const query = modelPickerQueryForTest(app).?;
+    const column = input_completion_runtime.CompletionRuntime(RoutingFakeApp).speedColumn(app, query, query.capabilities);
+    return column.labels[column.index];
+}
+
 /// The model an open `/model` effort or speed column picked in the text, or "".
 fn pendingModelForTest(app_ref: anytype) []const u8 {
     const query = modelPickerQueryForTest(app_ref) orelse return "";
@@ -2078,23 +2094,6 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     }
                     if (byte >= 32 and byte != 127) {
-                        const insertion_start = if (app.input_runtime.edit_state.selectionRange()) |selection|
-                            selection.start
-                        else
-                            app.input_runtime.edit_state.cursor;
-                        if (byte == '$' and !file_picker_path.contains_position(app.input_runtime.edit_state.input.items, insertion_start) and !usageMenuActive(app) and !paste_rt.composerBorrowedAsQuery(app)) {
-                            if ((try insertComposerSliceBounded(app, agent, &.{byte}, max_input_len)) == .limit_exceeded) {
-                                try input_limit_feedback.report(App, app, .composer, 1);
-                                return;
-                            }
-                            app.input_runtime.picker.resetInlinePickerEpisode();
-                            if (comptime @hasField(App, "skills")) {
-                                app.skills.openMenuWithQuery(.dollar, .{ .start = insertion_start, .end = insertion_start + 1 }, "");
-                            }
-                            app.input_runtime.picker.resetFilePickerIndex();
-                            app.shell.render_requests.request(.footer);
-                            return;
-                        }
                         const result = try insertComposerSliceBounded(
                             app,
                             agent,
@@ -3235,7 +3234,7 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
             app.input_runtime.textReplacementState().commit(app.alloc, &prepared_input);
-            app.input_runtime.picker.dismissInlinePicker(.slash);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
             app.shell.render_requests.request(.footer);
         }
 
@@ -3621,6 +3620,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn syncSkillsMenu(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
+            if (openSkillMentionFromText(app)) return;
             if (!app.skills.menu.active) return;
             if (!app.skills.menu.origin.isMention()) {
                 app.skills.setMenuQuery(
@@ -3630,6 +3630,25 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             app.skills.syncMentionMenu(app.alloc, app.input_runtime.edit_state.input.items);
+        }
+
+        /// A `$` word at the end of the text shows the skill list, as an `@`
+        /// path shows the file list: after any edit that leaves one there,
+        /// and not while Esc hid it or a menu searches with the composer. An
+        /// open list moves to a new `$` word. Returns whether it opened one.
+        fn openSkillMentionFromText(app: *App) bool {
+            const editor = &app.input_runtime.edit_state;
+            const query = app.input_runtime.picker.activeInlineSkillQuery(editor) orelse return false;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return false;
+                const target = app.skills.menu.target orelse return false;
+                if (target.start == query.dollar_offset) return false;
+            }
+            if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return false;
+            if (paste_rt.composerBorrowedAsQuery(app)) return false;
+            app.skills.openMenuWithQuery(.dollar, .{ .start = query.dollar_offset, .end = query.token_start }, "");
+            app.skills.syncMentionMenu(app.alloc, editor.input.items);
+            return true;
         }
 
         fn syncModelMenu(app: *App) void {
@@ -4041,7 +4060,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "skills")) return false;
             if (!app.skills.menuVisible() or !app.skills.menu.origin.isMention()) return false;
             app.skills.closeMenu();
-            app.input_runtime.picker.dismissInlinePicker(.skill);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .skill);
             return true;
         }
 
@@ -5239,7 +5258,7 @@ test "app_input_runtime slash completion movement works while stream is active" 
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
 
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
     try std.testing.expect(!try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
 }
@@ -5606,12 +5625,12 @@ test "app_input_runtime Tab leaves a dismissed slash query unchanged" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "/he");
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "app_input_runtime workspace add handoff dismisses argument completion" {
@@ -5627,7 +5646,7 @@ test "app_input_runtime workspace add handoff dismisses argument completion" {
         "/workspace add ",
         app.input_runtime.edit_state.input.items,
     );
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "help menu whole replacement preserves the prior draft when staging fails" {
@@ -5794,7 +5813,7 @@ test "app_input_runtime Escape dismisses visible slash completions without armin
 
     try std.testing.expectEqualStrings("/", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(cursor_before, app.input_runtime.edit_state.cursor);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
@@ -5803,7 +5822,7 @@ test "app_input_runtime Escape dismisses visible slash completions without armin
 
     try std.testing.expectEqualStrings("/", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(cursor_before, app.input_runtime.edit_state.cursor);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(
         @as(?i64, 2),
         app.input_runtime.gestures.escapeClearArmedAt(),
@@ -5820,7 +5839,7 @@ test "app_input_runtime Escape leaves unmatched slash input with the composer" {
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
     try std.testing.expectEqualStrings("/hezzzzz", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(?i64, 1), app.input_runtime.gestures.escapeClearArmedAt());
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
@@ -5837,11 +5856,11 @@ test "app_input_runtime Escape dismisses slash matches with wrapped input" {
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 11);
 
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
 
-test "app_input_runtime Escape dismisses model and file pickers through one contract" {
+test "app_input_runtime Escape hides model and file pickers until the next edit, through one contract" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
         input: []const u8,
@@ -5861,11 +5880,13 @@ test "app_input_runtime Escape dismisses model and file pickers through one cont
 
         try std.testing.expectEqualStrings(case.input, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(cursor_before, app.input_runtime.edit_state.cursor);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(case.kind));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 
+        // The next edit shows the list again.
         try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(case.kind));
+        try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
+        try std.testing.expectEqual(case.kind, app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state).?);
     }
 }
 
@@ -5886,7 +5907,7 @@ test "app_input_runtime Escape dismisses an idle inline skill completion" {
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
     try std.testing.expectEqualStrings("explain $man", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleInlineSkillCompletion(&app, (&app).agent()) == null);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
@@ -5902,7 +5923,7 @@ test "app_input_runtime Escape dismisses an idle inline slash completion" {
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
     try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(completion_rt.visibleInlineSlashCompletion(&app, (&app).agent()) == null);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
@@ -5995,14 +6016,14 @@ test "app_input_runtime active operation Escape keeps precedence over inline ski
     try std.testing.expect(!app.agent().worker.cancel_requested);
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 2);
 
     try std.testing.expect(app.agent().worker.cancel_requested);
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "app_input_runtime composer editing dismisses auth picker before inserting" {
@@ -6811,7 +6832,7 @@ test "app_input_runtime command skills query tracks bracketed paste" {
     try std.testing.expectEqualStrings("managed", app.skills.selectedMenuSkill().?.name);
 }
 
-test "app_input_runtime dollar opens skills menu and Escape preserves raw text" {
+test "app_input_runtime dollar opens skills menu, Escape preserves raw text, and the next edit shows it again" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -6838,15 +6859,17 @@ test "app_input_runtime dollar opens skills menu and Escape preserves raw text" 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 102);
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$s", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
+    // The next edit of the word shows its list again.
     try Runtime(RoutingFakeApp).handleByte(&app, 'c', RoutingFakeApp.input_byte_limit, 103);
-    try std.testing.expect(!app.skills.menu.active);
-    try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleInlineSkillCompletion(&app, (&app).agent()) == null);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
+    try std.testing.expectEqualStrings("sc", app.skills.menu.query());
 
     try Runtime(RoutingFakeApp).handleByte(&app, '$', RoutingFakeApp.input_byte_limit, 104);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(usize, "$sc".len), app.skills.menu.target.?.start);
 }
 
@@ -7340,7 +7363,7 @@ test "app_input_runtime stream Escape dismisses the visible slash picker before 
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 1);
 
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expect(!app.agent().worker.cancel_requested);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -7859,7 +7882,6 @@ test "model picker spaces do not commit before enter" {
         alloc,
         "/model anthropic/claude-sonnet-4.6 auto",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     try std.testing.expect(
         !try Runtime(RoutingFakeApp).advanceModelPickerOnSpace(&app, (&app).agent()),
@@ -7881,7 +7903,6 @@ test "model picker space from effort reads the picked model's capabilities once"
         alloc,
         "/model anthropic/claude-sonnet-4.6 high",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.capability_reads = 0;
 
     // The model has no speed stage, so the space does not open one.
@@ -7900,7 +7921,6 @@ test "model picker submit from effort reads the picked model's capabilities once
         alloc,
         "/model anthropic/claude-sonnet-4.6 high",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.capability_reads = 0;
 
     try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
@@ -7918,7 +7938,6 @@ test "model picker submit from speed reads the picked model's capabilities once"
         alloc,
         "/model anthropic/claude-opus-4.7 auto ",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.capability_reads = 0;
 
     try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
@@ -8001,7 +8020,6 @@ test "model picker enter commits normal speed from the speed stage" {
         alloc,
         "/model anthropic/claude-opus-4.7 auto ",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
@@ -8035,7 +8053,6 @@ test "active stream Enter commits a complete model choice for the next turn" {
     app.setGatewayControls(model, &efforts, false);
 
     try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " auto");
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.agent().stream.active = true;
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
@@ -8175,11 +8192,17 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    const columns = input_completion_runtime.CompletionRuntime(RoutingFakeApp);
     var projected: [32][]const u8 = undefined;
-    const projected_count = input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerCompletions(&app, "", &projected);
-    const projected_index = input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerIndex(&app, projected[0..projected_count]);
-    try std.testing.expectEqual(@as(usize, 6), projected_index);
-    try std.testing.expectEqual(@as(usize, 1), input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerWindowStart(&app, projected_count, projected_index));
+    const model_column = columns.modelColumn(&app, "", &projected);
+    try std.testing.expectEqual(@as(usize, 6), model_column.index);
+    // The footer fits the stored first row to the rows it draws.
+    try std.testing.expectEqual(@as(usize, 1), list_window.updateEdgeStart(
+        model_column.window_start,
+        model_column.rows.len,
+        model_column.index,
+        list_window.default_max_picker_rows,
+    ));
     try std.testing.expectEqualStrings(current_model, app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
     try std.testing.expect(!app.fast_mode);
@@ -8190,13 +8213,12 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
 
     try std.testing.expectEqual(ModelPickerStage.effort, modelPickerStageForTest(&app));
     try std.testing.expectEqualStrings(current_model, pendingModelForTest(&app));
-    // The effort stage lands on the level the model runs at for the
-    // session's effort, so Enter keeps it.
-    try std.testing.expectEqual(
-        1,
-        app.input_runtime.picker.model_picker_effort_index,
-    );
-    try std.testing.expect((app.input_runtime.picker.model_picker_fast_index == 1));
+    // The effort column starts on the level the model runs at for the
+    // session's effort, and the speed column on the session's speed, so
+    // Enter keeps both.
+    const effort_column = columns.effortColumn(&app, modelPickerQueryForTest(&app).?);
+    try std.testing.expect(effort_column.highlighted().?.eql(types.ReasoningEffort.literal("high")));
+    try std.testing.expectEqualStrings("normal", columns.speedInUse(&app));
     try std.testing.expectEqualStrings(current_model, app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
     try std.testing.expect(!app.fast_mode);
@@ -8275,29 +8297,60 @@ test "app_input_runtime stream model picker opens navigates and selects" {
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
-test "app_input_runtime fast-only model opens the Fast stage while streaming" {
+test "app_input_runtime Space and Enter on default or auto take a model without levels back to its speed column" {
+    const alloc = std.testing.allocator;
+    const model = "provider/speed-only-model";
+    // Each model has no levels: one offers Fast mode, the other only Ultrafast mode.
+    for ([_]bool{ false, true }) |ultrafast_only| {
+        for ([_][]const u8{ " ", "\r" }) |key| {
+            for ([_][]const u8{ "default", "auto" }) |word| {
+                var app = try RoutingFakeApp.init(alloc);
+                defer app.deinit();
+                app.setGatewayControls(model, &.{}, !ultrafast_only);
+                app.gateway_metadata.supports_ultrafast_mode = ultrafast_only;
+                app.model_completion_values = &.{model};
+                const text = try std.mem.concat(alloc, u8, &.{ "/model ", model, " ", word });
+                defer alloc.free(text);
+                try app.input_runtime.textReplacementState().replace(alloc, text);
+                try std.testing.expectEqual(ModelPickerStage.effort, modelPickerStageForTest(&app));
+
+                try feedRoutingBytes(&app, key);
+
+                try std.testing.expectEqualStrings("/model " ++ model ++ " default ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+                try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+            }
+        }
+    }
+}
+
+test "app_input_runtime fast-only model opens the Fast stage while streaming, and Enter keeps the session's speed" {
     const alloc = std.testing.allocator;
     const model = "provider/fast-only-model";
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    app.setGatewayControls(model, &.{}, true);
-    app.model_completion_values = &.{model};
-    app.agent().stream.active = true;
-    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/fast");
+    inline for (.{ false, true }) |fast| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, true);
+        app.model_completion_values = &.{model};
+        app.fast_mode = fast;
+        app.agent().stream.active = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/model provider/fast");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
-    const query = modelPickerQueryForTest(&app) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(ModelPickerStage.fast, query.stage);
-    try std.testing.expectEqualStrings("", query.query);
+        const query = modelPickerQueryForTest(&app) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(ModelPickerStage.fast, query.stage);
+        try std.testing.expectEqualStrings("", query.query);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
-    try std.testing.expect(app.agent().stream.active);
-    try std.testing.expectEqualStrings(model, app.selected_model.items);
-    try std.testing.expect(app.fast_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
-    try std.testing.expectEqualStrings("Next turn will use " ++ model ++ " (effort: default, speed: fast)", app.notice_body.items);
+        try std.testing.expect(app.agent().stream.active);
+        try std.testing.expectEqualStrings(model, app.selected_model.items);
+        try std.testing.expectEqual(fast, app.fast_mode);
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        const notice = if (fast) " (effort: default, speed: fast)" else " (effort: default, speed: normal)";
+        try std.testing.expectEqualStrings("Next turn will use " ++ model ++ notice, app.notice_body.items);
+    }
 }
 
 test "app_input_runtime Enter submits a dismissed slash skill query as text" {
@@ -8313,7 +8366,7 @@ test "app_input_runtime Enter submits a dismissed slash skill query as text" {
     defer app.deinit();
     app.skills.items = @constCast(&skills);
     try app.input_runtime.textReplacementState().replace(alloc, "/custom");
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
@@ -8903,14 +8956,154 @@ test "app_input_runtime model picker window moves up before reverse scrolling" {
 
     var down: usize = 0;
     while (down < 6) : (down += 1) {
-        Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     }
-    try std.testing.expectEqual(@as(usize, 6), app.input_runtime.picker.model_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 6), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 1), modelColumnForTest(&app).window_start);
 
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
-    try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.model_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_completion_window_start);
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
+    try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 1), modelColumnForTest(&app).window_start);
+}
+
+test "app_input_runtime model and effort columns on a short terminal scroll up without jumping" {
+    const alloc = std.testing.allocator;
+    const model = "provider/model-7";
+    const completions: []const []const u8 = &.{
+        "provider/model-0", "provider/model-1", "provider/model-2", "provider/model-3",
+        "provider/model-4", "provider/model-5", "provider/model-6", model,
+    };
+    const efforts = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("low"),  types.ReasoningEffort.literal("medium"),
+        types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("xhigh"),
+    };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    // 8 rows leave each picker three rows.
+    app.shell.layout.rows = 8;
+    app.model_completion_values = completions;
+    app.setGatewayControls(model, &efforts, false);
+
+    // Past the rows a six-row list would hold, Up stays inside the drawn rows.
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+    for (0..6) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 6), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_window_start);
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_window_start);
+    // The footer gets the same first row, and fits it to the rows it draws.
+    try std.testing.expectEqual(@as(usize, 4), modelColumnForTest(&app).window_start);
+
+    // The effort column lists five rows: default and four levels.
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+    for (0..4) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_window_start);
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqualStrings("high", app.input_runtime.picker.effort_highlight.?.displayLabel());
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_window_start);
+    const effort_column = input_completion_runtime.CompletionRuntime(RoutingFakeApp).effortColumn(&app, modelPickerQueryForTest(&app).?);
+    try std.testing.expectEqual(@as(usize, 2), effort_column.window_start);
+}
+
+test "app_input_runtime Enter, Tab, and the status line take the highlighted row over an exact typed match" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.8";
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("xhigh") };
+    {
+        // Down to xhigh, then type high: xhigh stays highlighted, and Tab writes it.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, false);
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
+        try app.input_runtime.insertionState().insertSlice(alloc, "high");
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model " ++ model ++ " xhigh", app.input_runtime.edit_state.input.items);
+    }
+    {
+        // /effort high, then Down: Tab writes the highlighted xhigh.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, false);
+        app.selected_model.clearRetainingCapacity();
+        try app.selected_model.appendSlice(alloc, model);
+        try app.input_runtime.textReplacementState().replace(alloc, "/effort high");
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/effort xhigh", app.input_runtime.edit_state.input.items);
+    }
+    {
+        // A typed model id that another id extends: Down, then Tab, writes the longer one.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_completion_values = &.{ "openai/gpt-5", "openai/gpt-5-mini" };
+        try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5");
+        try std.testing.expectEqualStrings("openai/gpt-5", modelColumnForTest(&app).rows[modelColumnForTest(&app).index]);
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model openai/gpt-5-mini", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "app_input_runtime typed fast on an ultrafast-only model takes the ultrafast row the footer shows" {
+    const alloc = std.testing.allocator;
+    const model = "openai/ultra-only";
+    const text = "/model " ++ model ++ " default fast";
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model " ++ model ++ " default ultrafast", app.input_runtime.edit_state.input.items);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(model, app.selected_model.items);
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        try std.testing.expectEqualStrings("Switched to " ++ model ++ " (effort: default, speed: ultrafast)", app.notice_body.items);
+    }
+}
+
+test "app_input_runtime an edit of the effort word in place makes the pick the person's own" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.7";
+    // The model lists low and high, so the saved xhigh runs at high.
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls(model, &efforts, true);
+    app.model_completion_values = &.{model};
+    app.agent().effort = types.ReasoningEffort.literal("xhigh");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqualStrings("/model " ++ model ++ " high ", app.input_runtime.edit_state.input.items);
+
+    // high -> hgh -> high, with the cursor inside the word.
+    const after_hi = ("/model " ++ model ++ " hi").len;
+    _ = app.input_runtime.edit_state.setCursor(after_hi);
+    try std.testing.expect(app.input_runtime.deletionState(null).delete(alloc, .character_left));
+    try app.input_runtime.insertionState().insertSlice(alloc, "i");
+    try std.testing.expectEqualStrings("/model " ++ model ++ " high ", app.input_runtime.edit_state.input.items);
+    _ = app.input_runtime.edit_state.setCursor(app.input_runtime.edit_state.input.items.len);
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("high", app.agent().effort.displayLabel());
 }
 
 test "app_input_runtime model picker on a short terminal moves up without jumping" {
@@ -8933,11 +9126,11 @@ test "app_input_runtime model picker on a short terminal moves up without jumpin
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
     for (0..4) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
-    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqual(@as(usize, 4), modelColumnForTest(&app).index);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_completion_window_start);
 
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
-    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqual(@as(usize, 3), modelColumnForTest(&app).index);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_completion_window_start);
 }
 
@@ -8974,7 +9167,7 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     app.model_completion_values = &completions;
     app.fast_mode = true;
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
-    app.input_runtime.picker.model_completion_index = 1;
+    try app.input_runtime.picker.highlightModel(alloc, "anthropic/claude-opus-4.7");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.effort, modelPickerStageForTest(&app));
@@ -8994,23 +9187,23 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try feedRoutingBytes(&app, "\x1b[D");
     try std.testing.expectEqual(ModelPickerStage.model, modelPickerStageForTest(&app));
     try std.testing.expectEqualStrings("/model anthropic/claude-opus-4.7", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4.7", app.input_runtime.picker.modelHighlight().?);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
     try std.testing.expectEqualStrings(
         "/model anthropic/claude-opus-4.7 medium ",
         app.input_runtime.edit_state.input.items,
     );
-    // The fast stage lands on the recommended fast default; navigation
-    // still reaches normal and back.
-    try std.testing.expect((app.input_runtime.picker.model_picker_fast_index == 1));
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
-    try std.testing.expect(!(app.input_runtime.picker.model_picker_fast_index == 1));
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
-    try std.testing.expect((app.input_runtime.picker.model_picker_fast_index == 1));
+    // The speed column starts on the session's speed, fast here; the arrows
+    // still reach normal and back.
+    try std.testing.expectEqualStrings("fast", speedHighlightForTest(&app));
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+    try std.testing.expectEqualStrings("normal", speedHighlightForTest(&app));
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+    try std.testing.expectEqualStrings("fast", speedHighlightForTest(&app));
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -9020,6 +9213,33 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), app.last_preference_effort.?);
     try std.testing.expectEqual(true, app.last_preference_fast_mode.?);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime only an effort pick with nothing moved or typed keeps the saved effort" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.7";
+    // The model lists low and high, so the saved xhigh runs at high.
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    const Case = struct { text: []const u8, keys: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\x1b[D\r\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\t\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " high", .keys = "\r\r", .saved = "high" },
+        .{ .text = "/model " ++ model ++ " high ", .keys = "\r", .saved = "high" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\x1b[A\x1b[B\r\r", .saved = "high" },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, true);
+        app.model_completion_values = &.{model};
+        app.agent().effort = types.ReasoningEffort.literal("xhigh");
+        try app.input_runtime.textReplacementState().replace(alloc, case.text);
+        try feedRoutingBytes(&app, case.keys);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(case.saved, app.agent().effort.displayLabel());
+    }
 }
 
 test "app_input_runtime model picker commits a model without options directly" {
@@ -9087,7 +9307,7 @@ test "app_input_runtime model picker exposes opaque Gateway reasoning effort" {
         pendingModelForTest(&app),
     );
 
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -9989,7 +10209,6 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
         const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
         app.setGatewayControls("openai/gpt-5", &efforts, false);
         try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5 ");
-        app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
         try feedRoutingBytes(&app, "\x1b[D");
         try std.testing.expectEqualStrings("/model openai/gpt-5 ", app.input_runtime.edit_state.input.items);
@@ -12651,7 +12870,7 @@ test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out 
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
     // Esc dismissed the picker. A subagent's picker keeps the draft set aside
     // until the next tick settles its target.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
 
     try std.testing.expect(Runtime(RoutingFakeApp).effortCycleShortcutBlocked(&app, app.agent()));
@@ -17714,6 +17933,10 @@ const FakeSubmitApp = struct {
         return self.on_subagent_screen;
     }
 
+    pub fn subagentOnScreen(self: *const FakeSubmitApp) bool {
+        return self.on_subagent_screen;
+    }
+
     pub fn openSubagentTurnWork(self: *FakeSubmitApp) void {
         self.opened_turn_works += 1;
     }
@@ -18041,7 +18264,8 @@ test "composer shortcut line delete handles decoded and raw mutations" {
         try primeComposerHistoryForTest(RoutingFakeApp, &app, "draft");
         try app.input_runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
         app.input_runtime.edit_state.cursor = "alpha\nleftMID".len;
-        app.input_runtime.picker.beginModelPickerColumns(3, true, false);
+        app.input_runtime.picker.effort_highlight = .auto;
+        app.input_runtime.picker.speed_highlight = "fast";
         app.input_runtime.picker.file_completion_index = 4;
 
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
@@ -18055,8 +18279,8 @@ test "composer shortcut line delete handles decoded and raw mutations" {
         );
         try std.testing.expectEqualStrings("alpha\nright\ngamma", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_effort_index);
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
+        try std.testing.expect(app.input_runtime.picker.effort_highlight == null);
+        try std.testing.expect(app.input_runtime.picker.speed_highlight == null);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.file_completion_index);
         try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
         try std.testing.expectEqualStrings("draft", app.input_runtime.composer_history.draftText().?);
@@ -18124,14 +18348,15 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         .path = try alloc.dupe(u8, "/tmp/8.png"),
         .media_type = try alloc.dupe(u8, "image/png"),
     });
-    app.input_runtime.picker.beginModelPickerColumns(3, true, false);
+    app.input_runtime.picker.effort_highlight = .auto;
+    app.input_runtime.picker.speed_highlight = "fast";
     app.input_runtime.edit_state.cursor = 0;
 
     const line_start_action = test_ui_input.shortcutFromControlByte(21);
     try std.testing.expectEqual(@as(?input_action.ShortcutAction, .delete_to_line_start), line_start_action);
     try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
 
@@ -18146,10 +18371,11 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
 
     app.shell.render_requests.clearReason(.footer);
-    app.input_runtime.picker.beginModelPickerColumns(4, true, false);
+    app.input_runtime.picker.effort_highlight = .auto;
+    app.input_runtime.picker.speed_highlight = "fast";
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
         &app,
@@ -18161,7 +18387,7 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
 }
 
 test "composer shortcut line delete joins at non-final line end and rejects unknown bytes" {
@@ -18506,6 +18732,171 @@ test "app_input_runtime a credential command after images or in a paste keeps wa
     }
 }
 
+test "app_input_runtime a session command after an image is refused on a subagent's screen, and the image stays in the composer" {
+    const alloc = std.testing.allocator;
+    const refused = "/clear works on main's screen. Press \u{2193} and pick main to go back.";
+
+    // Typed alone, the command does not run there, and the composer clears.
+    var plain = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer plain.deinit();
+    try plain.input_runtime.edit_state.input.appendSlice(alloc, "/clear");
+    plain.input_runtime.edit_state.cursor = "/clear".len;
+    try Runtime(FakeSubmitApp).submit(&plain, 100);
+    try std.testing.expect(plain.last_command == null);
+    try std.testing.expectEqualStrings(refused, plain.notice_body.items);
+    try std.testing.expectEqualStrings("", plain.input_runtime.edit_state.input.items);
+
+    // After an image, it does not run either. The command leaves the composer, and the image before it stays
+    // there with its placeholder, as it does when a command after an image runs.
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "[Image #1] /clear";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings(refused, app.notice_body.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+}
+
+/// An image staged with a snapshot file at `dir`/`name`, as an attached image is.
+fn appendOwnedPendingImageWithSnapshot(app: *FakeSubmitApp, id: usize, dir: []const u8, name: []const u8) ![]u8 {
+    const snapshot = try std.Io.Dir.path.join(app.alloc, &.{ dir, name });
+    errdefer app.alloc.free(snapshot);
+    var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), snapshot, .{});
+    file.close(io_mod.getIo());
+    try appendOwnedPendingImage(app, id, snapshot);
+    const images = agents.screenAgentOf(app).pending_images.items;
+    images[images.len - 1].snapshot_path = try app.alloc.dupe(u8, snapshot);
+    return snapshot;
+}
+
+fn snapshotExists(path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
+    return true;
+}
+
+test "app_input_runtime a session command before an image is refused on a subagent's screen, and the image leaves with it" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "/clear [Image #1]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, "/clear ".len);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    // The image's placeholder left the composer, so the image is gone too.
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
+
+    // An Enter on the empty composer sends nothing.
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(app.last_prompt == null);
+    try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+}
+
+test "app_input_runtime a session command between images is refused on a subagent's screen, and only the image before it stays" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "[Image #1] /clear [Image #2]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    const kept = try appendOwnedPendingImageWithSnapshot(&app, 1, dir, "kept.png");
+    defer alloc.free(kept);
+    const dropped = try appendOwnedPendingImageWithSnapshot(&app, 2, dir, "dropped.png");
+    defer alloc.free(dropped);
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try appendImageTokenForPlaceholderAt(&app, 2, "[Image #1] /clear ".len);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items[0].id);
+    // The image whose placeholder left goes with its snapshot; the one that stays keeps it.
+    try std.testing.expect(snapshotExists(kept));
+    try std.testing.expect(!snapshotExists(dropped));
+}
+
+test "app_input_runtime a pasted session command refused on a subagent's screen leaves no pasted block behind" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const placeholder = "[Pasted text #7, 1 line]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, placeholder);
+    app.input_runtime.edit_state.cursor = placeholder.len;
+    const filler: [1200]u8 = @splat('x');
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 7,
+        .text = try std.mem.concat(alloc, u8, &.{ "/clear ", &filler }),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = placeholder.len },
+    });
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+}
+
+test "app_input_runtime a command between images keeps only the image before it" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    const input = "[Image #1] /help [Image #2]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/first.png");
+    try appendOwnedPendingImage(&app, 2, "/tmp/second.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try appendImageTokenForPlaceholderAt(&app, 2, "[Image #1] /help ".len);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    // The command runs with its text as typed; the placeholder after it
+    // leaves the composer, and its image goes with it.
+    try std.testing.expectEqualStrings("/help [Image #2]", app.last_command.?);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+}
+
+test "app_input_runtime an Enter with no text sends nothing, and drops an image the composer does not show" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    // Every image shows as its placeholder in the composer's text, so an
+    // image without one is left from a path that lost its placeholder.
+    try appendOwnedPendingImage(&app, 1, "/tmp/orphan.png");
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(app.last_prompt == null);
+    try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
 test "app_input_runtime a prompt sent with the full transcript open while another waits is held, not sent ahead of it" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
@@ -18535,14 +18926,16 @@ test "app_input_runtime images alone sent while a prompt waits for a sign-in are
     try Runtime(FakeSubmitApp).submit(&app, 100);
     app.agent().submission.pending.?.phase = .awaiting_auth;
 
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
+    app.input_runtime.edit_state.cursor = "[Image #1]".len;
     try appendOwnedPendingImage(&app, 1, "/tmp/held-image.png");
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(input_submit_runtime.PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
-    try std.testing.expectEqualStrings("", app.agent().submission.held.items[0].prompt);
+    try std.testing.expectEqualStrings("[Image #1]", app.agent().submission.held.items[0].prompt);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items[0].images.len);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
@@ -18617,7 +19010,7 @@ test "app_input_runtime submit preserves a dismissed slash query" {
 
     try app.input_runtime.edit_state.input.appendSlice(alloc, "/he");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
@@ -19026,7 +19419,8 @@ test "a submit on a subagent's screen opens its turn's work only once the prompt
     const alloc = std.testing.allocator;
     const Submit = struct { text: bool, image: bool, credential: bool = true, queue: bool = true };
     const cases = [_]struct { submit: Submit, opened: usize }{
-        // Text, or an image with no text, is queued and opens one work.
+        // Text, or an image alone, which shows as its placeholder, is
+        // queued and opens one work.
         .{ .submit = .{ .text = true, .image = false }, .opened = 1 },
         .{ .submit = .{ .text = false, .image = true }, .opened = 1 },
         // A prompt that isn't queued, for want of a credential or because
@@ -19048,7 +19442,9 @@ test "a submit on a subagent's screen opens its turn's work only once the prompt
         defer app.deinit();
         if (case.submit.text) try app.input_runtime.edit_state.input.appendSlice(alloc, "check the parser");
         if (case.submit.image) {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
             try appendOwnedPendingImage(&app, 1, "/tmp/only.png");
+            try appendImageTokenForPlaceholderAt(&app, 1, 0);
             app.next_image_id_counter = 2;
         }
         try Runtime(FakeSubmitApp).submit(&app, 100);
@@ -19334,12 +19730,15 @@ test "app_input_runtime idle image-only prompt enters the pending acknowledgemen
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
     app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
+    app.input_runtime.edit_state.cursor = "[Image #1]".len;
     try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expect(app.last_prompt == null);
-    try std.testing.expectEqualStrings("", app.agent().submission.pending.?.draft.prompt);
+    try std.testing.expectEqualStrings("[Image #1]", app.agent().submission.pending.?.draft.prompt);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.pending.?.draft.images.len);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.shell.render_requests.hasReason(.transcript));
@@ -20982,7 +21381,8 @@ test "app_input_runtime image path paste rejects the complete edit without chang
     defer app.deinit();
     try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
     app.input_runtime.edit_state.cursor = 2;
-    app.input_runtime.picker.beginModelPickerColumns(2, true, false);
+    app.input_runtime.picker.effort_highlight = .auto;
+    app.input_runtime.picker.speed_highlight = "fast";
     app.input_runtime.picker.file_completion_index = 4;
     try appendOwnedPendingImage(&app, 3, "/tmp/original.png");
     app.next_image_id_counter = 7;
@@ -20994,8 +21394,8 @@ test "app_input_runtime image path paste rejects the complete edit without chang
 
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
-    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_picker_fast_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
+    try std.testing.expect(app.input_runtime.picker.speed_highlight != null);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);

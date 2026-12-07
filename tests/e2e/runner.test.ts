@@ -34,6 +34,7 @@ import {
   startRemoteSetupFixture,
   writeCliLoginAndTeam,
 } from "./remote-setup-fixture";
+import { bunSpawnFxSync, spawnFx } from "./fx-spawn";
 
 // The `runner` field of `shell`. With the sandbox policy on, the shell schema
 // advertises it, and a run that names it goes to its placement. The sandbox
@@ -476,7 +477,7 @@ describe("ACP advertises the shell runner field only with sandbox execution on",
     const { home, workspace } = createProfile(true);
     const gateway = startFakeGateway([fakeGatewayFinalText("Schema checked.\n"), fakeGatewayFinalText("Schema checked.\n")]);
     gateways.push(gateway);
-    const proc = spawn(FX_BIN, ["acp"], { cwd: workspace, env: gatewayEnv(home, gateway), stdio: ["pipe", "pipe", "pipe"] });
+    const proc = spawnFx(["acp"], { cwd: workspace, env: gatewayEnv(home, gateway), stdio: ["pipe", "pipe", "pipe"] });
     children.push(proc);
     const client = acpClient(proc);
     await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -955,7 +956,7 @@ async function acpRun(
     ...options.env,
   };
   for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
-  const proc = spawn(FX_BIN, ["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+  const proc = spawnFx(["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(proc);
   const pending = new Map<number, (message: any) => void>();
   const elicitations: AcpElicitation[] = [];
@@ -1069,7 +1070,7 @@ async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Arra
   };
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
-  const proc = spawn(FX_BIN, ["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+  const proc = spawnFx(["acp"], { cwd: fixture.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
   children.push(proc);
   const received: Array<Record<string, any>> = [];
   const waiting = new Map<number, () => void>();
@@ -2457,7 +2458,7 @@ describe("the built-in runner process: command line, contract and login (block 5
 
   function runRunner(env: Record<string, string>, args: string[]) {
     const home = createDir();
-    const result = Bun.spawnSync([FX_BIN, ...args], {
+    const result = bunSpawnFxSync(args, {
       cwd: home,
       env: { PATH: process.env.PATH ?? "", HOME: home, ...env },
       stdout: "pipe",
@@ -2470,7 +2471,7 @@ describe("the built-in runner process: command line, contract and login (block 5
   function runRunnerAsync(env: Record<string, string>, args: string[]): Promise<{ code: number | null; stderr: string }> {
     const home = createDir();
     return new Promise((resolve, reject) => {
-      const child = spawn(FX_BIN, args, {
+      const child = spawnFx(args, {
         cwd: home,
         env: { PATH: process.env.PATH ?? "", HOME: home, ...env },
         stdio: ["ignore", "pipe", "pipe"],
@@ -2691,7 +2692,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       command,
     ];
     const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env };
-    const child = spawn(FX_BIN, args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
     children.push(child);
     const result = new Promise<RunnerResult>((resolve, reject) => {
       let stdout = "";

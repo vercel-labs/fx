@@ -26,6 +26,7 @@ const mod_registry = @import("../mods/registry.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const local_time = @import("../shared/local_time.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
@@ -483,6 +484,13 @@ pub const State = struct {
                 },
                 // The status line says so for as long as it's true.
                 .needs_login => {},
+                // A login the shell held dropped: the transcript says so once, with the step to log
+                // in again, and the status line keeps its hint until it's fixed (`mcp_menu.unseen`).
+                .login_dropped => |n| {
+                    const at = if (n.reason.at_ms) |ms| local_time.local(ms) else null;
+                    const words = (login_words.droppedNotice(aa, n.server, n.reason, at) catch return) orelse return;
+                    sink.pushLocked(a.dupe(u8, words) catch return, true);
+                },
                 .not_saved => |n| {
                     const server = safeText(aa, n.server, 160);
                     const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
@@ -1923,4 +1931,15 @@ test "a typed login links its address only when its link fits what a terminal gr
     try std.testing.expect(std.mem.find(u8, text, "\x1b]8;") == null);
     try std.testing.expect(std.mem.find(u8, text, "If it didn't open, go to:") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, fits ++ "x"));
+    // An address that can't be a link target shows as text too, however
+    // short it is, and its escapes show as text.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        const shown = try State.HostSink.signInText(alloc, arena.allocator(), "linear", odd);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "If it didn't open, go to:") != null);
+        try std.testing.expect(std.mem.findAny(u8, shown, "\x1b\x07") == null);
+    }
+    const escaped = try State.HostSink.signInText(alloc, arena.allocator(), "linear", head ++ "a\x1b]8;;https://evil.example\x07");
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, head ++ "a\\x1b]8;;https://evil.example\\x07"));
 }

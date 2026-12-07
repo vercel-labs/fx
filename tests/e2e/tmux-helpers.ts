@@ -19,7 +19,7 @@ import {
   fxEnvChanges,
   PANE_OWN_ENV_KEYS,
   REPO_ROOT,
-  RUNNER_CANARY_ENV_KEY,
+  refuseCopiedEnv,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 
@@ -303,6 +303,9 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+// The row of a prompt that waits to start, or of a turn that waits for the model list, with its seconds (`Name.words` in src/core/wait/wait.zig).
+const LIVE_WAIT_ROW =
+  /^(?:•\s+|\s*)(?:Starting|Reading saved sign-in|Refreshing sign-in|Switching provider|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -375,10 +378,11 @@ function isLiveCauseStatusRow(row: string[]): boolean {
   );
 }
 
-/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
+/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
   if (
     LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_WAIT_ROW.test(pane) ||
     LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
   ) {
     return false;
@@ -985,25 +989,6 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
-/// Throws when `env` carries `RUNNER_CANARY_ENV_KEY` at the value `inherited`
-/// holds. Only a copy of this process's environment, such as
-/// `{ ...process.env }`, carries it, since no test sets it. The launch does not
-/// unset a name the test sets, so the copy would hand the pane every name on
-/// `DEFAULT_UNSET_ENV_KEYS` that the developer's or the runner's shell holds.
-/// A test's own value of such a name passes, even when the shell holds the
-/// same value.
-function refuseCopiedEnv(
-  env: Record<string, string | undefined>,
-  inherited: Record<string, string | undefined>,
-): void {
-  const canary = inherited[RUNNER_CANARY_ENV_KEY];
-  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
-  throw new Error(
-    `TmuxSession env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
-      "Build it with fxChildEnv(...), or set only the names the test needs.",
-  );
-}
-
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
 /// `launchScript` instead of `tmuxCommand`, so large environments (such as a
@@ -1026,7 +1011,14 @@ export function buildTmuxLaunchCommand(opts: {
   tmuxCommand: string;
 } {
   const inherited = opts.inheritedEnv ?? process.env;
-  refuseCopiedEnv(opts.env, inherited);
+  refuseCopiedEnv(
+    "TmuxSession",
+    opts.env,
+    inherited,
+    "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
+      "env but the credentials, and stays there if the test process dies before kill(). fxChildEnv(...) passes " +
+      "too, but puts the whole shell environment in that file.",
+  );
   const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
   const unsetArgs = Object.entries(env).flatMap(([key, value]) =>

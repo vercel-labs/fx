@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import fnmatch
 import json
 import os
 import pathlib
@@ -15,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
 
@@ -24,7 +25,7 @@ REQUIRED_DIRECT_COMMANDS = (
     ("help",),
     ("--version",),
     ("status", "--json"),
-    ("doctor", "--json"),
+    ("doctor", "--all", "--json"),
     ("sessions", "--json"),
 )
 MAX_PROFILE_RUNS = 100
@@ -161,7 +162,12 @@ def _resolve_cwd(repo_root: pathlib.Path, cwd: str) -> pathlib.Path:
         resolved.relative_to(repo_root)
     except ValueError as error:
         raise PgsoError(f"scenario cwd escapes repository: {cwd}") from error
-    if not resolved.is_dir():
+    try:
+        found = checked_is_dir(resolved)
+    except OSError as error:
+        # A folder that is there and cannot be checked is not a missing one.
+        raise PgsoError(f"could not read scenario cwd: {path_error(resolved, error)}") from error
+    if not found:
         raise PgsoError(f"scenario cwd does not exist: {cwd}")
     return resolved
 
@@ -266,7 +272,11 @@ def _parse_scenario(
         if argv != expected_argv:
             raise PgsoError(f"scenario {name} test command mismatch")
         expected_test = repo_root / "tests" / "e2e" / test_file
-        if not expected_test.is_file():
+        try:
+            found = checked_is_file(expected_test)
+        except OSError as error:
+            raise PgsoError(f"could not read E2E test file: {path_error(expected_test, error)}") from error
+        if not found:
             raise PgsoError(f"test file does not exist: {test_file}")
     if profile_runs != 1 and (
         argv[0] != "{binary}"
@@ -303,6 +313,20 @@ def _parse_scenario(
     )
 
 
+def _e2e_test_files(folder: pathlib.Path) -> set[str]:
+    """The names of the `*.test.ts` entries directly in `folder`, as
+    `folder.glob("*.test.ts")` gives them: case and all, hidden names too,
+    and any kind of entry, a link or a folder. Path.glob gives no names for a
+    folder it cannot list, so a locked tests/e2e read as one with no test
+    files; this raises that folder's OSError. A folder that is not there
+    holds no test files, as before."""
+    try:
+        with os.scandir(folder) as entries:
+            return {entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, "*.test.ts")}
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+
+
 def load_corpus(
     path: pathlib.Path,
     *,
@@ -310,9 +334,9 @@ def load_corpus(
 ) -> Corpus:
     path = path.resolve()
     try:
-        # is_file() is inside: before Python 3.14 it raises PermissionError
-        # for a file in a folder without search permission.
-        if not path.is_file():
+        # A manifest in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
             raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -364,10 +388,11 @@ def load_corpus(
             + ", ".join(sorted(duplicated_exclusions))
         )
 
-    discovered_test_files = {
-        test_file.name
-        for test_file in (root / "tests" / "e2e").glob("*.test.ts")
-    }
+    e2e = root / "tests" / "e2e"
+    try:
+        discovered_test_files = _e2e_test_files(e2e)
+    except OSError as error:
+        raise PgsoError(f"could not read E2E test folder: {path_error(e2e, error)}") from error
     classified_test_files = set(test_files) | set(exclusions)
     unclassified = sorted(discovered_test_files - classified_test_files)
     if unclassified:
@@ -410,7 +435,11 @@ def _installed_training_binary(
     corpus: Corpus,
     binary: pathlib.Path,
 ) -> Iterator[pathlib.Path]:
-    if not binary.is_file() or binary.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(binary) or binary.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read training binary: {path_error(binary, error)}") from error
+    if missing:
         raise PgsoError(f"training binary is missing or empty: {binary}")
     canonical = corpus.repo_root / "zig-out" / "bin" / "fx"
     canonical.parent.mkdir(parents=True, exist_ok=True)
@@ -481,12 +510,11 @@ def _cleanup_tmux(
     ):
         raise PgsoError(f"refusing to remove unowned tmux directory: {tmux_dir}")
 
-    # Each test process runs its own server (tests/e2e/tmux-helpers.ts
-    # TEST_TMUX_SERVER), with its socket under tmux_dir, so each socket there
-    # is stopped by its path, as tests/e2e/ci-run-files.sh reset_tmux does;
-    # then the default server of tmux_dir.
+    # Each server started under tmux_dir, the default one included, has its
+    # socket there, so each is stopped by its path, as
+    # tests/e2e/ci-run-files.sh reset_tmux does. A bare `tmux kill-server`
+    # would follow a linked tmux-<uid>/default to a server outside it.
     commands = [("tmux", "-S", str(socket), "kill-server") for socket in _tmux_sockets(tmux_dir)]
-    commands.append(("tmux", "kill-server"))
     cleanup_failure: tuple[str, BaseException] | None = None
     for command in commands:
         try:

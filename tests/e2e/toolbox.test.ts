@@ -421,6 +421,56 @@ describe("toolbox", () => {
     expect(result.stderr.toLowerCase()).not.toContain("toolbox");
   }, 40_000);
 
+  // A person never sees an MCP tool's alias: each row names the tool's
+  // server and its own name, as the TUI's rows do. JSON keeps the alias.
+  test("fx ask's progress rows name an MCP tool by its server and name, never its alias", async () => {
+    const root = createRoot();
+    const steps = () => [
+      fakeGatewayToolCall("open_mcp", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayToolCall("run_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+      fakeGatewayToolCall("direct_mcp", MCP_TOOL, { text: "direct" }),
+      fakeGatewayFinalText("TOOLBOX_MCP_WORDS_DONE"),
+    ];
+    const active = start(steps());
+    const result = await runFx(["ask", "--auto", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const rows = result.stderr.split("\n").filter((line) => line.trim().length > 0);
+    expect(rows).toEqual(["Opening Fixture to echo", "Using Fixture to echo", "Using Fixture to echo"]);
+    expect(result.stderr).not.toContain("mcp_");
+
+    active.stop();
+    const json = start(steps());
+    const jsonResult = await runFx(["ask", "--json", "--auto", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: env(root, json),
+      timeoutMs: 30_000,
+    });
+    expect(jsonResult.code).toBe(0);
+    expect(jsonResult.stdout).toContain(`"${MCP_TOOL}"`);
+    expect(jsonResult.stdout).not.toContain("Fixture to echo");
+  }, 60_000);
+
+  test("fx ask names an MCP tool it could not ask to run in words", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("run_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("TOOLBOX_MCP_BLOCKED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_PERMISSION_MODE: "ask" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("fx ask: blocked action: Using Fixture to echo\n");
+    expect(result.stderr).not.toContain("mcp_");
+    expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
+  }, 40_000);
+
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();
     writeFileSync(

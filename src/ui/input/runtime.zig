@@ -997,18 +997,23 @@ pub const consumeInputEscapeByte = escape_parser.consumeInputEscapeByte;
 pub const consumeInputEscapeByteWithMouse = escape_parser.consumeInputEscapeByteWithMouse;
 pub const controlByteFeatureAction = escape_parser.controlByteFeatureAction;
 
-test "editing input resets the model picker highlights" {
+test "an edit keeps the model picker highlights until the text is no longer the command" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    runtime.picker.beginModelPickerColumns(3, true, false);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
     try runtime.insertionState().insertByte(std.testing.allocator, 'x');
+    try std.testing.expect(runtime.picker.effort_highlight != null);
+    try std.testing.expect(runtime.picker.speed_highlight != null);
 
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.model_picker_effort_index);
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.model_picker_fast_index);
+    _ = runtime.edit_state.setCursor(0);
+    try runtime.insertionState().insertByte(std.testing.allocator, 'x');
+    try std.testing.expect(runtime.picker.effort_highlight == null);
+    try std.testing.expect(runtime.picker.speed_highlight == null);
 }
 
 /// The column of the `/model` command in `runtime`, for a catalog that names
@@ -1310,18 +1315,18 @@ test "active inline slash query preserves leading menu and rejects incomplete to
     try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), mid_cursor.picker.activeInlineSlashQuery(&mid_cursor.edit_state));
 }
 
-test "inline skill dismissal persists for its token episode and resets after whitespace" {
+test "an inline skill list that Esc hid shows again on the next edit of its word" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
     try runtime.textReplacementState().replace(std.testing.allocator, "explain $man");
 
-    runtime.picker.dismissInlinePicker(.skill);
-    try runtime.insertionState().insertByte(std.testing.allocator, 'a');
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.skill));
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .skill);
+    try std.testing.expect(runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
     try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), runtime.picker.activeInlineSkillQuery(&runtime.edit_state));
 
-    try runtime.insertionState().insertByte(std.testing.allocator, ' ');
-    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(.skill));
+    try runtime.insertionState().insertByte(std.testing.allocator, 'a');
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqualStrings("mana", runtime.picker.activeInlineSkillQuery(&runtime.edit_state).?.query);
 }
 
 test "filter completion labels matches query case-insensitively" {
@@ -3364,7 +3369,7 @@ test "input cursor movement edits inside line" {
     try std.testing.expectEqualStrings("ab😀X", runtime.edit_state.input.items);
 }
 
-test "slash completion dismissal survives edits until the slash trigger is removed" {
+test "a slash list that Esc hid stays hidden while the cursor moves and shows again on the next edit" {
     const alloc = std.testing.allocator;
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
@@ -3372,44 +3377,44 @@ test "slash completion dismissal survives edits until the slash trigger is remov
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
     runtime.picker.slash_completion_index = 2;
     runtime.picker.slash_completion_window_start = 1;
-    runtime.picker.dismissInlinePicker(.slash);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .slash);
 
     _ = moveHorizontalForTest(&runtime, .character_left);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
 
     try runtime.insertionState().insertByte(alloc, 'd');
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_window_start);
 
     runtime.inputResetState().clearCurrent(alloc);
-    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
 }
 
-test "inline picker dismissal follows the active trigger kind" {
+test "Esc hides the model and file lists until the next edit that keeps their kind" {
     const alloc = std.testing.allocator;
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
 
     try runtime.textReplacementState().replace(alloc, "/model gpt");
-    runtime.picker.dismissInlinePicker(.model);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .model);
     try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) == null);
 
     try runtime.insertionState().insertByte(alloc, '-');
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.model));
-    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) == null);
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
 
     try runtime.textReplacementState().replace(alloc, "@src");
-    runtime.picker.dismissInlinePicker(.file);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .file);
     try std.testing.expect(runtime.picker.activeFilePickerQuery(&runtime.edit_state) == null);
 
-    try runtime.insertionState().insertByte(alloc, '/');
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.file));
-    try std.testing.expect(runtime.picker.activeFilePickerQuery(&runtime.edit_state) == null);
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqualStrings("sr", runtime.picker.activeFilePickerQuery(&runtime.edit_state).?.query);
 
     runtime.inputResetState().clearCurrent(alloc);
     try runtime.insertionState().insertSlice(alloc, "/");
-    try std.testing.expect(runtime.picker.inline_picker_suppression == null);
+    try std.testing.expect(runtime.picker.hidden_list == null);
 }
 
 test "registered paste skill and image spans are atomic editor boundaries" {
@@ -4554,18 +4559,19 @@ test "line deletion no-op preserves input state and metadata" {
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
-    runtime.picker.beginModelPickerColumns(3, true, false);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     runtime.picker.slash_completion_index = 4;
-    runtime.picker.model_completion_index = 5;
+    try runtime.picker.highlightModel(alloc, "a/model");
     runtime.picker.file_completion_index = 6;
     try std.testing.expect(!try runtime.killRingState(&images).delete(alloc, .line_start));
     try std.testing.expectEqualStrings("alpha\n[Pasted text #7, 1 line]\n[Image #8]", runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
     try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), images.items.len);
-    try std.testing.expectEqual(@as(usize, 3), runtime.picker.model_picker_effort_index);
+    try std.testing.expect(runtime.picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 4), runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 5), runtime.picker.model_completion_index);
+    try std.testing.expect(runtime.picker.modelHighlight() != null);
     try std.testing.expectEqual(@as(usize, 6), runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
@@ -4615,10 +4621,11 @@ test "successful line deletion resets picker state and preserves history draft" 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
     runtime.edit_state.cursor = "alpha\nleftMID".len;
-    runtime.picker.beginModelPickerColumns(3, true, false);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     runtime.picker.file_completion_index = 6;
     try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.model_picker_effort_index);
+    try std.testing.expect(runtime.picker.effort_highlight == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);

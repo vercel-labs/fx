@@ -8,7 +8,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
-import { redirectingIssuer } from "./redirecting-issuer.mjs";
+import { opaqueRedirect, redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-agent-grok.mjs [native|wasm]");
@@ -451,18 +451,38 @@ for (const status of [302, 307]) {
 
 // 11. A refresh carries the refresh token in its body, and a 307 keeps the
 // body, so the refresh never follows a redirect: it fails, the redirect's
-// target hears nothing, and no reply is sent on the expiring token.
-{
+// target hears nothing, and no reply is sent on the expiring token. The
+// refused refresh fails its request without a transport retry, so each
+// request that needed a refresh sends the refresh token once, also when the
+// browser answers with an opaque redirect, when the host's fetch follows the
+// redirect to its target, and when the redirect refuses the account check
+// that sends the refreshed token.
+for (const host of ["refused", "opaque", "followed", "account check refused"]) {
   const issuer = await redirectingIssuer({ access_token: "at-redirected", refresh_token: "rt-redirected", expires_in: 21600, token_type: "Bearer" });
+  const redirect = host === "opaque" ? opaqueRedirect : host === "followed" ? issuer.follow : issuer.send;
+  const redirected = host === "account check refused" ? userinfoUrl : tokenUrl;
   const world = grokWorld({ refreshedToken: "at-redirected" });
   const shown = [];
+  let refreshes = 0;
+  let checks = 0;
   try {
     const outcome = await runTurn({
-      fetch: (input, init) => String(input?.url ?? input) === tokenUrl ? issuer.send(input, init) : world.fetch(input, init),
+      fetch: (input, init) => {
+        const url = String(input?.url ?? input);
+        if (url === tokenUrl) refreshes += 1;
+        if (url === userinfoUrl) checks += 1;
+        return url === redirected ? redirect(input, init) : world.fetch(input, init);
+      },
       onEvent: (event) => shown.push(event),
       credentials: () => credentialsFor("at-expiring", { expiresAt: Date.now() + 60_000 }),
     }).catch((error) => ({ error }));
-    assert.deepEqual(issuer.reached, [], "the refresh token must not reach the redirect's target");
+    const requests = shown.filter((event) => event.type === "transport.start" && [modelsUrl, languageModelsUrl, responsesUrl].includes(event.endpoint));
+    assert.deepEqual(requests.map((event) => `${event.method} ${event.endpoint}`), [`GET ${modelsUrl}`, `POST ${responsesUrl}`], `${host}: the model list and the reply are each sent once`);
+    assert.equal(refreshes, requests.length, `${host}: each request sends the refresh token once`);
+    assert.equal(checks, host === "account check refused" ? requests.length : 0, `${host}: each request sends the refreshed token for its account check at most once`);
+    const retried = new Set(shown.filter((event) => event.type === "transport.retry").map((event) => event.attempt));
+    assert.deepEqual(requests.filter((event) => retried.has(event.attempt)), [], `${host}: a refused refresh is never retried`);
+    assert.equal(issuer.reached.length, host === "followed" ? requests.length : 0, `${host}: the redirect's target hears at most one refresh for each request`);
     assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "the turn fails without a refresh");
     assert.equal(replyRequests(world.log).length, 0, "nothing is sent on the expiring credentials");
     assert.ok(shown.some((event) => event.type === "transport.error"), "the refresh fails the request");
