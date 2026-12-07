@@ -2405,7 +2405,7 @@ pub fn handlePromptWithInputId(
         // model request, whether the store holds the cancel or the host
         // does (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
         if (session.sink.leftTurnCancelled() or prompt_input.resume_cancelled) {
-            try endCancelledResume(alloc, session);
+            try endCancelledResume(alloc, state.alloc, session);
             return .{ .stop_reason = .cancelled };
         }
         var answered_step: ?usize = null;
@@ -5107,10 +5107,11 @@ fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.A
 }
 
 /// Ends the turn a stop left that its host cancelled, as a cancel ends a
-/// running turn: the steers it accepted and never placed go back to the host
-/// as withdrawn, and it commits as interrupted. Nothing reruns and no model
-/// request goes out.
-fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !void {
+/// running turn: the steers it accepted and never placed, before the stop and
+/// during this resume, go back to the host as withdrawn, and it commits as
+/// interrupted. Nothing reruns and no model request goes out. `session_alloc`
+/// owns the queued steering.
+fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5119,7 +5120,7 @@ fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !vo
     }
     var turn = session.sink.leftTurn().?;
     turn.interrupted.terminal_reason = .cancelled;
-    try persistAcpHistoryTurn(alloc, session, turn, null, null);
+    try persistAcpHistoryTurn(alloc, session, turn, null, session_alloc);
     session.sink.dropLeftTurn();
     debug_trace.logf("session", "event=libfx_journal_cancelled_turn_ended session={s} sent=none", .{session.session_id});
 }
