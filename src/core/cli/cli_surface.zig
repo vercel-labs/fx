@@ -36,6 +36,7 @@ const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const doctor_probes = @import("doctor_probes.zig");
+const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -1627,14 +1628,42 @@ fn configureCommandTrace(alloc: Allocator) void {
 }
 
 /// Its callers, `fx login` and `fx provider`, start the command trace first.
-fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    switch (provider) {
-        .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
-        .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
-        .grok => try grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
+/// `hangup_watch` covers the sign-in's waits. The Vercel sign-in sends each
+/// request, its device code, its polls, and its team list, through the
+/// watch's transport, so a hang-up stops the one in flight at once. The
+/// browser sign-ins run on a `login_flow.SignInRuntime`, which stops its own
+/// callback wait and requests when its loop sees the hang-up; the watch's
+/// transport would replace the runtime's cancel flag on each request
+/// (`oauth_transport.Cancellable`), so they keep the plain one. A granted
+/// login that the sign-in did not save stays kept to revoke.
+fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch) !void {
+    var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    const signed_in = switch (provider) {
+        .gateway => login_flow.runLogin(alloc, sign_in_transport.provider(), cfg.url_opener),
+        .codex => chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
+        .grok => grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .google => return error.GoogleLoginUsesDedicatedRunner,
         .configured => return error.ConfiguredProviderUsesEnvironmentAuth,
-    }
+    };
+    signed_in catch |err| return signInFailure(hangup_watch, err);
+}
+
+/// `runProviderLogin` for `fx login`, which runs no watch of its own: stdout
+/// is watched only while the sign-in waits.
+fn runProviderLoginWatched(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
+    try runProviderLogin(alloc, cfg, provider, &hangup_watch);
+}
+
+/// The error a sign-in that failed with `err` ends with. Once the terminal
+/// hung up, any failure, such as a request the watch cancelled or one that
+/// failed in the watch's poll interval, ends quietly
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn signInFailure(hangup_watch: *StdoutHangupWatch, err: anyerror) anyerror {
+    if (!isTerminalOrOutputGone(err) and hangup_watch.hungUp()) return error.TerminalHungUp;
+    return err;
 }
 
 fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_provider.ProviderId, caller: ProviderActivationCaller, err: anyerror) !void {
@@ -1660,8 +1689,10 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
 /// the sign-in refresh and the list or lookup of `fx models`, `fx credits`,
 /// and `fx usage`, the team list and checks of `fx teams`, the checks of
 /// `fx doctor`, the requests of `fx slack`, the revocations of `fx logout`,
-/// and the kept sign-outs that `fx login`, `fx logout`, `fx provider`, and
-/// `fx mcp` send again. When the terminal hangs up, it sets `cancel`,
+/// the sign-ins of `fx login` and `fx provider`, the waits of `fx mcp` on
+/// a server's sign-out, and the kept sign-outs that `fx login`,
+/// `fx logout`, `fx provider`, and `fx mcp` send again. When the terminal
+/// hangs up, it sets `cancel`,
 /// which the requests watch, so the command exits 129 quietly instead of
 /// waiting out a request that hangs (`tests/tla/cli_hangup/CliHangup.tla`
 /// `GoneIsQuiet`). It checks stdout, as a sign-in wait does: a stdin that
@@ -1863,7 +1894,7 @@ fn activateProviderSelectionFallible(
         // the sign-outs that earlier stopped logins kept are sent first.
         try failIfLoginTerminalHungUp();
         try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, target);
-        runProviderLogin(alloc, cfg, target) catch |err| {
+        runProviderLogin(alloc, cfg, target, &hangup_watch) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
             return false;
@@ -2301,7 +2332,7 @@ fn runNonInteractiveWithDeps(
                 return runGooglePlanLogin(alloc, cfg, deps);
             }
             // Preserve the original `fx login` behavior for scripts and users.
-            runProviderLogin(alloc, cfg, login_provider) catch |err| {
+            runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
                 if (isTerminalOrOutputGone(err)) return err;
                 try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
                 return .handled_failure;
@@ -3441,13 +3472,17 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     return .handled_success;
 }
 
+/// As `runProviderLogin`'s browser sign-ins, the sign-in's runtime stops its
+/// own requests when its loop sees the hang-up, so no watch task runs here:
+/// one look at stdout decides whether a failure ends quietly.
 fn runGoogleLoginAttempt(alloc: Allocator, cfg: Config, _: RunDeps, force_consent: bool) ![]u8 {
+    var look: StdoutHangupWatch = .{};
     return google_oauth.runLoginWithOptions(
         alloc,
         cfg.gateway_provider.oauth_transport,
         cfg.url_opener,
         .{ .force_consent = force_consent },
-    );
+    ) catch |err| return signInFailure(&look, err);
 }
 
 fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunResult {
@@ -4132,10 +4167,12 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     var hosts: CliMcpHosts = .{ .alloc = alloc, .cfg = cfg, .workspace_root = workspace_root };
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.mcp_kept };
     // A hang-up stops the kept sign-outs a login, an add, or a logout sends
-    // again; they stay kept, and the verb ends quietly.
+    // again, and a verb's wait on its server, such as a logout's wait for
+    // its revocation; the sign-outs stay kept, and the verb ends quietly.
     var hangup_watch: StdoutHangupWatch = .{};
     hangup_watch.start();
     defer hangup_watch.stop();
+    err.quiet_after_watch = &hangup_watch;
     var kept_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
     var kept_hang_up: McpKeptSignOutHangUp = .{ .watch = &hangup_watch, .out = &out, .err = &err };
     const code = mcp_verbs.run(.{
@@ -4147,6 +4184,7 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
         .agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
+        .cancel = &hangup_watch.cancel,
         .kept_sign_outs = .{
             .transport = kept_transport.provider(),
             .notice = wait_line.notice(),
@@ -4239,6 +4277,10 @@ const DepsWriter = struct {
     /// drops what it is given, so nothing shows after the hang-up
     /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     quiet_after: ?*const DepsWriter = null,
+    /// The command's stdout watch: once it sees the hang-up, this stream drops
+    /// what it is given too, such as the error of a wait the hang-up ended
+    /// before anything reached stdout.
+    quiet_after_watch: ?*StdoutHangupWatch = null,
 
     /// Whether the stream failed because its terminal hung up, which the caller
     /// ends quietly, as `commandFailure` does.
@@ -4265,6 +4307,10 @@ const DepsWriter = struct {
         if (bytes.len == 0) return;
         if (self.quiet_after) |other| if (other.hungUp()) {
             debug_trace.logf("cli", "dropped {d} bytes of {s}: its terminal partner hung up", .{ bytes.len, @tagName(self.stream) });
+            return;
+        };
+        if (self.quiet_after_watch) |watch| if (watch.hungUp()) {
+            debug_trace.logf("cli", "dropped {d} bytes of {s}: stdout hung up", .{ bytes.len, @tagName(self.stream) });
             return;
         };
         const written = switch (self.stream) {
@@ -4325,6 +4371,49 @@ test "a deps writer drops its bytes once the stream it is quiet after hung up" {
     try err.emit("fx mod: something went wrong\n");
     try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
     try std.testing.expect(err.failure == null);
+}
+
+test "a deps writer drops its bytes once its stdout watch sees the hang-up, before stdout was written" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    var recorder: StderrRecorder = .{};
+    var err_buffer: [64]u8 = undefined;
+    var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+    // The watch never started, as when its last look came just before the hang-up.
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+    err.quiet_after_watch = &watch;
+
+    try err.emit("before");
+    try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    try err.emit("fx mcp: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    try std.testing.expect(err.failure == null);
+}
+
+test "a sign-in failure ends quietly once stdout hung up, and keeps its error before" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+    try std.testing.expectEqual(error.TeamRequestFailed, signInFailure(&watch, error.TeamRequestFailed));
+
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    // A request the watch cancelled, or one that failed just after the
+    // hang-up, before the watch looked again.
+    try std.testing.expectEqual(error.TerminalHungUp, signInFailure(&watch, error.Cancelled));
+    try std.testing.expectEqual(error.TerminalHungUp, signInFailure(&watch, error.ChatGptOAuthRequestFailed));
+    // A gone stream keeps its own error.
+    try std.testing.expectEqual(error.OutputReaderGone, signInFailure(&watch, error.OutputReaderGone));
 }
 
 test "a deps writer still writes its stream when the stream it is quiet after failed with a broken pipe" {
@@ -6411,6 +6500,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     // Plain doctor checks the sessions while the network checks run, within
     // their deadline. `--deep` has no limit, so it checks them after. After
     // a hang-up or a signal, doctor checks and removes nothing.
+    doctor_test_controls.holdBeforeSessionCheck();
     const state_result: anyerror!void = if (opts.deep or stop.haltedBeforeStart(&hangup_watch)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     // Runs on every path, so nothing doctor started outlives it.
     if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
@@ -6490,7 +6580,9 @@ const DoctorSessionStop = struct {
     /// also looks itself: a hang-up the watch has not seen yet must not let
     /// `fx doctor --fix` remove anything. The checks during the session check
     /// read only the watch's flag, since they run once for each session, and
-    /// this look records the hang-up for them.
+    /// this look records the hang-up for them (`tests/e2e/cli.test.ts`, "fx
+    /// doctor --fix whose terminal closes just before its session check exits
+    /// 129 and removes nothing").
     fn haltedBeforeStart(self: *DoctorSessionStop, hangup_watch: *StdoutHangupWatch) bool {
         return halted(self) or hangup_watch.hungUp();
     }

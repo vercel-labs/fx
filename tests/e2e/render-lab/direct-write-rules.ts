@@ -66,6 +66,8 @@ export const allowlist: AllowRule[] = [
   rule("src/core/auth/google_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Google CLI login output"),
   rule("src/core/auth/login_flow.zig", "(?:realTerminalHungUp|runLogin)", /fixed_descriptor/, "terminal_probe", "gateway login hang-up probe of stdin and stdout, at the start of the sign-in and in its wait"),
   rule("src/core/auth/login_flow.zig", "selectTeam", /fixed_descriptor/, "terminal_probe", "team choice hang-up probe of stdin and stdout"),
+  rule("src/core/auth/login_flow.zig", "runTeams", /fixed_descriptor/, "terminal_probe", "fx teams hang-up probe of stdout between its steps"),
+  rule("src/core/cli/doctor_probes.zig", "stoppingBeforeStart", /fixed_descriptor/, "terminal_probe", "fx doctor hang-up probe of stdout before each check starts"),
   rule("src/core/auth/chatgpt_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Codex login hang-up probe of stdin and stdout"),
   rule("src/core/auth/google_oauth.zig", "runLoginWithOptions", /fixed_descriptor/, "terminal_probe", "Google login hang-up probe of stdout, and of stdin once it reached end of file"),
   rule("src/core/auth/grok_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Grok login hang-up probe of stdout, and of stdin once it reached end of file"),

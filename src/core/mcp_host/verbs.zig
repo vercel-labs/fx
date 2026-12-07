@@ -440,7 +440,9 @@ pub const Context = struct {
     /// Whether fx's own agent runs the verb (`AI_AGENT=fx`, read by the caller). It may not approve a project server:
     /// trust comes only from the person.
     agent_is_fx: bool,
-    /// Ends a `show` still connecting, such as when fx quits.
+    /// Ends a verb's wait on its server, such as when fx quits or the CLI's
+    /// terminal hangs up: a `show` or an `add` still connecting, and a
+    /// `logout` that waits for its revocation, which then stays kept.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// How a `login` or an `add` sends the sign-outs that earlier logouts
     /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
@@ -1337,7 +1339,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // in the shell, gives it back, so another fx's retry sends it while the
     // shell stays open.
     const failed_lease: kept_sign_outs.FailedLease = if (c.kept_sign_outs == null) .release else .hold;
-    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease) catch |err| switch (err) {
+    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease, c.cancel) catch |err| switch (err) {
         // A held server isn't in the engine; its saved login still goes, and
         // when it can't, nothing changed.
         error.UnknownServer => held: {
