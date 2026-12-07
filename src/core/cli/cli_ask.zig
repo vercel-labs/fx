@@ -2148,14 +2148,18 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.initialize_session_stores(&ctx);
         try ctx.checkCancellation();
         // A --provider flag or FX_PROVIDER pins the provider over a resumed
-        // session's, with the model startup resolved for that provider.
-        if (options.provider_override != null or config_runtime.providerEnvOverride() != null) {
-            ctx.provider = startup.provider;
-            ctx.model = startup.selected_model;
-        }
-        if (startup.model_source == .process_override) {
-            ctx.model = startup.selected_model;
-        } else if (ctx.requested_resume != null) {
+        // session's, with the model startup resolved for that provider, and
+        // --model or FX_MODEL the model (`session_codec.resumedRunPair`).
+        const pair = session_codec.resumedRunPair(.{ .provider = ctx.provider, .model = ctx.model }, .{
+            .provider = if (options.provider_override != null or config_runtime.providerEnvOverride() != null)
+                .{ .provider = startup.provider, .model = startup.selected_model }
+            else
+                null,
+            .model = if (startup.model_source == .process_override) startup.selected_model else null,
+        });
+        ctx.provider = pair.provider;
+        ctx.model = pair.model;
+        if (startup.model_source != .process_override and ctx.requested_resume != null) {
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }

@@ -7175,21 +7175,25 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.workspace_preferences,
                 preferences,
             );
-            if (agent.session_persistence.process_provider_override) |override_provider| {
+            // The settings an FX_PROVIDER pair borrows its model from.
+            var settings: ?config_runtime.Settings = null;
+            defer if (settings) |*value| value.deinit(app.alloc);
+            const process_provider: ?session_codec.ProviderModel = if (agent.session_persistence.process_provider_override) |override_provider|
                 // --provider pins the provider for this resumed launch; the
                 // resolved model arrives through process_model_override below.
-                try provider_runtime.replaceSelection(app, override_provider, preferences.model);
-            } else if (config_runtime.providerEnvOverride() != null) {
-                var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
-                defer settings.deinit(app.alloc);
-                const selected = settings.provider orelse return error.InvalidProviderValue;
-                const model = settings.models.get(selected) orelse fallback: {
+                .{ .provider = override_provider, .model = preferences.model }
+            else if (config_runtime.providerEnvOverride() != null) env: {
+                settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
+                const selected = settings.?.provider orelse return error.InvalidProviderValue;
+                const model = settings.?.models.get(selected) orelse fallback: {
                     const seeded = agent.session_persistence.workspace_preferences orelse return error.ConfiguredModelNotSelected;
                     if (!seeded.provider.eql(selected)) return error.ConfiguredModelNotSelected;
                     break :fallback seeded.model;
                 };
-                try provider_runtime.replaceSelection(app, selected, model);
-            } else try provider_runtime.replaceSelection(app, preferences.provider, preferences.model);
+                break :env .{ .provider = selected, .model = model };
+            } else null;
+            const pair = session_codec.resumedRunPair(.{ .provider = preferences.provider, .model = preferences.model }, .{ .provider = process_provider });
+            try provider_runtime.replaceSelection(app, pair.provider, pair.model);
             if (agent.session_persistence.process_model_override) |model| {
                 try provider_runtime.replaceModel(app, model);
             }

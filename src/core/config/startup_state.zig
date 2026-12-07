@@ -474,10 +474,15 @@ pub fn loadEmbeddedStartupState(
     );
 }
 
+/// A libfx host's startup: it reads no settings files, so it runs `model`,
+/// the environment's (`FX_MODEL`) or fx's default, and a new session keeps
+/// fx's default model on AI Gateway (`seed_provider`, `seed_model`), never
+/// the environment's.
 pub fn loadLibfxStartupState(
     alloc: Allocator,
     workspace_root: []const u8,
     model: []const u8,
+    default_model: []const u8,
     default_agent_step_limit: usize,
 ) Allocator.Error!StartupState {
     const owned_workspace = try alloc.dupe(u8, workspace_root);
@@ -485,10 +490,14 @@ pub fn loadLibfxStartupState(
     const selected_model = try alloc.dupe(u8, model);
     errdefer alloc.free(selected_model);
     const configured_model = try alloc.dupe(u8, model);
+    errdefer alloc.free(configured_model);
+    const seed_model = try alloc.dupe(u8, default_model);
     return .{
         .workspace_root = owned_workspace,
         .selected_model = selected_model,
         .configured_model = configured_model,
+        .seed_provider = .gateway,
+        .seed_model = seed_model,
         .permission_mode = .auto,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
