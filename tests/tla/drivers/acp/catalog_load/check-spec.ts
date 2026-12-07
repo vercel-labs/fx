@@ -10,7 +10,7 @@
 // The planted bugs are the model's `Planted` values, which check.sh also runs,
 // and text mutants that edit one step of the design: the text match must hit
 // exactly once, or the run throws. Every run here lets the model cancel one
-// request (MaxCancel = 1).
+// request (MaxCancel = 1), and lets a load's thread fail to start (SpawnFails).
 //
 //   bun tests/tla/drivers/acp/catalog_load/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +19,7 @@ import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from ".
 
 const SPEC = "AcpCatalogLoad.tla";
 
-const RULES = ["TypeOK", "NoWaitUnderLock", "NoStaleInstall", "JoinsOwnKey", "NoJoinWhenLoaded", "NoEarlyCold", "NoInheritedCancel"];
+const RULES = ["TypeOK", "NoWaitUnderLock", "NoStaleInstall", "JoinsOwnKey", "NoJoinWhenLoaded", "NoEarlyCold", "NoInheritedCancel", "AtMostOneFetch"];
 
 type Constants = { holds?: "fixed" | "today"; reports: boolean; planted?: string };
 type Replacement = { from: string; to: string };
@@ -37,6 +37,7 @@ function cfg(constants: Constants, invariants: string[]): string {
     `    Holds = "${constants.holds ?? "fixed"}"`,
     `    Reports = ${constants.reports ? "TRUE" : "FALSE"}`,
     "    MaxCancel = 1",
+    "    SpawnFails = TRUE",
     `    Planted = "${constants.planted ?? "none"}"`,
     "CHECK_DEADLOCK FALSE",
     "INVARIANTS",
@@ -55,15 +56,17 @@ const WITNESSES: { id: string; constants: Constants; invariant: string }[] = [
   { id: "witness-joiner", constants: { reports: true }, invariant: "WitnessJoinerWaits" },
   { id: "witness-joins-kept", constants: { reports: true }, invariant: "WitnessJoinsKept" },
   { id: "witness-load-after-cancel", constants: { reports: false }, invariant: "WitnessLoadAfterCancel" },
+  { id: "witness-inline-joiner", constants: { reports: true }, invariant: "WitnessInlineJoiner" },
+  { id: "witness-shared-end", constants: { reports: true }, invariant: "WitnessSharedEnd" },
+  { id: "witness-shared-end-host", constants: { reports: false }, invariant: "WitnessSharedEnd" },
 ];
 
-// The host's cancel, as the design writes it: the Gateway's load is kept, the
-// host's aborted load is left, and the generation moves on.
-const CANCEL_KEEP = String.raw`    /\ kept' = IF Reports THEN load[s]
-               ELSE IF Planted = "keep-cancelled-load" THEN [load[s] EXCEPT !.state = "aborted"]
-               ELSE NoLoad
-    /\ gen' = IF ~Reports /\ Planted /= "keep-cancelled-load" THEN gen + 1 ELSE gen
-`;
+// The design's guards that the text mutants below take out: which loads a
+// cancel keeps, which cancels end a fetch, and the waiter that leaves a load
+// that ended cancelled.
+const KEEP = String.raw`LET keep == others # {} \/ ~ends \/ Reports \/ Planted = "keep-cancelled-load"`;
+const ENDS = String.raw`EndsFetch(s) == ~Reports \/ (own[s] = s /\ ~load[s].thread)`;
+const GUARD = String.raw`LeaveGuard == Planted \notin {"waiter-adopts-cancel", "keep-cancelled-load"}`;
 
 const BUGS: Bug[] = [
   { id: "wait-under-lock", note: "the catalog lock is kept through a request's wait", constants: { reports: true, planted: "wait-under-lock" }, expect: "NoWaitUnderLock" },
@@ -78,26 +81,47 @@ const BUGS: Bug[] = [
     expect: "NoInheritedCancel",
   },
   {
+    id: "any-list-answers",
+    note: "X199: a request answers at once from a load in flight when the catalog holds any list, even another key's (the Planted value)",
+    constants: { reports: true, planted: "any-list-answers" },
+    expect: "NoEarlyCold",
+  },
+  {
+    id: "joiner-fetches-inline",
+    note: "X198: a request that joined a load whose thread did not start fetches it too (the Planted value)",
+    constants: { reports: true, planted: "joiner-fetches-inline" },
+    expect: "AtMostOneFetch",
+  },
+  {
+    id: "waiter-adopts-cancel",
+    note: "X204: a request that nobody cancelled adopts the cancellation that its starter's cancel ended a shared fetch with (the Planted value)",
+    constants: { reports: true, planted: "waiter-adopts-cancel" },
+    expect: "NoInheritedCancel",
+  },
+  {
+    id: "waiter-adopts-cancel-host",
+    note: "X204: a request that nobody cancelled adopts the cancellation of the host's fetch that another waiter's turn aborted (the Planted value)",
+    constants: { reports: false, planted: "waiter-adopts-cancel" },
+    expect: "NoInheritedCancel",
+  },
+  {
     id: "cancel-keeps-every-load",
-    note: "6bff1c8c78 as a text edit: a cancelled request keeps its load whatever the provider, and the host still aborts its own",
+    note: "6bff1c8c78 as a text edit: a cancelled request keeps every load for the next call, and a waiter adopts what it ends with",
     constants: { reports: false },
     replacements: [
-      {
-        from: CANCEL_KEEP,
-        to: String.raw`    /\ kept' = IF Reports THEN load[s] ELSE [load[s] EXCEPT !.state = "aborted"]
-    /\ gen' = gen
-`,
-      },
+      { from: KEEP, to: "LET keep == TRUE" },
+      { from: GUARD, to: "LeaveGuard == FALSE" },
     ],
     expect: "NoInheritedCancel",
   },
   {
     id: "cancel-aborts-gateway-load",
-    note: "the turn's cancel reaches the Gateway's load too, which is still kept for the next call",
+    note: "every cancel ends its load's fetch, the Gateway's too, and a waiter adopts what it ends with",
     constants: { reports: true },
-    replacements: [{ from: String.raw`    /\ kept' = IF Reports THEN load[s]
-`, to: String.raw`    /\ kept' = IF Reports THEN [load[s] EXCEPT !.state = "aborted"]
-` }],
+    replacements: [
+      { from: ENDS, to: "EndsFetch(s) == TRUE" },
+      { from: GUARD, to: "LeaveGuard == FALSE" },
+    ],
     expect: "NoInheritedCancel",
   },
 ];
