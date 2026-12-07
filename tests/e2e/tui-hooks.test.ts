@@ -1090,10 +1090,11 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A prompt submitted while a /fast check waits is held with the check (R2.1): nothing reaches the gateway until the
-// check is applied, and then it is sent once, with the setting the check allowed. The fake gateway's request body
-// shows the speed, so the test checks what the model actually receives.
+// check is applied, and then it is sent once, with the setting the check allowed. A second prompt sent meanwhile
+// waits behind it and goes in the same request. The fake gateway's request body shows the speed, so the test checks
+// what the model actually receives.
 test.skipIf(!tmuxAvailable())(
-  "a prompt submitted while a /fast hook check waits is sent once the check allows it, with fast mode on",
+  "a prompt submitted while a /fast hook check waits is sent once the check allows it, with fast mode on and the prompt sent after it",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "fast-prompt-gate-open");
@@ -1111,15 +1112,20 @@ test.skipIf(!tmuxAvailable())(
     await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
     // The prompt stays on screen and nothing reaches the gateway while the check waits.
     expect(await session.capturePane()).toContain("held prompt waits for the check");
-    // A second submit while one is held stays in the composer, as a held credential submit keeps its text (R2.1).
+    // A second prompt sent while one is held leaves the composer and waits behind it as a queued row (R3.8).
     await session.sendText("second prompt");
-    await session.waitForText("second prompt", 3_000);
+    await session.waitForText("┋ second prompt", 3_000);
+    expect(await session.capturePane()).not.toMatch(/^┃ second prompt/m);
     expect(gateway.requestCount()).toBe(0);
 
     writeFileSync(gate, "");
     await session.waitForText("held answer", TIMEOUT);
+    // The second prompt joins the first one's turn, so one request carries both, in the order they were sent.
     expect(gateway.requestCount()).toBe(1);
-    expect(requestSpeed(gateway.requests[0]!.body)).toBe("fast");
+    const body = gateway.requests[0]!.body;
+    expect(body.indexOf("held prompt waits for the check")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("held prompt waits for the check")).toBeLessThan(body.indexOf("second prompt"));
+    expect(requestSpeed(body)).toBe("fast");
   },
   TEST_TIMEOUT,
 );

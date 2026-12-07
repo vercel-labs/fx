@@ -1309,7 +1309,7 @@ const App = struct {
         // The Token Pass check never renews a sign-in, so stopping it
         // returns at once.
         self.token_pass_check.deinit();
-        InputSubmitRuntime.clearPendingSubmission(self, main_agent, "shutdown");
+        InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1416,7 +1416,7 @@ const App = struct {
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
-        InputSubmitRuntime.clearPendingSubmission(self, main_agent, "shutdown");
+        InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
@@ -1874,6 +1874,40 @@ const App = struct {
         );
     }
 
+    /// Admits a prompt that waited behind the pending one, in the same tick that queued that one, so the
+    /// project context and model catalog it refreshed hold for this one too. Like a prompt typed during a turn,
+    /// a plain one joins the pending prompt's turn, and one with images or a skill runs as its own turn after it.
+    pub fn admitHeldPrompt(
+        self: *App,
+        agent: *agents.Agent,
+        draft: *const input_submit_runtime.PendingPromptDraft,
+    ) !void {
+        agent.session.setConversationLanguageFromUserMessage(draft.prompt);
+
+        const skill_tokens = try promptCardSkillTokensFromDisplaySpans(
+            self.alloc,
+            draft.skill_display_spans,
+        );
+        defer if (skill_tokens.len > 0) self.alloc.free(skill_tokens);
+        const queued = try self.snapshotPrompt(
+            agent,
+            draft.prompt,
+            .user,
+            skill_tokens,
+            null,
+            draft.images,
+            draft.turn_id,
+            false,
+        );
+        errdefer releaseUnadmittedPrompt(agent, queued);
+        try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
+        WorkerAppRuntime.syncState(
+            self,
+            agent,
+            app_callbacks.Bindings(App).worker_tool_lifecycle_presenter(agent),
+        );
+    }
+
     pub fn notePendingFrameCommitted(self: *App, agent: *agents.Agent) void {
         InputSubmitRuntime.noteCommittedFrame(self, agent);
     }
@@ -1890,7 +1924,7 @@ const App = struct {
         InputSubmitRuntime.clearPendingSubmission(self, agent, reason);
     }
 
-    pub fn clearPendingSubmissionForSessionTransition(self: *App, agent: *agents.Agent) bool {
+    pub fn clearPendingSubmissionForSessionTransition(self: *App, agent: *agents.Agent) usize {
         return InputSubmitRuntime.clearPendingSubmissionForSessionTransition(self, agent);
     }
 

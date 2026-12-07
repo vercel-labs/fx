@@ -1857,6 +1857,75 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  // The messages of each chat request sent since `from`, each as one string, so the order of two prompts in it can be read.
+  function chatMessagesSince(f: Fixture, from: number): string[] {
+    return f.requests.slice(from).filter(request => request.path === "/v1/chat/completions").map(request => JSON.stringify(request.body.messages));
+  }
+
+  test.skipIf(!tmuxAvailable())("a prompt sent while another waits for a skill refresh shows as queued and reaches the model after it", async () => {
+    // The second prompt leaves the composer at once and waits behind the first
+    // (`src/core/session/submission_state.zig` pendingEnter), and the worker
+    // gets it after the first (`tests/tla/submit_gate/SubmitGate.tla` InOrder).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("second while the first waits");
+      const pane = await waitForPane(held.session, p => p.includes("┋ second while the first waits"));
+      expect(pane).toContain("┋ second while the first waits");
+      expect(pane).not.toMatch(/^┃ second while the first waits/m);
+      // The first prompt still waits for its refresh, so nothing reached the model.
+      expect(f.requests.length).toBe(first);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=prompt_held_for_pending turn_id=\d+ phase=adopted held=1/);
+
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      // A plain held prompt joins the first prompt's turn: one request carries
+      // both, the second after the first as the person's steering.
+      const chats = chatMessagesSince(f, first);
+      expect(chats).toHaveLength(1);
+      const messages = chats[0]!;
+      expect(messages.indexOf("first under locked pins")).toBeGreaterThanOrEqual(0);
+      expect(messages.indexOf("first under locked pins")).toBeLessThan(messages.indexOf("<user_steering>"));
+      expect(messages.indexOf("<user_steering>")).toBeLessThan(messages.indexOf("second while the first waits"));
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+C on a prompt that waits for a skill refresh lets the prompt held behind it go", async () => {
+    // The first held prompt takes the cancelled one's place, with its
+    // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("second while the first waits");
+      expect(await waitForPane(held.session, p => p.includes("┋ second while the first waits"))).toContain("┋ second while the first waits");
+
+      await held.session.sendKeys("C-c");
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=held_prompt_promoted turn_id="), TIMEOUT_MS)).toBe(true);
+      held.locks.release();
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      const sent = sentSince(f, first);
+      expect(sent).toContain("second while the first waits");
+      expect(sent).not.toContain("first under locked pins");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {

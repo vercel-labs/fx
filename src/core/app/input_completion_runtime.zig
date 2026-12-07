@@ -643,6 +643,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             var steering = try agent.worker.snapshotSteeringPresentation(app.alloc);
             defer steering.deinit(app.alloc);
+            if (comptime agents.hasAgentField(App, "submission")) try agent.submission.addHeldToSteering(app.alloc, &steering);
             const requested_banner_rows = render_input.steeringBannerRowsForMessages(
                 steering.messages,
                 steering.waits_for_boundary,

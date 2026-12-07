@@ -1259,18 +1259,28 @@ pub fn Runtime(comptime App: type) type {
             writeDroppedSaveFailureNotice(app, failure, "session_switch");
         }
 
-        /// Says, in the session a switch opened, that the prompt which had not started was not sent. The worker
-        /// never had it, so the session the switch left keeps no record of it (R3.8).
+        /// Says, in the session a switch opened, how many prompts that had not started were not sent: the
+        /// waiting one and the ones held behind it. The worker never had them, so the session the switch left
+        /// keeps no record of them (R3.8).
         fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
-                !@hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompt"))
+                !@hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts"))
             {
                 return;
             }
-            if (!agent.session_persistence.switch_dropped_unstarted_prompt) return;
-            agent.session_persistence.switch_dropped_unstarted_prompt = false;
+            const dropped = agent.session_persistence.switch_dropped_unstarted_prompts;
+            agent.session_persistence.switch_dropped_unstarted_prompts = 0;
+            if (dropped == 0) return;
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = dropped_unstarted_prompt_notice }, true);
+            var buf: [128]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            const body = if (dropped == 1)
+                dropped_unstarted_prompt_notice
+            else blk: {
+                try w.print("Your last {d} prompts had not started, so they were not sent.", .{dropped});
+                break :blk w.buffered();
+            };
+            try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
         }
 
         fn noteKeptQueuedPrompts(app: *App, agent: *AppAgent) !void {
@@ -1399,9 +1409,9 @@ pub fn Runtime(comptime App: type) type {
                 // A switch can begin its cancellation twice, and only the first finds the prompt.
                 const dropped = App.clearPendingSubmissionForSessionTransition(app, agent);
                 if (comptime agents.hasAgentField(App, "session_persistence") and
-                    @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompt"))
+                    @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts"))
                 {
-                    if (dropped) agent.session_persistence.switch_dropped_unstarted_prompt = true;
+                    agent.session_persistence.switch_dropped_unstarted_prompts += dropped;
                 }
             } else {
                 if (comptime @hasDecl(App, "clearPendingSubmission")) {
@@ -14760,8 +14770,8 @@ const Eb03SwitchApp = struct {
         authority_mutex: std.Io.Mutex = .init,
     } = .{},
     notices: std.ArrayList([]u8) = .empty,
-    /// Whether the next session change finds a prompt the worker never had.
-    drops_unstarted_prompt: bool = false,
+    /// How many prompts the worker never had the next session change finds.
+    drops_unstarted_prompts: usize = 0,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !Eb03SwitchApp {
         return .{
@@ -14802,10 +14812,10 @@ const Eb03SwitchApp = struct {
         try self.notices.append(self.alloc, try self.alloc.dupe(u8, notice.body));
     }
 
-    pub fn clearPendingSubmissionForSessionTransition(self: *Eb03SwitchApp, target: *agents.Agent) bool {
+    pub fn clearPendingSubmissionForSessionTransition(self: *Eb03SwitchApp, target: *agents.Agent) usize {
         target.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
-        defer self.drops_unstarted_prompt = false;
-        return self.drops_unstarted_prompt;
+        defer self.drops_unstarted_prompts = 0;
+        return self.drops_unstarted_prompts;
     }
 
     fn writeTranscriptClassified(
@@ -15146,7 +15156,7 @@ test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and fa
     try std.testing.expect(std.mem.find(u8, trace, "secret-text") == null);
 }
 
-test "a /new that drops a prompt which had not started says once that it was not sent" {
+test "a /new that drops prompts which had not started says once how many were not sent" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15166,23 +15176,30 @@ test "a /new that drops a prompt which had not started says once that it was not
     Runtime(Eb03SwitchApp).enableSessionStores(&app, app.agent());
 
     const countNotices = struct {
-        fn count(notices: []const []u8) usize {
+        fn count(notices: []const []u8, text: []const u8) usize {
             var n: usize = 0;
             for (notices) |notice| {
-                if (std.mem.eql(u8, notice, dropped_unstarted_prompt_notice)) n += 1;
+                if (std.mem.eql(u8, notice, text)) n += 1;
             }
             return n;
         }
     }.count;
+    const plural_notice = "Your last 3 prompts had not started, so they were not sent.";
 
-    app.drops_unstarted_prompt = true;
+    app.drops_unstarted_prompts = 1;
     try Runtime(Eb03SwitchApp).newSession(&app, app.agent());
-    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items));
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, dropped_unstarted_prompt_notice));
+
+    // The prompts held behind the one that had not started are counted with it.
+    app.drops_unstarted_prompts = 3;
+    try Runtime(Eb03SwitchApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, plural_notice));
 
     // A switch with no such prompt says nothing more.
     try Runtime(Eb03SwitchApp).newSession(&app, app.agent());
-    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items));
-    try std.testing.expect(!app.agent().session_persistence.switch_dropped_unstarted_prompt);
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, dropped_unstarted_prompt_notice));
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, plural_notice));
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_dropped_unstarted_prompts);
 }
 
 test "eb03: /new switch keeps accepted records and shows singular and plural switch notice" {
