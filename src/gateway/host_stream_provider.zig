@@ -940,6 +940,7 @@ test "a host GET waits for its status and body while pulsing, then closes" {
 test "a host GET stops on cancellation, on a failed status and at its deadline" {
     const io = std.testing.io;
     const Case = struct {
+        name: []const u8,
         host: ScriptedGet,
         cancelled_before: bool = false,
         cancel_on_pulse: bool = false,
@@ -947,13 +948,14 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         expected: anyerror,
     };
     const cases = [_]Case{
-        .{ .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
-        .{ .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
-        .{ .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
-        .{ .host = .{ .status_result = -2 }, .expected = error.Cancelled },
-        .{ .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
+        .{ .name = "cancelled before the request", .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
+        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
+        .{ .name = "a failed status", .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
+        .{ .name = "a status the host cancelled", .host = .{ .status_result = -2 }, .expected = error.Cancelled },
+        .{ .name = "past its deadline", .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var host = case.host;
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
         var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
