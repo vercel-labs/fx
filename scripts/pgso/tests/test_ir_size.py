@@ -3068,6 +3068,206 @@ class TailMergeStringsTests(LlvmCase):
             self.assertIn(kept, cleaned)
 
 
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class OverlayPointerConstantsTests(LlvmCase):
+    def text(self, bitcode: pathlib.Path) -> str:
+        return subprocess.run(
+            [str(LLVM_BIN / "llvm-dis"), str(bitcode), "-o", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    def test_overlaid_pointer_constants_and_hole_filled_entries_read_back_identical(self) -> None:
+        ir = (
+            '@str_a = private unnamed_addr constant [6 x i8] c"alpha\\00", align 1\n'
+            '@str_b = private unnamed_addr constant [5 x i8] c"beta\\00", align 1\n'
+            '@str_c = private unnamed_addr constant [6 x i8] c"gamma\\00", align 1\n'
+            '@str_d = private unnamed_addr constant [6 x i8] c"delta\\00", align 1\n'
+            # Sparse structs with large undef holes plus relocated pointers.
+            '@msg_a = internal unnamed_addr constant { ptr, i64, [96 x i8], i64 } '
+            '{ ptr @str_a, i64 5, [96 x i8] undef, i64 11 }, align 8\n'
+            '@msg_b = internal unnamed_addr constant { [16 x i8], ptr, i64, [80 x i8], i64 } '
+            '{ [16 x i8] undef, ptr @str_b, i64 4, [80 x i8] undef, i64 22 }, align 8\n'
+            # Dense small pointer struct (0 undef) that fits inside the undef hole.
+            '@dense_pair = internal unnamed_addr constant { ptr, i64, ptr, i64 } '
+            '{ ptr @str_c, i64 5, ptr @str_d, i64 5 }, align 8\n'
+            # Sparse struct pointing to another overlaid constant.
+            '@outer = internal unnamed_addr constant { ptr, [88 x i8], i64 } '
+            '{ ptr @msg_a, [88 x i8] undef, i64 33 }, align 8\n'
+            "define internal i32 @check_all() minsize {\n"
+            "  %pa = load ptr, ptr @msg_a, align 8\n"
+            "  %la = load i64, ptr getelementptr inbounds (i8, ptr @msg_a, i64 8), align 8\n"
+            "  %ta = load i64, ptr getelementptr inbounds (i8, ptr @msg_a, i64 112), align 8\n"
+            "  %ca = load i8, ptr %pa, align 1\n"
+            "  %pb = load ptr, ptr getelementptr inbounds (i8, ptr @msg_b, i64 16), align 8\n"
+            "  %lb = load i64, ptr getelementptr inbounds (i8, ptr @msg_b, i64 24), align 8\n"
+            "  %tb = load i64, ptr getelementptr inbounds (i8, ptr @msg_b, i64 112), align 8\n"
+            "  %cb = load i8, ptr %pb, align 1\n"
+            "  %pc = load ptr, ptr @dense_pair, align 8\n"
+            "  %pd = load ptr, ptr getelementptr inbounds (i8, ptr @dense_pair, i64 16), align 8\n"
+            "  %cc = load i8, ptr %pc, align 1\n"
+            "  %cd = load i8, ptr %pd, align 1\n"
+            "  %po = load ptr, ptr @outer, align 8\n"
+            "  %po_str = load ptr, ptr %po, align 8\n"
+            "  %co = load i8, ptr %po_str, align 1\n"
+            "  %to = load i64, ptr getelementptr inbounds (i8, ptr @outer, i64 96), align 8\n"
+            "  %ok1 = icmp eq i8 %ca, 97\n"
+            "  %ok2 = icmp eq i8 %cb, 98\n"
+            "  %ok3 = icmp eq i8 %cc, 103\n"
+            "  %ok4 = icmp eq i8 %cd, 100\n"
+            "  %ok5 = icmp eq i8 %co, 97\n"
+            "  %s1 = add i64 %la, %lb\n"
+            "  %s2 = add i64 %ta, %tb\n"
+            "  %s3 = add i64 %s1, %s2\n"
+            "  %s4 = add i64 %s3, %to\n"
+            "  %ok6 = icmp eq i64 %s4, 75\n"
+            "  %a1 = and i1 %ok1, %ok2\n"
+            "  %a2 = and i1 %ok3, %ok4\n"
+            "  %a3 = and i1 %ok5, %ok6\n"
+            "  %a4 = and i1 %a1, %a2\n"
+            "  %ok = and i1 %a4, %a3\n"
+            "  %res = select i1 %ok, i32 0, i32 1\n"
+            "  ret i32 %res\n"
+            "}\n"
+            "define i32 @main() minsize {\n"
+            "  %r = call i32 @check_all()\n"
+            "  ret i32 %r\n"
+            "}\n"
+        )
+        source = self.assemble("ptr_overlay_ok", ir)
+        result, output = self.run_pass("overlay-pointer-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("overlay-pointer-constants", summary["pass"])
+        self.assertEqual(4, summary["members"], summary)
+        self.assertEqual(1, summary["hole_filled"], summary)
+        self.assertGreater(summary["saved_bytes"], 100, summary)
+        self.assertLess(summary["blob_bytes"], summary["member_bytes"], summary)
+
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("@pgso.overlaid_ptr_constants = internal unnamed_addr constant <{", cleaned)
+        for name in ("@msg_a = internal unnamed_addr alias", "@msg_b = internal unnamed_addr alias",
+                     "@dense_pair = internal unnamed_addr alias", "@outer = internal unnamed_addr alias"):
+            self.assertIn(name, cleaned)
+        folded = self.root / "ptr_overlay_folded.bc"
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=instsimplify", str(output), "-o", str(folded)], check=True)
+        self.assertIn("ret i32 0", self.text(folded))
+
+        # Compile and execute natively when llc and zig are available so real
+        # relocations are resolved and checked on the host.
+        zig = shutil.which("zig")
+        llc = LLVM_BIN / "llc"
+        if zig and llc.is_file():
+            native_src = self.root / "ptr_overlay_native.ll"
+            native_src.write_text(ir)
+            native_bc = self.root / "ptr_overlay_native.bc"
+            subprocess.run([str(LLVM_BIN / "llvm-as"), str(native_src), "-o", str(native_bc)], check=True)
+            nr, native_out = self.run_pass("overlay-pointer-constants", native_bc)
+            self.assertEqual(0, nr.returncode, nr.stderr)
+            native_clean = self.root / "ptr_overlay_native.clean.bc"
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=globaldce,verify", str(native_out), "-o", str(native_clean)],
+                check=True,
+            )
+            obj = self.root / "ptr_overlay_native.o"
+            exe = self.root / "ptr_overlay_native"
+            subprocess.run([str(llc), "-O2", "-filetype=obj", str(native_clean), "-o", str(obj)], check=True)
+            subprocess.run([zig, "cc", str(obj), "-o", str(exe)], check=True)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(0, run.returncode, f"stdout={run.stdout!r} stderr={run.stderr!r}")
+
+    def test_hot_address_used_placed_unaligned_and_writable_relocated_data_are_never_moved(self) -> None:
+        ir = (
+            '@sym = private unnamed_addr constant [4 x i8] c"xyz\\00", align 1\n'
+            '@hot_direct = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 1 }, align 8\n'
+            '@hot_indirect = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 2 }, align 8\n'
+            '@hot_holder = internal constant { ptr } { ptr @hot_indirect }, align 8\n'
+            '@writable_reloc = internal unnamed_addr global { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 3 }, align 8\n'
+            '@compared = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 4 }, align 8\n'
+            '@p2i = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 5 }, align 8\n'
+            '@significant = internal constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 6 }, align 8\n'
+            '@placed = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 7 }, section "__DATA_CONST,__fx", align 8\n'
+            '@used_one = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 8 }, align 8\n'
+            '@aliased = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 9 }, align 8\n'
+            '@alias_of_aliased = internal alias { ptr, [96 x i8], i64 }, ptr @aliased\n'
+            '@unaligned_ptr = internal unnamed_addr constant <{ i32, ptr, [96 x i8] }> <{ i32 1, ptr @sym, [96 x i8] undef }>, align 8\n'
+            '@as1_ptr = internal unnamed_addr addrspace(1) constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 10 }, align 8\n'
+            '@__zig_error_name_table = internal unnamed_addr constant { ptr, [96 x i8], i64 } { ptr @sym, [96 x i8] undef, i64 11 }, align 8\n'
+            '@float_leaf = internal unnamed_addr constant { ptr, double, [96 x i8] } { ptr @sym, double 1.5, [96 x i8] undef }, align 8\n'
+            '@llvm.used = appending global [1 x ptr] [ptr @used_one], section "llvm.metadata"\n'
+            "declare void @sink(ptr)\n"
+            "declare void @sink_as1(ptr addrspace(1))\n"
+            "define void @hot_fn() {\n"
+            "  call void @sink(ptr @hot_direct)\n"
+            "  call void @sink(ptr @hot_holder)\n"
+            "  ret void\n"
+            "}\n"
+            "define i64 @cold_fn(ptr %p) minsize {\n"
+            "  call void @sink(ptr @writable_reloc)\n"
+            "  call void @sink(ptr @significant)\n"
+            "  call void @sink(ptr @placed)\n"
+            "  call void @sink(ptr @used_one)\n"
+            "  call void @sink(ptr @alias_of_aliased)\n"
+            "  call void @sink(ptr @unaligned_ptr)\n"
+            "  call void @sink_as1(ptr addrspace(1) @as1_ptr)\n"
+            "  call void @sink(ptr @__zig_error_name_table)\n"
+            "  call void @sink(ptr @float_leaf)\n"
+            "  %cmp = icmp eq ptr %p, @compared\n"
+            "  %iv = ptrtoint ptr @p2i to i64\n"
+            "  %z = zext i1 %cmp to i64\n"
+            "  %sum = add i64 %iv, %z\n"
+            "  ret i64 %sum\n"
+            "}\n"
+        )
+        source = self.assemble("ptr_overlay_skip", ir)
+        result, output = self.run_pass("overlay-pointer-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["members"], summary)
+        self.assertEqual(0, summary["saved_bytes"], summary)
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@pgso.overlaid_ptr_constants", cleaned)
+        for kept in (
+            "@hot_direct = internal",
+            "@hot_indirect = internal",
+            "@writable_reloc = internal",
+            "@compared = internal",
+            "@p2i = internal",
+            "@significant = internal",
+            "@placed = internal",
+            "@used_one = internal",
+            "@aliased = internal",
+            "@unaligned_ptr = internal",
+            "@as1_ptr = internal",
+            "@__zig_error_name_table = internal",
+            "@float_leaf = internal",
+        ):
+            self.assertIn(kept, cleaned)
+
+    def test_single_sparse_constant_without_savings_is_untouched(self) -> None:
+        ir = (
+            '@sym = private unnamed_addr constant [4 x i8] c"abc\\00", align 1\n'
+            '@only_one = internal unnamed_addr constant { ptr, [64 x i8] } { ptr @sym, [64 x i8] undef }\n'
+            "declare void @sink(ptr)\n"
+            "define void @cold_fn() minsize {\n"
+            "  call void @sink(ptr @only_one)\n"
+            "  ret void\n"
+            "}\n"
+        )
+        source = self.assemble("ptr_overlay_single", ir)
+        result, output = self.run_pass("overlay-pointer-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["members"], summary)
+        self.assertEqual(0, summary["saved_bytes"], summary)
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@pgso.overlaid_ptr_constants", cleaned)
+        self.assertIn("@only_one = internal unnamed_addr constant", cleaned)
+
+
 class IrSizeJsonOutputTests(unittest.TestCase):
     def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
         # The deep review of #4753: the pipeline copies this script's stdout

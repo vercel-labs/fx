@@ -848,11 +848,24 @@ def rewrite_sparse_constants(
         )
         _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
         compacted.unlink()
+        ptr_overlaid = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".ptr-overlaid"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "overlay-pointer-constants", tail_merged, ptr_overlaid),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "overlay-pointer-constants.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(ptr_overlaid, "pointer-overlaid bitcode")
+        tail_merged.unlink()
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
+            ir_size_argv(toolchain, "cold-memops", ptr_overlaid, memops),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -860,7 +873,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        tail_merged.unlink()
+        ptr_overlaid.unlink()
         cleanup_input = memops
     if paths.selector in ("fx", "unit_tests"):
         merged_similar = paths.profile_use_bitcode.with_name(
