@@ -141,6 +141,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             settle_pending_compaction(agent, .{ .outcome = .cancelled });
             agent.submission.compaction_pending = false;
             agent.submission.compaction_operation = null;
+            // A sign-in retry set while the compaction waited is its own, so it goes with it.
+            agent.submission.retry_after_auth = false;
             debug_trace.logf("input", "manual compaction intent cleared reason={s}", .{reason});
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "cancelPromptCredentialRefresh")) app.auth.cancelPromptCredentialRefresh();
@@ -619,7 +621,11 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// pending prompt and the ones held behind it. No session log keeps
         /// such a prompt, so the caller says they were not sent (R3.8).
         pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) usize {
-            if (comptime agents.hasAgentField(App, "submission")) clear_context_compaction(app, agent, "session_transition");
+            if (comptime agents.hasAgentField(App, "submission")) {
+                clear_context_compaction(app, agent, "session_transition");
+                // The session goes, and the composer draft a sign-in retry would send goes with it, whatever waits.
+                agent.submission.retry_after_auth = false;
+            }
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "cancelProviderPreparation")) _ = app.auth.cancelProviderPreparation();
             }
@@ -3377,6 +3383,39 @@ test "a queued prompt that leaves keeps a sign-in retry, which is the composer's
 
     try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expect(app.agent().submission.retry_after_auth);
+}
+
+test "a session change forgets a sign-in retry when no prompt waits or the waiting prompt is queued" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+
+    var none = try pendingLifecycleFake(std.testing.allocator, 681);
+    defer none.deinit();
+    Runtime.clearPendingSubmission(&none, (&none).agent(), "test_setup");
+    Runtime.requestPromptRetryAfterAuth(none.agent());
+    try std.testing.expectEqual(@as(usize, 0), Runtime.clearPendingSubmissionForSessionTransition(&none, (&none).agent()));
+    try std.testing.expect(!none.agent().submission.retry_after_auth);
+
+    var queued = try pendingLifecycleFake(std.testing.allocator, 682);
+    defer queued.deinit();
+    Runtime.noteCommittedFrame(&queued, (&queued).agent());
+    Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
+    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    Runtime.requestPromptRetryAfterAuth(queued.agent());
+    try std.testing.expectEqual(@as(usize, 0), Runtime.clearPendingSubmissionForSessionTransition(&queued, (&queued).agent()));
+    try std.testing.expect(!queued.agent().submission.retry_after_auth);
+}
+
+test "cancelling a waiting compaction forgets its sign-in retry" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 683);
+    defer app.deinit();
+    app.agent().submission.compaction_pending = true;
+    Runtime.requestPromptRetryAfterAuth(app.agent());
+
+    try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
+
+    try std.testing.expect(!app.agent().submission.compaction_pending);
+    try std.testing.expect(!app.agent().submission.retry_after_auth);
 }
 
 test "past the held prompt cap, /sandbox setup writes one notice that says why and how to try again" {
