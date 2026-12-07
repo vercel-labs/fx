@@ -373,7 +373,7 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
-  test("a malformed settings file fails with its path, a refused env value fails, and a bad step limit says what fx uses", async () => {
+  test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_PERMISSION_MODE: "garbage", FX_MAX_AGENT_STEPS: "abc" }));
@@ -381,7 +381,8 @@ describe("fx doctor local checks", () => {
     expect(result.stdout).not.toMatch(/no config files found/);
     expect(result.stdout).toMatch(/^  ✗ env +FX_PERMISSION_MODE accepts ask, auto, or full-access/m);
     expect(result.stdout).not.toContain("FX_PERMISSION_MODE=garbage");
-    expect(result.stdout).toMatch(/^  ! env +FX_MAX_AGENT_STEPS=abc /m);
+    expect(result.stdout).toMatch(/^  ✗ env +FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit/m);
+    expect(result.stdout).not.toContain("FX_MAX_AGENT_STEPS=abc");
     expect(result.code).toBe(1);
   }, TIMEOUT);
 

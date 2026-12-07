@@ -11,7 +11,8 @@ import {
   startDeviceSignIn,
   startSignIn,
 } from "../chatgpt-sign-in.js";
-import { redirectingIssuer } from "./redirecting-issuer.mjs";
+import { refreshChatgptCredentials } from "../chatgpt.js";
+import { opaqueRedirect, redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
 const accountId = "acct-fixture";
@@ -172,6 +173,47 @@ await assert.rejects(
       assert.equal(error.status, 307);
       assert.match(error.message, /redirected/);
     }
+  } finally {
+    await issuer.close();
+  }
+}
+
+// The device code steps refuse a redirect too: the poll carries the device's
+// id and code, and its answer is the code and verifier of a sign-in.
+{
+  const issuer = await redirectingIssuer({ device_auth_id: "device-redirected", user_code: "REDI-RECT", interval: "1", authorization_code: "redirected-code", code_verifier: "redirected-verifier" });
+  try {
+    const device = { verificationUrl: "https://auth.openai.com/codex/device", userCode: "ABCD-1234", deviceAuthId: "device-1", intervalMs: 10, expiresAt: Date.now() + 60_000 };
+    const start = await startDeviceSignIn({ fetch: issuer.send }).then(() => null, (error) => error);
+    const poll = await pollDeviceSignIn(device, { fetch: issuer.send }).then(() => null, (error) => error);
+    assert.deepEqual(issuer.reached, [], "no device code step may reach the redirect's target");
+    for (const error of [start, poll]) {
+      assert.equal(error?.code, "LIBFX_REDIRECT_REFUSED");
+      assert.equal(error.status, 307);
+    }
+  } finally {
+    await issuer.close();
+  }
+}
+
+// A browser answers a redirect under `redirect: "manual"` with an opaque
+// redirect, status 0. It fails the request the same way.
+{
+  const refused = await refreshCredentials({ accessToken: jwt("old"), refreshToken: "rt-1" }, { fetch: opaqueRedirect }).then(() => null, (error) => error);
+  assert.equal(refused?.code, "LIBFX_REDIRECT_REFUSED");
+  assert.equal(refused.status, 0);
+}
+
+// A host `fetch` that drops `redirect: "manual"` follows the 307, and the
+// target's 200 comes back. libfx refuses that answer: the redirected refresh
+// gives the host no tokens.
+{
+  const issuer = await redirectingIssuer({ access_token: jwt("redirected"), refresh_token: "rt-redirected", expires_in: 864000 });
+  try {
+    const refused = await refreshChatgptCredentials({ accessToken: jwt("old"), refreshToken: "rt-1" }, { fetch: issuer.follow }).then(() => null, (error) => error);
+    assert.equal(issuer.reached.length, 1, "the host's fetch followed the redirect");
+    assert.equal(refused?.code, "LIBFX_REDIRECT_REFUSED");
+    assert.equal(refused.message.includes("rt-1"), false);
   } finally {
     await issuer.close();
   }

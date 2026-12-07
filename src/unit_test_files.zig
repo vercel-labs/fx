@@ -189,11 +189,11 @@ test {
     _ = @import("core/compactor/model.zig");
     _ = @import("core/compactor/progress.zig");
     _ = @import("core/compactor/records.zig");
-    _ = @import("core/compactor/settings.zig");
     _ = @import("core/compactor/summarize.zig");
     _ = @import("core/compactor/trace.zig");
     _ = @import("core/compactor/window.zig");
     _ = @import("core/config/agent_steps.zig");
+    _ = @import("core/config/auto_compact_percent.zig");
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");

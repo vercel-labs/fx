@@ -9230,6 +9230,147 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expectEqual(want_grid.cursor_visible, got_grid.cursor_visible);
 }
 
+/// What each row of a busy terminal's reply shows (FXC-3248): East Asian
+/// Wide characters, or emoji joined by ZWJ, whose width terminals disagree
+/// on, so every such row is written whole.
+const BusyRowKind = enum { cjk, emoji_zwj };
+
+/// Every row a person can scroll through after `bytes`: each row a line
+/// feed moved off the top of a `cols`x`rows` screen, then the screen. The
+/// caller owns the rows.
+fn busyTerminalScrollRows(alloc: std.mem.Allocator, cols: u16, rows: u16, bytes: []const u8) !std.ArrayList([]u8) {
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer grid.deinit();
+    grid.defer_sync_updates = false;
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |row| alloc.free(row);
+        out.deinit(alloc);
+    }
+    var top: std.ArrayList(u8) = .empty;
+    defer top.deinit(alloc);
+    for (bytes) |byte| {
+        // Only a line feed, the last byte of IND, NEL or SU, or a character
+        // printed past a full last column scrolls, one row at a time.
+        const may_scroll = grid.pending_wrap or switch (byte) {
+            '\n', 0x0b, 0x0c, 'D', 'E', 'S' => true,
+            else => false,
+        };
+        if (may_scroll) {
+            top.clearRetainingCapacity();
+            try grid.rowTextTrimmed(1, &top);
+        }
+        var stats: vt_emulator.FeedStats = .{};
+        try grid.feedWithStats(&.{byte}, &stats);
+        if (stats.scroll_rows != 0 and grid.scroll_top == 1) {
+            try std.testing.expect(may_scroll and stats.scroll_rows == 1);
+            try out.append(alloc, try alloc.dupe(u8, top.items));
+        }
+    }
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) {
+        top.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &top);
+        try out.append(alloc, try alloc.dupe(u8, top.items));
+    }
+    return out;
+}
+
+/// Draws `lead` rows on a 240x72 terminal that takes them all, so a stable
+/// commit holds content, then `rows` numbered rows of `kind` while the
+/// terminal takes `budget` bytes a frame, as a busy one does. Returns the
+/// frames and bytes until nothing more was due, after it checks that each
+/// numbered row reached scrollback or the screen once, whole, and in order.
+fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: BusyRowKind, budget: usize) !struct { frames: usize, bytes: u64 } {
+    const max_frames = 400;
+    const content = switch (kind) {
+        .cjk => text_utils.repeat("日本語テスト", 15),
+        .emoji_zwj => text_utils.repeat("\u{1F469}\u{200D}\u{1F4BB}", 50),
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "busy-rows.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 72, .cols = 240, .content_bottom = 68, .divider_top_row = 69, .input_row = 70, .divider_bottom_row = 71, .hint_row = 72 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    for (0..lead) |i| {
+        var buf: [64]u8 = undefined;
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "lead row {d}\n", .{i + 1}), .unknown_raw);
+    }
+    app.shell.render_requests.request(.transcript);
+    while (app.shell.render_requests.hasPending()) try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const before = try file.length(std.testing.io);
+
+    var tty = transcript_io.TestTty{ .file = file };
+    app.shell.test_tty = &tty;
+    for (1..rows + 1) |i| {
+        var buf: [1024]u8 = undefined;
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "row {d:0>5} {s}\n", .{ i, content }), .unknown_raw);
+    }
+    app.shell.render_requests.request(.transcript);
+    var frames: usize = 0;
+    while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
+        // The frames never finish when each one sends the whole band again.
+        if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
+        tty.budget = budget;
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    }
+
+    const wire = try readApprovalTestWire(alloc, file);
+    defer alloc.free(wire);
+    var seen = try busyTerminalScrollRows(alloc, 240, 72, wire);
+    defer {
+        for (seen.items) |row| alloc.free(row);
+        seen.deinit(alloc);
+    }
+    var next: usize = 1;
+    for (seen.items) |row| {
+        // The lead rows read "lead row N"; the numbered rows "row 0000N".
+        const at = std.mem.find(u8, row, "row 0") orelse continue;
+        var want_buf: [1024]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "row {d:0>5} {s}", .{ next, content });
+        try std.testing.expectEqualStrings(want, row[at..]);
+        next += 1;
+    }
+    try std.testing.expectEqual(rows + 1, next);
+    return .{ .frames = frames, .bytes = try file.length(std.testing.io) - before };
+}
+
+test "a live frame larger than one write of a busy terminal still reaches it, a part each time it reads" {
+    // 30 rows fill most of the view without leaving it: no history append,
+    // about 12 KiB of painted rows for a terminal that takes 3000 bytes a
+    // frame.
+    const done = try busyTerminalRows(std.testing.allocator, 3, 30, .cjk, 3000);
+    try std.testing.expect(done.bytes < 2 * 30 * 300);
+}
+
+test "a live reply larger than the view on a busy terminal goes to scrollback, a part each time the terminal reads" {
+    // 200 rows: the frames append most of them to scrollback.
+    const done = try busyTerminalRows(std.testing.allocator, 3, 200, .cjk, 3000);
+    try std.testing.expect(done.bytes < 2 * 200 * 300);
+}
+
+test "a busy terminal gets a reply whose every row has emoji joined by ZWJ, a part each time it reads" {
+    // Terminals disagree on how wide such emoji are, so every row is
+    // written whole; a cut still never sends fx back to the first row.
+    const done = try busyTerminalRows(std.testing.allocator, 3, 200, .emoji_zwj, 3000);
+    try std.testing.expect(done.bytes < 2 * 200 * 600);
+}
+
 fn readApprovalTestWire(alloc: std.mem.Allocator, file: std.Io.File) ![]u8 {
     const len: usize = @intCast(try file.length(std.testing.io));
     const bytes = try alloc.alloc(u8, len);

@@ -30,7 +30,7 @@ const model = @import("model.zig");
 const progress = @import("progress.zig");
 const checkpoint = @import("checkpoint.zig");
 const records = @import("records.zig");
-const settings = @import("settings.zig");
+const settings = @import("../config/auto_compact_percent.zig");
 const trace = @import("trace.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -68,8 +68,6 @@ pub const resetTrace = trace.reset;
 // The `auto_compact_percent` setting.
 pub const default_percent = settings.default_percent;
 pub const isValidPercent = settings.isValidPercent;
-pub const resolvePercent = settings.resolvePercent;
-pub const parsePercent = settings.parsePercent;
 
 // Saved checkpoints, read back when a session is loaded or shown.
 pub const modelText = checkpoint.modelText;
