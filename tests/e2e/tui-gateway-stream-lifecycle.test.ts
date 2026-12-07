@@ -2046,6 +2046,59 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
 
+  // The text before a cut tool start keeps a row of its own, and the
+  // output-limit notice starts the next row with text.
+  for (const { name, prompt, text, row, toolName } of [
+    {
+      name: "a short preamble that waited for the language check",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "OK.",
+      row: "OK.",
+      toolName: "write_file",
+    },
+    {
+      name: "a short line that waited for the language check and could start a heading",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "Plan:\n",
+      row: "Plan:",
+      toolName: "write_file",
+    },
+    {
+      name: "text before the start of a tool fx does not know",
+      prompt: "Call the echo tool.",
+      text: "Calling the echo tool now.",
+      row: "Calling the echo tool now.",
+      toolName: "echo_from_server",
+    },
+  ]) {
+    test(`${name} shows on its own row before the notice of a cut tool start`, async () => {
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-cut-notice-row-",
+        [
+          () => fakeGatewaySse([
+            { type: "text-delta", id: "pre", delta: text },
+            { type: "tool-input-start", id: "cut_call", toolName },
+            { type: "tool-input-delta", id: "cut_call", delta: '{"path":"numbers.txt","content":"1' },
+            { type: "finish", finishReason: { unified: "length", raw: "MAX_TOKENS" } },
+          ]),
+          () => fakeGatewayFinalText("AFTER_CUT_NOTICE"),
+        ],
+      );
+      await session!.sendText(prompt);
+      await session!.waitForReplyAndTurnEnd("AFTER_CUT_NOTICE", TIMEOUT);
+      await session!.waitForStableComposer(TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      const rows = (await session!.captureFullScrollback()).split("\n").map((row) => row.trim());
+      const textRow = rows.indexOf(row);
+      expect(textRow).toBeGreaterThanOrEqual(0);
+      const nextRow = rows.slice(textRow + 1).find((row) => row.length > 0);
+      expect(nextRow?.startsWith("The reply reached")).toBe(true);
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    }, TIMEOUT * 2);
+  }
+
   test("two empty replies that stop for another reason show the stop and its reason instead of Done.", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-empty-other-")));
     const home = join(root, "home");

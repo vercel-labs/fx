@@ -301,6 +301,12 @@ describe("fx doctor exit code and output", () => {
     expect(auth.fix).toContain("fx login");
     expect(json.fail_count).toBeGreaterThan(0);
     expect(result.code).toBe(1);
+    // Each check names its area.
+    const areas = ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"];
+    for (const check of json.checks) expect(areas).toContain(check.area);
+    expect(auth.area).toBe("auth");
+    expect(json.checks.find((check: any) => check.name === "install").area).toBe("install");
+    expect(json.checks.find((check: any) => check.name === "sessions").area).toBe("sessions");
   }, TIMEOUT);
 
   test("the text report shows what doctor ran with, each check under its group, and the totals, with no color in a pipe", async () => {
@@ -317,9 +323,9 @@ describe("fx doctor exit code and output", () => {
     expect(out).toMatch(/^  Step limit   \S+$/m);
     // Groups come in a fixed order, each under its own heading.
     const headings = out.split("\n").filter((line) => /^[A-Z]/.test(line));
-    expect(headings).toEqual(["Install", "Config", "Auth and model", "Sessions", "Tools"]);
-    const tools = out.slice(out.indexOf("\nTools\n"));
-    expect(tools).toContain(`  ! gh         gh is not signed in for this repository\n${FIX}gh auth login\n`);
+    expect(headings).toEqual(["Install", "Config", "Auth and model", "Sessions", "Git"]);
+    const git = out.slice(out.indexOf("\nGit\n"));
+    expect(git).toContain(`  ! gh         gh is not signed in for this repository\n${FIX}gh auth login\n`);
     expect(out).toMatch(/\n\n\d+ ok \u00b7 \d+ warnings? \u00b7 0 failures\n$/);
     expect(out).not.toContain("[doctor]");
     expect(out).not.toContain("\x1b");

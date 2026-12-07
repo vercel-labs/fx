@@ -4,6 +4,8 @@ import dataclasses
 import hashlib
 import pathlib
 
+from scripts.zig_imports import display
+
 
 MIB = 1_048_576
 
@@ -48,13 +50,21 @@ def profile_evidence(
     *,
     merged_raw_profiles: int,
 ) -> dict[str, object]:
-    if not path.is_file() or path.stat().st_size == 0:
+    try:
+        # Before Python 3.14, is_file() raises PermissionError for a file in a
+        # folder without search permission, and a profile that cannot be read
+        # for its hash fails too: an error that names the profile.
+        size = path.stat().st_size if path.is_file() else 0
+        digest = sha256_file(path) if size else ""
+    except OSError as error:
+        raise PgsoError(f"could not read profile: {display(str(path))}: {error.strerror or error}") from error
+    if size == 0:
         raise PgsoError(f"profile is missing or empty: {path}")
     if merged_raw_profiles <= 0:
         raise PgsoError("merged raw profile count must be positive")
     return {
-        "sha256": sha256_file(path),
-        "size_bytes": path.stat().st_size,
+        "sha256": digest,
+        "size_bytes": size,
         "merged_raw_profiles": merged_raw_profiles,
     }
 

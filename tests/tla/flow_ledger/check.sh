@@ -58,6 +58,9 @@ FlowLedger mutant-distrust-written NoBusyFrames
 FlowLedger mutant-defer-forever NoBusyFrames
 FlowLedger mutant-defer-forever-cut temporal
 FlowLedger mutant-scroll-after-deferral ScrollbackOrdered
+FlowLedger mutant-scroll-after-growback ScrollbackOrdered
+FlowLedger mutant-cut-defer-trusted ScrollbackOrdered
+FlowLedger mutant-cut-top-trusted ScrollbackOrdered
 OwedQueue owed-design -
 OwedQueue owed-mutant-replace OwedInOrder
 OwedQueue owed-mutant-progress-appends ProgressBounded

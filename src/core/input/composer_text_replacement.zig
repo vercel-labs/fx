@@ -162,7 +162,7 @@ const Fixture = struct {
         self.picker.speed_highlight = "fast";
         self.picker.slash_completion_index = 4;
         self.picker.slash_completion_window_start = 2;
-        self.picker.dismissInlinePicker(.file);
+        self.picker.dismissInlinePicker(&self.edit, .file);
         try self.picker.highlightModel(alloc, "a/model");
         self.picker.model_completion_window_start = 3;
         self.picker.file_completion_index = 6;
@@ -219,7 +219,7 @@ test "whole composer replacement owns semantic cleanup and cursor state" {
     try std.testing.expect(fixture.picker.effort_highlight == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_window_start);
-    try std.testing.expect(!fixture.picker.isInlinePickerDismissed(.file));
+    try std.testing.expect(!fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.picker.modelHighlight() == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_completion_window_start);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_index);
@@ -259,7 +259,7 @@ test "whole composer replacement preserves all state when staging fails" {
     try std.testing.expect(fixture.picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 4), fixture.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 2), fixture.picker.slash_completion_window_start);
-    try std.testing.expect(fixture.picker.isInlinePickerDismissed(.file));
+    try std.testing.expect(fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.picker.modelHighlight() != null);
     try std.testing.expectEqual(@as(usize, 3), fixture.picker.model_completion_window_start);
     try std.testing.expectEqual(@as(usize, 6), fixture.picker.file_completion_index);
