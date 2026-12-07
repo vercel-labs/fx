@@ -202,6 +202,9 @@ pub fn SubmitRuntime(comptime App: type) type {
         const PendingInstall = enum {
             unavailable,
             installed,
+            /// Another prompt waits to start and the worker does not have it yet, so a new prompt cannot go ahead
+            /// of it.
+            prompt_waiting,
         };
 
         const PendingSnapshotCleanup = enum {
@@ -723,52 +726,24 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
             if (comptime agents.hasAgentField(App, "submission")) {
-                if (agents.screenAgentOf(app).submission.compaction_pending and !pendingAuthRoutesLocalCommand(app, agents.screenAgentOf(app))) return;
+                if (agents.screenAgentOf(app).submission.compaction_pending and !composerHoldsLocalCommand(app, agents.screenAgentOf(app))) return;
                 if (agents.screenAgentOf(app).submission.pending) |pending| {
-                    // A held prompt, for a credential or a hook check, lets a local command run, as the credential hold does.
-                    const route_local_command = (pending.phase == .awaiting_auth or pending.phase == .awaiting_hook_check) and
-                        pendingAuthRoutesLocalCommand(app, agents.screenAgentOf(app));
-                    if (!route_local_command and
-                        pending.phase == .awaiting_auth and
-                        app.input_runtime.edit_state.input.items.len == 0)
-                    {
-                        if (comptime @hasDecl(App, "retryPendingPromptCredential")) {
-                            switch (try App.retryPendingPromptCredential(app, agents.screenAgentOf(app))) {
-                                // The prompt waits for a new refresh again, and
-                                // its `/trace` record says it went on.
-                                .pending => {
-                                    const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "retry");
-                                    std.debug.assert(resumed);
-                                },
-                                .current => {
-                                    const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
-                                    std.debug.assert(resumed);
-                                },
-                                .rejected => {},
-                            }
-                        } else if (try preflightPrompt(app, agents.screenAgentOf(app))) {
-                            const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
-                            std.debug.assert(resumed);
-                        }
-                        return;
-                    }
-                    if (route_local_command) {
-                        debug_trace.eventf(
-                            "input",
-                            "pending_prompt_auth_command_routed",
-                            .{ .turn_id = pending.draft.turn_id },
-                            "",
-                            .{},
-                        );
-                    } else {
-                        debug_trace.eventf(
-                            "input",
-                            "prompt_submit_deferred_for_pending",
-                            .{ .turn_id = pending.draft.turn_id },
-                            "phase={s}",
-                            .{@tagName(pending.phase)},
-                        );
-                        return;
+                    const enter = submission_state.pendingEnter(
+                        pending.phase,
+                        composerHoldsLocalCommand(app, agents.screenAgentOf(app)),
+                        app.input_runtime.edit_state.input.items.len == 0,
+                    );
+                    const trace_ctx: debug_trace.TraceContext = .{ .turn_id = pending.draft.turn_id };
+                    switch (enter) {
+                        .run_local_command => debug_trace.eventf("input", "pending_prompt_local_command_routed", trace_ctx, "phase={s}", .{@tagName(pending.phase)}),
+                        .retry_sign_in => {
+                            try retryHeldSignIn(app);
+                            return;
+                        },
+                        .keep_waiting => {
+                            debug_trace.eventf("input", "prompt_submit_deferred_for_pending", trace_ctx, "phase={s}", .{@tagName(pending.phase)});
+                            return;
+                        },
                     }
                 }
             }
@@ -1077,7 +1052,31 @@ pub fn SubmitRuntime(comptime App: type) type {
             return preflightPrompt(app, agent);
         }
 
-        fn pendingAuthRoutesLocalCommand(app: *App, agent: *AppAgent) bool {
+        /// An empty Enter on a prompt held for a sign-in: refresh again and let the prompt go on.
+        fn retryHeldSignIn(app: *App) !void {
+            if (comptime @hasDecl(App, "retryPendingPromptCredential")) {
+                switch (try App.retryPendingPromptCredential(app, agents.screenAgentOf(app))) {
+                    // The prompt waits for a new refresh again, and
+                    // its `/trace` record says it went on.
+                    .pending => {
+                        const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "retry");
+                        std.debug.assert(resumed);
+                    },
+                    .current => {
+                        const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
+                        std.debug.assert(resumed);
+                    },
+                    .rejected => {},
+                }
+            } else if (try preflightPrompt(app, agents.screenAgentOf(app))) {
+                const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
+                std.debug.assert(resumed);
+            }
+        }
+
+        /// Whether the composer holds a known slash command that needs no
+        /// prompt credential, which runs even while a prompt waits to start.
+        fn composerHoldsLocalCommand(app: *App, agent: *AppAgent) bool {
             const input = std.mem.trimStart(
                 u8,
                 app.input_runtime.edit_state.input.items,
@@ -1315,6 +1314,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
             switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
                 .installed => return .pending,
+                .prompt_waiting => return .rejected,
                 .unavailable => {},
             }
             if (!try preflightQueuedPrompt(app, agent)) return .rejected;
@@ -1352,7 +1352,12 @@ pub fn SubmitRuntime(comptime App: type) type {
             {
                 if (app.shell.fullTranscriptActive()) return .unavailable;
             }
-            std.debug.assert(agent.submission.pending == null);
+            if (agent.submission.pending) |waiting| {
+                // A queued prompt is the worker's, so a new one queues behind it.
+                if (waiting.phase == .queued) return .unavailable;
+                debug_trace.eventf("input", "prompt_refused_for_pending", .{ .turn_id = waiting.draft.turn_id }, "phase={s}", .{@tagName(waiting.phase)});
+                return .prompt_waiting;
+            }
             if (!agent.worker.tryHoldTurnStart()) return .unavailable;
             errdefer agent.worker.releaseTurnStartHold();
 

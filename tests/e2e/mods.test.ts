@@ -1762,6 +1762,51 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/trace runs while a prompt waits for a skill refresh that mod pin locks hold back", async () => {
+    // The same hold as the test above: the prompt waits about 5 s for its
+    // skill refresh. A local command typed meanwhile runs at once
+    // (`src/core/session/submission_state.zig` pendingEnter).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let session: TmuxSession | null = null;
+    let locks: { release: () => void } | null = null;
+    try {
+      const mods: Array<{ link: string; target: string; pin: string }> = [];
+      for (let i = 1; i <= 4; i++) {
+        const name = `locked-${i}`;
+        const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
+        expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+        const link = join(modsDir(f), name);
+        mods.push({ link, target: readlinkSync(link), pin: join(modsDir(f), ".locks", "pins", realpathSync(link).split("/").pop()!) });
+      }
+      mkdirSync(join(modsDir(f), ".locks", "pins"), { recursive: true, mode: 0o700 });
+      locks = await holdExclusiveLocks(mods.map(mod => mod.pin));
+      for (const mod of mods) rmSync(mod.link);
+
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+      for (const mod of mods) symlinkSync(mod.target, mod.link);
+
+      const first = f.requests.length;
+      await session.sendText("first under locked pins");
+      await session.sendText("/trace");
+      const pane = await waitForPane(session, p => p.includes("fx-trace-"));
+      expect(pane).toContain("fx-trace-");
+      // The prompt still waits for its refresh, and the command left the composer.
+      expect(f.requests.length).toBe(first);
+      expect(pane).not.toMatch(/^┃ \/trace/m);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_local_command_routed turn_id=\d+ phase=\w+/);
+
+      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+    } finally {
+      locks?.release();
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {
