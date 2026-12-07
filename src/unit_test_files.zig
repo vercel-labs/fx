@@ -366,6 +366,7 @@ test {
     _ = @import("core/mcp_host/shared_servers.zig");
     _ = @import("core/mcp_host/sign_in_events.zig");
     _ = @import("core/mcp_host/slack.zig");
+    _ = @import("core/mcp_host/status_words.zig");
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/modes/mode_registry.zig");

@@ -429,6 +429,16 @@ async function expectProcessesExited(pids: Iterable<number>, timeoutMs = 5_000) 
   throw new Error(`MCP fixture processes did not exit: ${live.join(", ")}`);
 }
 
+/** Waits until fx's trace log holds `line`: the event fx writes when it happens. */
+async function waitForTraceLine(path: string, line: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path) && readFileSync(path, "utf8").includes(line)) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`the trace never said: ${line}`);
+}
+
 async function waitForTtyAskExit(
   session: TmuxSession,
   expectedStatus: number | null,
@@ -1052,6 +1062,49 @@ describe("modern MCP stdio compatibility", () => {
     await expectFixtureProcessesExited(wire);
   }, 40_000);
 
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
+    async () => {
+      const root = createRoot("idle-words", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      // The server starts with the shell, lists its one tool, and stops once it has been idle for 300 ms.
+      await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
+      expect(readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list")).toBe(true);
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+
+      // The status follows the stop within one publish, so `/mcp list` is asked until it says so.
+      const listed = /fixture +~\/\.fx\/mcp\.json +stdio +idle · 1 tool · starts on demand/;
+      for (let attempt = 1; ; attempt++) {
+        await tui.sendText("/mcp list");
+        try {
+          await tui.waitForText(listed, 2_000);
+          break;
+        } catch (error) {
+          if (attempt === 5) throw error;
+        }
+      }
+      expect(await tui.captureFullScrollback()).not.toContain("not started");
+
+      await tui.sendText("/mcp");
+      const menu = await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 10_000);
+      expect(menu).not.toContain("not started");
+      await tui.sendKeys("Escape");
+      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+
+      // `/mcp show` lists the tools from the list fx kept, so nothing starts again, and says the same words.
+      const pidsBefore = new Set(readWire(root.wireLogPath).map((entry) => entry.pid));
+      await tui.sendText("/mcp show fixture");
+      await tui.waitForText(/status +idle · 1 tool · starts on demand/, 10_000);
+      await tui.waitForText("Echo text through the modern MCP fixture", 10_000);
+      expect(new Set(readWire(root.wireLogPath).map((entry) => entry.pid))).toEqual(pidsBefore);
+    },
+    60_000,
+  );
+
   for (const matchingPath of [false, true]) {
     test.skipIf(process.platform === "win32" || !tmuxAvailable())(
       `MCP slash add preserves scoped arguments with ${matchingPath ? "a matching" : "no matching"} local path`,
@@ -1099,7 +1152,7 @@ describe("modern MCP stdio compatibility", () => {
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
         expect(await tui.captureFullScrollback()).not.toContain("no matching files");
         await tui.sendText("/mcp");
-        await tui.waitForText(/literal +ready, 1 tool +profile/, 15_000);
+        await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);
         await tui.sendKeys("Escape");
         await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
@@ -1197,13 +1250,13 @@ describe("modern MCP stdio compatibility", () => {
       });
 
       await tui.waitForComposer(15_000);
-      await tui.waitForText("fixture is waiting for approval · /mcp", 10_000);
+      await tui.waitForText("fixture waiting for approval · /mcp", 10_000);
       expect(existsSync(root.launchLogPath)).toBe(false);
 
       await tui.sendText("/mcp approve fixture");
       await tui.waitForText("Approved fixture", 10_000);
       await tui.sendText("/mcp");
-      await tui.waitForText(/fixture +ready, 1 tool/, 15_000);
+      await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       expect(readAttemptedPids(root.launchLogPath).length).toBeGreaterThanOrEqual(1);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
@@ -5322,7 +5375,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.waitForComposer(15_000);
       // Servers start when first needed; the menu starts this one.
       await tui.sendText("/mcp");
-      await tui.waitForText(/fixture +ready, 1 tool/, 15_000);
+      await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
       const firstPid = Number(readFileSync(join(root.root, "mcp.pid"), "utf8"));

@@ -475,6 +475,12 @@ pub const Server = struct {
         return &r.store.current;
     }
 
+    /// fx accepted a tool list of this server at least once: `toolList` is one the server sent, kept across an idle
+    /// stop and a restart until the next one.
+    pub fn hasToolList(r: *const Server) bool {
+        return r.catalog.cache != .none;
+    }
+
     /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
     /// for a server that listed none. A refused newer list leaves it as it was, like the list it describes.
     pub fn droppedTools(r: *const Server) tools.Dropped {

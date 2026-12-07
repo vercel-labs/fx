@@ -587,7 +587,7 @@ describe("fx doctor MCP", () => {
     expect(result.stdout).toContain('  ✗ mcp        -h needs NOPE_TOKEN_1677\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
     expect(result.stdout).toContain('  ! mcp        -w is waiting for approval\n               fix: rename the server in .mcp.json so its name does not start with "-"\n');
     expect(result.stdout).not.toMatch(/fix: fx mcp \w+ -/);
-    expect(result.stdout).toMatch(/^  ✓ mcp +normal ready, 1 tool$/m);
+    expect(result.stdout).toMatch(/^  ✓ mcp +normal ready · 1 tool$/m);
     expect(result.code).toBe(1);
   }, TIMEOUT);
 
@@ -733,7 +733,7 @@ describe("fx doctor MCP", () => {
     for (let i = 0; i < 24; i++) mcp[`queued${i}`] = { command: [process.execPath, MODERN_FIXTURE] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "30000" }));
-    expect((result.stdout.match(/^  ✓ mcp +queued\d+ ready, 1 tool$/gm) ?? []).length).toBe(24);
+    expect((result.stdout.match(/^  ✓ mcp +queued\d+ ready · 1 tool$/gm) ?? []).length).toBe(24);
     expect(result.code).toBe(0);
   }, TIMEOUT);
 
@@ -756,7 +756,7 @@ describe("fx doctor MCP", () => {
     expect(shown.status).toBe(0);
     expect(shown.stdout.length).toBeGreaterThan(64 * 1024);
     const result = await doctor(r, e);
-    expect(result.stdout).toMatch(/^  ✓ mcp +many ready, 3000 tools$/m);
+    expect(result.stdout).toMatch(/^  ✓ mcp +many ready · 3000 tools$/m);
   }, TIMEOUT);
 
   test("no MCP servers configured adds no MCP line", async () => {

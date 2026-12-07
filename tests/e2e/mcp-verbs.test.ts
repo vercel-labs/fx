@@ -175,6 +175,7 @@ describe("fx mcp", () => {
           off: { command: "never-run", enabled: false },
           sse: { type: "sse", url: "https://old.example/sse" },
           keyed: { type: "http", url: "https://k.example/mcp", bearer_token_env: "MISSING_TOKEN" },
+          run: { command: "never-run" },
         },
       },
       { mcpServers: { docs: { command: "never-run" } } },
@@ -185,10 +186,11 @@ describe("fx mcp", () => {
     expect(text.stdout).toBe(
       [
         "NAME   SOURCE          TRANSPORT  STATUS",
-        "ctx    ~/.fx/mcp.json  http       not started",
+        "ctx    ~/.fx/mcp.json  http       idle",
         "off    ~/.fx/mcp.json  stdio      disabled",
         "sse    ~/.fx/mcp.json  sse        not supported",
         "keyed  ~/.fx/mcp.json  http       needs $MISSING_TOKEN",
+        "run    ~/.fx/mcp.json  stdio      idle · starts on demand",
         "docs   .mcp.json       stdio      waiting for approval",
         "",
       ].join("\n"),
@@ -197,13 +199,17 @@ describe("fx mcp", () => {
     expect(json.code).toBe(0);
     const servers = JSON.parse(json.stdout).servers;
     expect(servers.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
-      ["ctx", "not_started"],
+      ["ctx", "idle"],
       ["off", "disabled"],
       ["sse", "not_supported"],
       ["keyed", "missing_env"],
+      ["run", "idle"],
       ["docs", "waiting_for_approval"],
     ]);
-    expect(servers[4]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
+    // `list` never connects, so it knows no tool list, and neither server holds a login.
+    expect(servers[0]).toMatchObject({ transport: "http", status: "idle", login: null, tools: null });
+    expect(servers[4]).toMatchObject({ transport: "stdio", status: "idle", login: null, tools: null });
+    expect(servers[5]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
 
     // A server whose ${VAR} isn't set is skipped, and list says why.
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { docs: { command: "x", args: ["${FX_VERBS_UNSET}"] } } }));
@@ -233,7 +239,7 @@ describe("fx mcp", () => {
     const text = await mcp(root, "show", "fixture");
     expect(text.stderr).toBe("");
     expect(text.code).toBe(0);
-    expect(text.stdout).toMatch(/^fixture\n  status     ready, \d+ tools?\n  version    2026-07-28\n  transport  stdio\n  command    /);
+    expect(text.stdout).toMatch(/^fixture\n  status     ready · \d+ tools?\n  version    2026-07-28\n  transport  stdio\n  command    /);
     expect(text.stdout).toMatch(/\n    echo +Echo text through the modern MCP fixture\n/);
 
     const json = await mcp(root, "show", "fixture", "--json");
@@ -278,7 +284,7 @@ describe("fx mcp", () => {
       expect(text.stderr).toBe("");
       // The server works, so the exit stays 0.
       expect(text.code).toBe(0);
-      expect(text.stdout).toStartWith(`fixture\n  status     ready, tool list refused\n  tool list  refused: ${why}\n  version    2026-07-28\n  transport  stdio\n`);
+      expect(text.stdout).toStartWith(`fixture\n  status     ready · tool list refused\n  tool list  refused: ${why}\n  version    2026-07-28\n  transport  stdio\n`);
       expect(text.stdout).not.toContain("0 tools");
 
       const json = await mcp(root, "show", "fixture", "--json");
@@ -308,7 +314,7 @@ describe("fx mcp", () => {
       if (form === "json") {
         expect(JSON.parse(shown.stdout)).toMatchObject({ name: "fixture", status: "ready", error: null, tools_error: UNREADABLE, tools: [] });
       } else {
-        expect(shown.stdout).toStartWith(`fixture\n  status     ready, tool list refused\n  tool list  refused: ${UNREADABLE}\n`);
+        expect(shown.stdout).toStartWith(`fixture\n  status     ready · tool list refused\n  tool list  refused: ${UNREADABLE}\n`);
         expect(shown.stdout).not.toContain("0 tools");
       }
       // The wait is the grace: not at once, as a line with an id would, and far short of the 5 minutes an operation waits.
@@ -319,7 +325,7 @@ describe("fx mcp", () => {
   test("show gives no refusal for a tool list it accepted, or for a tool it could not read", async () => {
     const good = createRoot({ mcpServers: { fixture: fixtureServer() } });
     const text = await mcp(good, "show", "fixture");
-    expect(text.stdout).toMatch(/^fixture\n  status     ready, 1 tool\n  version/);
+    expect(text.stdout).toMatch(/^fixture\n  status     ready · 1 tool\n  version/);
     expect(text.stdout).not.toContain("tool list");
     expect(JSON.parse((await mcp(good, "show", "fixture", "--json")).stdout)).toMatchObject({ status: "ready", error: null, tools_error: null });
 
@@ -408,7 +414,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain(`  status     ready, ${one.listed} tool${one.listed === 1 ? "" : "s"}\n`);
+      expect(text.stdout).toContain(`  status     ready · ${one.listed} tool${one.listed === 1 ? "" : "s"}\n`);
       if (one.text === null) expect(text.stdout).not.toContain("left out");
       else expect(text.stdout).toContain(`  left out   ${one.text}\n`);
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
@@ -434,7 +440,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  status     ready · 1 tool\n");
       expect(text.stdout).toContain("  left out   1 tool: a name or schema is missing\n");
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name or schema is missing" } });
@@ -476,7 +482,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  status     ready · 1 tool\n");
       expect(text.stdout).toContain("  left out   1 tool: a name is written with an escape\n");
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name is written with an escape" } });
@@ -522,7 +528,7 @@ describe("fx mcp", () => {
     { form: "a good tool, a meaningless one, then another good one", tools: [firstGoodA, meaninglessA, secondGoodA], ...bothLeft },
   ];
   for (const { form, tools, text: leftOut, reason, count } of sameNameOrders) {
-    test(`a name is settled after the host's reading, ${form}: show says ready, 1 tool, and the model's call reaches the server`, async () => {
+    test(`a name is settled after the host's reading, ${form}: show says ready · 1 tool, and the model's call reaches the server`, async () => {
       const root = createRoot();
       const wireLog = join(root.home, "wire.log");
       const reply = `"result":{"resultType":"complete","tools":[${tools.join(",")}]}`;
@@ -530,7 +536,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  status     ready · 1 tool\n");
       expect(text.stdout).toContain(`  left out   ${leftOut}\n`);
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count, reason } });
@@ -574,7 +580,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "web");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toStartWith("web\n  status     ready, tool list refused\n  tool list  refused: a field is written twice\n");
+      expect(text.stdout).toStartWith("web\n  status     ready · tool list refused\n  tool list  refused: a field is written twice\n");
       const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", error: null, tools_error: "a field is written twice", tools: [] });
     } finally {
@@ -598,7 +604,7 @@ describe("fx mcp", () => {
         const text = await mcp(root, "show", "web");
         expect(text.stderr).toBe("");
         expect(text.code).toBe(0);
-        expect(text.stdout).toStartWith(`web\n  status     ready, ${one.state}\n  tool list  ${one.detail}: ${one.words}\n`);
+        expect(text.stdout).toStartWith(`web\n  status     ready · ${one.state}\n  tool list  ${one.detail}: ${one.words}\n`);
         const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
         expect(shown).toMatchObject({ status: "ready", error: null, tools_error: one.words, tools: [] });
 
@@ -642,7 +648,7 @@ describe("fx mcp", () => {
         await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
         const pane = await tui.waitForText(`its tools couldn't load: ${one.words}`, 20_000);
-        expect(pane).toContain(`ready, ${one.state}`);
+        expect(pane).toContain(`ready · ${one.state}`);
         expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
@@ -671,7 +677,7 @@ describe("fx mcp", () => {
     const wait = [
       `for i in $(seq 1 150); do [ -e "${marker}.ready" ] && break; sleep 0.2; done`,
       `[ -e "${marker}.ready" ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
-      `for i in $(seq 1 150); do "${FX_BIN}" mcp show web 2>&1 | grep -q "ready, tool list refused" && exit 0; sleep 0.2; done`,
+      `for i in $(seq 1 150); do "${FX_BIN}" mcp show web 2>&1 | grep -q "ready · tool list refused" && exit 0; sleep 0.2; done`,
       `echo "WAIT_FAIL""ED show never said ready with its list refused"; exit 1`,
     ].join("; ");
     const activeGateway = startFakeGateway([
@@ -707,8 +713,8 @@ describe("fx mcp", () => {
       const grid = [
         { width: 30, refused: "list refused", waiting: "unavailable" },
         { width: 33, refused: "tool list refused", waiting: "unavailable (503)" },
-        { width: 60, refused: "ready, tool list refused", waiting: "ready, tool list unavailable (HTTP 503)" },
-        { width: 200, refused: "ready, tool list refused", waiting: "ready, tool list unavailable (HTTP 503)" },
+        { width: 60, refused: "ready · tool list refused", waiting: "ready · tool list unavailable (HTTP 503)" },
+        { width: 200, refused: "ready · tool list refused", waiting: "ready · tool list unavailable (HTTP 503)" },
       ];
       for (const one of grid) {
         tui = await TmuxSession.create({
@@ -749,7 +755,7 @@ describe("fx mcp", () => {
         const text = await mcp(root, "show", "web");
         expect(text.stderr).toBe("");
         expect(text.code).toBe(0);
-        expect(text.stdout).toStartWith(`web\n  status     ready, tool list refused\n  tool list  refused: ${why}\n`);
+        expect(text.stdout).toStartWith(`web\n  status     ready · tool list refused\n  tool list  refused: ${why}\n`);
         const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
         expect(shown).toMatchObject({ status: "ready", error: null, tools_error: why, tools: [] });
       } finally {
@@ -868,8 +874,8 @@ describe("fx mcp", () => {
 
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
-      ["mine", "not_started"],
-      ["docs", "not_started"],
+      ["mine", "idle"],
+      ["docs", "idle"],
       ["web", "rejected"],
     ]);
 
@@ -893,8 +899,8 @@ describe("fx mcp", () => {
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { a: { command: "node", args: ["a.js"] }, b: { type: "http", url: "https://b.example/mcp" }, c: { command: "node", args: ["c.js"] } } }));
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
-      ["a", "not_started"],
-      ["b", "not_started"],
+      ["a", "idle"],
+      ["b", "idle"],
       ["c", "waiting_for_approval"],
     ]);
   });
@@ -953,7 +959,7 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     // Servers start on their own once the first frame is up; ask until the status says what happened to the list.
-    const listed = "fixture  ~/.fx/mcp.json  stdio      ready, tool list refused";
+    const listed = "fixture  ~/.fx/mcp.json  stdio      ready · tool list refused";
     for (let i = 0; i < 20 && !(await tui.capturePane()).includes(listed); i++) {
       await tui.sendText("/mcp list");
       await tui.waitForText(listed, 500).catch(() => {});
@@ -979,7 +985,7 @@ describe("/mcp in the shell", () => {
     // Servers start on their own once the first frame is up. `/mcp list`
     // says what each is doing now, so ask until it's ready. Nothing is wrong,
     // so the status line says nothing about MCP.
-    const listed = "fixture  ~/.fx/mcp.json  stdio      ready, 1 tool";
+    const listed = "fixture  ~/.fx/mcp.json  stdio      ready · 1 tool";
     for (let i = 0; i < 20 && !(await tui.capturePane()).includes(listed); i++) {
       await tui.sendText("/mcp list");
       await tui.waitForText(listed, 500).catch(() => {});
@@ -1006,7 +1012,7 @@ describe("/mcp in the shell", () => {
     await tui.sendText("/mcp list");
     // Added, it starts too; this address never answers.
     await tui.waitForText(/web +~\/\.fx\/mcp\.json +http +(connecting|retrying|failed)/, 10_000);
-    await tui.waitForText("ready, ", 5_000);
+    await tui.waitForText("ready · ", 5_000);
 
     await tui.sendText("/mcp nope");
     await tui.waitForText("'nope' isn't a /mcp command.", 10_000);
@@ -1127,7 +1133,7 @@ describe("/mcp in the shell", () => {
       expect(isRunning(oldPid)).toBe(false);
       await tui.sendKeys("C-u");
       await tui.sendText("/mcp list");
-      await tui.waitForText(/s +~\/\.fx\/mcp\.json +stdio +ready, 1 tool/, 15_000);
+      await tui.waitForText(/s +~\/\.fx\/mcp\.json +stdio +ready · 1 tool/, 15_000);
     } finally {
       // fx first, so no new copy starts after this.
       await tui?.kill();
@@ -1395,7 +1401,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("2 MCP need attention · /mcp", 10_000);
     // One left, it's named; it stays until it's handled.
     await tui.sendText("/mcp reject broken");
-    await tui.waitForText("proj is waiting for approval · /mcp", 10_000);
+    await tui.waitForText("proj waiting for approval · /mcp", 10_000);
     await tui.sendText("/mcp reject proj");
     // Then the config problem, which /mcp list shows.
     await tui.waitForText("MCP config has 1 problem · /mcp list", 10_000);
@@ -1827,8 +1833,8 @@ describe("/mcp in the shell", () => {
 
       // Connected, it still waits for its first tools, and says so on its row.
       answerInitialize();
-      await tui.waitForText(/^ {2}slow +• ready, 0 tools/m, 10_000);
-      await blinks("ready, 0 tools");
+      await tui.waitForText(/^ {2}slow +• ready · 0 tools/m, 10_000);
+      await blinks("ready · 0 tools");
 
       // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
@@ -1842,7 +1848,7 @@ describe("/mcp in the shell", () => {
       const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|loading/.test(line));
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
       await tui.sendKeys("Escape");
-      await tui.waitForText(/^ {2}slow +ready, 1 tool/m, 5_000);
+      await tui.waitForText(/^ {2}slow +ready · 1 tool/m, 5_000);
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
     } finally {
       answerInitialize();
@@ -1898,11 +1904,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 
       // Started, it still waits for its first tools, and says so on its row.
       writeFileSync(initializeGate, "go");
-      await tui.waitForText(/^ {2}gated +• ready, 0 tools/m, 10_000);
-      await markerBlinks(tui, "ready, 0 tools");
+      await tui.waitForText(/^ {2}gated +• ready · 0 tools/m, 10_000);
+      await markerBlinks(tui, "ready · 0 tools");
 
       writeFileSync(toolsListGate, "go");
-      await tui.waitForText(/^ {2}gated +ready, 1 tool/m, 15_000);
+      await tui.waitForText(/^ {2}gated +ready · 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
     } finally {
       // The server waits on its gates; open them so it can end with fx.
@@ -1959,7 +1965,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
       await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
-      await tui.waitForText(/^ {2}refuser +ready, tool list refused/m, 15_000);
+      await tui.waitForText(/^ {2}refuser +ready · tool list refused/m, 15_000);
 
       // Its screen asks for the list again; the server holds the answer.
       await tui.sendKeys("Enter");
@@ -1967,15 +1973,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
       expect(existsSync(retryStarted)).toBe(true);
       await tui.waitForText("loading tools…", 10_000);
-      await markerBlinks(tui, "ready, tool list refused");
+      await markerBlinks(tui, "ready · tool list refused");
 
       // Back on the list, the row blinks too while the list is out.
       await tui.sendKeys("Escape");
-      await tui.waitForText(/^ {2}refuser +. ready, tool list refused/m, 5_000);
-      await markerBlinks(tui, "ready, tool list refused");
+      await tui.waitForText(/^ {2}refuser +. ready · tool list refused/m, 5_000);
+      await markerBlinks(tui, "ready · tool list refused");
 
       writeFileSync(retryGate, "go");
-      await tui.waitForText(/^ {2}refuser +ready, 1 tool/m, 15_000);
+      await tui.waitForText(/^ {2}refuser +ready · 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
     } finally {
       // The server waits on its gate; open it so it can end with fx.

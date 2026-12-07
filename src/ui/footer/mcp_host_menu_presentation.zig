@@ -8,6 +8,7 @@ const profile_paths = @import("../../core/shared/profile_paths.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const menu = @import("../../core/mcp_host/menu.zig");
 const verbs = @import("../../core/mcp_host/verbs.zig");
+const status_words = @import("../../core/mcp_host/status_words.zig");
 const menu_frame = @import("menu_frame.zig");
 const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -401,18 +402,17 @@ fn statusStart(width: u16) usize {
     return 2 + nameWidth(width) + 2;
 }
 
-/// The width of the status column. It is 22, wide enough for every status but a refused tool list, whose words
-/// are longer: a view with such a row widens the column, for every row, to the longest of those, with the loading
-/// marker before them, as far as the source column after it still fits. Under 64 columns there is no source column,
-/// and the status takes the rest.
+/// The width of the status column. It is 22, wide enough for most rows. A view with a longer row, such as a refused
+/// tool list or an idle server that starts on demand, widens the column, for every row, to the longest of them, with
+/// the loading marker before it, as far as the source column after it still fits. Under 64 columns there is no source
+/// column, and the status takes the rest.
 fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const start = statusStart(width);
     if (width < 64) return @as(usize, width) -| start;
     var want: usize = 22;
     for (rows) |r| {
-        if (r.status.tools_error == null) continue;
         const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
-        want = @max(want, marker_width + (try verbs.runStatusText(arena, r.status)).len);
+        want = @max(want, marker_width + display_width.visibleWidth(try status_words.row(arena, r.status)));
     }
     // The source column keeps its 7 columns and the 2 before them.
     const room = @as(usize, width) -| start -| (2 + 7);
@@ -441,9 +441,10 @@ fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool
     // The marker closes its own color, so the rest of the row takes the row's again.
     if (marker_width > 0) try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     const text_width = status_width - marker_width;
-    // A refused tool list says so whole where the row has room, and in fewer words where it has not. From 27 columns
-    // the shortest still fits whole. Under that the row is cut like any other, and may lose the word that says it.
-    const shown = try verbs.statusThatFits(arena, r.status, text_width);
+    // A row says its status whole where it has room, and in fewer words where it has not. From 27 columns the
+    // shortest form of a refused tool list still fits whole. Under that the row is cut like any other, and may lose
+    // the word that says it.
+    const shown = try status_words.fitted(arena, r.status, text_width);
     try row_text.appendTerminalSafeSingleLine(alloc, &row, shown, text_width);
     if (show_source) {
         try row_text.appendSpacesToColumn(alloc, &row, source_col);
@@ -461,11 +462,11 @@ fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool
     return row;
 }
 
-/// The status fact on a server's screen. Its tool count is beside its
-/// tools' heading and its login is in its choices, so neither repeats here.
+/// The status fact on a server's screen: its row, but only "ready" for a ready
+/// server that serves its whole list, whose count is beside its tools' heading.
 fn statusFact(arena: Allocator, s: menu.Row) ![]const u8 {
     if (s.status.state == .ready and !s.status.needs_login and s.status.tools_error == null) return "ready";
-    return verbs.runStatusText(arena, s.status);
+    return status_words.row(arena, s.status);
 }
 
 /// The status fact, behind fx's working marker while the server loads.
@@ -934,7 +935,7 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  context7                ready, 2 tools          profile
+        \\  context7                ready · 2 tools         profile
         \\
         \\  Needs attention
         \\  docs                    waiting for approval    project
@@ -963,7 +964,7 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  context7      ready, 2 tools
+        \\  context7      ready · 2 tools
         \\
         \\  Needs attention
         \\  docs          waiting for approval
@@ -994,7 +995,7 @@ test "a long list scrolls to a selection below the attention heading" {
     try testing.expect(std.mem.endsWith(u8, text, "  srv13                   needs login             profile\n"));
 }
 
-test "the list says how a server runs; its login shows on its screen" {
+test "an idle server's row and screen say its saved login, as fx mcp list does" {
     var plain = testStatus("plain", .idle);
     plain.signed_in = true;
     const rows = [_]menu.Row{.{ .status = plain }};
@@ -1005,24 +1006,23 @@ test "the list says how a server runs; its login shows on its screen" {
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  plain                   not started             profile
+        \\  plain                   idle · saved login      profile
         \\
     , text);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    // Its login shows as Log out among its choices, not in its status.
-    try testing.expectEqualStrings("not started", try statusFact(arena.allocator(), rows[0]));
+    try testing.expectEqualStrings("idle · saved login", try statusFact(arena.allocator(), rows[0]));
     var ready = testStatus("ready", .ready);
     ready.tools = 3;
     try testing.expectEqualStrings("ready", try statusFact(arena.allocator(), .{ .status = ready }));
     // A ready server whose newest tool list fx refused says so on its screen, and in its row.
     ready.tools_error = "a field is written twice";
-    try testing.expectEqualStrings("ready, 3 tools, newer list refused", try statusFact(arena.allocator(), .{ .status = ready }));
+    try testing.expectEqualStrings("ready · 3 tools · newer list refused", try statusFact(arena.allocator(), .{ .status = ready }));
     ready.tools = 0;
-    try testing.expectEqualStrings("ready, tool list refused", try statusFact(arena.allocator(), .{ .status = ready }));
+    try testing.expectEqualStrings("ready · tool list refused", try statusFact(arena.allocator(), .{ .status = ready }));
 }
 
-test "the list and the screen of a server say its status in the words of verbs.runStatusText, for every state" {
+test "the list and the screen of a server say its status in the words of status_words.row, for every state" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for ([_]host_runtime.State{ .idle, .connecting, .ready, .retrying, .failed }) |state| {
@@ -1030,7 +1030,7 @@ test "the list and the screen of a server say its status in the words of verbs.r
             var s = testStatus("any", state);
             s.signed_in = held;
             const row: menu.Row = .{ .status = s };
-            const want = try verbs.runStatusText(arena.allocator(), s);
+            const want = try status_words.row(arena.allocator(), s);
             const rows = [_]menu.Row{row};
             var p: Projection = .{ .rows = &rows };
             menu.open(&p.state);
@@ -1053,12 +1053,13 @@ test "a refused tool list shows whole in the list where the row has room, and in
     var p: Projection = .{ .rows = &rows };
     menu.open(&p.state);
 
-    // From 64 columns the status column widens to the longest of them, for every row, and the source column follows.
-    for ([_]u16{ 64, 80, 88 }) |width| {
+    // Where the source column still fits after it, from 66 columns here, the status column widens to the longest of
+    // them, for every row, and the source column follows.
+    for ([_]u16{ 66, 80, 88 }) |width| {
         const text = try render(p, width);
         defer testing.allocator.free(text);
-        try testing.expect(std.mem.find(u8, text, "ready, tool list refused") != null);
-        try testing.expect(std.mem.find(u8, text, "ready, 3 tools, newer list refused") != null);
+        try testing.expect(std.mem.find(u8, text, "ready · tool list refused") != null);
+        try testing.expect(std.mem.find(u8, text, "ready · 3 tools · newer list refused") != null);
         try testing.expect(std.mem.find(u8, text, "\u{2026}") == null);
         var source_at: ?usize = null;
         var lines = std.mem.splitScalar(u8, text, '\n');
@@ -1074,12 +1075,12 @@ test "a refused tool list shows whole in the list where the row has room, and in
     // Where the row has no room for the whole status, the short words stay, and the cut never takes them.
     const narrow = try render(p, 40);
     defer testing.allocator.free(narrow);
-    try testing.expect(std.mem.find(u8, narrow, "ready, tool list refused") != null);
-    try testing.expect(std.mem.find(u8, narrow, "ready, 3 tools") == null);
+    try testing.expect(std.mem.find(u8, narrow, "tool list refused") != null);
+    try testing.expect(std.mem.find(u8, narrow, "ready · 3 tools") == null);
     try testing.expect(std.mem.find(u8, narrow, "newer list refused") != null);
     try testing.expect(std.mem.find(u8, narrow, "\u{2026}") == null);
 
-    // A view with no refused row keeps its 22 columns.
+    // A view with no long row keeps its 22 columns.
     const quiet = [_]menu.Row{.{ .status = plain }};
     var q: Projection = .{ .rows = &quiet };
     menu.open(&q.state);
@@ -1088,7 +1089,7 @@ test "a refused tool list shows whole in the list where the row has room, and in
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  plain                   not started             profile
+        \\  plain                   idle                    profile
         \\
     , unchanged);
 }
@@ -1124,8 +1125,8 @@ test "a refused or unavailable tool list fits its row at 30, 33, 60 and 200 colu
         // The status column is 14 wide at 30 and 17 at 33: a row says its kind in fewer words, and never in a cut one.
         .{ .width = 30, .say = .{ .{ .name = "none", .says = "list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable" }, .{ .name = "later", .says = "unavailable" } } },
         .{ .width = 33, .say = .{ .{ .name = "none", .says = "tool list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable (503)" }, .{ .name = "later", .says = "unavailable (503)" } } },
-        .{ .width = 60, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "newer list unavailable (HTTP 503)" } } },
-        .{ .width = 200, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "ready, 3 tools, newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "ready, 3 tools, newer list unavailable (HTTP 503)" } } },
+        .{ .width = 60, .say = .{ .{ .name = "none", .says = "ready · tool list refused" }, .{ .name = "older", .says = "newer list refused" }, .{ .name = "wait", .says = "ready · tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "newer list unavailable (HTTP 503)" } } },
+        .{ .width = 200, .say = .{ .{ .name = "none", .says = "ready · tool list refused" }, .{ .name = "older", .says = "ready · 3 tools · newer list refused" }, .{ .name = "wait", .says = "ready · tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "ready · 3 tools · newer list unavailable (HTTP 503)" } } },
     };
     for (cases) |case| {
         const text = try render(p, case.width);
@@ -2175,7 +2176,7 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  context7                ready, 2 tools          profile
+        \\  context7                ready · 2 tools         profile
         \\  flaky                   • retrying              profile
         \\  slow                    • connecting            profile
         \\
@@ -2190,7 +2191,7 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  context7                ready, 2 tools          profile
+        \\  context7                ready · 2 tools         profile
         \\  flaky                     retrying              profile
         \\  slow                      connecting            profile
         \\
@@ -2218,14 +2219,14 @@ test "a ready server whose first tools are on their way blinks the marker until 
     menu.open(&p.state);
     const pending = try render(p, 88);
     defer testing.allocator.free(pending);
-    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready, 0 tools        profile\n") != null);
+    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready · 0 tools       profile\n") != null);
     try testing.expect(p.showsLoading());
 
     rows[0].status.tools_pending = false;
     rows[0].status.tools = 1;
     const listed = try render(p, 88);
     defer testing.allocator.free(listed);
-    try testing.expect(std.mem.find(u8, listed, "  listing                 ready, 1 tool           profile\n") != null);
+    try testing.expect(std.mem.find(u8, listed, "  listing                 ready · 1 tool          profile\n") != null);
     try testing.expect(!p.showsLoading());
 }
 
@@ -2244,8 +2245,8 @@ test "a loading row with a refused list keeps its whole words where the column h
     const wide = try render(p, 120);
     defer testing.allocator.free(wide);
     const refuse = rowOfServer(wide, "refuse") orelse return error.TestExpectedRow;
-    if (std.mem.find(u8, refuse, "• ready, tool list unavailable (HTTP 503)") == null)
-        return testing.expectEqualStrings("• ready, tool list unavailable (HTTP 503)", refuse);
+    if (std.mem.find(u8, refuse, "• ready · tool list unavailable (HTTP 503)") == null)
+        return testing.expectEqualStrings("• ready · tool list unavailable (HTTP 503)", refuse);
     const plain_line = rowOfServer(wide, "plain") orelse return error.TestExpectedRow;
     try testing.expectEqual(
         try std.unicode.utf8CountCodepoints(plain_line[0..std.mem.find(u8, plain_line, "profile").?]),
