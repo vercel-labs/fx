@@ -5,6 +5,7 @@ pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
+const wait = @import("../wait/wait.zig");
 
 /// A compaction's own clock, which starts at zero whatever started it. The
 /// turn clock holds still meanwhile (`syncWaitingClock`), so the turn goes on
@@ -152,6 +153,22 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     out.writeAll(marked_phase) catch return marked_phase;
     appendTurnElapsedSuffix(&out, stream, now_ms) catch return out.buffered();
     appendTurnTokenSuffix(&out, stream) catch return out.buffered();
+    return out.buffered();
+}
+
+/// The activity row for a wait the person can feel, such as
+/// `• Loading skills (2s)`: the wait's fixed words and its seconds, with the
+/// thinking row's bullet and blink. Borrows `buf` or a static label.
+pub fn waitProjection(buf: []u8, shown: wait.Wait, now_ms: i64) ActivityProjection {
+    const label = writeWaitLabel(buf, shown, now_ms) catch "•";
+    return .{ .turn_thinking = .{ .label = label, .tone = .live } };
+}
+
+fn writeWaitLabel(buf: []u8, shown: wait.Wait, now_ms: i64) ![]const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    try out.print("• {s} (", .{shown.name.words()});
+    try writeElapsed(&out, wait.seconds(shown, now_ms));
+    try out.writeByte(')');
     return out.buffered();
 }
 

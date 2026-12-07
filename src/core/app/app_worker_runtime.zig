@@ -1167,7 +1167,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const compaction_active = if (compaction.operation) |op| op.active() and op.visible(now_ms) else false;
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
-                return advanceSubagentWaitBlink(app, agent, now_ms);
+                return advanceWaitBlink(app, agent, now_ms) or advanceSubagentWaitBlink(app, agent, now_ms);
             }
             if (agent.approval_prompt.isActive() or
                 agent.question_prompt.isActive() or
@@ -1186,6 +1186,18 @@ pub fn Runtime(comptime App: type) type {
                 .{ previous_deadline, now_ms, render_request.animation_interval_ms },
             );
             return true;
+        }
+
+        /// Keeps frames coming while the agent on screen waits for something
+        /// the activity row names, so the row shows once the wait lasts, and
+        /// its seconds count and its bullet blinks. Reads the same waits as
+        /// the row (`agents.waitsOf`).
+        fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
+            if (offScreen(app, agent)) return false;
+            for (agents.waitsOf(agent)) |entry| {
+                if (entry != null) return app.shell.render_requests.requestAnimationDue(now_ms);
+            }
+            return false;
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting

@@ -4,6 +4,7 @@ const wait_card = @import("../../core/agent/wait_card.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
+const wait = @import("../../core/wait/wait.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
@@ -451,6 +452,8 @@ pub const RenderContext = struct {
     stream: StreamState,
     compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
     pending_prompt_activity: bool = false,
+    /// The wait the activity row names (`wait.shown`), in place of Thinking.
+    shown_wait: ?wait.Wait = null,
     completed_assistant_presentation_tail: bool = false,
     // Pacer emitting visible text, including the post-finish tail drain.
     writing_response: bool = false,
@@ -869,8 +872,13 @@ pub fn frameOwnedActivityProjection(
 ) ActivityProjection {
     if (approval != null or ctx.question != null) return .none;
     const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms);
-    if (compaction == .none and !ctx.stream.active and ctx.pending_prompt_activity) {
-        return .{ .turn_thinking = .{ .label = "• Thinking" } };
+    if (compaction == .none) {
+        if (ctx.shown_wait) |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms);
+        // A prompt whose wait has not lasted the grace keeps the row with only
+        // its bullet, so the row does not move when the wait shows.
+        if (!ctx.stream.active and ctx.pending_prompt_activity) {
+            return .{ .turn_thinking = .{ .label = "•", .tone = .live } };
+        }
     }
     switch (ctx.activity) {
         .tool_slot => {},
@@ -922,6 +930,9 @@ pub fn frameActivityBlink(ctx: RenderContext) ?bool {
         if (op.active() and op.visible(ctx.now_ms)) {
             return activity_status.activityBlinkVisible(activity_status.compactionClock(op), ctx.now_ms);
         }
+    }
+    if (ctx.shown_wait) |shown| {
+        return activity_status.activityBlinkVisible(.{ .turn_started_ms = shown.started_ms }, ctx.now_ms);
     }
     if (subagentWaitShown(ctx)) {
         // No turn clock while idle: blink on the wait's own clock, so each
@@ -1240,14 +1251,14 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     ctx.subagent_wait_since_ms = 0;
 
     ctx.pending_prompt_activity = true;
-    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("•", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.pending_prompt_activity = false;
 
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
     try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
 }
 
-test "pending prompt projects thinking before the worker stream starts" {
+test "a pending prompt keeps the activity row, with only its bullet, before its wait shows and the worker stream starts" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1262,7 +1273,10 @@ test "pending prompt projects thinking before the worker stream starts" {
 
     var label_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&label_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
+        .turn_thinking => |thinking| {
+            try std.testing.expectEqualStrings("•", thinking.label);
+            try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
+        },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 
@@ -1272,9 +1286,59 @@ test "pending prompt projects thinking before the worker stream starts" {
         .tone = .danger,
     } };
     switch (frameOwnedActivityProjection(&label_buf, &shell, retry_ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
+        .turn_thinking => |thinking| try std.testing.expectEqualStrings("•", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+}
+
+test "a waiting prompt's activity row says what it waits for, with seconds, and Thinking only once a model runs" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .pending_prompt_activity = true,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    var buf: [128]u8 = undefined;
+    const cases = [_]struct { name: wait.Name, label: []const u8 }{
+        .{ .name = .starting_turn, .label = "• Starting (2s)" },
+        .{ .name = .reading_keychain, .label = "• Reading saved sign-in (2s)" },
+        .{ .name = .refreshing_sign_in, .label = "• Refreshing sign-in (2s)" },
+        .{ .name = .switching_provider, .label = "• Switching provider (2s)" },
+        .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
+        .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
+        .{ .name = .loading_models, .label = "• Loading models (2s)" },
+    };
+    for (cases) |case| {
+        ctx.shown_wait = .{ .name = case.name, .started_ms = 18_000 };
+        const row = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
+        try std.testing.expectEqualStrings(case.label, row.label);
+        try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    }
+    ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 20_000 - 75 * std.time.ms_per_s };
+    try std.testing.expectEqualStrings("• Loading skills (1m15s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+
+    // The wait's bullet blinks on its own clock, so each of its seconds starts with the bullet on.
+    ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 10_000 };
+    ctx.now_ms = 12_100;
+    try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
+    ctx.now_ms = 12_600;
+    try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
+
+    // The turn's own wait for the model list shows in Thinking's place while the stream runs.
+    ctx.pending_prompt_activity = false;
+    ctx.stream = .{ .active = true, .turn_started_ms = 17_000 };
+    ctx.now_ms = 20_000;
+    ctx.shown_wait = .{ .name = .loading_models, .started_ms = 19_000 };
+    try std.testing.expectEqualStrings("• Loading models (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    // Once the model list is in, the model runs and the row says Thinking.
+    ctx.shown_wait = null;
+    try std.testing.expectEqualStrings("• Thinking (3s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {

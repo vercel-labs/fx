@@ -1860,6 +1860,45 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, and Thinking only once the model runs", async () => {
+    // The activity row names the wait after its grace (`src/core/wait/wait.zig`
+    // wait_grace_ms); no model runs yet, so it never says Thinking.
+    let release: () => void = () => {};
+    const held_reply = new Promise<void>(resolve => { release = resolve; });
+    const f = fixture(async body => {
+      await held_reply;
+      return completion(body.model, "locked reply 1");
+    });
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      const waiting = await waitForPane(held.session, p => /Loading skills \(\d+s\)/.test(p));
+      expect(waiting).toMatch(/Loading skills \(\d+s\)/);
+      expect(waiting).not.toContain("Thinking");
+      // Its seconds go on while it waits.
+      const later = await waitForPane(held.session, p => /Loading skills \([2-9]s\)/.test(p));
+      expect(later).toMatch(/Loading skills \([2-9]s\)/);
+      expect(later).not.toContain("Thinking");
+      expect(f.requests.length).toBe(first);
+
+      // Past the refresh limit the prompt goes, and the model runs.
+      expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
+      const running = await waitForPane(held.session, p => p.includes("Thinking"));
+      expect(running).toContain("Thinking");
+      expect(running).not.toContain("Loading skills");
+      release();
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+    } finally {
+      release();
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
   // The messages of each chat request sent since `from`, each as one string, so the order of two prompts in it can be read.
   function chatMessagesSince(f: Fixture, from: number): string[] {
     return f.requests.slice(from).filter(request => request.path === "/v1/chat/completions").map(request => JSON.stringify(request.body.messages));

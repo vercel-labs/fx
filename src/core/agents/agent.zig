@@ -53,6 +53,10 @@ pub const Agent = struct {
     worker_thread: ?std.Thread = null,
     worker: worker_runtime.WorkerRuntime = .{},
     stream: types.StreamState = .{},
+    /// When the worker began to wait for the model list before a request,
+    /// on the wall clock; 0 while it does not wait. The worker writes it and
+    /// the main loop reads it (`agents.noteModelListWait`, `agents.waitsOf`).
+    model_list_wait_since_ms: i64 = 0,
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
     approval_prompt: approval_prompt.ApprovalPrompt = .{},

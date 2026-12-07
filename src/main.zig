@@ -3047,7 +3047,12 @@ const App = struct {
     }
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        {
+            // The activity row names this wait once it lasts (`wait.shown`).
+            agents.noteModelListWait(&agent.model_list_wait_since_ms, io_mod.milliTimestamp());
+            defer agents.noteModelListWait(&agent.model_list_wait_since_ms, 0);
+            _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        }
         return self.resolvedModelCapabilitiesOf(agent, model);
     }
 
@@ -3055,6 +3060,8 @@ const App = struct {
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        agents.noteModelListWait(&agent.model_list_wait_since_ms, io_mod.milliTimestamp());
+        defer agents.noteModelListWait(&agent.model_list_wait_since_ms, 0);
         const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
