@@ -8284,6 +8284,33 @@ test "app_input_runtime stream model picker opens navigates and selects" {
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
+test "app_input_runtime Space and Enter on default or auto take a model without levels back to its speed column" {
+    const alloc = std.testing.allocator;
+    const model = "provider/speed-only-model";
+    // Each model has no levels: one offers Fast mode, the other only Ultrafast mode.
+    for ([_]bool{ false, true }) |ultrafast_only| {
+        for ([_][]const u8{ " ", "\r" }) |key| {
+            for ([_][]const u8{ "default", "auto" }) |word| {
+                var app = try RoutingFakeApp.init(alloc);
+                defer app.deinit();
+                app.setGatewayControls(model, &.{}, !ultrafast_only);
+                app.gateway_metadata.supports_ultrafast_mode = ultrafast_only;
+                app.model_completion_values = &.{model};
+                const text = try std.mem.concat(alloc, u8, &.{ "/model ", model, " ", word });
+                defer alloc.free(text);
+                try app.input_runtime.textReplacementState().replace(alloc, text);
+                try std.testing.expectEqual(ModelPickerStage.effort, modelPickerStageForTest(&app));
+
+                try feedRoutingBytes(&app, key);
+
+                try std.testing.expectEqualStrings("/model " ++ model ++ " default ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+                try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+            }
+        }
+    }
+}
+
 test "app_input_runtime fast-only model opens the Fast stage while streaming, and Enter keeps the session's speed" {
     const alloc = std.testing.allocator;
     const model = "provider/fast-only-model";
