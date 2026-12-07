@@ -1,5 +1,5 @@
 //! The `fx mcp call` wire format between the client a shell command runs
-//! and the session's bridge (`mcp_call_bridge.zig`), over one Unix socket
+//! and the session's bridge (`bridge.zig`), over one Unix socket
 //! connection per call.
 //!
 //! The client sends one request line, a call or a lookup:
@@ -18,8 +18,8 @@
 //! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
-const mcp_call = @import("mcp_call.zig");
+const capability_mod = @import("capability.zig");
+const mcp_call = @import("core.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");

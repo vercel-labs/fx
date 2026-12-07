@@ -553,7 +553,7 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
             on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
             if name == "read_text" and on_path:
                 found.add((node.lineno, "read_text"))
-            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names))):
+            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names)) or any(keyword.arg in ("file", "filename") and names_zig(keyword.value, zig_names) for keyword in node.keywords)):
                 mode = open_mode(node, 0 if on_path else 1)
                 if mode is None or not set(mode) & set("bwax"):
                     found.add((node.lineno, "open"))
@@ -654,6 +654,25 @@ class ZigTextTests(unittest.TestCase):
             zig_text_reads(source, "x.py"),
         )
 
+    def test_the_check_finds_a_zig_file_opened_by_keyword(self) -> None:
+        # The deep review of #4790: only `open(path)` was looked at, so
+        # `open(file=path)` read a Zig file as text unseen.
+        source = textwrap.dedent(
+            """
+            def a(src):
+                for path in src.rglob("*.zig"):
+                    open(file=path).read()
+                    io.open(file=path, encoding="utf-8")
+                    open(file=path, mode="rb").read()
+                    open(mode="w", file=path)
+                    codecs.open(filename=path, encoding="utf-8")
+                    tokenize.open(filename=path)
+                    codecs.open(filename=path, mode="wb")
+            """
+        ).encode()
+        # `codecs.open` and `tokenize.open` name it `filename` (the #4831 gate).
+        self.assertEqual(["k.py:4: open", "k.py:5: open", "k.py:8: open", "k.py:9: open"], zig_text_reads(source, "k.py"))
+
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
         # The deep review of #4418: reads in a class body or a lambda, and
         # names bound by an annotated assignment or a tuple loop target, were
@@ -753,11 +772,12 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     `sys.stderr.write(...)`, a call that takes `sys.stderr` as its sink,
     by position or by keyword, such as pgso's `show`, or the message of
     `SystemExit(...)` or `sys.exit(...)`, which Python writes there; else
-    None. `scripts/pgso/runner.py` emit_progress writes no raw text: it
-    shows its message through entry_text itself, whatever its sink."""
+    None. `print` writes its `sep` and `end` too. `scripts/pgso/runner.py`
+    emit_progress writes no raw text: it shows its message through
+    entry_text itself, whatever its sink."""
     function = call.func
     if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
-        return list(call.args)
+        return list(call.args) + [keyword.value for keyword in call.keywords if keyword.arg in ("sep", "end")]
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
     sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
@@ -765,9 +785,12 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
         if isinstance(function, ast.Name) and function.id == "emit_progress":
             return []
         texts = [argument for argument in call.args if not is_stderr(argument)]
-        # A keyword's value is text too, but for `show`'s `give_up`, which is
-        # a callable, not text.
-        return texts + [keyword.value for keyword in call.keywords if not is_stderr(keyword.value) and keyword.arg != "give_up"]
+        # A keyword's value is text too, but for `show`'s own `give_up`,
+        # which is a callable, not text, whether `show` is called by its name
+        # or through its module, as `runner.show`; another function's
+        # `give_up` counts.
+        is_show = (isinstance(function, ast.Name) and function.id == "show") or (isinstance(function, ast.Attribute) and function.attr == "show")
+        return texts + [keyword.value for keyword in call.keywords if not is_stderr(keyword.value) and not (is_show and keyword.arg == "give_up")]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
         return [argument for argument in call.args if not is_status(argument)]
     return None
@@ -928,6 +951,12 @@ class StderrTests(unittest.TestCase):
             "show(sink=sys.stderr, text=raw)": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, text=raw)\n',
             "show(raw, sink=sys.stderr)": 'import sys\ndef f(raw):\n    show(raw, sink=sys.stderr)\n',
             "show(text=f'{raw}', sink=sys.stderr, give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(text=f"{raw}", sink=sys.stderr, give_up=stop)\n',
+            # The deep review of #4790: a positional sink with keyword text,
+            # and a `give_up` of a function that is not `show`.
+            "show(sys.stderr, text=raw)": 'import sys\ndef f(raw):\n    show(sys.stderr, text=raw)\n',
+            "other(sys.stderr, give_up=raw)": 'import sys\ndef f(raw):\n    other(sys.stderr, give_up=raw)\n',
+            "print('ok', sep=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", sep=raw, file=sys.stderr)\n',
+            "print('ok', end=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", end=raw, file=sys.stderr)\n',
         }
         for name, source in raw.items():
             with self.subTest(raw=name):
@@ -937,6 +966,11 @@ class StderrTests(unittest.TestCase):
             "show(sink=sys.stderr, text=display(raw), give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(sink=sys.stderr, text=display(raw), give_up=stop)\n',
             "emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(f"{raw}", sink=sys.stderr)\n',
             "emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(raw, None, sys.stderr)\n',
+            "print('ok', end='', file=sys.stderr, flush=True)": 'import sys\ndef f():\n    print("ok", end="", file=sys.stderr, flush=True)\n',
+            # The #4831 gate: `show` called through its module keeps its
+            # `give_up` exemption.
+            "x.show(sink=sys.stderr, text='plain', give_up=stop)": 'import sys\ndef f(x, stop):\n    x.show(sink=sys.stderr, text="plain", give_up=stop)\n',
+            "pgso.show(sys.stderr, 'plain', give_up=stop)": 'import sys\ndef f(stop):\n    pgso.show(sys.stderr, "plain", give_up=stop)\n',
         }
         for name, source in safe.items():
             with self.subTest(safe=name):
