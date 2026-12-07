@@ -709,16 +709,20 @@ test "a reply's text reaches stderr terminal-safe whatever bytes the server send
     });
 }
 
-test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
+test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_call_error_text, mcp_call_error_text_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzReplyText` reads. A saved input past it
+/// reads as empty.
+const mcp_call_error_text_buffer_bytes = 4096;
 
 /// Whatever the bytes, the reply's text on stderr holds no control but line
 /// breaks and tabs, is valid UTF-8 with no C1 control, ends with one line
 /// break, and costs at most four bytes for each byte of the text. Text that
 /// is already safe prints as it is. The text's length picks the reply.
 fn fuzzReplyText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [mcp_call_error_text_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -562,20 +562,40 @@ const App = struct {
 
     pub fn cooperativeTransportPulse(self: *Self, agent: *agents.Agent) !void {
         if (comptime !host_target.is_wasm) return;
+        try self.endHeldTerminalReplies();
         if (try event_loop.pump_ready_input(
             self.terminal,
             &self.should_exit,
             RenderAppRuntime.eventLoopCallbacks(self),
         )) |exit_cause| {
             if (exit_cause == .input_closed) self.should_exit = true;
+            // The turn runs on this stack, so fx exits only once it returns:
+            // stop it here, as a native exit's `requestShutdown` does.
+            agent.worker.requestShutdown();
             return;
         }
+        // The decoder ends a quiet sequence, such as a lone Esc, after its timeout.
+        try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
+            self,
+            io_mod.milliTimestamp(),
+            input_escape_timeout_ms,
+        ));
         try WorkerAppRuntime.tick(
             self,
             agent,
             app_callbacks.Bindings(App).workerEventHandlers(agent),
         );
         try self.flushRequestedFrame();
+    }
+
+    /// The loop's fact collection waits for a cooperative turn to return, so
+    /// the turn's pulse ends the waits for terminal replies that it would
+    /// end: bytes the theme monitor or the native clear probe held as the
+    /// start of a reply, such as a lone Esc, go back to input.
+    fn endHeldTerminalReplies(self: *Self) !void {
+        InputAppRuntime.pollThemeMonitor(self, io_mod.milliTimestamp());
+        const probe = &self.terminal_input_runtime.native_clear_probe;
+        if (probe.active() or probe.awaitingLateResponse()) try self.collectNativeClearProbeFacts();
     }
 
     pub fn secretStore(self: *const Self) host.SecretStore {
@@ -1984,8 +2004,8 @@ const App = struct {
         InputSubmitRuntime.clearPendingSubmission(self, agent, reason);
     }
 
-    pub fn clearPendingSubmissionForSessionTransition(self: *App, agent: *agents.Agent) void {
-        InputSubmitRuntime.clearPendingSubmissionForSessionTransition(self, agent);
+    pub fn clearPendingSubmissionForSessionTransition(self: *App, agent: *agents.Agent) bool {
+        return InputSubmitRuntime.clearPendingSubmissionForSessionTransition(self, agent);
     }
 
     pub fn writeUserPromptCard(self: *App, agent: *agents.Agent, user: types.UserTurn) !void {

@@ -2071,6 +2071,20 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         for raw in ("\x1b", "\x07", "\u202e"):
             self.assertNotIn(raw, result.stderr)
 
+    def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # anywhere in a line.
+        script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(script), "--libllvm", f"{tmp}/x ##[error title=forged]lib.so", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("##[", result.stderr)
+        self.assertIn("x ##\\x5berror title=forged]lib.so", result.stderr)
+
     def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
         # The gate of #4681: display_text kept the line break, so a path could
         # print a second line that looks like the pipeline's own.
