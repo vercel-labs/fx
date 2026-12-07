@@ -10125,6 +10125,13 @@ pub const TranscriptRuntime = struct {
                                 "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} reason={s}",
                                 .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, reason },
                             );
+                            // The `/trace` report shows each outcome of a
+                            // rewrite: a preserve and a reset record theirs too.
+                            diagnostics.recordRenderEvent(
+                                .source_rewrite,
+                                "action=keep_owed reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
+                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset - anchor.history_visual_offset, anchor.selection.start_line },
+                            );
                             // The rewritten entry's bytes on screen are no
                             // longer the flow's, even when the new flow
                             // starts with the old one, so no frame appends to
