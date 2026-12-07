@@ -417,7 +417,7 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     try std.testing.expectEqualStrings("fast_mdoe", unknown[0].name);
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
-    try std.testing.expectEqual(names.len, unknown[0].known.len);
+    try std.testing.expectEqual(liveKeyCount(), unknown[0].known.len);
 
     // The old group names are unknown keys now, like any other.
     try std.testing.expectEqualStrings("statusLine", unknown[1].name);
@@ -480,7 +480,7 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 
     const top = unknownPart("fast_mdoe").?;
     try std.testing.expectEqualStrings("fast_mdoe", top.name);
-    try std.testing.expect(top.parent == null and top.known.len == names.len);
+    try std.testing.expect(top.parent == null and top.known.len == liveKeyCount());
 
     const child = unknownPart("status_line.contxt").?;
     try std.testing.expectEqualStrings("contxt", child.name);
@@ -523,6 +523,15 @@ test "a non-object file has no unknown keys" {
     const unknown = try findUnknown(std.testing.allocator, .{ .integer = 3 }, .profile);
     defer std.testing.allocator.free(unknown);
     try std.testing.expectEqual(@as(usize, 0), unknown.len);
+}
+
+/// The keys a did-you-mean suggestion may name: every key but the retired ones.
+fn liveKeyCount() usize {
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where != .retired) count += 1;
+    }
+    return count;
 }
 
 test "a retired key is never a did-you-mean suggestion" {
