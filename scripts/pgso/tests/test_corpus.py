@@ -1316,5 +1316,60 @@ class PgsoCorpusListErrorTests(unittest.TestCase):
         self.assertNotIn("Traceback", stderr.getvalue())
 
 
+class PgsoCorpusListOutputTests(unittest.TestCase):
+    def test_a_manifest_field_cannot_start_a_workflow_command_in_the_list(self) -> None:
+        # The deep review of #4753: CI prints `corpus --list` in its log, and
+        # an exclusion's reason went out raw, so "##[add-mask]" or a line
+        # break before "::error::" started a workflow command.
+        from scripts.pgso import corpus as corpus_module
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        real_load = corpus_module.load_corpus
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "corpus.json"
+            document = json.loads((repo / "scripts/pgso/corpus.json").read_text(encoding="utf-8"))
+            document["intentional_exclusions"]["notifications.test.ts"] = "sound ##[add-mask]secret\n::error::forged\tcolumn"
+            manifest.write_text(json.dumps(document), encoding="utf-8")
+            stdout = io.StringIO()
+            with mock.patch.object(corpus_module, "load_corpus", lambda path: real_load(path, repo_root=repo)):
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(0, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertFalse([line for line in shown.splitlines() if line.lstrip().startswith("::")], shown)
+        line = next(line for line in shown.splitlines() if line.startswith("notifications.test.ts\t"))
+        self.assertEqual(["notifications.test.ts", "sound ##\\x5badd-mask]secret\\x0a::error::forged\\x09column"], line.split("\t"))
+
+    def test_a_field_at_the_start_of_the_line_cannot_start_a_workflow_command(self) -> None:
+        # The gate of #4813: an exclusion's E2E file name is the first column,
+        # and a file named "::error::x.test.ts" started a "::" command.
+        from scripts.pgso import corpus as corpus_module
+
+        for name, shown in (
+            ("::error::forged.test.ts", "\\x3a:error::forged.test.ts"),
+            ("  ::warning::x.test.ts", "  \\x3a:warning::x.test.ts"),
+            ("\u00a0::notice::y.test.ts", "\u00a0\\x3a:notice::y.test.ts"),
+            ("a::error::z.test.ts", "a::error::z.test.ts"),
+            (":one.test.ts", ":one.test.ts"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(f"{shown}\tharness only", corpus_module._list_line(name, "harness only"))
+
+    def test_the_real_list_is_unchanged(self) -> None:
+        # Fields without control bytes or "##[" print as they did.
+        from scripts.pgso import corpus as corpus_module
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(0, corpus_module.main(["--manifest", str(repo / "scripts/pgso/corpus.json"), "--list"]))
+        corpus = corpus_module.load_corpus(repo / "scripts/pgso/corpus.json")
+        expected = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+        expected += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        expected.append("intentional exclusions:")
+        expected += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
+        self.assertEqual(expected, stdout.getvalue().splitlines())
+
+
 if __name__ == "__main__":
     unittest.main()
