@@ -2599,17 +2599,18 @@ def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -
 
 
 def _display_rule() -> Callable[[str], str]:
-    """The pgso rule for showing outside text, `runner.display_text`. The
-    error names outside text, such as the --libllvm path, and the pipeline
-    copies this script's stderr to the terminal as it comes. The script runs
-    by its path, so it finds the `scripts` package from its own place, and
-    only on the error path, which keeps a normal run's imports as they are."""
+    """The rule for showing outside text on one line, `zig_imports.display`.
+    The error names outside text, such as the --libllvm path, and the pipeline
+    copies this script's stderr to the terminal as it comes, so a line break
+    in it must not start a line of its own. The script runs by its path, so it
+    finds the `scripts` package from its own place, and only on the error
+    path, which keeps a normal run's imports as they are."""
     root = str(pathlib.Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from scripts.pgso.runner import display_text
+    from scripts.zig_imports import display
 
-    return display_text
+    return display
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2676,8 +2677,8 @@ def main(argv: list[str] | None = None) -> int:
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:
-        display_text = _display_rule()
-        sys.stderr.write(f"ir_size: {display_text(str(error))}\n")
+        display = _display_rule()
+        sys.stderr.write(f"ir_size: {display(str(error))}\n")
         return 1
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
     return 0
